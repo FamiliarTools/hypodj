@@ -526,6 +526,9 @@ in
         description = mirDescription;
         # Only on AC: a missed run waits for the next tick (or Persistent catch-up).
         unitConfig.ConditionACPower = true;
+        # A running batch can take hours: a switch must neither restart it nor
+        # wait on the oneshot (the next timer tick picks up the new binary).
+        restartIfChanged = false;
         serviceConfig = mirResources // {
           # The same dynamic user as the daemon, so the state dir is shared.
           DynamicUser = true;
@@ -549,6 +552,10 @@ in
         Unit = {
           Description = mirDescription;
           ConditionACPower = true;
+          # sd-switch otherwise restarts a running batch on every switch and blocks
+          # on the oneshot until home-manager activation times out (5 min); keep
+          # the running one, the next timer tick picks up the new binary.
+          X-SwitchMethod = "keep-old";
         };
         Service = mirResources // {
           # %S/hypodj exists once the daemon ran; the batch creates `features/`.
