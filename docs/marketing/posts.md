@@ -4,6 +4,8 @@ Drafts in Guilherme's voice. Nothing here has been posted. Every post needs his 
 
 Repo: https://github.com/FamiliarTools/hypodj
 
+Credit: HypoDJ is co-produced and co-branded by Familiar Tools and Abicoca Labs. Every post carries that credit in the form its channel expects (footnote line on LinkedIn and the Abicoca page, a closing line elsewhere).
+
 Rules held across every draft: first person, short, no exclamation marks, no emojis, no em dashes, no double hyphens, plain text where the channel renders plain text (LinkedIn, X, Mastodon, Bluesky). The NL model and the AI angle stay a footnote, never the storefront. The licence is FSL-1.1-MIT (source-available, MIT two years after each release), so no draft says "open source".
 
 ## Images
@@ -61,7 +63,7 @@ It runs on my machines, with my library. Most requests are handled by plain rule
 
 Code and setup: github.com/FamiliarTools/hypodj
 
-(Technically: a Rust daemon that speaks the MPD protocol and plays from Navidrome or any OpenSubsonic server.)
+(A Familiar Tools and Abicoca Labs project. Technically: a Rust daemon that speaks the MPD protocol and plays from Navidrome or any OpenSubsonic server.)
 ```
 
 ---
@@ -107,7 +109,7 @@ One key that keeps the last few minutes of a radio stream, straight from what th
 ```
 Rust daemon, MPD protocol in, OpenSubsonic out. ncmpcpp and mpc work unchanged. Terminal UI, CLI, GNOME search. Nix flake and module.
 
-Source-available (FSL, MIT after two years).
+Source-available (FSL, MIT after two years). A Familiar Tools and Abicoca Labs project.
 
 github.com/FamiliarTools/hypodj
 ```
@@ -115,7 +117,7 @@ github.com/FamiliarTools/hypodj
 ## X single post
 
 ```
-I built HypoDJ: a music player for your own Navidrome that acts like a DJ reading the room. Ask in plain words, it shows the plan first. Fades instead of cuts. Undo for what you asked. Any MPD client works.
+I built HypoDJ: a music player for your own Navidrome that acts like a DJ reading the room. Ask in plain words, it shows the plan first. Fades instead of cuts. Undo for what you asked. Any MPD client works. A Familiar Tools and Abicoca Labs project.
 
 github.com/FamiliarTools/hypodj
 ```
@@ -157,6 +159,8 @@ Limits: there is a Nix flake and a NixOS / Home-Manager module, and no Docker im
 Repo, screenshots and setup: https://github.com/FamiliarTools/hypodj
 
 Feedback from other Navidrome users is what I am after.
+
+(HypoDJ is a Familiar Tools and Abicoca Labs project.)
 ```
 Image: gallery of `Screenshots/queue-view.png`, `Screenshots/dj-view.png`, `Screenshots/search-view.png`.
 
@@ -182,6 +186,8 @@ On top: fades instead of cuts, sleep and wind-down, endless radio from any song,
 One thing I learnt along the way: every permanent download failure in my offline mirror was a wrong `size` in the Navidrome index, not a network fault. It now accepts the length the server actually serves. (docs/research/offline-download-failures.md)
 
 https://github.com/FamiliarTools/hypodj
+
+(A Familiar Tools and Abicoca Labs project.)
 ```
 Image: gallery of `Screenshots/dj-view.png`, `Screenshots/queue-view.png`, `Screenshots/search-view.png`.
 
@@ -208,7 +214,7 @@ A few things that might interest people here:
 
 The workspace also has a ratatui TUI, a CLI, an MCP server and a zbus GNOME search provider, none of which link libmpv.
 
-https://github.com/FamiliarTools/hypodj (FSL-1.1-MIT, MIT after two years)
+https://github.com/FamiliarTools/hypodj (FSL-1.1-MIT, MIT after two years). A Familiar Tools and Abicoca Labs project.
 ```
 Image: optional, `Screenshots/dj-view.png`.
 
@@ -241,6 +247,8 @@ The optional audio-analysis batch is a systemd timer that runs at idle priority,
 What it is: an MPD-compatible player for Navidrome / OpenSubsonic with fades instead of cuts, sleep and wind-down, and plain-words requests shown before they run.
 
 https://github.com/FamiliarTools/hypodj
+
+(A Familiar Tools and Abicoca Labs project.)
 ```
 Image: none.
 
@@ -264,6 +272,8 @@ HypoDJ's terminal side, which I wrote:
 Both speak MPD over TCP to the HypoDJ daemon, which plays from Navidrome or any OpenSubsonic server. ncmpcpp and mpc work too.
 
 https://github.com/FamiliarTools/hypodj
+
+(A Familiar Tools and Abicoca Labs project.)
 ```
 Image: `Screenshots/search-view.png`, then `Screenshots/dj-view.png`.
 
@@ -298,6 +308,8 @@ Other parts: endless radio walking your own library, an offline mirror, and a "m
 What is not there yet: measured audio features are an optional batch (AC power only), the GTK and Qt apps are early, and there is no Docker image. Install is via a Nix flake.
 
 The licence is FSL-1.1-MIT: you can use and modify it for anything except a competing commercial product, and each release becomes MIT two years after it ships.
+
+HypoDJ is made by Familiar Tools and Abicoca Labs together; I am the author.
 ```
 
 ---
@@ -316,12 +328,14 @@ Plays from Navidrome. Any MPD client works.
 
 https://github.com/FamiliarTools/hypodj
 
+A Familiar Tools and Abicoca Labs project.
+
 #Navidrome #SelfHosted #Rust #MPD
 ```
 
 Bluesky:
 ```
-I built HypoDJ: a player for your own Navidrome that acts like a DJ reading the room. Plain-words requests, shown before they run. Fades instead of cuts. Undo for what you asked. Any MPD client works.
+I built HypoDJ: a player for your own Navidrome that acts like a DJ reading the room. Plain-words requests, shown before they run. Fades instead of cuts. Undo for what you asked. Any MPD client works. A Familiar Tools and Abicoca Labs project.
 
 github.com/FamiliarTools/hypodj
 ```
@@ -344,10 +358,9 @@ Up here the evenings are long and quiet. I wanted the music to know that. To get
 
 So I built a player that works out of sight. I ask in plain words, "something calmer", "fade out in twenty minutes", and it tells me what it understood before it does it. Nothing cuts, everything fades. If it gets my ask wrong, I undo it.
 
-It plays my own library, from my own machines. When the internet drops, which it does in the serra, the queue is already on disk.
+It plays my own library, from my own machines. When the internet drops, the queue is already on disk.
 
-(HypoDJ, built at Abicoca Labs. Source at github.com/FamiliarTools/hypodj.)
+(HypoDJ is a Familiar Tools and Abicoca Labs project. Source at github.com/FamiliarTools/hypodj.)
 ```
 Image: `Screenshots/dj-view.png`.
 
-Not verified: that HypoDJ should be presented as an Abicoca Labs project rather than a Familiar Tools one (the repo lives under Familiar Tools). The "internet drops in the serra" line is my inference from the place, not something he said. Both need his word.
