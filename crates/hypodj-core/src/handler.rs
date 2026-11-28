@@ -12308,7 +12308,18 @@ impl HypodjHandler {
             .queue
             .iter()
             .map(|it| match &it.entry {
-                QueueEntry::Song(s) => ResumeItem::Song { id: s.id.0.clone() },
+                QueueEntry::Song(s) => ResumeItem::Song {
+                    id: s.id.0.clone(),
+                    // A title equal to the id is a placeholder's: saying it again
+                    // would claim we know a name we never knew.
+                    title: (s.title != s.id.0).then(|| s.title.clone()),
+                    artist: s.artist.clone(),
+                    album: s.album.clone(),
+                    album_id: s.album_id.as_ref().map(|a| a.0.clone()),
+                    track: s.track,
+                    duration_secs: s.duration_secs,
+                    cover_art: s.cover_art.clone(),
+                },
                 QueueEntry::Stream { url, title } => ResumeItem::Stream {
                     url: url.clone(),
                     title: title.clone(),
@@ -12430,7 +12441,7 @@ impl HypodjHandler {
                     url: url.clone(),
                     title: title.clone(),
                 },
-                ResumeItem::Song { id } => {
+                ResumeItem::Song { id, .. } => {
                     let song_id = SongId(id.clone());
                     // Already degraded: no server call at all for the rest of the
                     // queue. Store-first, else a placeholder.
@@ -12438,6 +12449,7 @@ impl HypodjHandler {
                         entries.push(QueueEntry::Song(offline_restore_song(
                             store,
                             &song_id,
+                            item,
                             &mut placeholders,
                         )));
                         if Some(i) == s.current {
@@ -12475,6 +12487,7 @@ impl HypodjHandler {
                                 QueueEntry::Song(offline_restore_song(
                                     store,
                                     &song_id,
+                                    item,
                                     &mut placeholders,
                                 ))
                             }
@@ -14474,22 +14487,53 @@ impl HypodjHandler {
 /// Resolve ONE saved song id with no server: the offline restore arm's per-entry
 /// decision. The sidecar-embedded [`Song`] is real metadata (title, artist, duration,
 /// everything the mirror recorded); with no cached entry the id becomes a
-/// PLACEHOLDER, recorded in `placeholders` for the later refresh.
+/// PLACEHOLDER, recorded in `placeholders` for the later refresh, carrying whatever
+/// display metadata the saved entry remembered (the song HAD a title when it was
+/// queued; losing that to a bare id is the regression of task 01m8hkka).
 ///
 /// Dropping the id instead is what this exists to prevent: a shrunken queue is what
 /// the checkpoint loop would then persist over the good resume.toml.
 fn offline_restore_song(
     store: &AudioStore,
     id: &SongId,
+    saved: &ResumeItem,
     placeholders: &mut Vec<SongId>,
 ) -> Song {
     match store.cached_song(id) {
         Some(song) => song,
         None => {
             placeholders.push(id.clone());
-            placeholder_song(id)
+            remembered_song(id, saved)
         }
     }
+}
+
+/// A [`placeholder_song`] overlaid with the display metadata a saved resume entry
+/// remembered. Only what was saved is filled; everything else stays absent.
+fn remembered_song(id: &SongId, saved: &ResumeItem) -> Song {
+    let mut song = placeholder_song(id);
+    if let ResumeItem::Song {
+        title,
+        artist,
+        album,
+        album_id,
+        track,
+        duration_secs,
+        cover_art,
+        ..
+    } = saved
+    {
+        if let Some(t) = title {
+            song.title = t.clone();
+        }
+        song.artist = artist.clone();
+        song.album = album.clone();
+        song.album_id = album_id.clone().map(crate::model::AlbumId);
+        song.track = *track;
+        song.duration_secs = *duration_secs;
+        song.cover_art = cover_art.clone();
+    }
+    song
 }
 
 /// A MINIMAL id-only [`Song`]: everything the queue structurally needs and nothing
@@ -28438,9 +28482,9 @@ mod tests {
         let snap = h.resume_snapshot(31.5);
         assert_eq!(snap.schema_version, RESUME_SCHEMA_VERSION);
         assert_eq!(snap.queue.len(), 3);
-        assert_eq!(snap.queue[0], ResumeItem::Song { id: "s1".into() });
+        assert!(matches!(&snap.queue[0], ResumeItem::Song { id, .. } if id == "s1"));
         assert!(matches!(snap.queue[1], ResumeItem::Stream { .. }));
-        assert_eq!(snap.queue[2], ResumeItem::Song { id: "s2".into() });
+        assert!(matches!(&snap.queue[2], ResumeItem::Song { id, .. } if id == "s2"));
         assert_eq!(snap.current, Some(2));
         assert_eq!(snap.volume, vol);
         assert_eq!(snap.elapsed_secs, 31.5);
@@ -28552,9 +28596,9 @@ mod tests {
         let s = ResumeState {
             schema_version: RESUME_SCHEMA_VERSION,
             queue: vec![
-                ResumeItem::Song { id: "s1".into() },
-                ResumeItem::Song { id: "s2".into() },
-                ResumeItem::Song { id: "s3".into() },
+                ResumeItem::song("s1"),
+                ResumeItem::song("s2"),
+                ResumeItem::song("s3"),
             ],
             current: Some(0),
             elapsed_secs: 10.0,
@@ -30934,7 +30978,7 @@ mod tests {
             schema_version: RESUME_SCHEMA_VERSION,
             queue: ids
                 .iter()
-                .map(|id| ResumeItem::Song { id: (*id).to_string() })
+                .map(|id| ResumeItem::song(*id))
                 .collect(),
             current,
             elapsed_secs: 0.0,
@@ -30985,6 +31029,43 @@ mod tests {
         // is honored (this is the everyday offline start).
         assert_eq!(h.state.lock().unwrap().current(), Some(0));
         assert_eq!(h.reported_play_state(), PlayState::Playing, "a cached current wakes normally");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Task 01m8hkka: a song queued while online had its title; a restart with the
+    // server gone and no mirrored copy must still show that title, not the raw id.
+    #[tokio::test(start_paused = true)]
+    async fn an_offline_restore_keeps_the_saved_title_of_an_unmirrored_song() {
+        let Some((h, _rx)) = handler_with_null_player() else { return };
+        let mut queued = mk_song("60YjCqM2eBPmazS0TNkaJF");
+        queued.title = "Thin Air".into();
+        queued.artist = Some("Fixture Band".into());
+        queued.album = Some("Stream Summit".into());
+        queued.duration_secs = Some(120);
+        h.enqueue_song_for_test(queued.clone()).await;
+        let saved = crate::resume::from_toml(&crate::resume::to_toml(&h.resume_snapshot(0.0)))
+            .expect("the snapshot round-trips through resume.toml");
+
+        let Some((h2, _rx2)) = handler_with_null_player() else { return };
+        let dir = store_tmpdir("restore-offline-titles");
+        h2.set_audio_store(open_store(&dir));
+        h2.restore(&saved).await.expect("offline restore succeeds");
+        let q = h2.state.lock().unwrap().queue.clone();
+        match &q[0].entry {
+            QueueEntry::Song(song) => {
+                assert_eq!(song.id, queued.id);
+                assert_eq!(song.title, "Thin Air", "the title survives, never the raw id");
+                assert_eq!(song.artist, queued.artist);
+                assert_eq!(song.album, queued.album);
+                assert_eq!(song.duration_secs, Some(120));
+            }
+            _ => panic!("entry 0 is a song"),
+        }
+        assert_eq!(
+            h2.restore_placeholders.lock().unwrap().clone(),
+            vec![queued.id.clone()],
+            "still refreshed from the server once it answers"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -73,13 +73,48 @@ pub struct ResumeState {
 /// One persisted queue entry. Internally tagged (`kind = "song" | "stream"`) so
 /// it round-trips cleanly as a TOML array-of-tables (external tagging trips the
 /// toml serializer's "values before tables" ordering rule). A library song
-/// carries only its id (metadata is re-resolved from Subsonic on restore); a raw
-/// stream carries its verbatim url + title.
+/// carries its id plus the display metadata it had when saved (re-resolved from
+/// Subsonic on restore when the server answers; the saved copy is what an OFFLINE
+/// restore shows for a song the mirror does not hold, instead of a bare id); a raw
+/// stream carries its verbatim url + title. Every metadata key is
+/// `#[serde(default)]`, so an older id-only resume.toml still loads.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ResumeItem {
-    Song { id: String },
+    Song {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artist: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        album: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        album_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        track: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_secs: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cover_art: Option<String>,
+    },
     Stream { url: String, title: String },
+}
+
+impl ResumeItem {
+    /// An id-only song entry: the shape every pre-metadata resume.toml holds.
+    pub fn song(id: impl Into<String>) -> Self {
+        ResumeItem::Song {
+            id: id.into(),
+            title: None,
+            artist: None,
+            album: None,
+            album_id: None,
+            track: None,
+            duration_secs: None,
+            cover_art: None,
+        }
+    }
 }
 
 /// The persisted play state. An explicit Paused/Stopped SURVIVES the rebuild (no
@@ -251,12 +286,12 @@ mod tests {
         ResumeState {
             schema_version: RESUME_SCHEMA_VERSION,
             queue: vec![
-                ResumeItem::Song { id: "song-1".into() },
+                ResumeItem::song("song-1"),
                 ResumeItem::Stream {
                     url: "http://radio.example/stream".into(),
                     title: "Radio".into(),
                 },
-                ResumeItem::Song { id: "song-2".into() },
+                ResumeItem::song("song-2"),
             ],
             current: Some(2),
             elapsed_secs: 42.5,
