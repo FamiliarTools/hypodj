@@ -210,6 +210,26 @@ fn render_menu(f: &mut Frame, region: Rect, menu: &crate::menu::Menu, state: &Tu
     f.render_widget(Paragraph::new(lines).block(block).style(base), popup);
 }
 
+/// Display width of `s` in terminal CELLS (not chars): a combining mark is 0, a CJK
+/// or other wide char is 2. Every width the renderer computes goes through this, so a
+/// right column lines up whatever script the title is in.
+fn text_cells(s: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(s)
+}
+
+/// Byte offset of the longest prefix of `s` that fits in `width` cells. Always a char
+/// boundary; a zero-width mark stays with the char before it.
+fn byte_at_cols(s: &str, width: usize) -> usize {
+    let mut used = 0;
+    for (i, c) in s.char_indices() {
+        used += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if used > width {
+            return i;
+        }
+    }
+    s.len()
+}
+
 /// Wrap `msg` to `width` columns, at most `max_rows` rows, marking a truncation IN the
 /// text rather than letting the terminal clip it silently.
 ///
@@ -232,12 +252,12 @@ fn status_lines(msg: &str, width: usize, max_rows: usize) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
     let mut rest: &str = &flat;
     loop {
-        if rest.chars().count() <= width {
+        if text_cells(&rest) <= width {
             rows.push(rest.trim_end().to_string());
             break;
         }
         // The byte offset just past the `width`th char; `rest` is longer, so it exists.
-        let cut = rest.char_indices().nth(width).map(|(i, _)| i).unwrap_or(rest.len());
+        let cut = byte_at_cols(rest, width);
         let (take, skip) = match rest[..cut].rfind(' ') {
             Some(i) if i > 0 => (i, i + 1),
             // No space to break on (a url, one long word): split on the char boundary
@@ -259,7 +279,7 @@ fn status_lines(msg: &str, width: usize, max_rows: usize) -> Vec<String> {
         // clip is all there is, and inventing three dots would eat the text instead.
         if width >= 3 {
             if let Some(last) = rows.last_mut() {
-                while last.chars().count() + 3 > width && !last.is_empty() {
+                while text_cells(&last) + 3 > width && !last.is_empty() {
                     last.pop();
                 }
                 last.push_str("...");
@@ -461,12 +481,12 @@ fn render_info_card(f: &mut Frame, region: Rect, state: &TuiState) {
     let label_w = rows
         .iter()
         .filter(|(k, v)| !k.is_empty() && !v.is_empty())
-        .map(|(k, _)| k.chars().count())
+        .map(|(k, _)| text_cells(&k))
         .max()
         .unwrap_or(0);
     let widest = rows
         .iter()
-        .map(|(k, v)| label_w.saturating_sub(k.chars().count()) + k.chars().count() + 2 + v.chars().count())
+        .map(|(k, v)| label_w.saturating_sub(text_cells(&k)) + text_cells(&k) + 2 + text_cells(&v))
         .max()
         .unwrap_or(0);
 
@@ -718,7 +738,7 @@ fn render_help_overlay(f: &mut Frame, region: Rect, state: &TuiState) {
         for i in 0..rows {
             let mut spans: Vec<Span> = Vec::new();
             let lspans = lcol.get(i).map(|l| l.spans.clone()).unwrap_or_default();
-            let lused: usize = lspans.iter().map(|s| s.content.chars().count()).sum();
+            let lused: usize = lspans.iter().map(|s| text_cells(&s.content)).sum();
             spans.extend(lspans);
             // Pad the gap between the two columns.
             let pad = (lwidth as usize + 3).saturating_sub(lused);
@@ -842,16 +862,16 @@ fn hit_style() -> Style {
 /// itself is never what gives. The current view is the reversed one.
 fn render_tabs(f: &mut Frame, area: ratatui::layout::Rect, screen: Screen, server: Option<&str>) {
     let words = server.map(server_words);
-    let server_w = words.as_ref().map_or(0, |(w, _)| w.chars().count() + 2);
+    let server_w = words.as_ref().map_or(0, |(w, _)| text_cells(&w) + 2);
     let width = area.width as usize;
     let mut spans = view_spans(screen, width.saturating_sub(server_w));
     if let Some((words, bad)) = words {
-        let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+        let used: usize = spans.iter().map(|s| text_cells(&s.content)).sum();
         let room = width.saturating_sub(used);
         // Never truncated into a half-word: a clipped "server unrea" is worse than the
         // view names alone, and the names already stepped down to make this room.
-        if room >= words.chars().count() + 2 {
-            spans.push(Span::raw(" ".repeat(room - words.chars().count())));
+        if room >= text_cells(&words) + 2 {
+            spans.push(Span::raw(" ".repeat(room - text_cells(&words))));
             let style = if bad { Style::default().bold() } else { Style::default().quiet() };
             spans.push(Span::styled(words, style));
         }
@@ -883,7 +903,7 @@ fn view_spans(screen: Screen, room: usize) -> Vec<Span<'static>> {
         }
         spans
     };
-    let width = |v: &[Span]| v.iter().map(|s| s.content.chars().count()).sum::<usize>();
+    let width = |v: &[Span]| v.iter().map(|s| text_cells(&s.content)).sum::<usize>();
     let full = build(false);
     if width(&full) <= room {
         return full;
@@ -1092,14 +1112,14 @@ fn deck_lines(state: &TuiState, width: usize, rail: bool, max_rows: Option<usize
 /// Cut `s` to `width` columns at a word boundary, ending in an ellipsis, so a held
 /// plan never reads as a whole sentence that the edge took the end of.
 fn ellipsize_words(s: &str, width: usize) -> String {
-    if s.chars().count() <= width {
+    if text_cells(&s) <= width {
         return s.to_string();
     }
     if width == 0 {
         return String::new();
     }
     let room = width - 1;
-    let cut = s.char_indices().nth(room).map_or(s.len(), |(i, _)| i);
+    let cut = byte_at_cols(s, room);
     let head = match s[..cut].rfind(' ') {
         Some(i) if i > 0 => &s[..i],
         _ => &s[..cut],
@@ -1371,7 +1391,7 @@ fn status_line(np: &NowPlaying, elapsed: Option<f64>, width: usize) -> String {
         (false, false, false),
     ] {
         last = compose(fader, vol, pos);
-        if last.chars().count() <= width {
+        if text_cells(&last) <= width {
             return last;
         }
     }
@@ -1987,6 +2007,48 @@ mod tests {
         // And the instrument is still on top: title, transport and next together.
         let top = rows[..3].join("\n");
         assert!(top.contains("Song 1") && top.contains("playing") && top.contains("next  Song 2"), "{top}");
+    }
+
+    /// The availability column is aligned in terminal CELLS, not chars: a decomposed
+    /// mark (`u` + U+0304) takes no cell and a CJK char takes two, so counting chars
+    /// pushed "stream only" one cell left on the first and right on the second.
+    #[test]
+    fn the_availability_column_lines_up_whatever_the_script() {
+        let titles = ["Nu", "N\u{016b}", "Nu\u{0304}", "\u{6771}\u{4eac}"];
+        let mut s = TuiState::new();
+        s.queue = titles
+            .iter()
+            .enumerate()
+            .map(|(pos, t)| hypodj_client::model::QueueItem {
+                pos,
+                title: (*t).into(),
+                artist: Some("CxBxT".into()),
+                uri: Some(format!("song/{pos}")),
+                album_uri: None,
+                artist_uri: None,
+                details: vec![("X-Offline".into(), "0".into())],
+            })
+            .collect();
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        for (w, h) in [(80u16, 24u16), (129, 40)] {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| super::render(f, &s)).unwrap();
+            let buf = t.backend().buffer().clone();
+            let mut xs = Vec::new();
+            for y in 0..buf.area.height {
+                let cells: Vec<String> =
+                    (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect();
+                if !cells.concat().contains(" - CxBxT") {
+                    continue;
+                }
+                // The LAST "stream" on the row: the wide rail can carry its own "stream only".
+                let x = (0..cells.len().saturating_sub(6)).rev().find(|&x| cells[x..x + 6].concat() == "stream");
+                xs.push(x.expect("every row carries its column"));
+            }
+            assert_eq!(xs.len(), titles.len(), "{w}x{h}: one column per queue row");
+            assert!(xs.windows(2).all(|p| p[0] == p[1]), "{w}x{h}: column cells {xs:?}");
+        }
     }
 
     #[test]
@@ -3016,7 +3078,8 @@ mod tests {
         assert_eq!(status_lines("", 10, 1), vec![String::new()]);
         assert!(!status_lines("hello", 0, 0).is_empty());
         let multi = status_lines("Ale\u{0301}m Ame\u{0301}rica cora\u{e7}\u{e3}o", 4, 3);
-        assert!(multi.iter().all(|r| r.chars().count() <= 4), "{multi:?}");
+        // Measured in cells: a combining accent takes none, so "Ale\u{301}m" fits 4.
+        assert!(multi.iter().all(|r| super::text_cells(r) <= 4), "{multi:?}");
     }
 
     #[test]
@@ -3695,7 +3758,7 @@ fn render_queue(f: &mut Frame, area: ratatui::layout::Rect, state: &TuiState) {
             let mut spans = vec![Span::styled(lead.clone(), base)];
             spans.extend(match_spans(&label, query, base, hit_style()));
             if let Some(w) = avail {
-                push_column(&mut spans, lead.chars().count() + label.chars().count(), w, width);
+                push_column(&mut spans, text_cells(&lead) + text_cells(&label), w, width);
             }
             ListItem::new(Line::from(spans))
         })
@@ -3741,7 +3804,7 @@ fn body_header(area: Rect) -> (Rect, Rect) {
 /// cells, two cells of air at least. When the row is too long the column still
 /// follows it, so the edge clips the words before it clips the title.
 fn push_column(spans: &mut Vec<Span<'static>>, used: usize, word: &str, width: usize) {
-    let pad = width.saturating_sub(used + word.chars().count() + 1).max(2);
+    let pad = width.saturating_sub(used + text_cells(&word) + 1).max(2);
     spans.push(Span::styled(format!("{}{word}", " ".repeat(pad)), Style::default().quiet()));
 }
 
@@ -3794,7 +3857,7 @@ fn render_browse(
             // An album row says whether it plays offline, as a right-aligned column.
             // No trailing `/` on directories: that was the filesystem speaking.
             if let Some(words) = availability_words(browse, r) {
-                push_column(&mut spans, 2 + r.label.chars().count(), &words, width);
+                push_column(&mut spans, 2 + text_cells(&r.label), &words, width);
             }
             ListItem::new(Line::from(spans))
         })
@@ -3848,7 +3911,7 @@ fn render_album_grid(f: &mut Frame, area: Rect, state: &TuiState) {
         title.push_str(&r.label);
     }
     let hint = "  arrows move \u{00b7} l open \u{00b7} Enter play";
-    if (area.width as usize) > title.chars().count() + hint.chars().count() + 4 {
+    if (area.width as usize) > text_cells(&title) + text_cells(&hint) + 4 {
         title.push_str(hint);
     }
     f.render_widget(
@@ -3914,7 +3977,7 @@ fn render_album_grid(f: &mut Frame, area: Rect, state: &TuiState) {
             let name = if glyph == ' ' { r.label.clone() } else { format!("{glyph} {}", r.label) };
             let cap = ellipsize_words(&name, cap_w as usize);
             let (text, style) = if i == browse.selected {
-                let pad = (cap_w as usize).saturating_sub(cap.chars().count());
+                let pad = (cap_w as usize).saturating_sub(text_cells(&cap));
                 (format!("{cap}{}", " ".repeat(pad)), Style::default().reverse())
             } else if !browse.active(i, state.server_down()) {
                 (cap, inactive_style())
@@ -4070,7 +4133,7 @@ fn render_dj(f: &mut Frame, area: Rect, state: &TuiState) {
     // Keep the caret alive during the y/N confirm too (not just Normal): during
     // Mode::Confirm the pane must not read as dead while it waits for the keypress.
     if state.screen == Screen::Dj && matches!(state.mode, Mode::Normal | Mode::Confirm) {
-        let caret_x = input_row.x + 5 + state.dj_input.chars().count() as u16;
+        let caret_x = input_row.x + 5 + text_cells(&state.dj_input) as u16;
         f.set_cursor_position((caret_x.min(input_row.x + input_row.width.saturating_sub(1)), input_row.y));
     }
 }
@@ -4188,10 +4251,10 @@ fn level_wave_row(width: usize, t_secs: f64, seed: u64, a: f32, playing: bool) -
 fn render_command(f: &mut Frame, area: ratatui::layout::Rect, state: &TuiState) {
     // Caret only in Command/Search mode. The row is borderless now, so the caret
     // math drops the old +1 border offsets: prompt_len = 2 for "> ", 1 for "/";
-    // chars().count() (not len()) so multibyte input is not mis-placed.
+    // Display cells (not len() or chars) so multibyte and wide input is not mis-placed.
     let caret: Option<(u16, usize)> = match state.mode {
-        Mode::Command => Some((2, state.input.chars().count())),
-        Mode::Search => Some((1, state.input.chars().count())),
+        Mode::Command => Some((2, text_cells(&state.input))),
+        Mode::Search => Some((1, text_cells(&state.input))),
         _ => None,
     };
     if let Some((prompt_len, input_chars)) = caret {
@@ -4259,7 +4322,7 @@ fn render_command(f: &mut Frame, area: ratatui::layout::Rect, state: &TuiState) 
                 // `track 1 of 5` invites exactly the wrong reading), and the brackets
                 // added a frame to a row that is already dim and spatially separated
                 // from the wave.
-                let fits = |b: &String| full > hint_len + b.chars().count() + MIN_WAVE_CELLS;
+                let fits = |b: &String| full > hint_len + text_cells(&b) + MIN_WAVE_CELLS;
                 let store = state.now.store.as_deref();
                 // THE RETRACTION OFFER takes the badge slot whenever there is one,
                 // ahead of the store badge. It is the only badge here that EXPIRES -
@@ -4288,7 +4351,7 @@ fn render_command(f: &mut Frame, area: ratatui::layout::Rect, state: &TuiState) 
                             .map(|b| format!("  offline: {b}"))
                             .filter(fits)
                     });
-                let badge_len = badge.as_ref().map_or(0, |b| b.chars().count());
+                let badge_len = badge.as_ref().map_or(0, |b| text_cells(&b));
                 let width = full.saturating_sub(hint_len + badge_len);
                 let seed = track_seed(&state.now);
                 // ONE fact decides motion on BOTH paths: the transport state the card
@@ -4397,7 +4460,7 @@ fn render_find(f: &mut Frame, area: Rect, state: &TuiState) {
     };
     let prompt = format!("find> {}", find.query);
     let pad = (query_row.width as usize)
-        .saturating_sub(prompt.chars().count() + hint.chars().count() + 1);
+        .saturating_sub(text_cells(&prompt) + text_cells(&hint) + 1);
     let query_line = Line::from(vec![
         Span::styled("find> ", Style::default().bold()),
         Span::raw(find.query.clone()),
@@ -4496,9 +4559,9 @@ fn find_row_line(
     let gutter = format!("{}{} ", row.kind.sigil(), ' ');
     let width = width as usize;
     let trailer = row.trailer.clone();
-    let room = width.saturating_sub(gutter.chars().count() + trailer.chars().count() + 1);
-    let label: String = row.label.chars().take(room).collect();
-    let pad = room.saturating_sub(label.chars().count()) + 1;
+    let room = width.saturating_sub(text_cells(&gutter) + text_cells(&trailer) + 1);
+    let label: String = row.label[..byte_at_cols(&row.label, room)].to_string();
+    let pad = room.saturating_sub(text_cells(&label)) + 1;
     let mut style = Style::default();
     if selected {
         style = style.reverse();

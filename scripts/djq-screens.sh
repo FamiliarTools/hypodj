@@ -4,13 +4,15 @@
 #
 # Everything this starts is private and torn down on exit:
 # - a probe daemon with audio = null, MPRIS off, the offline store pointed at a
-#   throwaway dir capped at ~120 MB, on port 6691 (never 6600), configured from a
+#   throwaway dir capped at ~120 MB, on port 6720 (never 6600), configured from a
 #   COPY of the runtime config with those overrides (the copy is deleted; nothing is
 #   printed from it);
 # - an Xvfb on :94 (refuses :0; Qt is forced to xcb, never Wayland);
 # - djq under `env -i` with a private HOME / XDG_RUNTIME_DIR and its own D-Bus.
 #
 # Usage: scripts/djq-screens.sh <djq-binary> <hypodj-daemon-binary>
+# DJQ_OUT=<dir> writes elsewhere, PREFIX=<p> names each shot <p><name>.png (the
+# README: DJQ_OUT=Screenshots PREFIX=djq- ONLY="playing").
 # A devshell-built djq needs QML_IMPORT_PATH / QT_PLUGIN_PATH, which are passed
 # through from the calling environment when set (the nix package is wrapped).
 set -euo pipefail
@@ -18,11 +20,11 @@ set -euo pipefail
 DJQ=${1:?djq binary}
 DAEMON=${2:?hypodj daemon binary}
 DISP=:94
-PORT=6691
+PORT=6720
 case "$DISP" in :0 | :0.*) echo "refusing the user's display" >&2; exit 1 ;; esac
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-OUT=$REPO/docs/gui/screens/qt
+OUT=${DJQ_OUT:-$REPO/docs/gui/screens/qt}
 mkdir -p "$OUT"
 TMP=$(mktemp -d /tmp/djq-proof.XXXXXX)
 chmod 700 "$TMP"
@@ -40,7 +42,9 @@ trap "exit 1" INT TERM
 
 # Probe daemon config: the real [server] block (credentials stay in files), every
 # other section replaced. Lines are copied by section, never echoed.
-SRC=/run/user/1000/hypodj/config.toml
+. "$(dirname "$0")/screens-fonts.sh"
+
+SRC=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypodj/config.toml
 awk '/^\[/{keep = ($0 == "[server]")} keep' "$SRC" >"$TMP/config.toml"
 cat >>"$TMP/config.toml" <<EOC
 
@@ -103,8 +107,8 @@ shot() { # name page [extra env...]
     QT_ACCESSIBILITY=0 LANG=C.UTF-8 \
     ${QML_IMPORT_PATH:+QML_IMPORT_PATH="$QML_IMPORT_PATH"} \
     ${QT_PLUGIN_PATH:+QT_PLUGIN_PATH="$QT_PLUGIN_PATH"} \
-    XDG_DATA_DIRS="${XDG_DATA_DIRS:-}" \
-    HYPODJ_PORT=$PORT DJQ_SCREENSHOT="$OUT/$name.png" DJQ_PAGE="$page" "$@" \
+    XDG_DATA_DIRS="${XDG_DATA_DIRS:-}" FONTCONFIG_FILE="$TMP/fonts.conf" \
+    HYPODJ_PORT=$PORT DJQ_SCREENSHOT="$OUT/${PREFIX:-}$name.png" DJQ_PAGE="$page" "$@" \
     dbus-run-session -- "$DJQ" >"$TMP/djq-$name.log" 2>&1 &
   local pid=$!
   sleep 3
@@ -124,7 +128,7 @@ shot() { # name page [extra env...]
   fi
   wait "$pid" || true
   grep -a 'djq-focus' "$TMP/djq-$name.log" || true
-  echo "$OUT/$name.png"
+  echo "$OUT/${PREFIX:-}$name.png"
 }
 
 shot playing playing
@@ -146,9 +150,9 @@ shot playing-dark playing QT_QUICK_CONTROLS_STYLE=Material QT_QUICK_CONTROLS_MAT
 # A second world: the music server unreachable (a dead loopback port, made-up
 # credentials - nothing secret is copied), the store a COPY of the first daemon's
 # mirror so the on-disk fallback has rows, and a [[stream]] with a very long name
-# queued so the long-title layout is on screen. Port 6695 (the first daemon also
-# holds 6692, its side channel at port + 1), never 6600.
-PORT2=6695
+# queued so the long-title layout is on screen. Port 6722 (the first daemon also
+# holds 6721, its side channel at port + 1), never 6600.
+PORT2=6722
 # The offline world needs something held: wait (bounded) for the first mirror to
 # finish at least one song before copying it.
 for _ in $(seq 120); do

@@ -18,17 +18,9 @@ MPD client ──MPD text/TCP──▶ hypodj daemon ──OpenSubsonic REST─�
                              libmpv audio                          server)
 ```
 
-![HypoDJ (dj-gui) in the DJ View - the Queue beside the DJ pane after an echoed, confirmed "play something calmer", with the now-playing card and cover art, the field line, up-next preview, the album-tinted level meter and the undo pill](Screenshots/dj-view.png)
+![HypoDJ (dj-gui), the Queue view under the Deck: a sixel cover of the playing album in the left rail with title, artist, album, position and the next song, a 32-song queue with the cursor on the marked playing row and every row labelled stream only in one aligned column, and the level meter along the bottom](Screenshots/dj-gui-queue.png)
 
-*HypoDJ (`dj-gui`), the DJ View: the queue beside the natural-language DJ, with the now-playing card, up-next, and a live level meter.*
-
-![HypoDJ (dj-gui) in the Queue View - the queue with the playing row marked, the now-playing card with dithered cover art and a favorite heart, the up-next preview, a live level meter, and the offline-mirror status line](Screenshots/queue-view.png)
-
-*The Queue View: the playing row marked, a favorited now-playing card with dithered cover art, up-next, the level meter, and the offline mirror reporting how much of the queue is on disk.*
-
-![HypoDJ (dj-gui) in the Search View - an incremental find> query over the library, one result list mixing artists, albums and songs with the matched substring underlined in each row, and a header counting the hits by kind](Screenshots/search-view.png)
-
-*The Search View: an incremental `find>` query, artists / albums / songs in one list with the matched substring underlined, counted by kind in the header.*
+*HypoDJ (`dj-gui`) on a wide terminal: the Deck rail on the left (real cover art over sixel, what is playing, what is next) and the Queue beside it.*
 
 ## Ethos
 
@@ -66,7 +58,6 @@ daemon's idle-push socket with worker-thread IO so the UI never blocks on networ
 - Find ranks its hits by precision first (an exact title or artist match always
   leads), then by what you play and star, from the server's own counters - see
   `docs/design/find-ranking.md`
-- (The screenshots above predate the Deck layout.)
 - Vim-like navigation: `j`/`k`, `g`/`G`, scrolloff; `Shift`+`P` jumps the Queue
   cursor to the currently-playing song
 - `r` starts an endless radio from the row under the cursor - a song, an album, an
@@ -81,6 +72,33 @@ daemon's idle-push socket with worker-thread IO so the UI never blocks on networ
 - `:` command line - verbs plus natural language with echo-before-arm confirm
 - Physical-potentiometer volume knob: perceptual dB detents, off-click pause
 - Queue markers on albums (fully / partially enqueued) and songs
+
+![dj-gui DJ view: "play something calmer" echoed back as "play 5 calmer tracks NOW (enqueue + start playback)" via rules, confirmed with y, answered with the song it played, and the Deck now reading "toward calmer"](Screenshots/dj-gui-dj.png)
+
+*The DJ view: a plain-words ask is echoed as a plan and arms only after `y`, and the Deck takes on the new direction.*
+
+![dj-gui Albums cover grid: albums as square cell-drawn covers with name and "stream only" under each, albums without a cover shown as their own sigil pattern, the Deck rail beside it](Screenshots/dj-gui-albums.png)
+
+*Albums as a cover grid; an album with no cover gets its own deterministic sigil.*
+
+![dj-gui Find view: the misspelled query "espranza" finds nothing exact, and three "did you mean?" rows offer the artist Esperanza Spalding (9 albums) and two albums with their track counts](Screenshots/dj-gui-find.png)
+
+*Find falls back to fuzzy "did you mean?" hits when the server has no exact match.*
+
+### `djg` (GNOME) and `djq` (Qt) - the desktop apps
+
+The same HypoDJ over the same MPD/TCP client core (`hypodj-app`), no libmpv:
+`djg` is GTK4 + libadwaita, `djq` is Qt 6 / QML. Playing / Albums / Search pages,
+the ask-or-tell line for natural language, type-to-search, and offline rows greyed
+and skipped when the server is unreachable.
+
+![djg, the GNOME app, on the Playing page: a large cover, title, artist and album, previous / pause / next, a volume slider, an Up Next list marked stream only, the ask-or-tell entry and an Online status](Screenshots/djg-playing.png)
+
+![djg Search page for "love": albums and songs in one list, each with its artist](Screenshots/djg-search.png)
+
+![djq, the Qt app, on the Playing page: cover, title, artist and album, transport buttons, a volume slider, the Up Next list, the ask-or-tell entry and an Online status](Screenshots/djq-playing.png)
+
+*`djg` (top two) and `djq` (bottom), each captured against its own silent test daemon.*
 
 ### `djc` - the CLI, and `dj` - the listening shell
 
