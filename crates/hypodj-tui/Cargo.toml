@@ -39,6 +39,7 @@ hypodj-app = { path = "../hypodj-app" }
 hypodj-style = { path = "../hypodj-style", features = ["ratatui"] }
 hypodj-nl = { path = "../hypodj-nl", optional = true, default-features = false, features = ["cc"] }
 ratatui.workspace = true
+unicode-width = "0.2"
 crossterm.workspace = true
 thiserror.workspace = true
 # Album-art decode only. Trim to the two codecs Subsonic/Navidrome actually serve
