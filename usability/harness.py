@@ -513,6 +513,17 @@ def run_journey(bins, spec, state, work, seed, outroot):
         shutil.rmtree(outdir)
     outdir.mkdir(parents=True)
     start = spec.get("start", "{state}").replace("{state}", state)
+    if spec.get("before_restart"):
+        # A previous session, online: queue what the spec asks, let SIGTERM persist
+        # resume.toml, then the journey's daemon starts on that same state dir.
+        set_net("online", work)
+        prev = start_daemon(bins, run, store, spec.get("store_queue_ahead"))
+        try:
+            for cmd in spec["before_restart"]:
+                mpd(cmd, timeout=30)
+            time.sleep(2)
+        finally:
+            stop(prev)
     set_net(start, work)
     daemon = start_daemon(bins, run, store, spec.get("store_queue_ahead"))
     try:

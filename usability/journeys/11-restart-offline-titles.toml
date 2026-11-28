@@ -1,0 +1,29 @@
+id = "restart-offline-titles"
+goal = "The laptop restarts with the server gone. Your queue comes back and every song in it still has its name, on disk or not."
+# The previous session queued a held album AND a stream-only one while online; the
+# daemon restarts with the server gone. Rows the mirror does not hold must keep the
+# titles they had when queued, never fall back to raw song ids (task 01m8hkka).
+start = "{state}"
+states = ["online", "blocked", "no_network"]
+before_restart = [
+  'findadd album "Held Harbour"',
+  'findadd album "Stream Summit"',
+]
+min_steps = 0
+step_budget = 1
+script = [
+  "wait 3",
+  "key F1",
+  "wait 2",
+  "snap queue",
+]
+
+[[check]]
+name = "the daemon still knows the stream-only songs by title (no raw ids)"
+severity = "S0"
+truth = ["playlistinfo[Title=Thin Air].Album == Stream Summit", "playlistinfo[Title=Ridge Line].Artist == Fixture Band"]
+
+[[check]]
+name = "the queue on screen names the stream-only songs"
+severity = "S0"
+screen_require_re = ["Thin Air", "Ridge Line"]
