@@ -22,7 +22,7 @@ PORT=6691
 case "$DISP" in :0 | :0.*) echo "refusing the user's display" >&2; exit 1 ;; esac
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-OUT=$REPO/docs/gui/screens/qt
+OUT=${DJQ_OUT:-$REPO/docs/gui/screens/qt}
 mkdir -p "$OUT"
 TMP=$(mktemp -d /tmp/djq-proof.XXXXXX)
 chmod 700 "$TMP"
