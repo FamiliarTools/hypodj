@@ -117,7 +117,7 @@ github.com/FamiliarTools/hypodj
 ## X single post
 
 ```
-I built HypoDJ: a music player for your own Navidrome that acts like a DJ reading the room. Ask in plain words, it shows the plan first. Fades instead of cuts. Undo for what you asked. Any MPD client works. A Familiar Tools and Abicoca Labs project.
+I built HypoDJ: a music player for your Navidrome that acts like a DJ reading the room. Ask in plain words, it shows the plan first. Fades instead of cuts. Undo for what you asked. Any MPD client works. A Familiar Tools and Abicoca Labs project.
 
 github.com/FamiliarTools/hypodj
 ```
