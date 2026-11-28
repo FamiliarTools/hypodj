@@ -32,11 +32,13 @@ Note: the README says these screenshots predate the current Deck layout. They sh
 
 ## What is real and what is not (checked against master 5ffb38f, 28 Nov 2026)
 
-Merged and safe to claim: the daemon speaking MPD to any client (ncmpcpp, mpc) over a Navidrome or other OpenSubsonic server; startle-safe pause, resume and skip (fades, not cuts) and a fader-like volume; sleep, wind-down and wake; plain-words requests echoed as a plan before they arm, rules-first, with an optional local model; endless radio from a song, album or artist; `mark` keeping the last few minutes of a stream from mpv's RAM cache; the offline mirror; undo for what the DJ did; the `dj-gui` TUI, `djc` / `dj`, GNOME Activities search, MPRIS; the Nix flake and NixOS / Home-Manager module.
+Merged and safe to claim: the daemon speaking MPD to any client (ncmpcpp, mpc) over a Navidrome or other OpenSubsonic server; startle-safe pause, resume and skip (fades, not cuts) and a fader-like volume; sleep, wind-down and wake; plain-words requests echoed as a plan before they arm, rules-first in the daemon, with an optional local model in the daemon and an optional Claude CLI backend in the clients; endless radio from a song, album or artist; `mark` keeping the last few minutes of a stream from mpv's RAM cache; the offline mirror; undo for what you asked the DJ to do; the `dj-gui` TUI, `djc` / `dj`, GNOME Activities search, MPRIS; the Nix flake and NixOS / Home-Manager module.
 
 Needs care in wording:
 - Measured audio features (`hypodj-mir`: BPM, key, energy, voice) are a first slice. The learned heads need an extra ~290 MB TensorFlow wheel and CC BY-NC-SA models. The timer runs only on AC power (`ConditionACPower=true`), at idle priority, and the batch defers on battery. Without it, "calmer" falls back to a genre heuristic.
-- The local language model is off in both default packages. You only get it in a build with the `llm-llama` feature and a ~1.1 GB GGUF.
+- The daemon's local language model is off in both default packages. You only get it in a build with the `llm-llama` feature and a ~1.1 GB GGUF.
+- The clients (`dj-gui`, `djc`) have a default `cc` feature: when the `claude` CLI is on PATH, a plain-words request goes to Claude (Anthropic). So "nothing leaves your machine" is false for a default client build with `claude` installed. Every local-only claim is scoped to the daemon.
+- Undo covers what you asked the DJ to do, held in memory, while the queue is still as that action left it. Autonomous loops (end-of-song advance, autofill, the offline mirror) and scrobbles are not undoable. The journal records what an action did, not why.
 - The GTK (`djg`) and Qt (`djq`) apps, the Flatpak, and `hypodj-sense` (tempo-lock from a video file) are first slices. They stay out of the headline posts.
 - The tape's track-shaped filenames are gated off. Only windowed names exist today.
 
@@ -51,11 +53,11 @@ I built a music player that does its work out of sight.
 
 It is called HypoDJ. It sits between my own music server and whatever I use to listen, and it tries to behave like a good DJ reading the room. I say "play something calmer" or "fade out in 20 minutes" in plain words. It tells me what it understood before it does anything. Pause, skip and resume fade instead of cutting, so nothing startles you. Volume moves like a fader, not a step.
 
-When it does something, I can ask why, and I can undo it. That part matters most to me. A tool that acts on your behalf should be able to show its reasons the moment you ask.
+When I ask it for something, I can see what it did, and undo it. That part matters most to me. A tool that acts on your behalf should be able to show its work the moment you ask.
 
 A few things I use every day: an endless radio that starts from a song and keeps walking through my own library. One key that keeps the last few minutes of an internet radio stream, because the moment you want to save a track is always after it started. An offline copy of the queue, so the train has music too.
 
-It runs on my machines, with my library. The language model is optional and local, and off by default.
+It runs on my machines, with my library. Most requests are handled by plain rules. For the rest, the daemon can use a small local model, and the terminal clients can hand them to the Claude CLI if you have it installed.
 
 Code and setup: github.com/FamiliarTools/hypodj
 
@@ -80,14 +82,14 @@ github.com/FamiliarTools/hypodj
 ```
 You say "play something calmer" or "fade out in 20 minutes". It shows you the plan it understood before it arms it. Never a surprise.
 
-Rules first. A small local model only if you build it in.
+Rules first. For the rest, an optional local model, or the Claude CLI if it is installed.
 ```
 
 3/
 ```
 Pause, skip and resume fade instead of cutting. Volume moves like a physical fader. Sleep, wind-down and wake are built in.
 
-And whatever the DJ did, you can undo.
+And what you asked the DJ to do, you can undo.
 ```
 [image: Screenshots/queue-view.png]
 
@@ -113,7 +115,7 @@ github.com/FamiliarTools/hypodj
 ## X single post
 
 ```
-I built HypoDJ: a music player for your own Navidrome that acts like a DJ reading the room. Ask in plain words, it shows the plan first. Fades instead of cuts. Undo for anything it did. Any MPD client works.
+I built HypoDJ: a music player for your own Navidrome that acts like a DJ reading the room. Ask in plain words, it shows the plan first. Fades instead of cuts. Undo for what you asked. Any MPD client works.
 
 github.com/FamiliarTools/hypodj
 ```
@@ -143,8 +145,8 @@ It is a single daemon that speaks the MPD protocol to clients (ncmpcpp, mpc, or 
 What it does:
 - Pause, skip and resume fade instead of cutting. Volume moves like a fader.
 - Sleep, wind-down and wake timers.
-- Plain-words requests ("play something calmer", "fade out in 20 minutes"), shown back to you as a plan before it arms. Rules-based by default. A local model is optional and off unless you build it in. Nothing leaves your machine.
-- Undo for anything the DJ did.
+- Plain-words requests ("play something calmer", "fade out in 20 minutes"), shown back to you as a plan before it arms. Rules-based by default. The daemon can optionally use a local model. The terminal clients send requests to the Claude CLI if it is on your PATH, so keep it off PATH, or build without the `cc` feature, if you want everything local.
+- Undo for what you asked the DJ to do (in memory, while the queue is as it left it).
 - Endless radio from a song, album or artist, through your own library.
 - An offline mirror of the queue, with a plain count of what is on disk.
 - One key keeps the last few minutes of an internet radio stream.
@@ -175,7 +177,7 @@ HypoDJ is a daemon that talks OpenSubsonic to your Navidrome and MPD to your cli
 
 The Navidrome parts: browse and search3, starred songs, albums and artists, scrobbling, saved internet radio stations (it names a raw stream from the station you saved), album art over MPD, and an offline mirror of the queue. Find ranks results by exact match first, then by what you play and star, using Navidrome's own counters.
 
-On top: fades instead of cuts, sleep and wind-down, endless radio from any song, album or artist, and requests in plain words that are shown back before they run, with undo.
+On top: fades instead of cuts, sleep and wind-down, endless radio from any song, album or artist, and requests in plain words that are shown back before they run, and undo for what you asked.
 
 One thing I learnt along the way: every permanent download failure in my offline mirror was a wrong `size` in the Navidrome index, not a network fault. It now accepts the length the server actually serves. (docs/research/offline-download-failures.md)
 
@@ -278,7 +280,7 @@ Rules that apply: Show HN is for something people can run or try; title starts w
 
 Title:
 ```
-Show HN: HypoDJ - an MPD server for your own music library that fades instead of cuts
+Show HN: HypoDJ - an MPD server for your music library that fades, not cuts
 ```
 
 URL: `https://github.com/FamiliarTools/hypodj`
@@ -287,9 +289,9 @@ First comment:
 ```
 I wrote this to replace mopidy + mopidy-subidy with one process. HypoDJ speaks the MPD protocol to clients (ncmpcpp, mpc, its own TUI and CLI) and plays from Navidrome or any OpenSubsonic server through libmpv.
 
-The idea behind it: the player should act like a DJ reading the room. It acts only on what it actually knows, stays out of sight while it is right, and shows its reasons the moment you ask.
+The idea behind it: the player should act like a DJ reading the room. It acts only on what it actually knows, stays out of sight while it is right, and shows what it did the moment you ask.
 
-In practice that turned into a few rules. Pause, skip and resume fade rather than cut. Volume moves like a fader. A request in plain words ("fade out in 20 minutes") becomes a typed plan that is shown to you before it arms. That is rules-first; an optional local model can only propose plans whose words and numbers appear in your request. Everything the DJ does is journaled with its reason and can be undone, and an undo only puts back what that one action took away.
+In practice that turned into a few rules. Pause, skip and resume fade rather than cut. Volume moves like a fader. A request in plain words ("fade out in 20 minutes") becomes a typed plan that is shown to you before it arms. That is rules-first; an optional local model in the daemon can only propose plans whose words and numbers appear in your request, and the terminal clients can also ask the Claude CLI if it is installed. Every action you ask for is journaled with what it did and can be undone while the queue is still as it left it, and an undo only puts back what that one action took away. The autonomous parts (end-of-song advance, autofill, scrobbling) are not undoable.
 
 Other parts: endless radio walking your own library, an offline mirror, and a "mark" key that keeps the last few minutes of an internet radio stream by dumping what mpv already holds in RAM (about 6 ms, no network). The file name only claims what was proved: a time window, never an artist and title it cannot back.
 
@@ -308,7 +310,7 @@ Mastodon:
 ```
 I built HypoDJ, a music player for your own library that tries to act like a DJ reading the room.
 
-Ask in plain words, it shows you the plan before it runs. Pause and skip fade instead of cutting. Sleep and wind-down built in. Anything it did, you can undo.
+Ask in plain words, it shows you the plan before it runs. Pause and skip fade instead of cutting. Sleep and wind-down built in. What you asked it to do, you can undo.
 
 Plays from Navidrome. Any MPD client works.
 
@@ -319,7 +321,7 @@ https://github.com/FamiliarTools/hypodj
 
 Bluesky:
 ```
-I built HypoDJ: a player for your own Navidrome that acts like a DJ reading the room. Plain-words requests, shown before they run. Fades instead of cuts. Undo for anything it did. Any MPD client works.
+I built HypoDJ: a player for your own Navidrome that acts like a DJ reading the room. Plain-words requests, shown before they run. Fades instead of cuts. Undo for what you asked. Any MPD client works.
 
 github.com/FamiliarTools/hypodj
 ```
@@ -340,7 +342,7 @@ Music, the way a good DJ plays it.
 
 Up here the evenings are long and quiet. I wanted the music to know that. To get calmer as the night goes, to fade out when I fall asleep, to not jump at me when I press pause.
 
-So I built a player that works out of sight. I ask in plain words, "something calmer", "fade out in twenty minutes", and it tells me what it understood before it does it. Nothing cuts, everything fades. If it gets something wrong, I undo it.
+So I built a player that works out of sight. I ask in plain words, "something calmer", "fade out in twenty minutes", and it tells me what it understood before it does it. Nothing cuts, everything fades. If it gets my ask wrong, I undo it.
 
 It plays my own library, from my own machines. When the internet drops, which it does in the serra, the queue is already on disk.
 
