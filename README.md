@@ -18,7 +18,7 @@ MPD client ──MPD text/TCP──▶ hypodj daemon ──OpenSubsonic REST─�
                              libmpv audio                          server)
 ```
 
-![HypoDJ (dj-gui), the Queue view under the Deck: a sixel cover of the playing album in the left rail with title, artist, album, position and the next song, a 20-song queue with the playing row marked and each row labelled stream only, and the level meter along the bottom](Screenshots/dj-gui-queue.png)
+![HypoDJ (dj-gui), the Queue view under the Deck: a sixel cover of the playing album in the left rail with title, artist, album, position and the next song, a 32-song queue with the cursor on the marked playing row and every row labelled stream only in one aligned column, and the level meter along the bottom](Screenshots/dj-gui-queue.png)
 
 *HypoDJ (`dj-gui`) on a wide terminal: the Deck rail on the left (real cover art over sixel, what is playing, what is next) and the Queue beside it.*
 
@@ -98,7 +98,7 @@ and skipped when the server is unreachable.
 
 ![djq, the Qt app, on the Playing page: cover, title, artist and album, transport buttons, a volume slider, the Up Next list, the ask-or-tell entry and an Online status](Screenshots/djq-playing.png)
 
-*`djg` (top two) and `djq` (bottom) against the same daemon.*
+*`djg` (top two) and `djq` (bottom), each captured against its own silent test daemon.*
 
 ### `djc` - the CLI, and `dj` - the listening shell
 

@@ -4,18 +4,21 @@
 #
 # Everything this starts is private and torn down on exit:
 # - a probe daemon with audio = null, MPRIS off, the offline store pointed at a
-#   throwaway dir capped at ~120 MB, on port 6690 (never 6600), configured from a COPY of the runtime
+#   throwaway dir capped at ~120 MB, on port 6710 (never 6600; each daemon also holds port + 1, so the
+#   djg / djq / dj-gui scripts sit ten apart and can run together), configured from a COPY of the runtime
 #   config with those overrides (the copy is deleted; nothing is printed from it);
 # - an Xvfb on :93 (refuses :0 and any Wayland socket);
 # - djg under `env -i` with a private HOME / XDG_RUNTIME_DIR and its own D-Bus.
 #
 # Usage: scripts/djg-screens.sh <djg-binary> <hypodj-daemon-binary>
+# DJG_OUT=<dir> writes elsewhere, PREFIX=<p> names each shot <p><name>.png (the
+# README: DJG_OUT=Screenshots PREFIX=djg- ONLY="playing search").
 set -euo pipefail
 
 DJG=${1:?djg binary}
 DAEMON=${2:?hypodj daemon binary}
 DISP=:93
-PORT=6690
+PORT=6710
 case "$DISP" in :0 | :0.*) echo "refusing the user's display" >&2; exit 1 ;; esac
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -35,7 +38,9 @@ trap cleanup EXIT
 
 # Probe daemon config: the real [server] block (credentials stay in files), every
 # other section replaced. Lines are copied by section, never echoed.
-SRC=/run/user/1000/hypodj/config.toml
+. "$(dirname "$0")/screens-fonts.sh"
+
+SRC=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypodj/config.toml
 awk '/^\[/{keep = ($0 == "[server]")} keep' "$SRC" >"$TMP/config.toml"
 cat >>"$TMP/config.toml" <<EOF
 
@@ -96,8 +101,8 @@ shot() { # name page [extra env...]
   shift 2
   env -i PATH="$PATH" HOME="$TMP/home" XDG_RUNTIME_DIR="$TMP/run" DISPLAY="$DISP" \
     GDK_BACKEND=x11 GSK_RENDERER=cairo NO_AT_BRIDGE=1 GTK_A11Y=none \
-    XDG_DATA_DIRS="${XDG_DATA_DIRS:-}" \
-    HYPODJ_PORT=$PORT DJG_SCREENSHOT="$OUT/$name.png" DJG_PAGE="$page" "$@" \
+    XDG_DATA_DIRS="${XDG_DATA_DIRS:-}" FONTCONFIG_FILE="$TMP/fonts.conf" \
+    HYPODJ_PORT=$PORT DJG_SCREENSHOT="$OUT/${PREFIX:-}$name.png" DJG_PAGE="$page" "$@" \
     dbus-run-session -- "$DJG" >"$TMP/djg-$name.log" 2>&1 &
   local pid=$!
   sleep 3
@@ -128,7 +133,7 @@ shot() { # name page [extra env...]
   fi
   wait "$pid" || true
   grep '^djg-focus' "$TMP/djg-$name.log" || true
-  echo "$OUT/$name.png"
+  echo "$OUT/${PREFIX:-}$name.png"
 }
 
 shot playing playing
@@ -147,8 +152,8 @@ shot playing-dark playing ADW_DEBUG_COLOR_SCHEME=prefer-dark
 
 # Offline: a second daemon with a dead server URL (made-up credentials, nothing
 # secret copied), a COPY of the first daemon's mirror and state, so the restored
-# queue mixes held and unheld songs. Port 6697, never 6600.
-PORT2=6697
+# queue mixes held and unheld songs. Port 6712, never 6600.
+PORT2=6712
 # The offline world needs something held: wait (bounded) for the first mirror to
 # finish at least one song before copying it.
 for _ in $(seq 120); do
