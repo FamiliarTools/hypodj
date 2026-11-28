@@ -109,8 +109,11 @@ agent process (no-new-privileges), but the switch does not need it - see
    `Type=oneshot` reads inactive while still activating. Read the run from
    `journalctl -u agent-nixos-switch`.
 
-The switch restarts `hypodj.service` and stops whatever is playing, so ask
-before running it while music is on - that gate is about timing, not authority.
+The switch restarts `hypodj.service`; smooth restart fades out, persists the
+resume state and picks the same track and position back up, so do not wait for
+the music to stop - deploy, then confirm it resumed (`djc status`, and
+"resume state found; restoring" in `journalctl --user -u hypodj`). A resume that
+does not come back is a bug to fix, not a reason to time deploys.
 
 The live daemon binds `127.0.0.1:6600`. NOTE: the running build can lag `master`
 by several merges (the user switches manually) - match the deployed
