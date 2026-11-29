@@ -168,6 +168,9 @@ pub const ROUTED_VERBS: &[VerbSpec] = &[
     VerbSpec { word: "radio", args: &["on", "off", "random", "status", "this", "beyond"], help: "endless radio from what is playing" },
     VerbSpec { word: "mark", args: &["this", "current", "previous", "prev", "last"], help: "mark what is playing" },
     VerbSpec { word: "heard", args: &["all", "marks", "report", "keep", "drop"], help: "what played tonight" },
+    // `save <n> <name>` routes too, but is not listed: a completion of `arc save` alone
+    // is not yet a command, and this table promises every listed word routes.
+    VerbSpec { word: "arc", args: &["all", "limit", "saved", "play", "forget"], help: "listening sessions as arcs: name, save, replay" },
     VerbSpec { word: "clear", args: &[], help: "clear the queue (asks first)" },
     VerbSpec { word: "help", args: &[], help: "show help" },
     VerbSpec { word: "sleep", args: &["off", "cancel", "status", "list"], help: "sleep timer status" },
@@ -194,12 +197,46 @@ pub fn route(args: &[String]) -> Action {
     if is_bare_resume(args) {
         return Action::Command("pause 0".into());
     }
+    // The arc verbs take a free multi-word NAME, so they are routed by prefix rather
+    // than by arity. A tail that is not an arc form stays NL.
+    if args.first().is_some_and(|w| w == "arc") {
+        if let Some(line) = arc_line(&args[1..]) {
+            return Action::Command(line);
+        }
+    }
     match args.len() {
         0 => Action::NowPlaying,
         1 => route_one(&args[0], args),
         2 => route_two(&args[0], &args[1], args),
         3 => route_three(&args[0], &args[1], &args[2], args),
         _ => Action::Nl(args.join(" ")),
+    }
+}
+
+/// Map the words AFTER a leading `arc` to the one daemon verb line, quoting a name,
+/// or `None` when they are not an arc form. Pure; shared by `djc arc` and every
+/// command bar that goes through [`route`].
+pub fn arc_line(words: &[String]) -> Option<String> {
+    use crate::nl::quote_arg;
+    let (first, rest) = match words.split_first() {
+        None => return Some("arc".to_string()),
+        Some((f, r)) => (f.as_str(), r),
+    };
+    let name = rest.join(" ");
+    let name = name.trim();
+    match first {
+        "limit" | "-n" if rest.len() == 1 => {
+            rest[0].parse::<usize>().ok().filter(|n| *n > 0).map(|n| format!("arc limit {n}"))
+        }
+        "saved" if rest.is_empty() => Some("arc saved".to_string()),
+        "all" if rest.is_empty() => Some("arc all".to_string()),
+        "play" if !name.is_empty() => Some(format!("arc play {}", quote_arg(name))),
+        "forget" if !name.is_empty() => Some(format!("arc forget {}", quote_arg(name))),
+        "save" if rest.len() >= 2 => {
+            let n = rest[0].parse::<usize>().ok().filter(|n| *n > 0)?;
+            Some(format!("arc save {n} {}", quote_arg(rest[1..].join(" ").trim())))
+        }
+        _ => None,
     }
 }
 
@@ -622,6 +659,17 @@ mod tests {
         // whatever happens to be on air.
         assert_eq!(r("mark miles davis"), Action::Nl("mark miles davis".into()));
         assert_eq!(r("mark the whole album"), Action::Nl("mark the whole album".into()));
+    }
+
+    #[test]
+    fn route_arc_forms_keep_a_multi_word_name_whole() {
+        assert_eq!(r("arc"), Action::Command("arc".into()));
+        assert_eq!(r("arc all"), Action::Command("arc all".into()));
+        assert_eq!(r("arc play Warm Room"), Action::Command("arc play \"Warm Room\"".into()));
+        assert_eq!(r("arc forget Warm Room"), Action::Command("arc forget \"Warm Room\"".into()));
+        assert_eq!(r("arc save 2 Bright Morning"), Action::Command("arc save 2 \"Bright Morning\"".into()));
+        // Not an arc form: the words are his, and they go to the translator.
+        assert_eq!(r("arc of the evening"), Action::Nl("arc of the evening".into()));
     }
 
     #[test]

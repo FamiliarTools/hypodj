@@ -11,11 +11,13 @@
 //!    daemon process: a gap of [`ARC_GAP_SECS`] between two track starts ends one.
 //!    A daemon restart mid-evening is not a new mood, and a daemon left up for a week
 //!    is not one session.
-//! 2. [`summary`] / [`movements`] - the arc itself: time of day, the genre MOVEMENTS
-//!    (runs of one genre, the "downtempo -> trip-hop -> ambient" he saw), and the
-//!    energy trajectory over the feature seam ([`crate::intelligence::FeatureStore`],
-//!    measured where analysed, the documented heuristic elsewhere - stamped at play
-//!    time so the read-back needs no library round trip).
+//! 2. [`summary`] / [`movements`] - the arc itself: time of day, the MOVEMENTS, and
+//!    the energy trajectory. A movement is a run of MOOD (measured energy x valence
+//!    from the [`crate::intelligence::FeatureStore`], stamped on the play row so the
+//!    read-back needs no library round trip) when most of the session was measured,
+//!    and a run of one GENRE ("downtempo -> trip-hop -> ambient") when it was not.
+//!    The line names which basis it used, and only MEASURED numbers are ever shown:
+//!    the genre heuristic's energy would just restate the genre.
 //! 3. [`SavedArc`] / [`load_saved`] / [`save_arc`] - a named arc on disk, bounded to
 //!    [`MAX_SAVED_ARCS`] entries of at most [`crate::plan::MAX_ENQUEUE`] tracks.
 //!
@@ -53,9 +55,15 @@ pub enum ArcCmd {
     Save { n: usize, name: String },
     /// `arc saved`: the named arcs.
     Saved,
+    /// `arc all`: the named arcs, then the recent sessions (default limit) - the one
+    /// read a picker (dj-gui) needs.
+    All,
     /// `arc play <name>`: replay a saved arc (or recent session `<n>` when no arc has
     /// that name and it is a number) through the journaled `PlayNow` action.
     Play(String),
+    /// `arc forget <name>`: drop a saved arc. Local file only; the sessions it was
+    /// saved from stay in the ledger until retention takes them.
+    Forget(String),
 }
 
 /// One track as it sounded inside a session.
@@ -72,6 +80,12 @@ pub struct ArcTrack {
     /// Energy 0..=100 as the feature seam saw it at play time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub energy_pct: Option<u8>,
+    /// Valence 0..=100, only ever stamped when measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valence_pct: Option<u8>,
+    /// `energy_pct` came from audio analysis. False on rows older than the flag.
+    #[serde(default)]
+    pub measured: bool,
     pub at_unix: u64,
     #[serde(default)]
     pub skipped: bool,
@@ -122,6 +136,8 @@ pub fn sessions(rows: &[HeardRow]) -> Vec<Session> {
                 title: r.title.clone(),
                 genre: r.genre.clone(),
                 energy_pct: r.energy_pct,
+                valence_pct: r.valence_pct,
+                measured: r.measured,
                 at_unix: r.at_unix,
                 skipped: false,
                 starred: r.starred,
@@ -161,13 +177,27 @@ pub fn time_of_day(hour: u32) -> &'static str {
     }
 }
 
-/// One movement: a run of consecutive tracks sharing a genre.
+/// What a session's movements were cut on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Basis {
+    /// Measured energy x valence: most of the session was analysed.
+    Mood,
+    /// Genre tags: too little of the session was measured to read its mood.
+    Genre,
+}
+
+/// One movement: a run of consecutive tracks sharing a mood (or a genre).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Movement {
-    pub genre: String,
+    /// The mood words ([`mood_word`]) or the lowercased genre.
+    pub label: String,
     pub len: usize,
-    /// Mean energy 0..=100 over the run's tracks that carried one.
+    /// Mean MEASURED energy 0..=100 over the run's measured tracks.
     pub energy_pct: Option<u8>,
+    /// Mean measured valence 0..=100 over the run's measured tracks.
+    pub valence_pct: Option<u8>,
+    /// Tracks in the run with no measurement (they ride the run they fall in).
+    pub unmeasured: usize,
 }
 
 fn genre_key(t: &ArcTrack) -> String {
@@ -183,28 +213,109 @@ fn mean(vals: impl Iterator<Item = u8>) -> Option<u8> {
     (n > 0).then(|| ((sum + n / 2) / n) as u8)
 }
 
-/// The genre movements of a session, in order. Pure.
-pub fn movements(s: &Session) -> Vec<Movement> {
-    let mut out: Vec<(String, Vec<&ArcTrack>)> = Vec::new();
-    for t in &s.tracks {
-        let g = genre_key(t);
-        match out.last_mut() {
-            Some((lg, run)) if *lg == g => run.push(t),
-            _ => out.push((g, vec![t])),
-        }
+/// The measured (energy, valence) of a track, or `None` when either is a guess.
+fn mood_of(t: &ArcTrack) -> Option<(u8, u8)> {
+    if !t.measured {
+        return None;
     }
-    out.into_iter()
-        .map(|(genre, run)| Movement {
-            genre,
-            len: run.len(),
-            energy_pct: mean(run.iter().filter_map(|t| t.energy_pct)),
-        })
-        .collect()
+    Some((t.energy_pct?, t.valence_pct?))
 }
 
-/// The energy shape over a session: the first third against the last third. Pure.
+/// The basis a session reads on: [`Basis::Mood`] when at least half its tracks (and
+/// at least two) carry a measured mood, else [`Basis::Genre`]. Pure.
+pub fn basis(s: &Session) -> Basis {
+    let measured = s.tracks.iter().filter(|t| mood_of(t).is_some()).count();
+    if measured >= 2 && measured * 2 >= s.tracks.len() {
+        Basis::Mood
+    } else {
+        Basis::Genre
+    }
+}
+
+/// The midline of both axes, and how far past it a track must sit to END a run on
+/// that axis. The hysteresis keeps a song hovering at 0.50 from cutting the arc into
+/// one-track movements.
+const MOOD_MID: i16 = 50;
+const MOOD_HYSTERESIS: i16 = 6;
+
+/// The quadrant words for (high energy, high valence).
+pub fn mood_word(high_energy: bool, high_valence: bool) -> &'static str {
+    match (high_energy, high_valence) {
+        (true, true) => "bright and lively",
+        (true, false) => "intense",
+        (false, true) => "warm and calm",
+        (false, false) => "dark and still",
+    }
+}
+
+/// The side of the midline `v` is on, given the side the run is already on: it stays
+/// put until `v` is clearly across.
+fn side(v: u8, current: Option<bool>) -> bool {
+    let d = v as i16 - MOOD_MID;
+    match current {
+        Some(true) if d > -MOOD_HYSTERESIS => true,
+        Some(false) if d < MOOD_HYSTERESIS => false,
+        _ => d >= 0,
+    }
+}
+
+/// The movements of a session, in order, on its [`basis`]. Pure.
+pub fn movements(s: &Session) -> Vec<Movement> {
+    let finish = |label: String, run: &[&ArcTrack]| {
+        let measured: Vec<(u8, u8)> = run.iter().filter_map(|t| mood_of(t)).collect();
+        Movement {
+            label,
+            len: run.len(),
+            energy_pct: mean(run.iter().filter(|t| t.measured).filter_map(|t| t.energy_pct)),
+            valence_pct: mean(measured.iter().map(|m| m.1)),
+            unmeasured: run.iter().filter(|t| !t.measured).count(),
+        }
+    };
+    match basis(s) {
+        Basis::Genre => {
+            let mut out: Vec<(String, Vec<&ArcTrack>)> = Vec::new();
+            for t in &s.tracks {
+                let g = genre_key(t);
+                match out.last_mut() {
+                    Some((lg, run)) if *lg == g => run.push(t),
+                    _ => out.push((g, vec![t])),
+                }
+            }
+            out.into_iter().map(|(g, run)| finish(g, &run)).collect()
+        }
+        Basis::Mood => {
+            // (quadrant, run). An unmeasured track rides the run it falls in; one
+            // before the first measurement waits and joins the first run.
+            let mut out: Vec<((bool, bool), Vec<&ArcTrack>)> = Vec::new();
+            let mut waiting: Vec<&ArcTrack> = Vec::new();
+            for t in &s.tracks {
+                let Some((e, v)) = mood_of(t) else {
+                    match out.last_mut() {
+                        Some((_, run)) => run.push(t),
+                        None => waiting.push(t),
+                    }
+                    continue;
+                };
+                let cur = out.last().map(|(q, _)| *q);
+                let q = (side(e, cur.map(|c| c.0)), side(v, cur.map(|c| c.1)));
+                match out.last_mut() {
+                    Some((lq, run)) if *lq == q => run.push(t),
+                    _ => {
+                        let mut run = std::mem::take(&mut waiting);
+                        run.push(t);
+                        out.push((q, run));
+                    }
+                }
+            }
+            out.into_iter().map(|((he, hv), run)| finish(mood_word(he, hv).to_string(), &run)).collect()
+        }
+    }
+}
+
+/// The MEASURED energy shape over a session: the first third against the last
+/// third of its measured tracks. `None` with fewer than two measured. Pure.
 pub fn energy_shape(s: &Session) -> Option<String> {
-    let e: Vec<u8> = s.tracks.iter().filter_map(|t| t.energy_pct).collect();
+    let e: Vec<u8> = s.tracks.iter().filter(|t| t.measured).filter_map(|t| t.energy_pct).collect();
     if e.len() < 2 {
         return None;
     }
@@ -261,12 +372,22 @@ pub fn summary(s: &Session, start_hour: u32, clock: &str) -> String {
     }
     let flow: Vec<String> = movements(s)
         .iter()
-        .map(|m| match m.energy_pct {
-            Some(e) => format!("{} x{} e{:.2}", m.genre, m.len, e as f32 / 100.0),
-            None => format!("{} x{}", m.genre, m.len),
+        .map(|m| {
+            let mut w = format!("{} x{}", m.label, m.len);
+            if let Some(e) = m.energy_pct {
+                w.push_str(&format!(" e{:.2}", e as f32 / 100.0));
+            }
+            if let Some(v) = m.valence_pct {
+                w.push_str(&format!(" v{:.2}", v as f32 / 100.0));
+            }
+            w
         })
         .collect();
-    let mut out = format!("{head} | {}", flow.join(" -> "));
+    let on = match basis(s) {
+        Basis::Mood => "mood",
+        Basis::Genre => "genre (mood unmeasured)",
+    };
+    let mut out = format!("{head} | {on}: {}", flow.join(" -> "));
     if let Some(shape) = energy_shape(s) {
         out.push_str(&format!(" | {shape}"));
     }
@@ -339,8 +460,30 @@ pub fn upsert(mut arcs: Vec<SavedArc>, arc: SavedArc) -> Vec<SavedArc> {
     arcs
 }
 
-/// Find a saved arc by name, case-insensitive.
+/// The recent-session number a play target names: `session <n>` or a bare `<n>`.
+/// These forms are RESERVED: no saved arc may take one as its name ([`find`] never
+/// resolves one, `arc save` refuses one), so a session row can never replay an arc
+/// that happens to be called "1".
+pub fn session_target(name: &str) -> Option<usize> {
+    let t = name.trim();
+    let num = match t.get(..8) {
+        Some(head) if head.eq_ignore_ascii_case("session ") => t[8..].trim(),
+        _ => t,
+    };
+    num.parse::<usize>().ok().filter(|n| *n > 0)
+}
+
+/// True for a name `arc save` must refuse ([`session_target`]).
+pub fn is_reserved_name(name: &str) -> bool {
+    session_target(name).is_some() || name.trim().parse::<u64>().is_ok()
+}
+
+/// Find a saved arc by name, case-insensitive. A reserved session form never
+/// resolves to an arc, even one saved under it before names were reserved.
 pub fn find<'a>(arcs: &'a [SavedArc], name: &str) -> Option<&'a SavedArc> {
+    if is_reserved_name(name) {
+        return None;
+    }
     arcs.iter().find(|a| a.name.eq_ignore_ascii_case(name.trim()))
 }
 
@@ -353,18 +496,35 @@ pub fn load_saved(dir: &Path) -> Vec<SavedArc> {
         .unwrap_or_default()
 }
 
+/// One process-wide lock over every read-merge-write of [`ARCS_FILE`]: two concurrent
+/// saves (or a save and a forget) would each read the same old list and the later
+/// rename would drop the other's change. A std Mutex is right here - it is only taken
+/// on a blocking thread, never across an await. A poisoned lock still serializes; the
+/// file itself is atomic.
+static SAVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Save `arc` (upsert + bound) atomically. Sync: `spawn_blocking` territory.
 pub fn save_arc(dir: &Path, arc: SavedArc) -> std::io::Result<()> {
-    // One process-wide lock over the read-merge-write: two concurrent saves would
-    // each read the same old list and the later rename would drop the other's arc.
-    // A std Mutex is right here - this runs on a blocking thread, never across an
-    // await. A poisoned lock still serializes; the file itself is atomic.
-    static SAVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = SAVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     std::fs::create_dir_all(dir)?;
     let arcs = upsert(load_saved(dir), arc);
     let bytes = serde_json::to_vec_pretty(&arcs).map_err(std::io::Error::other)?;
     crate::resume::atomic_write_bytes(&dir.join(ARCS_FILE), &bytes)
+}
+
+/// Remove the saved arc named `name` (case-insensitive) atomically. `Ok(Some(name))`
+/// is the arc's own spelling when one was removed, `Ok(None)` when none had that name
+/// (the file is then left untouched). Sync: `spawn_blocking` territory.
+pub fn forget_arc(dir: &Path, name: &str) -> std::io::Result<Option<String>> {
+    let _guard = SAVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut arcs = load_saved(dir);
+    let Some(i) = arcs.iter().position(|a| a.name.eq_ignore_ascii_case(name.trim())) else {
+        return Ok(None);
+    };
+    let gone = arcs.remove(i).name;
+    let bytes = serde_json::to_vec_pretty(&arcs).map_err(std::io::Error::other)?;
+    crate::resume::atomic_write_bytes(&dir.join(ARCS_FILE), &bytes)?;
+    Ok(Some(gone))
 }
 
 /// Render the saved arcs, newest save first.
@@ -382,6 +542,7 @@ pub fn render_saved(arcs: &[SavedArc]) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// A play row with MEASURED energy and no measured valence.
     fn play(at: u64, id: &str, genre: &str, e: u8) -> HeardRow {
         HeardRow {
             at_unix: at,
@@ -390,8 +551,49 @@ mod tests {
             title: Some(id.into()),
             genre: Some(genre.into()),
             energy_pct: Some(e),
+            measured: true,
             ..Default::default()
         }
+    }
+
+    /// A play row with a measured mood.
+    fn mood(at: u64, id: &str, e: u8, v: u8) -> HeardRow {
+        HeardRow { valence_pct: Some(v), ..play(at, id, "Electronic", e) }
+    }
+
+    #[test]
+    fn a_measured_session_moves_by_mood_with_hysteresis() {
+        let rows = vec![
+            HeardRow { measured: false, energy_pct: Some(70), ..play(0, "0", "Pop", 70) },
+            mood(1, "1", 70, 70),
+            mood(2, "2", 52, 47), // near the midline: stays in the bright run
+            mood(3, "3", 30, 70),
+            mood(4, "4", 25, 65),
+            HeardRow { measured: false, ..play(5, "5", "Ambient", 10) },
+            mood(6, "6", 20, 30),
+        ];
+        let s = &sessions(&rows)[0];
+        assert_eq!(basis(s), Basis::Mood);
+        let m = movements(s);
+        assert_eq!(
+            m.iter().map(|m| (m.label.as_str(), m.len, m.unmeasured)).collect::<Vec<_>>(),
+            vec![("bright and lively", 3, 1), ("warm and calm", 3, 1), ("dark and still", 1, 0)]
+        );
+        assert_eq!(m[0].energy_pct, Some(61), "only the measured tracks are averaged");
+        let line = summary(s, 20, "x");
+        assert!(line.contains("| mood: bright and lively x3 e0.61 v0.59 -> warm and calm x3"), "{line}");
+    }
+
+    #[test]
+    fn an_unmeasured_session_falls_back_to_genre_and_shows_no_guessed_numbers() {
+        let legacy = |at, id: &str, g: &str| HeardRow { measured: false, ..play(at, id, g, 40) };
+        let rows = vec![legacy(0, "a", "Jazz"), legacy(1, "b", "Jazz"), mood(2, "c", 80, 80), legacy(3, "d", "Soul")];
+        let s = &sessions(&rows)[0];
+        assert_eq!(basis(s), Basis::Genre, "one of four measured is not a mood reading");
+        let line = summary(s, 9, "x");
+        assert!(line.contains("| genre (mood unmeasured): jazz x2 -> electronic x1 e0.80 v0.80 -> soul x1"), "{line}");
+        assert!(!line.contains("e0.40"), "a heuristic energy is never shown: {line}");
+        assert!(energy_shape(s).is_none());
     }
 
     fn row(at: u64, ev: &str, id: &str, starred: bool) -> HeardRow {
@@ -441,14 +643,15 @@ mod tests {
         ];
         let s = &sessions(&rows)[0];
         let m = movements(s);
+        assert_eq!(basis(s), Basis::Genre, "energy alone is not a mood");
         assert_eq!(
-            m.iter().map(|m| (m.genre.as_str(), m.len)).collect::<Vec<_>>(),
+            m.iter().map(|m| (m.label.as_str(), m.len)).collect::<Vec<_>>(),
             vec![("downtempo", 2), ("trip-hop", 1), ("ambient", 3)]
         );
         assert_eq!(m[0].energy_pct, Some(58));
         let line = summary(s, 23, "x");
         assert!(line.starts_with("night x, 0m, 6 tracks"), "{line}");
-        assert!(line.contains("downtempo x2 e0.58 -> trip-hop x1 e0.45 -> ambient x3 e0.17"), "{line}");
+        assert!(line.contains("genre (mood unmeasured): downtempo x2 e0.58 -> trip-hop x1 e0.45 -> ambient x3 e0.17"), "{line}");
         assert!(line.ends_with("energy 0.58 -> 0.15 winding down"), "{line}");
     }
 
@@ -468,6 +671,17 @@ mod tests {
         assert_eq!(nth_recent(&s, 1).unwrap().tracks[0].id, "new");
         assert_eq!(nth_recent(&s, 2).unwrap().tracks[0].id, "old");
         assert!(nth_recent(&s, 0).is_none() && nth_recent(&s, 3).is_none());
+    }
+
+    #[test]
+    fn session_forms_are_reserved_and_never_resolve_as_names() {
+        assert_eq!(session_target("session 2"), Some(2));
+        assert_eq!(session_target("Session 3"), Some(3));
+        assert_eq!(session_target("1"), Some(1));
+        assert_eq!(session_target("Warm Room"), None);
+        assert!(is_reserved_name("0") && is_reserved_name("session 1") && !is_reserved_name("Room 1"));
+        let saved = vec![SavedArc { name: "session 1".into(), saved_unix: 0, summary: String::new(), tracks: vec![] }];
+        assert!(find(&saved, "session 1").is_none());
     }
 
     #[test]
@@ -494,6 +708,21 @@ mod tests {
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].name, "Warm Room");
         assert_eq!(back[0].kept_ids(), vec!["a", "b"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forget_removes_only_the_named_arc() {
+        let dir = std::env::temp_dir().join(format!("hypodj-arc-forget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (i, n) in ["Warm Room", "Bright Morning"].iter().enumerate() {
+            let arc = SavedArc { name: n.to_string(), saved_unix: i as u64, summary: String::new(), tracks: vec![] };
+            save_arc(&dir, arc).unwrap();
+        }
+        assert_eq!(forget_arc(&dir, " warm room ").unwrap().as_deref(), Some("Warm Room"));
+        assert_eq!(forget_arc(&dir, "warm room").unwrap(), None, "already gone");
+        let left = load_saved(&dir);
+        assert_eq!(left.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), vec!["Bright Morning"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

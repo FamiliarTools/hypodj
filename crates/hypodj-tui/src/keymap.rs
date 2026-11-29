@@ -69,6 +69,8 @@ pub enum Act {
     Journal,
     /// Show WHY the daemon did the newest thing: its witnessed reason.
     Why,
+    /// Show the saved arcs and recent listening sessions; a digit replays one.
+    Arcs,
     PlaySel,
     Enqueue,
     /// Remove the selected QUEUE row. Removing the row you are HEARING is a transport
@@ -240,6 +242,9 @@ pub const KEYMAP: &[Binding] = &[
     Binding { matchers: &[Char('u')], keys: "u", group: General, scope: Scope::Global, act: Undo, help: "undo the last thing the daemon did" },
     Binding { matchers: &[Char('U')], keys: "U", group: General, scope: Scope::Global, act: Journal, help: "what ran, and what can still be undone" },
     Binding { matchers: &[Char('w')], keys: "w", group: General, scope: Scope::Global, act: Why, help: "why the daemon did the last thing: your words, the evidence" },
+    // `a` for ARCS: the listening sessions read back as their shape, and the ones he
+    // named. A digit in the panel replays that row through the journaled `arc play`.
+    Binding { matchers: &[Char('a')], keys: "a", group: Favorites, scope: Scope::Global, act: Arcs, help: "listening arcs: saved and recent; 1-9 replays one" },
     // General.
     Binding { matchers: &[Char('?')], keys: "?", group: General, scope: Scope::Global, act: HelpToggle, help: "toggle this help" },
     Binding { matchers: &[Char('q')], keys: "q", group: General, scope: Scope::Global, act: Quit, help: "quit" },

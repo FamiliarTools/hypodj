@@ -45,12 +45,15 @@ pub struct TrackFeatures {
     pub camelot: Option<crate::graph::Camelot>,
     /// `true` when `energy` came from audio analysis rather than the genre lexicon.
     pub measured: bool,
+    /// `true` when `valence` too came from audio analysis. A measured song whose
+    /// mood models did not run carries the genre-lean valence with this `false`.
+    pub valence_measured: bool,
 }
 
 impl TrackFeatures {
     /// Metadata-shaped features: no measurement behind them.
     pub fn heuristic(energy: f32, valence: f32) -> Self {
-        TrackFeatures { energy, valence, embedding: None, voice: None, bpm: None, camelot: None, measured: false }
+        TrackFeatures { energy, valence, embedding: None, voice: None, bpm: None, camelot: None, measured: false, valence_measured: false }
     }
 }
 

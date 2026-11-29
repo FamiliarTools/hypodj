@@ -171,6 +171,8 @@ pub enum RespKind {
     Journal(Vec<String>),
     /// One entry's witnessed reason, for the same overlay under its own title.
     Why(Vec<String>),
+    /// The arcs picker: (play target, line) rows and the unkeyed notes.
+    Arcs { rows: Vec<(String, String)>, notes: Vec<String> },
     /// An old daemon ACKed `unknown command "knob"`; render computes a setvol
     /// fallback from the last-known volume.
     KnobUnknown(String),
@@ -586,6 +588,30 @@ pub enum Reply {
     Journal(Vec<String>),
     /// One entry's witnessed reason: several lines (cause, ask, evidence).
     Why(Vec<String>),
+    /// A listing of arcs (`arc`, `arc saved`, `arc all`): each line with the target
+    /// `arc play` takes for it, plus the lines with none.
+    Arcs { rows: Vec<(String, String)>, notes: Vec<String> },
+}
+
+/// Split the daemon's `arc` listing into keyed rows and notes: an `arc` line right
+/// after an `ArcName` / `ArcSession` handle is a row whose play target is that
+/// handle; any other `arc` line is a note. Pure.
+pub fn arc_rows(pairs: &[(String, String)]) -> (Vec<(String, String)>, Vec<String>) {
+    let (mut rows, mut notes) = (Vec::new(), Vec::new());
+    let mut handle: Option<String> = None;
+    for (k, v) in pairs {
+        match k.as_str() {
+            // A session's target is `session <n>`, a form no arc name can take.
+            "ArcName" => handle = Some(v.clone()),
+            "ArcSession" => handle = Some(format!("session {v}")),
+            "arc" => match handle.take() {
+                Some(h) => rows.push((h, v.clone())),
+                None => notes.push(v.clone()),
+            },
+            _ => {}
+        }
+    }
+    (rows, notes)
 }
 
 /// The reply a SUCCESSFUL command deserves, or None when the verb had nothing to say
@@ -630,6 +656,18 @@ pub fn command_reply(line: &str, pairs: &[(String, String)]) -> Option<Reply> {
     // the error path already speaks).
     if line.split_whitespace().next() == Some("why") {
         return parse_journal(pairs).first().map(|e| Reply::Why(why_lines(e)));
+    }
+    // `arc` answers with `arc` lines: a listing goes to the picker, the one-line
+    // answer of a save / forget / replay is a banner.
+    let mut words = line.split_whitespace();
+    if words.next() == Some("arc") {
+        let listing = !matches!(words.next(), Some("play" | "save" | "forget"));
+        let (rows, notes) = arc_rows(pairs);
+        if listing {
+            return Some(Reply::Arcs { rows, notes });
+        }
+        let said: Vec<String> = rows.into_iter().map(|r| r.1).chain(notes).collect();
+        return said.into_iter().next().map(|l| Reply::Banner(hypodj_client::spoken::live_text(l)));
     }
     let heard: Vec<String> = pairs
         .iter()
@@ -692,6 +730,9 @@ fn handle_req(conn: &mut MpdConn, tx: &Sender<Inbound>, cc: &Sender<Req>, epoch:
                     }
                     Some(Reply::Why(lines)) => {
                         send(RespKind::Why(lines));
+                    }
+                    Some(Reply::Arcs { rows, notes }) => {
+                        send(RespKind::Arcs { rows, notes });
                     }
                     None => {}
                 }
@@ -1526,6 +1567,32 @@ mod tests {
         match command_reply("journal", &[]) {
             Some(Reply::Banner(b)) => assert!(b.text().contains("nothing to retract"), "{b:?}"),
             other => panic!("an empty ring must still say something, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_arc_listing_is_a_picker_and_a_replay_is_a_banner() {
+        use super::{command_reply, Reply};
+        let all = pairs(&[
+            ("ArcName", "Warm Room"),
+            ("arc", "Warm Room: 9 kept of 10"),
+            ("ArcSession", "1"),
+            ("arc", "[1] evening"),
+        ]);
+        match command_reply("arc all", &all) {
+            Some(Reply::Arcs { rows, notes }) => {
+                assert_eq!(rows, vec![("Warm Room".into(), "Warm Room: 9 kept of 10".into()), ("session 1".into(), "[1] evening".into())]);
+                assert!(notes.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+        match command_reply("arc", &pairs(&[("arc", "no listening sessions recorded yet")])) {
+            Some(Reply::Arcs { rows, notes }) => assert!(rows.is_empty() && notes.len() == 1),
+            other => panic!("{other:?}"),
+        }
+        match command_reply("arc play \"Warm Room\"", &pairs(&[("arc", "replaying \"Warm Room\": played 9")])) {
+            Some(Reply::Banner(b)) => assert!(b.text().contains("played 9"), "{b:?}"),
+            other => panic!("{other:?}"),
         }
     }
 

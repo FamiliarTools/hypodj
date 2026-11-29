@@ -769,6 +769,11 @@ pub enum FadeIntentIr {
 pub enum Selector {
     Query(String),
     Exact(Vec<SongId>),
+    /// A SAVED listening arc by name ([`crate::arc`]), resolved at EXECUTE time from
+    /// the local arcs file to its unskipped tracks in order. A name, never an id, so
+    /// it is model-safe: an agent can replay an arc it read from `arc saved` without
+    /// ever naming a library id, and the replay stays one journaled `Action`.
+    Arc(String),
     Similar(SongId),
     /// "More like what is playing." Carries NO id - the MODEL emits this token
     /// (the off-surface-id safety boundary forbids the model naming a library id),

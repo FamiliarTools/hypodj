@@ -22,7 +22,7 @@ pub const CLI_VERBS: &[VerbSpec] = &[
     },
     VerbSpec {
         word: "arc",
-        args: &["limit", "save", "saved", "play"],
+        args: &["limit", "save", "saved", "play", "forget"],
         help: "listening sessions as arcs: name, save, replay",
     },
     VerbSpec {

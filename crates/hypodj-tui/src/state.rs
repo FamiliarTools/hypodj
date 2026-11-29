@@ -589,6 +589,9 @@ pub enum Panel {
     Journal,
     /// The newest entry's witnessed reason, opened with `w`.
     Why,
+    /// The saved arcs and recent listening sessions, opened with `a`. A digit replays
+    /// the keyed row ([`TuiState::arc_targets`]).
+    Arcs,
 }
 
 impl Panel {
@@ -598,6 +601,7 @@ impl Panel {
             Panel::Marks => "Marks",
             Panel::Journal => "Journal",
             Panel::Why => "Why",
+            Panel::Arcs => "Arcs",
         }
     }
 
@@ -607,6 +611,7 @@ impl Panel {
             Panel::Marks => 't',
             Panel::Journal => 'U',
             Panel::Why => 'w',
+            Panel::Arcs => 'a',
         }
     }
 }
@@ -1147,6 +1152,9 @@ pub struct TuiState {
     /// Which read-back [`Self::heard_lines`] currently holds, which decides the
     /// overlay's title and the letter that closes it.
     pub panel: Panel,
+    /// In the Arcs panel: what `arc play` takes for the row keyed `1`..=`9` (a saved
+    /// arc's name, or a recent session's number), in key order.
+    pub arc_targets: Vec<String>,
     /// The retraction currently on offer, already rendered by the SHARED badge
     /// formatter from the daemon's own `PlanOutcome::render()` and its own live
     /// undoability - so nothing an agent said reaches a character of it, and the
@@ -1297,6 +1305,7 @@ impl Default for TuiState {
             card_uri: None,
             card_more: Vec::new(),
             panel: Panel::Marks,
+            arc_targets: Vec::new(),
             undo_offer: None,
             term_bg: crate::album_color::TermBg::dark_default(),
             image_protocol: crate::album_color::ImageProtocol::None,
@@ -1508,6 +1517,29 @@ impl TuiState {
         self.open_panel(Panel::Why, lines);
     }
 
+    /// The arcs picker: `rows` are (play target, daemon line), keyed `1`..=`9` in
+    /// order; `notes` are the daemon's lines with no row behind them ("no saved arcs
+    /// yet"). Opened by `a`.
+    pub fn open_arcs(&mut self, rows: Vec<(String, String)>, notes: Vec<String>) {
+        let mut lines = Vec::new();
+        let mut targets = Vec::new();
+        for (target, line) in rows {
+            if targets.len() < 9 {
+                targets.push(target);
+                lines.push(format!("{}  {line}", targets.len()));
+            } else {
+                lines.push(format!("   {line}"));
+            }
+        }
+        lines.extend(notes);
+        if !targets.is_empty() {
+            lines.push(String::new());
+            lines.push("press 1-9 to replay that arc (skipped tracks stay out; u takes it back)".to_string());
+        }
+        self.open_panel(Panel::Arcs, lines);
+        self.arc_targets = targets;
+    }
+
     fn open_panel(&mut self, panel: Panel, lines: Vec<String>) {
         if lines.is_empty() {
             return;
@@ -1614,6 +1646,22 @@ impl TuiState {
                 KeyCode::Char(c) if c == self.panel.close_key() => {
                     self.heard_open = false;
                     self.heard.reset();
+                }
+                // In the Arcs panel a digit replays its row, and the panel closes so
+                // the replay lands on a visible queue.
+                KeyCode::Char(c @ '1'..='9') if self.panel == Panel::Arcs => {
+                    let i = (c as usize) - ('1' as usize);
+                    if let Some(t) = self.arc_targets.get(i) {
+                        // A session row's target is the reserved `session <n>` form,
+                        // sent as words; a saved name is quoted as one value.
+                        let line = match t.strip_prefix("session ") {
+                            Some(n) if n.parse::<usize>().is_ok() => format!("arc play session {n}"),
+                            _ => format!("arc play {}", hypodj_client::nl::quote_arg(t)),
+                        };
+                        self.heard_open = false;
+                        self.heard.reset();
+                        return Some(Intent::Command(line));
+                    }
                 }
                 KeyCode::Esc | KeyCode::Char('q') => {
                     self.heard_open = false;
@@ -1870,6 +1918,7 @@ impl TuiState {
             Act::Journal => Some(Intent::Command("journal".into())),
             // Read-only: the daemon's witnessed reason for its newest entry.
             Act::Why => Some(Intent::Command("why".into())),
+            Act::Arcs => Some(Intent::Command("arc all".into())),
             Act::PlaySel => self.enter_action(),
             // `d` / Delete removes the selected QUEUE row (elsewhere a deliberate no-op:
             // a browse row is not IN the queue, so there is nothing to remove). The
@@ -3550,6 +3599,28 @@ mod tests {
         let mut s = TuiState::new();
         assert_eq!(s.handle_key(ch('u')), Some(Intent::Command("undo".into())));
         assert_eq!(s.handle_key(ch('U')), Some(Intent::Command("journal".into())));
+    }
+
+    #[test]
+    fn the_arcs_panel_replays_a_keyed_row_and_closes() {
+        let mut s = TuiState::new();
+        assert_eq!(s.handle_key(ch('a')), Some(Intent::Command("arc all".into())));
+        s.open_arcs(
+            vec![
+                ("Warm Room".into(), "Warm Room: 9 kept of 10 | night".into()),
+                ("session 1".into(), "[1] evening 2026-11-28 21:00-23:10, ...".into()),
+            ],
+            vec![],
+        );
+        assert!(s.heard_open && s.panel == Panel::Arcs);
+        assert!(s.heard_lines[0].starts_with("1  Warm Room"), "{:?}", s.heard_lines);
+        // A digit with no row behind it does nothing and keeps the panel up.
+        assert_eq!(s.handle_key(ch('7')), None);
+        assert!(s.heard_open);
+        assert_eq!(s.handle_key(ch('2')), Some(Intent::Command("arc play session 1".into())));
+        assert!(!s.heard_open, "the panel gets out of the way of the replay");
+        s.open_arcs(vec![("Warm Room".into(), "x".into())], vec![]);
+        assert_eq!(s.handle_key(ch('1')), Some(Intent::Command("arc play \"Warm Room\"".into())));
     }
 
     #[test]

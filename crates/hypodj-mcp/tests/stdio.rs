@@ -256,10 +256,10 @@ fn the_whole_surface_over_a_real_pipe() {
     let mut s = Server::start(d.port);
     handshake(&mut s);
 
-    // tools/list: fifteen, with the read-only hints harn's auto-approval trusts.
+    // tools/list: seventeen, with the read-only hints harn's auto-approval trusts.
     let list = s.call(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 17);
     assert_eq!(hint_of(tools, "dj_why"), Some(true));
     let hint = |n: &str| {
         tools
@@ -270,6 +270,8 @@ fn the_whole_surface_over_a_real_pipe() {
     };
     assert_eq!(hint("dj_queue"), Some(true));
     assert_eq!(hint("dj_clear"), Some(false));
+    assert_eq!(hint("dj_arcs"), Some(true));
+    assert_eq!(hint("dj_play_arc"), Some(false));
 
     // A read reaches the wire and comes back structured, with the qid the write
     // tools take.

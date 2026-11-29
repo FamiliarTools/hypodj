@@ -1025,7 +1025,8 @@ fn spent_heard_row(it: &QueueItem) -> Option<crate::heard::HeardRow> {
 }
 
 /// The `play` row for a library track that just began sounding (see [`crate::arc`]).
-fn arc_play_row(s: &Song, energy_pct: Option<u8>) -> crate::heard::HeardRow {
+fn arc_play_row(s: &Song, f: Option<&crate::intelligence::TrackFeatures>) -> crate::heard::HeardRow {
+    let pct = |v: f32| (v.clamp(0.0, 1.0) * 100.0).round() as u8;
     crate::heard::HeardRow {
         kind: Some("track".to_string()),
         artist: s.artist.clone(),
@@ -1035,7 +1036,11 @@ fn arc_play_row(s: &Song, energy_pct: Option<u8>) -> crate::heard::HeardRow {
         match_uri: Some(format!("song/{}", s.id.0)),
         owned: true,
         starred: s.starred,
-        energy_pct,
+        energy_pct: f.map(|f| pct(f.energy)),
+        // Valence is stamped only when MEASURED: the genre-lean proxy would only
+        // restate the genre the movement fallback already reads.
+        valence_pct: f.filter(|f| f.measured && f.valence_measured).map(|f| pct(f.valence)),
+        measured: f.is_some_and(|f| f.measured),
         ..crate::heard::HeardRow::now("play")
     }
 }
@@ -2569,6 +2574,7 @@ fn selector_phrase(sel: &Selector) -> String {
         Selector::SimilarToCurrent => "the current track".to_string(),
         Selector::Calmer(_) => "calmer tracks".to_string(),
         Selector::Exact(_) => "those tracks".to_string(),
+        Selector::Arc(n) => format!("the saved arc {}", hypodj_dsl::quote_display(n)),
         Selector::Starred => "your favorites".to_string(),
         Selector::Instrumental => "instrumental tracks".to_string(),
         Selector::Mood(m) => format!("{} music", m.label()),
@@ -5460,6 +5466,34 @@ impl HypodjHandler {
                 }
                 out
             }
+            Selector::Arc(name) => {
+                // The saved arc, read from the local arcs file at EXECUTE time (one
+                // blocking hop), then fetched in its recorded order like `Exact`. The
+                // arc's NAME is the witnessed reason, so `why` reads "the saved arc X".
+                let Some(dir) = self.heard_dir.lock().unwrap().clone() else {
+                    return Err("no heard ledger configured, so there are no saved arcs".to_string());
+                };
+                let saved = tokio::task::spawn_blocking(move || crate::arc::load_saved(&dir))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let arc = crate::arc::find(&saved, name)
+                    .ok_or_else(|| format!("no saved arc named {} (see: arc saved)", hypodj_dsl::quote_display(name)))?;
+                let ids = arc.kept_ids();
+                if ids.is_empty() {
+                    return Err(format!("the saved arc {} has no unskipped tracks", hypodj_dsl::quote_display(&arc.name)));
+                }
+                witness(format!(
+                    "the saved arc {} ({} kept of {} tracks)",
+                    hypodj_dsl::quote_display(&arc.name),
+                    ids.len(),
+                    arc.tracks.len()
+                ));
+                let mut out = Vec::new();
+                for id in ids.into_iter().take(want) {
+                    out.push(self.client.song(&SongId(id)).await.map_err(|e| e.to_string())?);
+                }
+                out
+            }
             Selector::Similar(id) => {
                 // Similar tracks (sonic if the backend advertises it, else
                 // getSimilarSongs2), degrading gracefully all the way down to a
@@ -5678,6 +5712,7 @@ impl HypodjHandler {
             // the need he just named. Walked so the batch is smooth as a sequence.
             Selector::Mood(_) => (songs, true),
             Selector::Exact(_)
+            | Selector::Arc(_)
             | Selector::Genre(_)
             | Selector::Starred
             | Selector::Instrumental
@@ -8901,40 +8936,92 @@ impl HypodjHandler {
             }
             b.build()
         };
+        // Each line is preceded by its handle (`ArcSession: <n>` / `ArcName: <name>`)
+        // so a client (dj-gui, dj-mcp) can act on a row without parsing the prose;
+        // printers that read only `arc` lines are unaffected.
+        let recent_rows = |mut b: crate::mpd::PairsBuilder, limit: usize| {
+            for (i, l) in arcs::render_recent(&sessions, limit).into_iter().enumerate() {
+                if !sessions.is_empty() {
+                    b = b.pair("ArcSession", (i + 1).to_string());
+                }
+                b = b.pair("arc", l);
+            }
+            b
+        };
+        let saved_rows = |mut b: crate::mpd::PairsBuilder| {
+            let names: Vec<&str> = saved.iter().rev().map(|a| a.name.as_str()).collect();
+            for (i, l) in arcs::render_saved(&saved).into_iter().enumerate() {
+                if let Some(n) = names.get(i) {
+                    b = b.pair("ArcName", *n);
+                }
+                b = b.pair("arc", l);
+            }
+            b
+        };
         match cmd {
-            ArcCmd::Recent(limit) => lines(arcs::render_recent(&sessions, limit)),
-            ArcCmd::Saved => lines(arcs::render_saved(&saved)),
+            ArcCmd::Recent(limit) => recent_rows(MpdResponse::pairs(), limit).build(),
+            ArcCmd::Saved => saved_rows(MpdResponse::pairs()).build(),
+            ArcCmd::All => recent_rows(saved_rows(MpdResponse::pairs()), arcs::ARC_DEFAULT_LIMIT).build(),
             ArcCmd::Save { n, name } => {
+                if arcs::is_reserved_name(&name) {
+                    return ack(ACK_ERROR_ARG, "arc", "a number or \"session <n>\" names a recent session, not a saved arc; pick a word");
+                }
                 let Some(s) = arcs::nth_recent(&sessions, n) else {
                     return ack(ACK_ERROR_NO_EXIST, "arc", &format!("no session {n} (see: arc)"));
                 };
                 let arc = arcs::SavedArc::from_session(&name, s, crate::store::now_unix());
-                let said = format!("saved \"{}\": {}", arc.name, arc.summary);
+                let said = format!("saved {}: {}", hypodj_dsl::quote_display(&arc.name), arc.summary);
                 match tokio::task::spawn_blocking(move || arcs::save_arc(&dir, arc)).await {
                     Ok(Ok(())) => lines(vec![said]),
                     _ => ack(ACK_ERROR_UNKNOWN, "arc", "could not write the saved arcs"),
                 }
             }
+            ArcCmd::Forget(name) => {
+                let key = name.clone();
+                match tokio::task::spawn_blocking(move || arcs::forget_arc(&dir, &key)).await {
+                    Ok(Ok(Some(gone))) => lines(vec![format!("forgot {}", hypodj_dsl::quote_display(&gone))]),
+                    Ok(Ok(None)) => ack(ACK_ERROR_NO_EXIST, "arc", &format!("no arc named {} (see: arc saved)", hypodj_dsl::quote_display(&name))),
+                    _ => ack(ACK_ERROR_UNKNOWN, "arc", "could not write the saved arcs"),
+                }
+            }
             ArcCmd::Play(name) => {
-                let (ids, which) = match arcs::find(&saved, &name) {
-                    Some(a) => (a.kept_ids(), format!("the saved arc {}", hypodj_dsl::quote_display(&a.name))),
-                    None => match name.parse::<usize>().ok().and_then(|n| arcs::nth_recent(&sessions, n)) {
-                        Some(s) => (s.kept_ids(), format!("recent session {}", hypodj_dsl::quote_display(&name))),
-                        None => return ack(ACK_ERROR_NO_EXIST, "arc", &format!("no arc named \"{name}\" (see: arc saved)")),
+                // A saved arc replays through `Selector::Arc`, the same selector an
+                // agent's plan uses, so both read the file at execute time and witness
+                // the arc's name as the reason. A recent session has no name to carry,
+                // so it goes as the explicit ids it played.
+                let (selector, count, which) = match arcs::find(&saved, &name) {
+                    Some(a) => {
+                        let kept = a.kept_ids().len() as u32;
+                        if kept == 0 {
+                            return ack(ACK_ERROR_NO_EXIST, "arc", "that arc has no unskipped tracks");
+                        }
+                        (
+                            Selector::Arc(a.name.clone()),
+                            kept.min(crate::plan::MAX_ENQUEUE),
+                            format!("the saved arc {}", hypodj_dsl::quote_display(&a.name)),
+                        )
+                    }
+                    None => match arcs::session_target(&name).and_then(|n| arcs::nth_recent(&sessions, n)) {
+                        Some(s) => {
+                            let ids = s.kept_ids();
+                            if ids.is_empty() {
+                                return ack(ACK_ERROR_NO_EXIST, "arc", "that arc has no unskipped tracks");
+                            }
+                            let count = (ids.len() as u32).min(crate::plan::MAX_ENQUEUE);
+                            (
+                                Selector::Exact(ids.into_iter().map(SongId).collect()),
+                                count,
+                                format!("recent session {}", arcs::session_target(&name).unwrap_or(0)),
+                            )
+                        }
+                        None => return ack(ACK_ERROR_NO_EXIST, "arc", &format!("no arc named {} (see: arc saved)", hypodj_dsl::quote_display(&name))),
                     },
                 };
-                if ids.is_empty() {
-                    return ack(ACK_ERROR_NO_EXIST, "arc", "that arc has no unskipped tracks");
-                }
-                let count = (ids.len() as u32).min(crate::plan::MAX_ENQUEUE);
-                let action = Action::PlayNow {
-                    selector: Selector::Exact(ids.into_iter().map(SongId).collect()),
-                    count,
-                };
+                let action = Action::PlayNow { selector, count };
                 let why = Why::cause(format!("you asked to replay {which}"));
                 match self.run_action_why(&action, "wire:arc play", why).await {
                     PlanOutcome::Failed(e) => ack(ACK_ERROR_UNKNOWN, "arc", &e),
-                    out => lines(vec![format!("replaying \"{name}\": {}", out.render())]),
+                    out => lines(vec![format!("replaying {which}: {}", out.render())]),
                 }
             }
         }
@@ -11685,8 +11772,8 @@ impl HypodjHandler {
         // STARTS sounding, written through the same spine-safe ledger channel, outside
         // the State lock. The feature lookup is an in-memory read.
         if let Some(s) = song {
-            let energy = self.feature_store().features(&s).map(|f| (f.energy.clamp(0.0, 1.0) * 100.0).round() as u8);
-            self.append_heard(arc_play_row(&s, energy));
+            let features = self.feature_store().features(&s);
+            self.append_heard(arc_play_row(&s, features.as_ref()));
         }
     }
 
