@@ -234,9 +234,14 @@ fn on_battery() -> bool {
     })
 }
 
-fn collect_jobs(a: &Args, models: &[String]) -> (Vec<Job>, usize) {
+/// The jobs, how many were already fresh, and, for a library source whose
+/// listing was COMPLETE, every listed id (what a finished pass may prune to).
+fn collect_jobs(a: &Args, models: &[String]) -> (Vec<Job>, usize, Option<HashSet<String>>) {
     match &a.source {
-        Source::Store(dir) => collect_store_jobs(dir, &a.out, models),
+        Source::Store(dir) => {
+            let (j, f) = collect_store_jobs(dir, &a.out, models);
+            (j, f, None)
+        }
         Source::Library { music_dir, url, user, password_file } => {
             collect_library_jobs(music_dir, url, user, password_file, &a.out, models)
         }
@@ -299,7 +304,7 @@ fn collect_library_jobs(
     password_file: &Path,
     out: &Path,
     models: &[String],
-) -> (Vec<Job>, usize) {
+) -> (Vec<Job>, usize, Option<HashSet<String>>) {
     let password = match std::fs::read_to_string(password_file) {
         Ok(p) => p.trim_end_matches(['\n', '\r']).to_string(),
         Err(e) => {
@@ -331,14 +336,60 @@ fn collect_library_jobs(
         music_dir.display(),
         lib.unresolved
     );
-    if complete {
-        let keep: HashSet<String> = entries.iter().map(|e| e.id.0.clone()).collect();
-        let removed = prune(out, &keep);
-        if removed > 0 {
-            println!("hypodj-mir: pruned {removed} files for songs no longer in the library");
+    let keep = complete.then(|| entries.iter().map(|e| e.id.0.clone()).collect());
+    (lib.jobs, lib.fresh, keep)
+}
+
+/// The pass marker: written into the features dir only when a library pass
+/// FINISHED (complete listing, every job attempted, then pruned to it). Its
+/// presence and its `files` count are what let a puller prune; the server's own
+/// prune happens only at that same moment. Not a `.json` name, so the daemon's
+/// feature scan never reads it.
+const PASS_MARKER: &str = "pass.complete";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PassMarker {
+    /// Unix seconds the pass finished: the pass id.
+    pass: u64,
+    /// Songs the complete listing named.
+    songs: usize,
+    /// `<id>.json` files in the dir right after the pass pruned.
+    files: usize,
+}
+
+impl PassMarker {
+    fn to_json(self) -> String {
+        format!(r#"{{"pass":{},"songs":{},"files":{}}}"#, self.pass, self.songs, self.files)
+    }
+    fn parse(body: &[u8]) -> Option<Self> {
+        let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+        let n = |k: &str| v.get(k).and_then(|x| x.as_u64());
+        Some(PassMarker { pass: n("pass")?, songs: n("songs")? as usize, files: n("files")? as usize })
+    }
+}
+
+/// End of a library pass: prune to `keep` and publish the marker, but only when
+/// the pass covered the whole library (`keep` from a complete listing, no
+/// `--limit` truncation). A partial pass leaves the dir and any older marker
+/// alone, so a puller never prunes against it.
+fn finish_pass(out: &Path, keep: Option<&HashSet<String>>, truncated: bool) -> Option<PassMarker> {
+    let keep = keep.filter(|k| !k.is_empty() && !truncated)?;
+    let removed = prune(out, keep);
+    if removed > 0 {
+        println!("hypodj-mir: pruned {removed} files for songs no longer in the library");
+    }
+    let pass = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let m = PassMarker { pass, songs: keep.len(), files: local_feature_names(out).len() };
+    match hypodj_core::resume::atomic_write_bytes(&out.join(PASS_MARKER), m.to_json().as_bytes()) {
+        Ok(()) => {
+            println!("hypodj-mir: pass complete, {} songs, {} files", m.songs, m.files);
+            Some(m)
+        }
+        Err(e) => {
+            eprintln!("hypodj-mir: cannot write {PASS_MARKER}: {e}");
+            None
         }
     }
-    (lib.jobs, lib.fresh)
 }
 
 /// Every library entry, and whether the listing reached the end without error.
@@ -572,9 +623,10 @@ enum PullError {
 /// and only a complete one may prune. Entries that are directories or not a
 /// plain `<id>.json` name are left out (a name with a path separator could write
 /// outside the output dir).
-fn parse_listing(body: &str) -> Option<Vec<Listed>> {
+fn parse_listing(body: &str) -> Option<(Vec<Listed>, Option<Listed>)> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
     let mut out = Vec::new();
+    let mut marker = None;
     for e in v.as_array()? {
         if e.get("is_dir").and_then(|d| d.as_bool()).unwrap_or(false) {
             continue;
@@ -583,13 +635,15 @@ fn parse_listing(body: &str) -> Option<Vec<Listed>> {
         else {
             continue;
         };
-        if !is_feature_name(name) {
-            continue;
-        }
         let mod_time = e.get("mod_time").and_then(|m| m.as_str()).unwrap_or("").to_string();
-        out.push(Listed { name: name.to_string(), size, mod_time });
+        let l = Listed { name: name.to_string(), size, mod_time };
+        if name == PASS_MARKER {
+            marker = Some(l);
+        } else if is_feature_name(name) {
+            out.push(l);
+        }
     }
-    Some(out)
+    Some((out, marker))
 }
 
 fn is_feature_name(name: &str) -> bool {
@@ -598,18 +652,27 @@ fn is_feature_name(name: &str) -> bool {
     })
 }
 
+/// May a pull prune against this listing? Only when the server published a
+/// finished pass ([`PASS_MARKER`]) and the listing still holds at least the files
+/// that pass left. No marker = the server has not covered the library yet (its
+/// first pass is running, or the dir was just restored); fewer files than the
+/// marker = the dir is mid-rewrite or damaged. Either way the server has not
+/// covered what is missing, so nothing local is removed.
+fn may_prune(listing: &[Listed], marker: Option<PassMarker>) -> bool {
+    marker.is_some_and(|m| m.files > 0 && listing.len() >= m.files)
+}
+
 /// What a pull must do: fetch every listed file whose (size, mod_time) differs
-/// from what the index recorded or that is missing locally, and remove every
-/// local `<id>.json` the listing no longer names. An empty listing removes
-/// nothing (see [`prune`]).
-fn plan_pull(listing: &[Listed], index: &HashMap<String, (u64, String)>, local: &HashSet<String>) -> (Vec<Listed>, Vec<String>) {
+/// from what the index recorded or that is missing locally, and, when `prune`
+/// ([`may_prune`]), remove every local `<id>.json` the listing no longer names.
+fn plan_pull(listing: &[Listed], index: &HashMap<String, (u64, String)>, local: &HashSet<String>, prune: bool) -> (Vec<Listed>, Vec<String>) {
     let fetch = listing
         .iter()
         .filter(|l| !local.contains(&l.name) || index.get(&l.name) != Some(&(l.size, l.mod_time.clone())))
         .cloned()
         .collect();
     let named: HashSet<&str> = listing.iter().map(|l| l.name.as_str()).collect();
-    let remove = if listing.is_empty() {
+    let remove = if !prune || listing.is_empty() {
         Vec::new()
     } else {
         let mut r: Vec<String> = local.iter().filter(|n| !named.contains(n.as_str())).cloned().collect();
@@ -684,11 +747,30 @@ fn pull(from: &str, out: &Path) -> Result<PullReport, PullError> {
             return Err(PullError::Listing(format!("listing answered {}", resp.status())));
         }
         let body = resp.text().await.map_err(|e| PullError::Offline(e.to_string()))?;
-        let listing = parse_listing(&body).ok_or_else(|| PullError::Listing("listing is not a JSON array".into()))?;
+        let (listing, marker_entry) =
+            parse_listing(&body).ok_or_else(|| PullError::Listing("listing is not a JSON array".into()))?;
+        let marker = match &marker_entry {
+            Some(_) => match base.join(PASS_MARKER) {
+                Ok(u) => match http.get(u).send().await.and_then(|r| r.error_for_status()) {
+                    Ok(resp) => resp.bytes().await.ok().and_then(|b| PassMarker::parse(&b)),
+                    Err(_) => None,
+                },
+                Err(_) => None,
+            },
+            None => None,
+        };
+        let prune_ok = may_prune(&listing, marker);
+        if !prune_ok {
+            println!(
+                "hypodj-mir pull: no finished server pass covers this listing ({} files, marker {:?}); not pruning",
+                listing.len(),
+                marker
+            );
+        }
         std::fs::create_dir_all(out).map_err(|e| PullError::Listing(format!("cannot create {}: {e}", out.display())))?;
         let mut index = read_pull_index(out);
         let local = local_feature_names(out);
-        let (fetch, remove) = plan_pull(&listing, &index, &local);
+        let (fetch, remove) = plan_pull(&listing, &index, &local, prune_ok);
         let mut r = PullReport { listed: listing.len(), ..Default::default() };
         let mut dirty = false;
         for l in &fetch {
@@ -874,7 +956,8 @@ fn main() {
         std::process::exit(1);
     }
     let models = a.tf.as_ref().map(|(m, _, _)| tf_models(m)).unwrap_or_default();
-    let (mut jobs, fresh) = collect_jobs(&a, &models);
+    let (mut jobs, fresh, keep) = collect_jobs(&a, &models);
+    let truncated = a.limit.is_some_and(|n| jobs.len() > n);
     if let Some(n) = a.limit {
         jobs.truncate(n);
     }
@@ -884,6 +967,7 @@ fn main() {
         models.join(", ")
     );
     if total == 0 {
+        finish_pass(&a.out, keep.as_ref(), truncated);
         return;
     }
     let tmp = std::env::temp_dir().join(format!("hypodj-mir-{}", std::process::id()));
@@ -964,6 +1048,7 @@ fn main() {
         }
     });
     let _ = std::fs::remove_dir_all(&tmp);
+    finish_pass(&a.out, keep.as_ref(), truncated);
     let (written, failed, wall) = *done.lock().unwrap();
     let (cpu, maxrss) = rusage_children();
     println!(
@@ -1114,10 +1199,11 @@ mod tests {
             {"name":".pull-index","size":1,"mod_time":"x","is_dir":false},
             {"name":"README","size":1,"mod_time":"x","is_dir":false}
         ]"#;
-        assert_eq!(
-            parse_listing(body),
-            Some(vec![Listed { name: "s1.json".into(), size: 120, mod_time: "2026-11-29T03:31:00Z".into() }])
-        );
+        let (files, marker) = parse_listing(body).unwrap();
+        assert_eq!(files, vec![Listed { name: "s1.json".into(), size: 120, mod_time: "2026-11-29T03:31:00Z".into() }]);
+        assert_eq!(marker, None);
+        let with_marker = r#"[{"name":"pass.complete","size":30,"mod_time":"m","is_dir":false}]"#;
+        assert_eq!(parse_listing(with_marker).unwrap().1.map(|l| l.name), Some(PASS_MARKER.to_string()));
         // An HTML page or a truncated body is not a complete listing.
         assert_eq!(parse_listing("<html>"), None);
         assert_eq!(parse_listing(r#"[{"name":"s1.json""#), None);
@@ -1139,15 +1225,19 @@ mod tests {
         .collect();
         // lost.json is indexed but missing locally: refetched.
         let local: HashSet<String> = ["same.json", "moved.json", "gone.json"].iter().map(|s| s.to_string()).collect();
-        let (fetch, remove) = plan_pull(&listing, &index, &local);
+        let (fetch, remove) = plan_pull(&listing, &index, &local, true);
         let names: Vec<&str> = fetch.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["moved.json", "new.json", "lost.json"]);
         assert_eq!(remove, ["gone.json"]);
         // Up to date: nothing to do. An empty listing removes nothing.
-        let (f, r) = plan_pull(&listing[..1], &index, &HashSet::from(["same.json".to_string()]));
+        let (f, r) = plan_pull(&listing[..1], &index, &HashSet::from(["same.json".to_string()]), true);
         assert!(f.is_empty() && r.is_empty());
-        let (f, r) = plan_pull(&[], &index, &local);
+        let (f, r) = plan_pull(&[], &index, &local, true);
         assert!(f.is_empty() && r.is_empty());
+        // Not allowed to prune: fetches still happen, nothing is removed.
+        let (f, r) = plan_pull(&listing, &index, &local, false);
+        assert_eq!(f.len(), 3);
+        assert!(r.is_empty());
     }
 
     #[test]
@@ -1176,6 +1266,43 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("keep.json")).unwrap(), b"{}");
         assert_eq!(std::fs::read(dir.join(PULL_INDEX)).unwrap(), b"keep.json\t2\tt\n");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn may_prune_needs_a_finished_pass_that_covers_the_listing() {
+        let l = |n: &str| Listed { name: n.into(), size: 1, mod_time: "t".into() };
+        let one = vec![l("a.json")];
+        let three = vec![l("a.json"), l("b.json"), l("c.json")];
+        // The server's first pass is still running: no marker, never prune.
+        assert!(!may_prune(&one, None));
+        assert!(!may_prune(&three, None));
+        let m = PassMarker { pass: 1, songs: 3, files: 3 };
+        assert!(may_prune(&three, Some(m)));
+        // Fewer files than the finished pass left: mid-rewrite or damaged.
+        assert!(!may_prune(&one, Some(m)));
+        assert!(!may_prune(&three, Some(PassMarker { files: 0, ..m })));
+        assert_eq!(PassMarker::parse(m.to_json().as_bytes()), Some(m));
+        assert_eq!(PassMarker::parse(b"{}"), None);
+    }
+
+    #[test]
+    fn finish_pass_prunes_and_marks_only_a_whole_pass() {
+        let dir = tmp("finish");
+        for n in ["a.json", "b.json", "gone.json"] {
+            write(&dir.join(n), b"{}");
+        }
+        let keep: HashSet<String> = ["a", "b"].iter().map(|s| s.to_string()).collect();
+        // Incomplete listing or a --limit run: nothing pruned, no marker.
+        assert_eq!(finish_pass(&dir, None, false), None);
+        assert_eq!(finish_pass(&dir, Some(&keep), true), None);
+        assert_eq!(finish_pass(&dir, Some(&HashSet::new()), false), None);
+        assert!(dir.join("gone.json").exists() && !dir.join(PASS_MARKER).exists());
+        // A whole pass prunes, then publishes what it left.
+        let m = finish_pass(&dir, Some(&keep), false).unwrap();
+        assert_eq!((m.songs, m.files), (2, 2));
+        assert!(!dir.join("gone.json").exists());
+        assert_eq!(PassMarker::parse(&std::fs::read(dir.join(PASS_MARKER)).unwrap()), Some(m));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

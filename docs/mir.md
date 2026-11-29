@@ -100,7 +100,10 @@ several, the one with the reported basename, or the first when all hold the same
 bytes, a duplicated album). Anything else is skipped and logged, never analysed:
 a wrong-size file is mid-copy or another song. Measured on canned-ideapad
 2026-11-29 (`scripts/mir-library-paths`): 2140 of 2140 songs resolve. After a
-COMPLETE, non-empty listing it deletes files for ids the library no longer has.
+pass that FINISHED (complete, non-empty listing, no `--limit` truncation, every
+job attempted) it deletes files for ids the library no longer has and then writes
+`pass.complete` (`{"pass", "songs", "files"}`); a partial pass prunes nothing and
+leaves the marker alone.
 
 The module: `features.source.library = { musicDir; url; username; passwordFile; }`
 (NixOS: static `hypodj-mir` user, `/var/lib/hypodj-mir/features`, password as a
@@ -114,7 +117,9 @@ The laptop sets `features.pull.url = "https://HOST/hypodj-features/"` instead of
 hourly `hypodj-features-pull` unit reads the JSON listing, fetches only files
 whose size or mod_time changed (recorded in `.pull-index`), validates each as the
 feature file it is named for before an atomic rename, and removes local files the
-listing no longer names. Unreachable server: exit 0, nothing touched; the daemon
+listing no longer names, but only when the listing carries `pass.complete` and
+still holds at least the `files` that pass left. Before the server's first
+finished pass (or with the dir mid-rewrite) the pull only adds and updates. Unreachable server: exit 0, nothing touched; the daemon
 keeps serving what it has. A file stale against the laptop's copy of a song is
 still caught by the daemon's own size/suffix check.
 
