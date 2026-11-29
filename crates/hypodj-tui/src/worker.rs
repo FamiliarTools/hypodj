@@ -598,12 +598,14 @@ pub enum Reply {
 /// handle; any other `arc` line is a note. Pure.
 pub fn arc_rows(pairs: &[(String, String)]) -> (Vec<(String, String)>, Vec<String>) {
     let (mut rows, mut notes) = (Vec::new(), Vec::new());
-    let mut handle: Option<&str> = None;
+    let mut handle: Option<String> = None;
     for (k, v) in pairs {
         match k.as_str() {
-            "ArcName" | "ArcSession" => handle = Some(v),
+            // A session's target is `session <n>`, a form no arc name can take.
+            "ArcName" => handle = Some(v.clone()),
+            "ArcSession" => handle = Some(format!("session {v}")),
             "arc" => match handle.take() {
-                Some(h) => rows.push((h.to_string(), v.clone())),
+                Some(h) => rows.push((h, v.clone())),
                 None => notes.push(v.clone()),
             },
             _ => {}
@@ -1579,7 +1581,7 @@ mod tests {
         ]);
         match command_reply("arc all", &all) {
             Some(Reply::Arcs { rows, notes }) => {
-                assert_eq!(rows, vec![("Warm Room".into(), "Warm Room: 9 kept of 10".into()), ("1".into(), "[1] evening".into())]);
+                assert_eq!(rows, vec![("Warm Room".into(), "Warm Room: 9 kept of 10".into()), ("session 1".into(), "[1] evening".into())]);
                 assert!(notes.is_empty());
             }
             other => panic!("{other:?}"),

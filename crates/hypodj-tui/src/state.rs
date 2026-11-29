@@ -1652,7 +1652,12 @@ impl TuiState {
                 KeyCode::Char(c @ '1'..='9') if self.panel == Panel::Arcs => {
                     let i = (c as usize) - ('1' as usize);
                     if let Some(t) = self.arc_targets.get(i) {
-                        let line = format!("arc play {}", hypodj_client::nl::quote_arg(t));
+                        // A session row's target is the reserved `session <n>` form,
+                        // sent as words; a saved name is quoted as one value.
+                        let line = match t.strip_prefix("session ") {
+                            Some(n) if n.parse::<usize>().is_ok() => format!("arc play session {n}"),
+                            _ => format!("arc play {}", hypodj_client::nl::quote_arg(t)),
+                        };
                         self.heard_open = false;
                         self.heard.reset();
                         return Some(Intent::Command(line));
@@ -3603,7 +3608,7 @@ mod tests {
         s.open_arcs(
             vec![
                 ("Warm Room".into(), "Warm Room: 9 kept of 10 | night".into()),
-                ("1".into(), "[1] evening 2026-11-28 21:00-23:10, ...".into()),
+                ("session 1".into(), "[1] evening 2026-11-28 21:00-23:10, ...".into()),
             ],
             vec![],
         );
@@ -3612,7 +3617,7 @@ mod tests {
         // A digit with no row behind it does nothing and keeps the panel up.
         assert_eq!(s.handle_key(ch('7')), None);
         assert!(s.heard_open);
-        assert_eq!(s.handle_key(ch('2')), Some(Intent::Command("arc play \"1\"".into())));
+        assert_eq!(s.handle_key(ch('2')), Some(Intent::Command("arc play session 1".into())));
         assert!(!s.heard_open, "the panel gets out of the way of the replay");
         s.open_arcs(vec![("Warm Room".into(), "x".into())], vec![]);
         assert_eq!(s.handle_key(ch('1')), Some(Intent::Command("arc play \"Warm Room\"".into())));

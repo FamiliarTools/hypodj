@@ -900,6 +900,12 @@ fn parse_nl(args: &[String], line: &str) -> MpdCommand {
 /// panic. The pure validate/arm (and its numeric clamps) happen in the handler.
 fn parse_plan(args: &[String], line: &str) -> MpdCommand {
     let unsupported = || MpdCommand::Unsupported(line.to_string());
+    // Which argument was QUOTED: a clause keyword counts only when it was not.
+    let quoted: Vec<bool> = tokenize_flagged(line).map(|(_, t)| t.into_iter().map(|(_, q)| q).collect()).unwrap_or_default();
+    if quoted.len() != args.len() {
+        return unsupported();
+    }
+    let kw = |i: usize, k: &str| !quoted[i] && args[i].eq_ignore_ascii_case(k);
     match args.first().map(|s| s.to_lowercase()).as_deref() {
         Some("list") => MpdCommand::Plan(PlanCmd::List),
         Some("cancel") => match args.get(1).and_then(|s| s.parse::<u64>().ok()) {
@@ -911,12 +917,11 @@ fn parse_plan(args: &[String], line: &str) -> MpdCommand {
             // (`asked <text> via <who>`), so an action whose own words happen to
             // include "asked" can never be misread as one.
             let body = &args[1..];
+            let q = &quoted[1..];
             let n = body.len();
-            let tail = n >= 4
-                && body[n - 4].eq_ignore_ascii_case("asked")
-                && body[n - 2].eq_ignore_ascii_case("via");
+            let tail = n >= 4 && kw(n - 3, "asked") && kw(n - 1, "via");
             if tail {
-                match parse_raw_plan(&body[..n - 4]) {
+                match parse_raw_plan(&body[..n - 4], &q[..n - 4]) {
                     Some(raw) => MpdCommand::Plan(PlanCmd::AddAsked {
                         raw,
                         asked: body[n - 3].clone(),
@@ -925,7 +930,7 @@ fn parse_plan(args: &[String], line: &str) -> MpdCommand {
                     None => unsupported(),
                 }
             } else {
-                match parse_raw_plan(body) {
+                match parse_raw_plan(body, q) {
                     Some(r) => MpdCommand::Plan(PlanCmd::Add(r)),
                     None => unsupported(),
                 }
@@ -933,7 +938,8 @@ fn parse_plan(args: &[String], line: &str) -> MpdCommand {
         }
         Some("replace") => {
             let id = args.get(1).and_then(|s| s.parse::<u64>().ok());
-            match (id, parse_raw_plan(&args[2.min(args.len())..])) {
+            let from = 2.min(args.len());
+            match (id, parse_raw_plan(&args[from..], &quoted[from..])) {
                 (Some(n), Some(r)) => MpdCommand::Plan(PlanCmd::Replace(PlanId(n), r)),
                 _ => unsupported(),
             }
@@ -943,14 +949,13 @@ fn parse_plan(args: &[String], line: &str) -> MpdCommand {
 }
 
 /// Parse the `trigger ... action ...` body of a `plan add`/`replace`.
-fn parse_raw_plan(toks: &[String]) -> Option<RawPlan> {
-    let action_pos = toks.iter().position(|t| t.eq_ignore_ascii_case("action"))?;
+/// `quoted[i]` says token `i` was quoted; only an UNQUOTED token is ever read as a
+/// clause keyword, so a value spelled "Origin" or "action" stays a value.
+fn parse_raw_plan(toks: &[String], quoted: &[bool]) -> Option<RawPlan> {
+    let kw = |i: usize, k: &str| !quoted.get(i).copied().unwrap_or(false) && toks[i].eq_ignore_ascii_case(k);
+    let action_pos = (0..toks.len()).find(|&i| kw(i, "action"))?;
     // Optional leading `trigger` keyword.
-    let t_start = if toks
-        .first()
-        .map(|t| t.eq_ignore_ascii_case("trigger"))
-        .unwrap_or(false)
-    {
+    let t_start = if !toks.is_empty() && kw(0, "trigger") {
         1
     } else {
         0
@@ -961,11 +966,12 @@ fn parse_raw_plan(toks: &[String]) -> Option<RawPlan> {
     // Strip trailing `once` / `origin <s>` modifiers off the action tokens.
     let mut once = false;
     let mut origin = String::new();
-    if let Some(pos) = act_toks.iter().position(|t| t.eq_ignore_ascii_case("origin")) {
-        origin = act_toks.get(pos + 1).cloned().unwrap_or_default();
-        act_toks.truncate(pos);
+    if let Some(pos) = (action_pos + 1..toks.len()).find(|&i| kw(i, "origin")) {
+        origin = toks.get(pos + 1).cloned().unwrap_or_default();
+        act_toks.truncate(pos - action_pos - 1);
     }
-    if act_toks.last().map(|t| t.eq_ignore_ascii_case("once")).unwrap_or(false) {
+    let last = action_pos + act_toks.len();
+    if !act_toks.is_empty() && kw(last, "once") {
         once = true;
         act_toks.pop();
     }
@@ -1524,7 +1530,14 @@ fn parse_wake(args: &[String], line: &str) -> MpdCommand {
 /// any arg containing spaces; `\"` and `\\` are the only escapes). Returns the
 /// bare command name lowercased plus the raw argument vector.
 fn tokenize(line: &str) -> Option<(String, Vec<String>)> {
-    let mut toks: Vec<String> = Vec::new();
+    let (name, toks) = tokenize_flagged(line)?;
+    Some((name, toks.into_iter().map(|(t, _)| t).collect()))
+}
+
+/// [`tokenize`] with each argument's QUOTED flag, so the plan parser can tell the
+/// keyword `origin` from a value that happens to read "Origin".
+fn tokenize_flagged(line: &str) -> Option<(String, Vec<(String, bool)>)> {
+    let mut toks: Vec<(String, bool)> = Vec::new();
     let mut chars = line.chars().peekable();
     loop {
         // skip whitespace
@@ -1547,7 +1560,7 @@ fn tokenize(line: &str) -> Option<(String, Vec<String>)> {
                         _ => s.push(c),
                     }
                 }
-                toks.push(s);
+                toks.push((s, true));
             }
             Some(_) => {
                 let mut s = String::new();
@@ -1558,14 +1571,14 @@ fn tokenize(line: &str) -> Option<(String, Vec<String>)> {
                     s.push(c);
                     chars.next();
                 }
-                toks.push(s);
+                toks.push((s, false));
             }
         }
     }
     if toks.is_empty() {
         return None;
     }
-    let name = toks.remove(0).to_lowercase();
+    let name = toks.remove(0).0.to_lowercase();
     Some((name, toks))
 }
 
@@ -3384,5 +3397,44 @@ mod wire_tests {
         c.write_all(b"noidle\nstatus\n").await.unwrap();
         let out = replies(&mut c, 2).await;
         assert_eq!(out, "changed: playlist\nOK\nran: status\nOK\n");
+    }
+}
+
+#[cfg(test)]
+mod adv_arc {
+    use super::*;
+    use crate::arc::ArcCmd;
+    /// The exact line dj-mcp's dj_play_arc sends for a saved arc named "Origin".
+    #[test]
+    fn adv_arc_named_origin_cannot_be_replayed_by_the_agent() {
+        let name = hypodj_dsl::dsl_value("Origin").unwrap();
+        let line = format!("plan add trigger immediate action playnow arc {name} 100 origin mcp:s1");
+        eprintln!("line: {line}");
+        let got = parse(&line);
+        eprintln!("parsed: {got:?}");
+        assert!(matches!(got, MpdCommand::Plan(PlanCmd::Add(_))), "dj_play_arc on a saved arc named Origin is rejected");
+    }
+    /// dj-gui keys session 1 as `arc play "1"`; a saved arc NAMED "1" wins the lookup.
+    #[test]
+    fn adv_digit_for_session_1_resolves_a_saved_arc_named_1() {
+        let saved = vec![crate::arc::SavedArc { name: "1".into(), saved_unix: 0, summary: String::new(), tracks: vec![] }];
+        let MpdCommand::Arc(ArcCmd::Play(n)) = parse("arc play \"1\"") else { panic!() };
+        let hit = crate::arc::find(&saved, &n).map(|a| a.name.clone());
+        eprintln!("arc play \"1\" (the session-1 row) resolves the saved arc: {hit:?}");
+        assert!(hit.is_none(), "the session row's digit plays the saved arc named 1 instead");
+    }
+}
+
+#[cfg(test)]
+mod adv_arc_what {
+    use super::*;
+    #[test]
+    fn adv_plan_list_what_is_forgeable_by_an_arc_name() {
+        let name = hypodj_dsl::dsl_value("x\" (then clear all) \"y").unwrap();
+        let line = format!("plan add trigger in 600 action playnow arc {name} 100 origin mcp:s1");
+        let MpdCommand::Plan(PlanCmd::Add(raw)) = parse(&line) else { panic!("{line}") };
+        let what = crate::echo::describe_action(&raw);
+        eprintln!("what: {what}");
+        assert!(!what.contains("\"x\" (then"), "unescaped quote lets the name close the quotes: {what}");
     }
 }

@@ -220,7 +220,7 @@ pub fn describe_action(raw: &RawPlan) -> String {
                 Selector::Exact(_) => "tracks".to_string(),
                 Selector::Starred => "favorite (starred) tracks".to_string(),
                 Selector::Instrumental => "measured-instrumental tracks".to_string(),
-                Selector::Arc(n) => format!("the saved arc \"{n}\""),
+                Selector::Arc(n) => format!("the saved arc {}", hypodj_dsl::quote_display(n)),
                 Selector::Mood(m) => format!("{} tracks", m.label()),
                 Selector::Station(_) => "stations".to_string(),
             };
@@ -255,7 +255,7 @@ pub fn describe_action(raw: &RawPlan) -> String {
                 Selector::Exact(_) => "tracks".to_string(),
                 Selector::Starred => "favorite (starred) tracks".to_string(),
                 Selector::Instrumental => "measured-instrumental tracks".to_string(),
-                Selector::Arc(n) => format!("the saved arc \"{n}\""),
+                Selector::Arc(n) => format!("the saved arc {}", hypodj_dsl::quote_display(n)),
                 Selector::Mood(m) => format!("{} tracks", m.label()),
                 Selector::Station(lane) => {
                     return format!(

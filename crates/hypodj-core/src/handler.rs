@@ -8959,11 +8959,14 @@ impl HypodjHandler {
             ArcCmd::Saved => saved_rows(MpdResponse::pairs()).build(),
             ArcCmd::All => recent_rows(saved_rows(MpdResponse::pairs()), arcs::ARC_DEFAULT_LIMIT).build(),
             ArcCmd::Save { n, name } => {
+                if arcs::is_reserved_name(&name) {
+                    return ack(ACK_ERROR_ARG, "arc", "a number or \"session <n>\" names a recent session, not a saved arc; pick a word");
+                }
                 let Some(s) = arcs::nth_recent(&sessions, n) else {
                     return ack(ACK_ERROR_NO_EXIST, "arc", &format!("no session {n} (see: arc)"));
                 };
                 let arc = arcs::SavedArc::from_session(&name, s, crate::store::now_unix());
-                let said = format!("saved \"{}\": {}", arc.name, arc.summary);
+                let said = format!("saved {}: {}", hypodj_dsl::quote_display(&arc.name), arc.summary);
                 match tokio::task::spawn_blocking(move || arcs::save_arc(&dir, arc)).await {
                     Ok(Ok(())) => lines(vec![said]),
                     _ => ack(ACK_ERROR_UNKNOWN, "arc", "could not write the saved arcs"),
@@ -8972,8 +8975,8 @@ impl HypodjHandler {
             ArcCmd::Forget(name) => {
                 let key = name.clone();
                 match tokio::task::spawn_blocking(move || arcs::forget_arc(&dir, &key)).await {
-                    Ok(Ok(Some(gone))) => lines(vec![format!("forgot \"{gone}\"")]),
-                    Ok(Ok(None)) => ack(ACK_ERROR_NO_EXIST, "arc", &format!("no arc named \"{name}\" (see: arc saved)")),
+                    Ok(Ok(Some(gone))) => lines(vec![format!("forgot {}", hypodj_dsl::quote_display(&gone))]),
+                    Ok(Ok(None)) => ack(ACK_ERROR_NO_EXIST, "arc", &format!("no arc named {} (see: arc saved)", hypodj_dsl::quote_display(&name))),
                     _ => ack(ACK_ERROR_UNKNOWN, "arc", "could not write the saved arcs"),
                 }
             }
@@ -8994,7 +8997,7 @@ impl HypodjHandler {
                             format!("the saved arc {}", hypodj_dsl::quote_display(&a.name)),
                         )
                     }
-                    None => match name.parse::<usize>().ok().and_then(|n| arcs::nth_recent(&sessions, n)) {
+                    None => match arcs::session_target(&name).and_then(|n| arcs::nth_recent(&sessions, n)) {
                         Some(s) => {
                             let ids = s.kept_ids();
                             if ids.is_empty() {
@@ -9004,17 +9007,17 @@ impl HypodjHandler {
                             (
                                 Selector::Exact(ids.into_iter().map(SongId).collect()),
                                 count,
-                                format!("recent session {}", hypodj_dsl::quote_display(&name)),
+                                format!("recent session {}", arcs::session_target(&name).unwrap_or(0)),
                             )
                         }
-                        None => return ack(ACK_ERROR_NO_EXIST, "arc", &format!("no arc named \"{name}\" (see: arc saved)")),
+                        None => return ack(ACK_ERROR_NO_EXIST, "arc", &format!("no arc named {} (see: arc saved)", hypodj_dsl::quote_display(&name))),
                     },
                 };
                 let action = Action::PlayNow { selector, count };
                 let why = Why::cause(format!("you asked to replay {which}"));
                 match self.run_action_why(&action, "wire:arc play", why).await {
                     PlanOutcome::Failed(e) => ack(ACK_ERROR_UNKNOWN, "arc", &e),
-                    out => lines(vec![format!("replaying \"{name}\": {}", out.render())]),
+                    out => lines(vec![format!("replaying {which}: {}", out.render())]),
                 }
             }
         }

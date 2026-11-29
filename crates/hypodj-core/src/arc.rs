@@ -460,8 +460,30 @@ pub fn upsert(mut arcs: Vec<SavedArc>, arc: SavedArc) -> Vec<SavedArc> {
     arcs
 }
 
-/// Find a saved arc by name, case-insensitive.
+/// The recent-session number a play target names: `session <n>` or a bare `<n>`.
+/// These forms are RESERVED: no saved arc may take one as its name ([`find`] never
+/// resolves one, `arc save` refuses one), so a session row can never replay an arc
+/// that happens to be called "1".
+pub fn session_target(name: &str) -> Option<usize> {
+    let t = name.trim();
+    let num = match t.get(..8) {
+        Some(head) if head.eq_ignore_ascii_case("session ") => t[8..].trim(),
+        _ => t,
+    };
+    num.parse::<usize>().ok().filter(|n| *n > 0)
+}
+
+/// True for a name `arc save` must refuse ([`session_target`]).
+pub fn is_reserved_name(name: &str) -> bool {
+    session_target(name).is_some() || name.trim().parse::<u64>().is_ok()
+}
+
+/// Find a saved arc by name, case-insensitive. A reserved session form never
+/// resolves to an arc, even one saved under it before names were reserved.
 pub fn find<'a>(arcs: &'a [SavedArc], name: &str) -> Option<&'a SavedArc> {
+    if is_reserved_name(name) {
+        return None;
+    }
     arcs.iter().find(|a| a.name.eq_ignore_ascii_case(name.trim()))
 }
 
@@ -649,6 +671,17 @@ mod tests {
         assert_eq!(nth_recent(&s, 1).unwrap().tracks[0].id, "new");
         assert_eq!(nth_recent(&s, 2).unwrap().tracks[0].id, "old");
         assert!(nth_recent(&s, 0).is_none() && nth_recent(&s, 3).is_none());
+    }
+
+    #[test]
+    fn session_forms_are_reserved_and_never_resolve_as_names() {
+        assert_eq!(session_target("session 2"), Some(2));
+        assert_eq!(session_target("Session 3"), Some(3));
+        assert_eq!(session_target("1"), Some(1));
+        assert_eq!(session_target("Warm Room"), None);
+        assert!(is_reserved_name("0") && is_reserved_name("session 1") && !is_reserved_name("Room 1"));
+        let saved = vec![SavedArc { name: "session 1".into(), saved_unix: 0, summary: String::new(), tracks: vec![] }];
+        assert!(find(&saved, "session 1").is_none());
     }
 
     #[test]

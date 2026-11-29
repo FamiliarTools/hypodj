@@ -37,6 +37,10 @@ pub fn quote_display(s: &str) -> String {
     out
 }
 
+/// The words that structure a `plan add` line. The daemon only treats one as a
+/// keyword when it appears UNQUOTED.
+pub const CLAUSE_KEYWORDS: &[&str] = &["trigger", "action", "origin", "once", "asked", "via"];
+
 /// Quote + escape a selector value so a multi-word value ("good vibes", "drum
 /// and bass") survives the `plan add` tokenizer as ONE token (it splits on
 /// unquoted whitespace and unescapes `\"`/`\\` inside quotes). A single bare word
@@ -53,7 +57,10 @@ pub fn dsl_value(s: &str) -> Option<String> {
     if s.chars().any(|c| c.is_control()) {
         return None;
     }
-    if s.is_empty() || s.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\') {
+    // A value spelled like a `plan add` clause keyword is quoted too: the daemon cuts
+    // its clauses only at an UNQUOTED keyword, so an arc named "Origin" stays a value.
+    let keyword = CLAUSE_KEYWORDS.iter().any(|k| s.eq_ignore_ascii_case(k));
+    if keyword || s.is_empty() || s.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\') {
         let mut out = String::with_capacity(s.len() + 2);
         out.push('"');
         for c in s.chars() {

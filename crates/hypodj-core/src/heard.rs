@@ -289,12 +289,12 @@ pub fn spawn_heard_ledger(dir: PathBuf, keep_sessions: u32, interval_secs: u64) 
     spawn_heard_ledger_bounded(dir, keep_sessions, interval_secs, MAX_SESSION_FILE_BYTES)
 }
 
-/// The most bytes one session file takes before the task ROTATES to a fresh file.
-/// `keep_sessions` bounds the file COUNT, and a file only ever ends with its daemon,
-/// so without this a daemon left up for months (the box rarely reboots) grows one
-/// file with no ceiling. Rotation opens the next file through the same
-/// [`open_session`], whose sweep then holds the whole ledger to roughly
-/// `keep_sessions` x this. 8 MiB is months of rows at the real write rate.
+/// The most bytes one session file takes before the task ROTATES to a fresh part.
+/// `keep_sessions` bounds the RUN count, and a run only ends with its daemon, so
+/// without this a daemon left up for months (the box rarely reboots) grows one file
+/// with no ceiling. A run's parts stay ONE session (one header, read back together,
+/// swept together), and [`MAX_RUN_PARTS`] bounds them, so the whole ledger is held to
+/// `keep_sessions` x [`MAX_RUN_PARTS`] x this. 8 MiB is months of rows.
 pub const MAX_SESSION_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// [`spawn_heard_ledger`] with the per-file byte ceiling as a parameter (tests).
@@ -302,8 +302,10 @@ pub fn spawn_heard_ledger_bounded(dir: PathBuf, keep_sessions: u32, interval_sec
     let (tx, mut rx) = mpsc::unbounded_channel::<HeardRow>();
     tokio::spawn(async move {
         let open_dir = dir.clone();
+        let base = run_base(chrono::Local::now(), std::process::id());
+        let open_base = base.clone();
         let opened = tokio::task::spawn_blocking(move || {
-            open_session(&open_dir, keep_sessions, interval_secs, 0)
+            open_session(&open_dir, &open_base, keep_sessions, interval_secs, 0)
         })
         .await;
         // Bytes in the open file, seeded from its length (a same-minute restart
@@ -350,8 +352,8 @@ pub fn spawn_heard_ledger_bounded(dir: PathBuf, keep_sessions: u32, interval_sec
             // over-size file is a smaller loss than a silent end of the recording.
             let f = if written > 0 && written.saturating_add(buf.len() as u64) > max_file_bytes {
                 rotations = rotations.saturating_add(1);
-                let (d, seq) = (dir.clone(), rotations);
-                match tokio::task::spawn_blocking(move || open_session(&d, keep_sessions, interval_secs, seq)).await {
+                let (d, b, seq) = (dir.clone(), base.clone(), rotations);
+                match tokio::task::spawn_blocking(move || open_session(&d, &b, keep_sessions, interval_secs, seq)).await {
                     Ok(Ok(next)) => {
                         tracing::info!(bytes = written, "heard ledger file reached its size bound; rotated");
                         written = next.metadata().map(|m| m.len()).unwrap_or(0);
@@ -444,28 +446,80 @@ fn encode_batch(rows: &[HeardRow]) -> String {
 /// safe beside a real one. The STATION is deliberately not in the name: at file-open
 /// time it is not reliably known (a `QueueEntry::Stream` carries only a url and a
 /// display title), so a station in the filename would lie.
-fn rotated_file_name(now: chrono::DateTime<chrono::Local>, pid: u32, seq: u32) -> String {
+/// The run base `YYYY-MM-DD-HHMM-<pid>`, fixed when the run OPENS so every later
+/// part shares it whatever minute it rotates in.
+fn run_base(now: chrono::DateTime<chrono::Local>, pid: u32) -> String {
+    format!("{}-{}", now.format("%Y-%m-%d-%H%M"), pid)
+}
+
+fn part_file_name(base: &str, seq: u32) -> String {
     match seq {
-        0 => format!("{}-{}.jsonl", now.format("%Y-%m-%d-%H%M"), pid),
-        n => format!("{}-{}~{:04}.jsonl", now.format("%Y-%m-%d-%H%M"), pid, n),
+        0 => format!("{base}.jsonl"),
+        n => format!("{base}~{n:04}.jsonl"),
     }
 }
 
+#[cfg(test)]
+fn rotated_file_name(now: chrono::DateTime<chrono::Local>, pid: u32, seq: u32) -> String {
+    part_file_name(&run_base(now, pid), seq)
+}
+
+/// The most size-rotated parts one run keeps (see [`open_session`]).
+pub const MAX_RUN_PARTS: usize = 16;
+
+/// The run a ledger file belongs to: its name without `.jsonl` and any `~<seq>`.
+fn run_key(name: &str) -> &str {
+    let stem = name.strip_suffix(".jsonl").unwrap_or(name);
+    stem.split('~').next().unwrap_or(stem)
+}
+
+/// Every ledger file grouped by run, runs in chronological order (the base sorts
+/// chronologically), each run's parts oldest first.
+fn run_groups(dir: &Path) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut runs: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for n in session_files(dir) {
+        runs.entry(run_key(&n).to_string()).or_default().push(n);
+    }
+    for parts in runs.values_mut() {
+        // `base.jsonl` before `base~0001.jsonl` ('.' < '~'), and the seq is padded.
+        parts.sort();
+    }
+    runs
+}
+
+/// The newest run's files, oldest part first. Sync: `spawn_blocking` territory.
+pub fn newest_run(dir: &Path) -> Vec<PathBuf> {
+    run_groups(dir).into_iter().next_back().map(|(_, p)| p.into_iter().map(|n| dir.join(n)).collect()).unwrap_or_default()
+}
+
 /// Sync, using `std::fs` throughout: the caller runs it in `spawn_blocking`.
-fn open_session(dir: &Path, keep_sessions: u32, interval_secs: u64, seq: u32) -> std::io::Result<std::fs::File> {
+fn open_session(dir: &Path, base: &str, keep_sessions: u32, interval_secs: u64, seq: u32) -> std::io::Result<std::fs::File> {
     std::fs::create_dir_all(dir)?;
-    let path = dir.join(rotated_file_name(chrono::Local::now(), std::process::id(), seq));
+    let path = dir.join(part_file_name(base, seq));
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)?;
-    // Retention runs BEFORE the first write, so the ledger can never grow without bound
-    // in the user's home. This is the by-product the process must clean up itself.
-    sweep_sessions(dir, keep_sessions);
-    let mut session = HeardRow::now("session");
-    session.interval_secs = Some(interval_secs);
-    if let Ok(line) = serde_json::to_string(&session) {
-        let _ = writeln!(f, "{line}");
+    if seq == 0 {
+        // Retention runs BEFORE the first write, so the ledger can never grow without
+        // bound in the user's home. It counts RUNS, so this run's later parts never
+        // take another day's session; and only the first part writes the header, so
+        // a run's parts read back as ONE session.
+        sweep_sessions(dir, keep_sessions);
+        let mut session = HeardRow::now("session");
+        session.interval_secs = Some(interval_secs);
+        if let Ok(line) = serde_json::to_string(&session) {
+            let _ = writeln!(f, "{line}");
+        }
+    } else {
+        // The one bound a single run has: past MAX_RUN_PARTS its OLDEST parts go.
+        // This is the only place a live run's rows are ever dropped, and only after
+        // MAX_RUN_PARTS x the file ceiling of them.
+        let parts = run_groups(dir).remove(base).unwrap_or_default();
+        let over = parts.len().saturating_sub(MAX_RUN_PARTS);
+        for name in parts.iter().take(over) {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
     }
     Ok(f)
 }
@@ -477,16 +531,14 @@ fn open_session(dir: &Path, keep_sessions: u32, interval_secs: u64, seq: u32) ->
 /// Sync, using `std::fs` throughout: the caller runs it in `spawn_blocking`.
 pub fn sweep_sessions(dir: &Path, keep: u32) -> usize {
     let keep = keep.max(1) as usize;
-    let mut names = session_files(dir);
-    if names.len() <= keep {
-        return 0;
-    }
-    let drop_count = names.len() - keep;
-    names.truncate(drop_count);
+    let runs = run_groups(dir);
+    let drop_count = runs.len().saturating_sub(keep);
     let mut removed = 0usize;
-    for name in names {
-        if std::fs::remove_file(dir.join(&name)).is_ok() {
-            removed += 1;
+    for (_, parts) in runs.into_iter().take(drop_count) {
+        for name in parts {
+            if std::fs::remove_file(dir.join(&name)).is_ok() {
+                removed += 1;
+            }
         }
     }
     removed
@@ -540,10 +592,16 @@ pub fn read_for(dir: &Path, view: HeardView) -> (Vec<HeardRow>, usize) {
             }
             (rows, unreadable)
         }
-        _ => match newest_session(dir) {
-            Some(p) => read_session(&p),
-            None => (Vec::new(), 0),
-        },
+        // The live view is the newest RUN, every size-rotated part of it.
+        _ => {
+            let (mut rows, mut unreadable) = (Vec::new(), 0usize);
+            for p in newest_run(dir) {
+                let (r, u) = read_session(&p);
+                rows.extend(r);
+                unreadable += u;
+            }
+            (rows, unreadable)
+        }
     }
 }
 
@@ -2207,8 +2265,13 @@ mod tests {
             .await;
         }
         let names = session_files(&dir);
-        assert!(names.len() <= 3, "the sweep holds the count: {names:?}");
         assert!(names.iter().any(|n| n.contains('~')), "a rotation happened: {names:?}");
+        assert_eq!(run_groups(&dir).len(), 1, "one run, however many parts: {names:?}");
+        // Every row of the run is still on disk, under ONE header, and the live view
+        // spans all the parts.
+        let (rows, _) = read_for(&dir, HeardView::Recent);
+        assert_eq!(rows.iter().filter(|r| r.ev == "heard").count(), 40);
+        assert_eq!(rows.iter().filter(|r| r.ev == "session").count(), 1);
         for n in &names {
             let len = std::fs::metadata(dir.join(n)).unwrap().len();
             assert!(len <= 600, "{n} is {len} bytes, past the ceiling");
@@ -2463,5 +2526,56 @@ mod tests {
         assert!(good.contains("design B"), "{good}");
         let bad = decision(Some(&st(3600, 5)), Some(&st(300, 0)));
         assert!(bad.contains("curation by PEOPLE"), "{bad}");
+    }
+}
+
+#[cfg(test)]
+mod adv_rotation {
+    use super::*;
+    fn d(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("hypodj-adv-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+    fn r(i: u64) -> HeardRow {
+        let mut h = HeardRow::now("heard");
+        h.at_unix = 2_000_000_000 + i;
+        h.raw = Some(format!("Artist {i} - Title {i}"));
+        h
+    }
+    async fn wait(dir: &Path, raw: &str) {
+        for _ in 0..4000 {
+            if session_files(dir).iter().any(|n| read_session(&dir.join(n)).0.iter().any(|x| x.raw.as_deref() == Some(raw))) { return; }
+            tokio::task::yield_now().await;
+            std::thread::sleep(std::time::Duration::from_micros(250));
+        }
+        panic!("never landed: {raw}");
+    }
+
+    #[tokio::test]
+    async fn adv_rotation_evicts_older_real_sessions() {
+        let dir = d("evict");
+        for old in ["2020-01-01-0900-1.jsonl", "2020-01-02-0900-1.jsonl"] {
+            std::fs::write(dir.join(old), "{\"at\":\"x\",\"at_unix\":1,\"ev\":\"session\"}\n").unwrap();
+        }
+        let ledger = spawn_heard_ledger_bounded(dir.clone(), 5, 300, 600);
+        for i in 0..40 { let x = r(i); let raw = x.raw.clone().unwrap(); ledger.append(x); wait(&dir, &raw).await; }
+        let names = session_files(&dir);
+        eprintln!("files after one run: {names:?}");
+        assert!(names.iter().any(|n| n.starts_with("2020-01-01")), "the 2020-01-01 session was swept by this run's own rotations: {names:?}");
+    }
+
+    #[tokio::test]
+    async fn adv_rotation_loses_this_runs_rows() {
+        let dir = d("lose");
+        let ledger = spawn_heard_ledger_bounded(dir.clone(), 3, 300, 600);
+        for i in 0..40 { let x = r(i); let raw = x.raw.clone().unwrap(); ledger.append(x); wait(&dir, &raw).await; }
+        let mut all = Vec::new();
+        for n in session_files(&dir) { all.extend(read_session(&dir.join(n)).0); }
+        let kept = all.iter().filter(|x| x.ev == "heard").count();
+        let recent = read_for(&dir, HeardView::Recent).0.iter().filter(|x| x.ev == "heard").count();
+        eprintln!("rows on disk {kept}/40, Recent view sees {recent}");
+        assert_eq!(kept, 40, "rows of the live run were deleted");
     }
 }
