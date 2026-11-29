@@ -617,6 +617,11 @@ def main():
         stop(nav)
         shutil.rmtree(work, ignore_errors=True)
     write_report(outroot, date, table)
+    # The exit status is the verdict: a gate reading only `$?` must see a FAIL.
+    failed = sum(1 for row in table for r in row["results"] if not r["pass"] and not r.get("na"))
+    if failed:
+        log(f"{failed} check(s) FAILED")
+        sys.exit(1)
 
 
 def write_report(outroot, date, table):
