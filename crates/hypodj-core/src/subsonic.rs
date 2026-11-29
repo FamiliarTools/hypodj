@@ -838,6 +838,22 @@ impl SubsonicClient {
         Ok(res.song.into_iter().map(map_song).collect())
     }
 
+    /// One page of the whole library as [`LibraryEntry`]s: the same paged
+    /// empty-query search3 as [`all_songs_page`](Self::all_songs_page), keeping
+    /// what a server-side feature batch needs and the domain `Song` drops (the
+    /// reported `path`). An entry without a path or a size cannot be located or
+    /// fingerprinted, so it is left out.
+    pub async fn library_page(&self, count: i32, offset: i32) -> Result<LibraryPage, SubsonicError> {
+        let res = self
+            .inner
+            .search3("\"\"", Some(0), None, Some(0), None, Some(count), Some(offset), None)
+            .await
+            .map_err(|e| SubsonicError::Request(e.to_string()))?;
+        let listed = res.song.len();
+        let entries = res.song.into_iter().filter_map(map_library_entry).collect();
+        Ok(LibraryPage { listed, entries })
+    }
+
     /// `getScanStatus` as (scanning, item count). The count moving is how the fuzzy
     /// index learns a rescan changed the library without re-fetching it to compare.
     pub async fn scan_status(&self) -> Result<(bool, Option<i64>), SubsonicError> {
@@ -1142,6 +1158,46 @@ fn map_playlist_with_songs(p: data::PlaylistWithSongs) -> Playlist {
     }
 }
 
+/// One page of [`SubsonicClient::library_page`]. `listed` is the wire count, so a
+/// pager can tell the end of the library (`listed < count`) from a page whose
+/// entries were all dropped.
+#[derive(Debug, Clone)]
+pub struct LibraryPage {
+    pub listed: usize,
+    pub entries: Vec<LibraryEntry>,
+}
+
+/// A library song as a file: where the server says it lives and the identity the
+/// offline store would fingerprint it by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryEntry {
+    pub id: SongId,
+    /// Library-relative path exactly as the server reports it. UNVALIDATED wire
+    /// data: a caller confines it under its own root before touching the disk.
+    /// Navidrome reports the real path only to players with "report real path"
+    /// on; otherwise it is a synthesized `artist/album/nn - title.suffix`.
+    pub path: String,
+    /// The store fingerprint, built exactly as the store builds it at commit
+    /// (size, sanitized suffix, verbatim `created`), so a feature file made from
+    /// this entry carries the same validity key as one made from the mirror.
+    pub fingerprint: crate::store::Fingerprint,
+    /// "artist - title", for logs.
+    pub label: String,
+}
+
+fn map_library_entry(c: data::Child) -> Option<LibraryEntry> {
+    let path = c.path.clone().filter(|p| !p.is_empty())?;
+    let song = map_song(c);
+    let fingerprint = crate::store::Fingerprint {
+        size: song.size?,
+        suffix: crate::store::sanitize_suffix(song.suffix.as_deref()),
+        created: song.created.clone(),
+        indexed: None,
+    };
+    let label = format!("{} - {}", song.artist.as_deref().unwrap_or("?"), song.title);
+    Some(LibraryEntry { id: song.id, path, fingerprint, label })
+}
+
 fn map_song(c: data::Child) -> Song {
     Song {
         id: SongId(c.id),
@@ -1421,6 +1477,38 @@ mod tests {
         assert_eq!(s.suffix.as_deref(), Some("flac"));
         assert_eq!(s.content_type.as_deref(), Some("audio/flac"));
         assert_eq!(s.created.as_deref(), Some("2024-05-01T12:34:56.000Z"));
+    }
+
+    #[test]
+    fn map_library_entry_keeps_path_and_builds_the_store_fingerprint() {
+        let wire: data::Child = serde_json::from_str(
+            r#"{ "id": "so-12", "title": "Changes", "artist": "David Bowie", "isDir": false,
+                 "path": "David Bowie/Hunky Dory/01 - Changes.flac",
+                 "size": 21171343, "suffix": "FLAC",
+                 "created": "2024-05-01T12:34:56.000Z" }"#,
+        )
+        .unwrap();
+        let e = map_library_entry(wire).unwrap();
+        assert_eq!(e.id, SongId("so-12".into()));
+        assert_eq!(e.path, "David Bowie/Hunky Dory/01 - Changes.flac");
+        assert_eq!(e.label, "David Bowie - Changes");
+        // The same mapping the store commits with: sanitized suffix, verbatim created.
+        assert_eq!(
+            e.fingerprint,
+            crate::store::Fingerprint {
+                size: 21_171_343,
+                suffix: crate::store::sanitize_suffix(Some("FLAC")),
+                created: Some("2024-05-01T12:34:56.000Z".into()),
+                indexed: None,
+            }
+        );
+        // No path or no size: cannot be located or fingerprinted, so dropped.
+        let no_path: data::Child =
+            serde_json::from_str(r#"{ "id": "a", "title": "t", "isDir": false, "size": 3 }"#).unwrap();
+        assert!(map_library_entry(no_path).is_none());
+        let no_size: data::Child =
+            serde_json::from_str(r#"{ "id": "a", "title": "t", "isDir": false, "path": "x.flac" }"#).unwrap();
+        assert!(map_library_entry(no_size).is_none());
     }
 
     #[test]

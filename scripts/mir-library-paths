@@ -1,0 +1,100 @@
+#!/usr/bin/env nix-shell
+#! nix-shell -i python3 -p python3 openssh
+"""Prove the server-side hypodj-mir premise: every Navidrome song maps to one real
+file under the music dir on the server, the same way `hypodj-mir --library`
+maps it (crates/hypodj-daemon/src/bin/mir.rs, `resolve_entry`):
+
+  1. `MUSIC_DIR/path` when it is a regular file of the reported size (Navidrome
+     reports the real path only for players with "report real path" on);
+  2. else the ONE file under MUSIC_DIR with the reported size and suffix, or,
+     among several, the one whose name equals the reported basename, else the
+     first when all of them hold the same bytes (a duplicated album).
+
+Read-only on both ends: it pages search3 (empty query) as the given user and
+lists MUSIC_DIR once over ssh. The password is read from a file and only ever
+enters the salted token; it is never printed.
+
+usage: scripts/mir-library-paths [SAMPLE]   (SAMPLE lines printed, default 12)
+env:   HYPODJ_URL (https://navidrome.skyisnt.blue), HYPODJ_USER (guiwf),
+       HYPODJ_PASSWORD_FILE (/run/user/$UID/secrets/navidrome/users/pen-and-paper/password),
+       HYPODJ_SSH_HOST (canned-ideapad), HYPODJ_MUSIC_DIR (/mnt/storage/Music)
+exit:  0 when every song resolves, 1 otherwise (the unresolved are listed).
+"""
+import collections, hashlib, json, os, random, secrets, shlex, subprocess, sys, urllib.parse, urllib.request
+
+url = os.environ.get("HYPODJ_URL", "https://navidrome.skyisnt.blue").rstrip("/")
+user = os.environ.get("HYPODJ_USER", "guiwf")
+pwf = os.environ.get("HYPODJ_PASSWORD_FILE",
+                     f"/run/user/{os.getuid()}/secrets/navidrome/users/pen-and-paper/password")
+host = os.environ.get("HYPODJ_SSH_HOST", "canned-ideapad")
+music = os.environ.get("HYPODJ_MUSIC_DIR", "/mnt/storage/Music")
+sample = int(sys.argv[1]) if len(sys.argv) > 1 else 12
+
+with open(pwf) as f:
+    pw = f.read().rstrip("\n")
+salt = secrets.token_hex(8)
+auth = {"u": user, "t": hashlib.md5((pw + salt).encode()).hexdigest(), "s": salt,
+        "v": "1.16.1", "c": "hypodj-proof", "f": "json"}
+del pw
+
+def search3(offset, count=500):
+    q = dict(auth, query='""', artistCount=0, albumCount=0, songCount=count, songOffset=offset)
+    with urllib.request.urlopen(f"{url}/rest/search3?{urllib.parse.urlencode(q)}", timeout=30) as r:
+        body = json.load(r)["subsonic-response"]
+    if body.get("status") != "ok":
+        sys.exit(f"search3 failed: {body.get('error', {}).get('message')}")
+    return body.get("searchResult3", {}).get("song", [])
+
+songs, off = [], 0
+while True:
+    page = search3(off)
+    songs += page
+    if len(page) < 500:
+        break
+    off += len(page)
+print(f"listed {len(songs)} songs")
+with_path = [s for s in songs if s.get("path")]
+print(f"{len(with_path)} carry a path")
+out = subprocess.run(["ssh", "-o", "BatchMode=yes", host,
+                      f"find {shlex.quote(music)} -type f -printf '%s %P\\0'"],
+                     capture_output=True, text=True, check=True).stdout
+disk = {}  # relative path -> size
+for rec in out.split("\0"):
+    if rec:
+        size, rel = rec.split(" ", 1)
+        disk[rel] = int(size)
+index = collections.defaultdict(list)
+for rel, size in disk.items():
+    index[(size, rel.rsplit(".", 1)[-1].lower())].append(rel)
+print(f"{len(disk)} files on disk under {music}")
+
+def resolve(s):
+    size, path = s.get("size"), s["path"]
+    if disk.get(path) == size:
+        return path, "path"
+    c = index.get((size, (s.get("suffix") or "").lower()), [])
+    if len(c) == 1:
+        return c[0], "size"
+    named = [r for r in c if r.rsplit("/", 1)[-1] == path.rsplit("/", 1)[-1]]
+    if len(named) == 1:
+        return named[0], "size+name"
+    q = [shlex.quote(f"{music}/{r}") for r in sorted(c)]
+    same = " && ".join(f"cmp -s {q[0]} {x}" for x in q[1:])
+    if subprocess.run(["ssh", "-o", "BatchMode=yes", host, same]).returncode == 0:
+        return sorted(c)[0], "size+same-bytes"
+    return None, f"{len(c)} different candidates"
+
+how, unresolved, shown = collections.Counter(), [], 0
+for s in with_path:
+    rel, why = resolve(s)
+    how[why if rel else "unresolved"] += 1
+    if rel is None:
+        unresolved.append((s, why))
+    elif shown < sample:
+        shown += 1
+        print(f"ok   {s['id']} size {s['size']} via {why}: {s['path']} -> {rel}")
+for s, why in unresolved:
+    print(f"FAIL {s['id']} size {s.get('size')} ({why}): {s['path']}")
+print("resolution: " + ", ".join(f"{k} {v}" for k, v in sorted(how.items())))
+print(f"{len(with_path) - len(unresolved)}/{len(with_path)} songs resolve to a file of the reported size")
+sys.exit(1 if unresolved else 0)

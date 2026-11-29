@@ -1,11 +1,18 @@
 //! `hypodj-mir`: the offline audio-feature batch (docs/mir.md,
 //! docs/design/audio-features/design.md).
 //!
-//! Mirror-first: it walks the offline store's sidecars READ-ONLY, analyses each
-//! audio file whose feature file is missing or stale, and writes
+//! Two sources, one analysis loop. `--store` walks the offline store's sidecars
+//! READ-ONLY (a single machine with a mirror); `--library` pages the whole
+//! library through the server's Subsonic API and finds each song's file under the
+//! music dir (the music server itself, docs/mir.md). Either way it analyses each
+//! audio file whose feature file is missing or stale and writes
 //! `<out>/<song_id>.json` atomically. Killed mid-run = that song is simply not
 //! written; the next run resumes there. A run over an up-to-date directory is a
 //! no-op.
+//!
+//! `pull` is the other end: it mirrors a published features directory (a Caddy
+//! `file_server browse` listing) into a local one, so a laptop gets the server's
+//! analysis and keeps it offline.
 //!
 //! The extractors run as CHILD processes (Essentia's classic
 //! `streaming_extractor_music`, and optionally `tools/mir/mir_tf.py` for the
@@ -14,15 +21,18 @@
 //! every track, and the whole process runs at nice 19.
 //!
 //! usage:
-//!   hypodj-mir --store DIR --out DIR [--extractor PATH]
+//!   hypodj-mir (--store DIR | --library DIR --subsonic-url URL --subsonic-user U
+//!               --password-file FILE) --out DIR [--extractor PATH]
 //!              [--models DIR --tf-python PATH --tf-script PATH]
 //!              [--jobs N] [--limit N] [--allow-battery]
+//!   hypodj-mir pull --from URL --out DIR
 
 use hypodj_core::features::{
     self, ExtractorInfo, FeatureFile, Scalars, SourceKey, EXTRACTOR_NAME, EXTRACTOR_VERSION,
     FEATURES_SCHEMA,
 };
-use std::collections::VecDeque;
+use hypodj_core::subsonic::LibraryEntry;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -40,8 +50,18 @@ const PER_WORKER_TF: u64 = 3 * GIB;
 const TF_CPUS: usize = 2;
 const YIELD_SLEEP: Duration = Duration::from_secs(15);
 
+/// Where the songs to analyse come from.
+enum Source {
+    /// `<dir>/<id>.toml` sidecars of the offline store.
+    Store(PathBuf),
+    /// The whole library: ids and fingerprints from the server's Subsonic API,
+    /// bytes from `music_dir`. The password is read from `password_file` at start
+    /// and never printed.
+    Library { music_dir: PathBuf, url: String, user: String, password_file: PathBuf },
+}
+
 struct Args {
-    store: PathBuf,
+    source: Source,
     out: PathBuf,
     extractor: String,
     tf: Option<(PathBuf, PathBuf, PathBuf)>, // (models, python, script)
@@ -52,7 +72,7 @@ struct Args {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: hypodj-mir --store DIR --out DIR [--extractor PATH] [--models DIR --tf-python PATH --tf-script PATH] [--jobs N] [--limit N] [--allow-battery]"
+        "usage: hypodj-mir (--store DIR | --library DIR --subsonic-url URL --subsonic-user U --password-file FILE) --out DIR [--extractor PATH] [--models DIR --tf-python PATH --tf-script PATH] [--jobs N] [--limit N] [--allow-battery]\n       hypodj-mir pull --from URL --out DIR"
     );
     std::process::exit(2)
 }
@@ -60,6 +80,7 @@ fn usage() -> ! {
 fn parse_args() -> Args {
     let mut it = std::env::args().skip(1);
     let (mut store, mut out, mut models, mut py, mut script) = (None, None, None, None, None);
+    let (mut library, mut url, mut user, mut pwfile) = (None, None, None, None);
     let mut extractor = "streaming_extractor_music".to_string();
     let (mut jobs, mut limit, mut allow_battery) = (2usize, None, false);
     while let Some(a) = it.next() {
@@ -67,6 +88,10 @@ fn parse_args() -> Args {
         match a.as_str() {
             "--store" => store = Some(PathBuf::from(val())),
             "--out" => out = Some(PathBuf::from(val())),
+            "--library" => library = Some(PathBuf::from(val())),
+            "--subsonic-url" => url = Some(val()),
+            "--subsonic-user" => user = Some(val()),
+            "--password-file" => pwfile = Some(PathBuf::from(val())),
             "--extractor" => extractor = val(),
             "--models" => models = Some(PathBuf::from(val())),
             "--tf-python" => py = Some(PathBuf::from(val())),
@@ -85,8 +110,18 @@ fn parse_args() -> Args {
             usage()
         }
     };
+    let source = match (store, library, url, user, pwfile) {
+        (Some(d), None, None, None, None) => Source::Store(d),
+        (None, Some(music_dir), Some(url), Some(user), Some(password_file)) => {
+            Source::Library { music_dir, url, user, password_file }
+        }
+        _ => {
+            eprintln!("give either --store, or --library with --subsonic-url, --subsonic-user and --password-file");
+            usage()
+        }
+    };
     Args {
-        store: store.unwrap_or_else(|| usage()),
+        source,
         out: out.unwrap_or_else(|| usage()),
         extractor,
         tf,
@@ -200,10 +235,19 @@ fn on_battery() -> bool {
 }
 
 fn collect_jobs(a: &Args, models: &[String]) -> (Vec<Job>, usize) {
+    match &a.source {
+        Source::Store(dir) => collect_store_jobs(dir, &a.out, models),
+        Source::Library { music_dir, url, user, password_file } => {
+            collect_library_jobs(music_dir, url, user, password_file, &a.out, models)
+        }
+    }
+}
+
+fn collect_store_jobs(store: &Path, out: &Path, models: &[String]) -> (Vec<Job>, usize) {
     let mut jobs = Vec::new();
     let mut fresh = 0;
-    let Ok(rd) = std::fs::read_dir(&a.store) else {
-        eprintln!("cannot read store dir {}", a.store.display());
+    let Ok(rd) = std::fs::read_dir(store) else {
+        eprintln!("cannot read store dir {}", store.display());
         std::process::exit(1)
     };
     let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
@@ -219,14 +263,14 @@ fn collect_jobs(a: &Args, models: &[String]) -> (Vec<Job>, usize) {
             continue;
         };
         let id = sc.song.id.0.clone();
-        let audio = a.store.join(format!("{id}.{}", sc.fingerprint.suffix));
+        let audio = store.join(format!("{id}.{}", sc.fingerprint.suffix));
         // The sidecar is the commit; an audio file of another length is mid-write
         // or damaged, never analysed.
         if std::fs::metadata(&audio).map(|m| m.len()).ok() != Some(sc.fingerprint.size) {
             continue;
         }
         let source = SourceKey::from(&sc.fingerprint);
-        if features::read_file(&features::file_path(&a.out, &id))
+        if features::read_file(&features::file_path(out, &id))
             .is_some_and(|f| f.is_valid_for(&id, &source, models))
         {
             fresh += 1;
@@ -240,6 +284,479 @@ fn collect_jobs(a: &Args, models: &[String]) -> (Vec<Job>, usize) {
         jobs.push(Job { id, label, audio, source });
     }
     (jobs, fresh)
+}
+
+/// Songs per search3 page when enumerating the library.
+const LIBRARY_PAGE: i32 = 500;
+
+/// Page the whole library from the server, then hand it to [`library_jobs`]. A
+/// listing that failed partway still yields jobs for what it saw, but is not
+/// COMPLETE, so nothing is pruned on its word.
+fn collect_library_jobs(
+    music_dir: &Path,
+    url: &str,
+    user: &str,
+    password_file: &Path,
+    out: &Path,
+    models: &[String],
+) -> (Vec<Job>, usize) {
+    let password = match std::fs::read_to_string(password_file) {
+        Ok(p) => p.trim_end_matches(['\n', '\r']).to_string(),
+        Err(e) => {
+            eprintln!("cannot read password file {}: {e}", password_file.display());
+            std::process::exit(1)
+        }
+    };
+    let cfg = hypodj_core::config::ServerConfig {
+        url: url.to_string(),
+        username: user.to_string(),
+        password,
+        client_name: "hypodj-mir".into(),
+    };
+    let (entries, complete) = match list_library(&cfg) {
+        Ok(v) => v,
+        Err(e) => {
+            // SubsonicError's Display already redacts credentials.
+            eprintln!("cannot list the library at {url}: {e}");
+            std::process::exit(1)
+        }
+    };
+    let disk = DiskIndex::scan(music_dir);
+    let lib = library_jobs(music_dir, &disk, &entries, out, models);
+    println!(
+        "hypodj-mir: library {} listed{}, {} files under {}, {} unresolved",
+        entries.len(),
+        if complete { "" } else { " (INCOMPLETE)" },
+        disk.files,
+        music_dir.display(),
+        lib.unresolved
+    );
+    if complete {
+        let keep: HashSet<String> = entries.iter().map(|e| e.id.0.clone()).collect();
+        let removed = prune(out, &keep);
+        if removed > 0 {
+            println!("hypodj-mir: pruned {removed} files for songs no longer in the library");
+        }
+    }
+    (lib.jobs, lib.fresh)
+}
+
+/// Every library entry, and whether the listing reached the end without error.
+fn list_library(cfg: &hypodj_core::config::ServerConfig) -> Result<(Vec<LibraryEntry>, bool), String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(async {
+        let client = hypodj_core::subsonic::SubsonicClient::connect(cfg).map_err(|e| e.to_string())?;
+        let mut all = Vec::new();
+        let mut offset = 0;
+        loop {
+            match client.library_page(LIBRARY_PAGE, offset).await {
+                Ok(page) => {
+                    all.extend(page.entries);
+                    if page.listed < LIBRARY_PAGE as usize {
+                        return Ok((all, true));
+                    }
+                    offset += page.listed as i32;
+                }
+                // Nothing at all: a real error. Partway: keep what was seen.
+                Err(e) if all.is_empty() => return Err(e.to_string()),
+                Err(e) => {
+                    eprintln!("hypodj-mir: listing stopped at offset {offset}: {e}");
+                    return Ok((all, false));
+                }
+            }
+        }
+    })
+}
+
+/// Every regular file under the music dir by (size, lowercase extension), found
+/// WITHOUT following symlinks, so each path in it is inside the root.
+#[derive(Default)]
+struct DiskIndex {
+    by_key: HashMap<(u64, String), Vec<PathBuf>>,
+    files: usize,
+}
+
+impl DiskIndex {
+    fn scan(root: &Path) -> Self {
+        let mut ix = DiskIndex::default();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let Ok(ft) = e.file_type() else { continue };
+                let p = e.path();
+                if ft.is_dir() {
+                    stack.push(p);
+                } else if ft.is_file() {
+                    let Ok(md) = e.metadata() else { continue };
+                    ix.files += 1;
+                    ix.by_key.entry((md.len(), ext_of(&p))).or_default().push(p);
+                }
+            }
+        }
+        for v in ix.by_key.values_mut() {
+            v.sort();
+        }
+        ix
+    }
+}
+
+fn ext_of(p: &Path) -> String {
+    p.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase()
+}
+
+/// `root/rel` when `rel` is a plain relative path that stays inside `root`: no
+/// absolute path, no `..`, no root or prefix component, and a target that, with
+/// symlinks resolved, is still under the resolved root. The server is trusted,
+/// but `path` is wire data and this is the boundary.
+fn resolve_in(root: &Path, rel: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let relp = Path::new(rel);
+    if rel.is_empty() || !relp.components().all(|c| matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    let real = root.join(relp).canonicalize().ok()?;
+    let real_root = root.canonicalize().ok()?;
+    real.starts_with(&real_root).then_some(real)
+}
+
+/// The one file that holds `e`'s bytes, or why there is none.
+///
+/// 1. the reported path, confined under `root`, when it is a regular file of the
+///    reported size (Navidrome reports the real path only to a player with
+///    "report real path" on);
+/// 2. else the ONE file of that size and suffix under `root`; among several, the
+///    one named like the reported basename; else, when every candidate holds the
+///    same bytes (a duplicated album), the first. Anything else is skipped: a
+///    file of the wrong size is mid-copy or another song, never analysed.
+fn resolve_entry(root: &Path, disk: &DiskIndex, e: &LibraryEntry) -> Result<PathBuf, String> {
+    let size = e.fingerprint.size;
+    if let Some(p) = resolve_in(root, &e.path) {
+        if std::fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() == size) {
+            return Ok(p);
+        }
+    }
+    let ext = e.path.rsplit_once('.').map(|(_, x)| x.to_ascii_lowercase()).unwrap_or_default();
+    let cands = disk.by_key.get(&(size, ext)).map(Vec::as_slice).unwrap_or(&[]);
+    match cands {
+        [] => Err(format!("no file of {size} bytes")),
+        [one] => Ok(one.clone()),
+        many => {
+            let base = e.path.rsplit('/').next().unwrap_or("");
+            let named: Vec<&PathBuf> =
+                many.iter().filter(|p| p.file_name().and_then(|n| n.to_str()) == Some(base)).collect();
+            if let [one] = named.as_slice() {
+                return Ok((*one).clone());
+            }
+            if many[1..].iter().all(|p| same_bytes(&many[0], p)) {
+                return Ok(many[0].clone());
+            }
+            Err(format!("{} different files of {size} bytes", many.len()))
+        }
+    }
+}
+
+fn same_bytes(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(fa), Ok(fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else { return false };
+    let (mut ra, mut rb) = (std::io::BufReader::new(fa), std::io::BufReader::new(fb));
+    let (mut ba, mut bb) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    loop {
+        let (Ok(na), Ok(nb)) = (read_full(&mut ra, &mut ba), read_full(&mut rb, &mut bb)) else { return false };
+        if na != nb || ba[..na] != bb[..nb] {
+            return false;
+        }
+        if na == 0 {
+            return true;
+        }
+    }
+    fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut n = 0;
+        while n < buf.len() {
+            match r.read(&mut buf[n..])? {
+                0 => break,
+                k => n += k,
+            }
+        }
+        Ok(n)
+    }
+}
+
+struct LibraryJobs {
+    jobs: Vec<Job>,
+    fresh: usize,
+    unresolved: usize,
+}
+
+/// The analysis jobs for a library listing: each entry resolved to its file
+/// ([`resolve_entry`]), skipped when its feature file is already valid for the
+/// same store fingerprint the mirror would have produced.
+fn library_jobs(root: &Path, disk: &DiskIndex, entries: &[LibraryEntry], out: &Path, models: &[String]) -> LibraryJobs {
+    let mut r = LibraryJobs { jobs: Vec::new(), fresh: 0, unresolved: 0 };
+    for e in entries {
+        let id = e.id.0.clone();
+        let source = SourceKey::from(&e.fingerprint);
+        if features::read_file(&features::file_path(out, &id))
+            .is_some_and(|f| f.is_valid_for(&id, &source, models))
+        {
+            r.fresh += 1;
+            continue;
+        }
+        match resolve_entry(root, disk, e) {
+            Ok(audio) => r.jobs.push(Job { id, label: e.label.clone(), audio, source }),
+            Err(why) => {
+                r.unresolved += 1;
+                println!("hypodj-mir: skip {} ({id}): {why}: {}", e.label, e.path);
+            }
+        }
+    }
+    r
+}
+
+/// Delete `<dir>/<id>.json` for every id not in `keep`. Called only after a
+/// COMPLETE listing, and never with an empty one: an empty answer is far more
+/// likely a broken server than an empty library, and a prune cannot be undone.
+fn prune(dir: &Path, keep: &HashSet<String>) -> usize {
+    if keep.is_empty() {
+        return 0;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    let mut n = 0;
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(".json")) else { continue };
+        if !keep.contains(stem) && std::fs::remove_file(e.path()).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
+// ---- pull: mirror a published features directory ----
+
+/// What the server listed for one file: Caddy's browse JSON `name`, `size`,
+/// `mod_time` (kept verbatim, only ever compared).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Listed {
+    name: String,
+    size: u64,
+    mod_time: String,
+}
+
+/// The local record of what each pulled file was on the server, so an unchanged
+/// file is never fetched again. Not a `.json` name, so the daemon's feature scan
+/// never reads it.
+const PULL_INDEX: &str = ".pull-index";
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PullReport {
+    listed: usize,
+    fetched: usize,
+    removed: usize,
+    rejected: usize,
+}
+
+#[derive(Debug)]
+enum PullError {
+    /// The server could not be reached at all: nothing was touched.
+    Offline(String),
+    /// It answered, but not with a usable listing: nothing was touched.
+    Listing(String),
+}
+
+/// Parse a Caddy browse JSON listing into the feature files it names. `None`
+/// when it is not a JSON array: an unparseable answer is not a COMPLETE listing,
+/// and only a complete one may prune. Entries that are directories or not a
+/// plain `<id>.json` name are left out (a name with a path separator could write
+/// outside the output dir).
+fn parse_listing(body: &str) -> Option<Vec<Listed>> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let mut out = Vec::new();
+    for e in v.as_array()? {
+        if e.get("is_dir").and_then(|d| d.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let (Some(name), Some(size)) = (e.get("name").and_then(|n| n.as_str()), e.get("size").and_then(|s| s.as_u64()))
+        else {
+            continue;
+        };
+        if !is_feature_name(name) {
+            continue;
+        }
+        let mod_time = e.get("mod_time").and_then(|m| m.as_str()).unwrap_or("").to_string();
+        out.push(Listed { name: name.to_string(), size, mod_time });
+    }
+    Some(out)
+}
+
+fn is_feature_name(name: &str) -> bool {
+    name.strip_suffix(".json").is_some_and(|stem| {
+        !stem.is_empty() && !stem.starts_with('.') && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
+/// What a pull must do: fetch every listed file whose (size, mod_time) differs
+/// from what the index recorded or that is missing locally, and remove every
+/// local `<id>.json` the listing no longer names. An empty listing removes
+/// nothing (see [`prune`]).
+fn plan_pull(listing: &[Listed], index: &HashMap<String, (u64, String)>, local: &HashSet<String>) -> (Vec<Listed>, Vec<String>) {
+    let fetch = listing
+        .iter()
+        .filter(|l| !local.contains(&l.name) || index.get(&l.name) != Some(&(l.size, l.mod_time.clone())))
+        .cloned()
+        .collect();
+    let named: HashSet<&str> = listing.iter().map(|l| l.name.as_str()).collect();
+    let remove = if listing.is_empty() {
+        Vec::new()
+    } else {
+        let mut r: Vec<String> = local.iter().filter(|n| !named.contains(n.as_str())).cloned().collect();
+        r.sort();
+        r
+    };
+    (fetch, remove)
+}
+
+fn read_pull_index(dir: &Path) -> HashMap<String, (u64, String)> {
+    let Ok(raw) = std::fs::read_to_string(dir.join(PULL_INDEX)) else { return HashMap::new() };
+    raw.lines()
+        .filter_map(|l| {
+            let mut f = l.splitn(3, '\t');
+            let (n, s, m) = (f.next()?, f.next()?.parse().ok()?, f.next()?);
+            Some((n.to_string(), (s, m.to_string())))
+        })
+        .collect()
+}
+
+fn write_pull_index(dir: &Path, index: &HashMap<String, (u64, String)>) -> std::io::Result<()> {
+    let mut lines: Vec<String> = index.iter().map(|(n, (s, m))| format!("{n}\t{s}\t{m}")).collect();
+    lines.sort();
+    hypodj_core::resume::atomic_write_bytes(&dir.join(PULL_INDEX), (lines.join("\n") + "\n").as_bytes())
+}
+
+fn local_feature_names(dir: &Path) -> HashSet<String> {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+                .filter(|n| is_feature_name(n))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A fetched body is accepted only when it is the feature file it is named as:
+/// the same checks the daemon's reader applies (bounded, schema, sane values) and
+/// a `song_id` equal to the file stem.
+fn accept_feature(name: &str, body: &[u8]) -> bool {
+    let Some(stem) = name.strip_suffix(".json") else { return false };
+    if body.len() as u64 > features::MAX_FEATURE_FILE {
+        return false;
+    }
+    let Ok(ff) = serde_json::from_slice::<FeatureFile>(body) else { return false };
+    ff.song_id == stem && features::is_readable(&ff)
+}
+
+/// Mirror the listing at `from` into `out`. Idempotent; a run killed halfway
+/// leaves only whole files (each lands by atomic rename). Offline or a bad
+/// listing: returns an error having touched nothing.
+fn pull(from: &str, out: &Path) -> Result<PullReport, PullError> {
+    let base = url::Url::parse(from).map_err(|e| PullError::Listing(format!("bad url {from}: {e}")))?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| PullError::Listing(e.to_string()))?;
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|e| PullError::Listing(e.to_string()))?;
+    rt.block_on(async {
+        let resp = http
+            .get(base.clone())
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .map_err(|e| if e.is_connect() || e.is_timeout() { PullError::Offline(e.to_string()) } else { PullError::Listing(e.to_string()) })?;
+        if !resp.status().is_success() {
+            return Err(PullError::Listing(format!("listing answered {}", resp.status())));
+        }
+        let body = resp.text().await.map_err(|e| PullError::Offline(e.to_string()))?;
+        let listing = parse_listing(&body).ok_or_else(|| PullError::Listing("listing is not a JSON array".into()))?;
+        std::fs::create_dir_all(out).map_err(|e| PullError::Listing(format!("cannot create {}: {e}", out.display())))?;
+        let mut index = read_pull_index(out);
+        let local = local_feature_names(out);
+        let (fetch, remove) = plan_pull(&listing, &index, &local);
+        let mut r = PullReport { listed: listing.len(), ..Default::default() };
+        let mut dirty = false;
+        for l in &fetch {
+            let Ok(u) = base.join(&l.name) else { continue };
+            let got = match http.get(u).send().await.and_then(|r| r.error_for_status()) {
+                Ok(resp) => resp.bytes().await.ok(),
+                Err(_) => None,
+            };
+            match got {
+                Some(b) if accept_feature(&l.name, b.as_ref()) => {
+                    if hypodj_core::resume::atomic_write_bytes(&out.join(&l.name), &b).is_ok() {
+                        index.insert(l.name.clone(), (l.size, l.mod_time.clone()));
+                        r.fetched += 1;
+                        dirty = true;
+                    }
+                }
+                Some(_) => {
+                    r.rejected += 1;
+                    println!("hypodj-mir pull: rejected {} (not a valid feature file)", l.name);
+                }
+                None => println!("hypodj-mir pull: fetching {} failed; kept the local copy", l.name),
+            }
+        }
+        for n in &remove {
+            if std::fs::remove_file(out.join(n)).is_ok() {
+                index.remove(n);
+                r.removed += 1;
+                dirty = true;
+            }
+        }
+        if dirty {
+            if let Err(e) = write_pull_index(out, &index) {
+                eprintln!("hypodj-mir pull: cannot write {PULL_INDEX}: {e}");
+            }
+        }
+        Ok(r)
+    })
+}
+
+fn pull_main(mut it: impl Iterator<Item = String>) -> ! {
+    let (mut from, mut out) = (None, None);
+    while let Some(a) = it.next() {
+        let mut val = || it.next().unwrap_or_else(|| usage());
+        match a.as_str() {
+            "--from" => from = Some(val()),
+            "--out" => out = Some(PathBuf::from(val())),
+            _ => usage(),
+        }
+    }
+    let (Some(from), Some(out)) = (from, out) else { usage() };
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
+    match pull(&from, &out) {
+        Ok(r) => {
+            println!(
+                "hypodj-mir pull: listed {}, fetched {}, removed {}, rejected {}",
+                r.listed, r.fetched, r.removed, r.rejected
+            );
+            std::process::exit(0)
+        }
+        Err(PullError::Offline(e)) => {
+            println!("hypodj-mir pull: offline ({e}), 0 changes");
+            std::process::exit(0)
+        }
+        Err(PullError::Listing(e)) => {
+            eprintln!("hypodj-mir pull: {e}; 0 changes");
+            std::process::exit(1)
+        }
+    }
 }
 
 fn analyse(a: &Args, models: &[String], tmp: &Path, worker: usize, job: &Job) -> Result<FeatureFile, String> {
@@ -339,6 +856,11 @@ fn rusage_children() -> (f64, u64) {
 }
 
 fn main() {
+    let mut argv = std::env::args().skip(1).peekable();
+    if argv.peek().map(String::as_str) == Some("pull") {
+        argv.next();
+        pull_main(argv);
+    }
     let a = parse_args();
     // Background work: the whole tree (children inherit) at the lowest priority.
     // SAFETY: plain syscall on our own process.
@@ -452,7 +974,208 @@ fn main() {
         cpu / (written + failed).max(1) as f64,
         maxrss >> 20
     );
-    if failed > 0 {
+    // A per-track failure (a corrupt file, an hour-long mix the extractor gives
+    // up on) is reported above and counted, and the next run retries it; it is
+    // not the batch failing. Only a run that wrote nothing while failing is.
+    if failed > 0 && written == 0 {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hypodj_core::model::SongId;
+    use hypodj_core::store::Fingerprint;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hypodj-mir-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write(p: &Path, bytes: &[u8]) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, bytes).unwrap();
+    }
+
+    fn entry(id: &str, path: &str, size: u64) -> LibraryEntry {
+        let suffix = path.rsplit_once('.').map(|(_, x)| x.to_string());
+        LibraryEntry {
+            id: SongId(id.into()),
+            path: path.into(),
+            fingerprint: Fingerprint {
+                size,
+                suffix: hypodj_core::store::sanitize_suffix(suffix.as_deref()),
+                created: Some("2024-01-01T00:00:00Z".into()),
+                indexed: None,
+            },
+            label: format!("a - {id}"),
+        }
+    }
+
+    fn feature(id: &str, source: SourceKey) -> FeatureFile {
+        FeatureFile {
+            schema: FEATURES_SCHEMA,
+            song_id: id.into(),
+            source,
+            extractor: ExtractorInfo { name: EXTRACTOR_NAME.into(), version: EXTRACTOR_VERSION.into(), models: vec![] },
+            scalars: Scalars { arousal: Some(5.0), ..Default::default() },
+            embedding: None,
+            timeline: Default::default(),
+        }
+    }
+
+    #[test]
+    fn resolve_in_confines_paths_under_the_root() {
+        let root = tmp("confine");
+        let music = root.join("music");
+        write(&music.join("A/B/01.flac"), b"abc");
+        write(&root.join("secret.flac"), b"abc");
+        assert_eq!(resolve_in(&music, "A/B/01.flac"), Some(music.join("A/B/01.flac").canonicalize().unwrap()));
+        for bad in ["", "/etc/passwd", "../secret.flac", "A/../../secret.flac", "A//B/../B/01.flac"] {
+            assert_eq!(resolve_in(&music, bad), None, "{bad:?} must be refused");
+        }
+        // A symlink inside the root that points out of it is refused too.
+        std::os::unix::fs::symlink(root.join("secret.flac"), music.join("A/escape.flac")).unwrap();
+        assert_eq!(resolve_in(&music, "A/escape.flac"), None);
+        // The index walk never follows it either.
+        let ix = DiskIndex::scan(&music);
+        assert_eq!(ix.files, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn library_jobs_resolve_by_path_then_by_size_and_skip_a_size_mismatch() {
+        let root = tmp("jobs");
+        let (music, out) = (root.join("music"), root.join("out"));
+        std::fs::create_dir_all(&out).unwrap();
+        // Real path reported, right size.
+        write(&music.join("Art/Alb/01 - One.flac"), b"0123456789");
+        // Synthesized path (Navidrome without "report real path"): found by size.
+        write(&music.join("[1971] Alb/Art - Alb - 02 Two.flac"), b"01234567890123");
+        // Reported path exists but holds other bytes (mid-copy): no other file of
+        // the reported size, so it is skipped, never analysed.
+        write(&music.join("Art/Alb/03 - Three.flac"), b"short");
+        // Two different files of one size: ambiguous, skipped.
+        write(&music.join("X/a.mp3"), b"aaaa");
+        write(&music.join("Y/b.mp3"), b"bbbb");
+        // Two byte-identical copies of a duplicated album: either is the song.
+        write(&music.join("D1/dup.ogg"), b"same-bytes");
+        write(&music.join("D2/dup2.ogg"), b"same-bytes");
+        let entries = vec![
+            entry("one", "Art/Alb/01 - One.flac", 10),
+            entry("two", "Art/Alb/02 - Two.flac", 14),
+            entry("three", "Art/Alb/03 - Three.flac", 99),
+            entry("amb", "Z/zz.mp3", 4),
+            entry("dup", "Art/Dup/dup.ogg", 10),
+            entry("traversal", "../../etc/passwd.flac", 3),
+        ];
+        let disk = DiskIndex::scan(&music);
+        let r = library_jobs(&music, &disk, &entries, &out, &[]);
+        let got: HashMap<&str, &Path> = r.jobs.iter().map(|j| (j.id.as_str(), j.audio.as_path())).collect();
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!(got["one"].ends_with("Art/Alb/01 - One.flac"));
+        assert!(got["two"].ends_with("[1971] Alb/Art - Alb - 02 Two.flac"));
+        assert!(got["dup"].ends_with("D1/dup.ogg"));
+        assert_eq!((r.fresh, r.unresolved), (0, 3));
+        // The job carries the store fingerprint, so a valid file makes it fresh.
+        let one = r.jobs.iter().find(|j| j.id == "one").unwrap();
+        assert_eq!(one.source, SourceKey::from(&entries[0].fingerprint));
+        let ff = feature("one", one.source.clone());
+        hypodj_core::resume::atomic_write_bytes(&features::file_path(&out, "one"), &serde_json::to_vec(&ff).unwrap()).unwrap();
+        let r2 = library_jobs(&music, &disk, &entries, &out, &[]);
+        assert_eq!(r2.fresh, 1);
+        assert!(r2.jobs.iter().all(|j| j.id != "one"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_removes_unlisted_ids_and_never_on_an_empty_listing() {
+        let dir = tmp("prune");
+        for n in ["a.json", "b.json", ".pull-index", "notes.txt"] {
+            write(&dir.join(n), b"{}");
+        }
+        assert_eq!(prune(&dir, &HashSet::new()), 0, "an empty listing prunes nothing");
+        assert!(dir.join("b.json").exists());
+        assert_eq!(prune(&dir, &HashSet::from(["a".to_string()])), 1);
+        assert!(dir.join("a.json").exists() && !dir.join("b.json").exists());
+        assert!(dir.join(".pull-index").exists() && dir.join("notes.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_listing_reads_caddy_browse_json_and_refuses_a_non_listing() {
+        let body = r#"[
+            {"name":"s1.json","size":120,"url":"./s1.json","mod_time":"2026-11-29T03:31:00Z","mode":416,"is_dir":false,"is_symlink":false},
+            {"name":"sub","size":0,"mod_time":"x","is_dir":true},
+            {"name":"../evil.json","size":1,"mod_time":"x","is_dir":false},
+            {"name":".pull-index","size":1,"mod_time":"x","is_dir":false},
+            {"name":"README","size":1,"mod_time":"x","is_dir":false}
+        ]"#;
+        assert_eq!(
+            parse_listing(body),
+            Some(vec![Listed { name: "s1.json".into(), size: 120, mod_time: "2026-11-29T03:31:00Z".into() }])
+        );
+        // An HTML page or a truncated body is not a complete listing.
+        assert_eq!(parse_listing("<html>"), None);
+        assert_eq!(parse_listing(r#"[{"name":"s1.json""#), None);
+        assert_eq!(parse_listing(r#"{"error":"x"}"#), None);
+    }
+
+    #[test]
+    fn plan_pull_fetches_only_changes_and_prunes_only_after_a_nonempty_listing() {
+        let l = |n: &str, s: u64, m: &str| Listed { name: n.into(), size: s, mod_time: m.into() };
+        let listing = vec![l("same.json", 10, "t1"), l("moved.json", 10, "t2"), l("new.json", 5, "t1"), l("lost.json", 7, "t1")];
+        let index: HashMap<String, (u64, String)> = [
+            ("same.json", (10, "t1")),
+            ("moved.json", (10, "t1")),
+            ("lost.json", (7, "t1")),
+            ("gone.json", (3, "t0")),
+        ]
+        .into_iter()
+        .map(|(n, (s, m))| (n.to_string(), (s, m.to_string())))
+        .collect();
+        // lost.json is indexed but missing locally: refetched.
+        let local: HashSet<String> = ["same.json", "moved.json", "gone.json"].iter().map(|s| s.to_string()).collect();
+        let (fetch, remove) = plan_pull(&listing, &index, &local);
+        let names: Vec<&str> = fetch.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["moved.json", "new.json", "lost.json"]);
+        assert_eq!(remove, ["gone.json"]);
+        // Up to date: nothing to do. An empty listing removes nothing.
+        let (f, r) = plan_pull(&listing[..1], &index, &HashSet::from(["same.json".to_string()]));
+        assert!(f.is_empty() && r.is_empty());
+        let (f, r) = plan_pull(&[], &index, &local);
+        assert!(f.is_empty() && r.is_empty());
+    }
+
+    #[test]
+    fn accept_feature_requires_the_named_valid_file() {
+        let ff = feature("s1", SourceKey { size: 1, suffix: "flac".into(), created: None });
+        let body = serde_json::to_vec(&ff).unwrap();
+        assert!(accept_feature("s1.json", &body));
+        assert!(!accept_feature("s2.json", &body), "a file is only the answer for its own id");
+        assert!(!accept_feature("s1.json", b"{\"truncated"));
+        let mut bad = ff.clone();
+        bad.scalars.voice = Some(2.0); // a probability out of range
+        assert!(!accept_feature("s1.json", &serde_json::to_vec(&bad).unwrap_or_default()));
+    }
+
+    #[test]
+    fn pull_offline_touches_nothing() {
+        let dir = tmp("offline");
+        write(&dir.join("keep.json"), b"{}");
+        write(&dir.join(PULL_INDEX), b"keep.json\t2\tt\n");
+        // A port nothing listens on: connection refused, i.e. offline.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        match pull(&format!("http://127.0.0.1:{port}/hypodj-features/"), &dir) {
+            Err(PullError::Offline(_)) => {}
+            other => panic!("expected offline, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(dir.join("keep.json")).unwrap(), b"{}");
+        assert_eq!(std::fs::read(dir.join(PULL_INDEX)).unwrap(), b"keep.json\t2\tt\n");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

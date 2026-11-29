@@ -71,3 +71,7 @@ opensubsonic.workspace = true
 # hypodj-mir: the feature-file JSON and the nice/rusage calls.
 serde_json = "1"
 libc = "0.2"
+# hypodj-mir pull: one HTTP GET per changed feature file. The same version and
+# features hypodj-core pins (already in Cargo.lock), so no new build nodes.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+url.workspace = true

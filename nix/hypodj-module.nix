@@ -250,29 +250,47 @@ let
     };
   };
 
-  # ---- the offline feature batch (services.hypodj.features) ----
-  # hypodj-mir over the offline mirror into the daemon's features dir, as a
-  # low-priority oneshot on a timer. It only READS the store and only WRITES the
-  # features dir, which the daemon re-reads when its mtime moves.
+  # ---- the audio-feature batch (services.hypodj.features) ----
+  # hypodj-mir as a low-priority oneshot on a timer. Two sources: the offline
+  # mirror (a single machine, `--store`), or the whole library on the music
+  # server itself (`source.library`, `--library`). It only READS audio and only
+  # WRITES the features dir, which the daemon re-reads when its mtime moves.
   fcfg = cfg.features;
+  lib' = fcfg.source.library;
+  isLibrary = lib' != null;
+  pullOn = fcfg.pull.url != null;
   # Same resolution as the daemon: `<state_dir>/store` and `<state_dir>/features`
-  # unless the config overrides them.
+  # unless the config overrides them. A NixOS library batch has no daemon beside
+  # it, so it owns its own state dir (static user, below).
   stateDir = if isNixos then "/var/lib/hypodj" else "%S/hypodj";
+  mirStateName = if isNixos && isLibrary then "hypodj-mir" else "hypodj";
   storeDir =
     if fcfg.storeDir != null then fcfg.storeDir
     else cfg.settings.store.dir or "${stateDir}/store";
   featuresDir =
     if fcfg.outDir != null then fcfg.outDir
+    else if isNixos && isLibrary then "/var/lib/hypodj-mir/features"
     else cfg.settings.features.dir or "${stateDir}/features";
+  # The library password reaches the batch as a systemd credential (a per-unit
+  # tmpfs copy), never argv or the store; hypodj-mir reads the file and never
+  # prints it.
+  mirCredential = "hypodj-mir-password";
+  sourceArgs =
+    if isLibrary then
+      [ "--library" lib'.musicDir "--subsonic-url" lib'.url
+        "--subsonic-user" lib'.username
+        "--password-file" "%d/${mirCredential}" ]
+    else
+      [ "--store" storeDir ];
   mirArgs =
-    [ "${cfg.package}/bin/hypodj-mir" "--store" storeDir "--out" featuresDir
+    [ "${cfg.package}/bin/hypodj-mir" ] ++ sourceArgs ++ [ "--out" featuresDir
       "--jobs" (toString fcfg.jobs) ]
     ++ lib.optionals fcfg.models [
       "--models" "${fcfg.modelsPackage}"
       "--tf-python" "${fcfg.tfPython}/bin/python3"
       "--tf-script" "${cfg.package}/share/hypodj/mir_tf.py"
     ];
-  # A unit's ExecStart is split by systemd, not a shell; %S must stay unquoted
+  # A unit's ExecStart is split by systemd, not a shell; %S/%d must stay unquoted
   # for the specifier to expand, and none of these paths carry spaces.
   mirExec = lib.concatStringsSep " " mirArgs;
   # Resource bounds shared by both flavors (field VALUES, assembled per schema).
@@ -288,6 +306,8 @@ let
     # The TF helper sizes its thread pool from the affinity mask; hypodj-mir
     # narrows it per worker, this caps the whole tree.
     Environment = [ "HYPODJ_AUDIO=null" ];
+  } // lib.optionalAttrs isLibrary {
+    LoadCredential = "${mirCredential}:${lib'.passwordFile}";
   };
   mirTimer = {
     OnCalendar = fcfg.schedule;
@@ -295,7 +315,40 @@ let
     Persistent = true;
     RandomizedDelaySec = "15min";
   };
-  mirDescription = "hypodj-mir: measure audio features of the offline mirror";
+  mirDescription =
+    if isLibrary then "hypodj-mir: measure audio features of the whole library"
+    else "hypodj-mir: measure audio features of the offline mirror";
+
+  # The Caddy route that publishes the features dir to the tailnet only. The
+  # name may resolve only on the tailnet, but 443 is open on the LAN, so the
+  # remote_ip guard is what makes "tailnet only" true. No loopback: nothing on
+  # the server needs it, and it is the one address a future tunnel ingress
+  # pointed at Caddy would arrive from.
+  publishRoute = ''
+    handle_path /hypodj-features/* {
+      @offnet not remote_ip 100.64.0.0/10 fd7a:115c:a1e0::/48
+      respond @offnet 403
+      root * ${featuresDir}
+      file_server browse
+    }
+  '';
+
+  pullExec = lib.escapeShellArgs [ "${cfg.package}/bin/hypodj-mir" "pull" "--from" fcfg.pull.url "--out" featuresDir ];
+  pullResources = {
+    Type = "oneshot";
+    # escapeShellArgs quotes; featuresDir may hold %S, which systemd expands
+    # before the (non-shell) split, inside quotes too.
+    ExecStart = pullExec;
+    Nice = 19;
+    IOSchedulingClass = "idle";
+  };
+  pullTimer = {
+    OnCalendar = fcfg.pull.interval;
+    OnStartupSec = "2min";
+    Persistent = true;
+    RandomizedDelaySec = "5min";
+  };
+  pullDescription = "hypodj-mir pull: mirror the music server's audio features";
 
 in
 {
@@ -400,10 +453,11 @@ in
 
     features = {
       enable = mkEnableOption ''
-        the offline audio-feature batch: `hypodj-mir` over the offline mirror into
-        the daemon's features dir, on a timer, at idle priority, only on AC power.
-        It never runs the daemon or touches audio; it only reads the mirror
-        (docs/mir.md)
+        the audio-feature batch: `hypodj-mir` over the offline mirror (or, with
+        `source.library`, the whole library) into the features dir, on a timer, at
+        idle priority. Independent of `enable`: a music server runs it with no
+        daemon. Over the mirror it runs only on AC power. It never touches audio
+        output (docs/mir.md)
       '';
       schedule = mkOption {
         type = types.str;
@@ -468,7 +522,74 @@ in
       outDir = mkOption {
         type = types.nullOr types.str;
         default = null;
-        description = "Where to write the feature files. Default: the daemon's `<state_dir>/features` (or `settings.features.dir`).";
+        description = "Where to write the feature files. Default: the daemon's `<state_dir>/features` (or `settings.features.dir`); `/var/lib/hypodj-mir/features` for a NixOS library batch.";
+      };
+      source.library = mkOption {
+        default = null;
+        description = ''
+          Analyse the WHOLE library on the music server instead of the offline
+          mirror: song ids and fingerprints from the server's Subsonic API, bytes
+          from `musicDir`. Needs no daemon on the host. On NixOS it runs as the
+          static `hypodj-mir` user (group `music-services`), so `musicDir` must be
+          readable by that group.
+        '';
+        type = types.nullOr (types.submodule {
+          options = {
+            musicDir = mkOption {
+              type = types.str;
+              example = "/mnt/storage/Music";
+              description = "The server's music folder (Navidrome's MusicFolder).";
+            };
+            url = mkOption {
+              type = types.str;
+              default = "http://127.0.0.1:4533";
+              description = "The Subsonic server, on loopback when it runs on the same host.";
+            };
+            username = mkOption {
+              type = types.str;
+              description = "Subsonic user to list the library as (read-only use).";
+            };
+            passwordFile = mkOption {
+              # str, never path: a path would be copied into the store.
+              type = types.str;
+              description = "Runtime path of the password file (e.g. a sops secret). Passed as a systemd credential, never logged.";
+            };
+          };
+        });
+      };
+      publish = {
+        enable = mkEnableOption ''
+          publishing the features dir read-only to the tailnet, as a
+          `/hypodj-features/` route (Caddy `file_server browse`, whose JSON
+          listing is what `pull` reads) on an existing Caddy virtual host. NixOS
+          only. Every client outside 100.64.0.0/10 and fd7a:115c:a1e0::/48 gets 403
+          (the MTG models are non-commercial: features are for his own devices)
+        '';
+        caddyHost = mkOption {
+          type = types.str;
+          example = "navidrome.example.com";
+          description = "The `services.caddy.virtualHosts` entry to add the route to.";
+        };
+      };
+      pull = {
+        url = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          example = "https://navidrome.example.com/hypodj-features/";
+          description = ''
+            Mirror a published features dir into this host's features dir instead
+            of analysing locally (`hypodj-mir pull`). Fetches only files that
+            changed, validates each before it lands, prunes ids the server no
+            longer lists (only after a complete, non-empty listing), and exits 0
+            touching nothing when the server is unreachable. Excludes
+            `features.enable`: one writer per features dir.
+          '';
+        };
+        interval = mkOption {
+          type = types.str;
+          default = "hourly";
+          description = "systemd OnCalendar for the pull timer (also runs 2 min after start).";
+        };
       };
     };
 
@@ -519,44 +640,86 @@ in
       systemd.user.services.hypodj = hmService;
     }
   ))
-  # The offline feature batch: a oneshot service and its timer.
-  (mkIf (cfg.enable && fcfg.enable) (
+  # One writer per features dir: the local batch XOR the pull. Two writers is
+  # the shared-state bug (each prunes what the other wrote).
+  (mkIf (fcfg.enable || pullOn || fcfg.publish.enable) {
+    assertions = [
+      {
+        assertion = !(fcfg.enable && pullOn);
+        message = "services.hypodj.features: enable (the local batch) and pull.url both write ${featuresDir}; set one.";
+      }
+      {
+        assertion = !fcfg.publish.enable || (isNixos && fcfg.enable);
+        message = "services.hypodj.features.publish needs the NixOS module and features.enable (it serves the batch's output).";
+      }
+    ];
+  })
+  # The feature batch: a oneshot service and its timer. Gated on features.enable
+  # alone: a music server runs it with no daemon.
+  (mkIf fcfg.enable (
     lib.optionalAttrs isNixos {
+      # pkgs.hypodj for the package default when the daemon block did not wire it.
+      nixpkgs.overlays = mkIf (!cfg.enable && !cfg.searchProvider.enable) [ (import ./overlay.nix) ];
       systemd.services.hypodj-mir = {
         description = mirDescription;
-        # Only on AC: a missed run waits for the next tick (or Persistent catch-up).
-        unitConfig.ConditionACPower = true;
+        # Over the mirror (a laptop) only on AC: a missed run waits for the next
+        # tick (or Persistent catch-up). A library batch runs on a server.
+        unitConfig = lib.optionalAttrs (!isLibrary) { ConditionACPower = true; }
+          // lib.optionalAttrs isLibrary { RequiresMountsFor = lib'.musicDir; };
+        after = lib.optionals isLibrary [ "navidrome.service" ];
         # A running batch can take hours: a switch must neither restart it nor
         # wait on the oneshot (the next timer tick picks up the new binary).
         restartIfChanged = false;
         serviceConfig = mirResources // {
-          # The same dynamic user as the daemon, so the state dir is shared.
-          DynamicUser = true;
-          User = "hypodj";
-          StateDirectory = "hypodj";
-          StateDirectoryMode = "0700";
+          StateDirectory = mirStateName;
           ProtectSystem = "strict";
           ProtectHome = true;
           PrivateTmp = true;
-          PrivateNetwork = true;
           NoNewPrivileges = true;
-        };
+        } // (if isLibrary then {
+          # Static, so the published dir has a stable owner Caddy can be given
+          # read access to; the host adds the group that can read musicDir.
+          User = "hypodj-mir";
+          Group = "hypodj-mir";
+          StateDirectoryMode = "0750";
+          # Files 0640, dirs 0750: group-readable for the publishing Caddy only.
+          UMask = "0027";
+          ReadOnlyPaths = [ lib'.musicDir ];
+          RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
+        } // lib.optionalAttrs (lib.hasPrefix "http://127.0.0.1" lib'.url || lib.hasPrefix "http://localhost" lib'.url) {
+          # It only ever talks to the loopback Subsonic server.
+          IPAddressAllow = "localhost";
+          IPAddressDeny = "any";
+        } else {
+          # The same dynamic user as the daemon, so the state dir is shared.
+          DynamicUser = true;
+          User = "hypodj";
+          StateDirectoryMode = "0700";
+          PrivateNetwork = true;
+        });
       };
       systemd.timers.hypodj-mir = {
         wantedBy = [ "timers.target" ];
         timerConfig = mirTimer;
+      };
+      users = mkIf isLibrary {
+        users.hypodj-mir = {
+          isSystemUser = true;
+          group = "hypodj-mir";
+          description = "hypodj-mir library feature batch";
+        };
+        groups.hypodj-mir = { };
       };
     }
     // lib.optionalAttrs (!isNixos) {
       systemd.user.services.hypodj-mir = {
         Unit = {
           Description = mirDescription;
-          ConditionACPower = true;
           # sd-switch otherwise restarts a running batch on every switch and blocks
           # on the oneshot until home-manager activation times out (5 min); keep
           # the running one, the next timer tick picks up the new binary.
           X-SwitchMethod = "keep-old";
-        };
+        } // lib.optionalAttrs (!isLibrary) { ConditionACPower = true; };
         Service = mirResources // {
           # %S/hypodj exists once the daemon ran; the batch creates `features/`.
           StateDirectory = "hypodj";
@@ -565,6 +728,48 @@ in
       systemd.user.timers.hypodj-mir = {
         Unit.Description = "Timer for hypodj-mir";
         Timer = mirTimer;
+        Install.WantedBy = [ "timers.target" ];
+      };
+    }
+  ))
+  # Publish the batch's output to the tailnet through the host's Caddy.
+  (mkIf (isNixos && fcfg.enable && fcfg.publish.enable) (lib.optionalAttrs isNixos {
+    services.caddy.virtualHosts.${fcfg.publish.caddyHost}.extraConfig = publishRoute;
+    # Caddy reads the 0750/0640 tree through the group, and only that tree.
+    users.users.caddy.extraGroups = [ "hypodj-mir" ];
+  }))
+  # The pull: mirror the server's features into this host's features dir.
+  (mkIf pullOn (
+    lib.optionalAttrs isNixos {
+      nixpkgs.overlays = mkIf (!cfg.enable && !cfg.searchProvider.enable && !fcfg.enable) [ (import ./overlay.nix) ];
+      systemd.services.hypodj-features-pull = {
+        description = pullDescription;
+        after = [ "network-online.target" ];
+        wants = [ "network-online.target" ];
+        serviceConfig = pullResources // {
+          DynamicUser = true;
+          User = "hypodj";
+          StateDirectory = "hypodj";
+          StateDirectoryMode = "0700";
+          ProtectSystem = "strict";
+          ProtectHome = true;
+          PrivateTmp = true;
+          NoNewPrivileges = true;
+        };
+      };
+      systemd.timers.hypodj-features-pull = {
+        wantedBy = [ "timers.target" ];
+        timerConfig = pullTimer;
+      };
+    }
+    // lib.optionalAttrs (!isNixos) {
+      systemd.user.services.hypodj-features-pull = {
+        Unit.Description = pullDescription;
+        Service = pullResources // { StateDirectory = "hypodj"; };
+      };
+      systemd.user.timers.hypodj-features-pull = {
+        Unit.Description = "Timer for hypodj-mir pull";
+        Timer = pullTimer;
         Install.WantedBy = [ "timers.target" ];
       };
     }

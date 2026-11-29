@@ -79,6 +79,15 @@ pub trait FeatureStore: Send + Sync {
     /// NEXT read sees the change. The default (metadata) store has nothing to do.
     fn refresh(&self) {}
 
+    /// Pick up new data NOW, blocking until the store reflects the backing source.
+    /// For a caller that must answer from current data (the `features` verb) and
+    /// runs it off the async workers (`spawn_blocking`). Default: [`refresh`].
+    ///
+    /// [`refresh`]: FeatureStore::refresh
+    fn refresh_blocking(&self) {
+        self.refresh()
+    }
+
     /// Measured coverage, or `None` for a store that never measures (the metadata
     /// heuristic). With `mirror`, only songs IN it count, and a file that describes
     /// other bytes than the mirrored copy is counted as stale instead.

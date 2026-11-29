@@ -89,6 +89,13 @@
         };
         packages.default = self.packages.${system}.hypodj;
 
+        # The NixOS module's feature wiring, by evaluation (nix/module-test.nix).
+        checks.module = import ./nix/module-test.nix {
+          inherit nixpkgs system;
+          module = self.nixosModules.default;
+          package = self.packages.${system}.hypodj;
+        };
+
         apps.hypodj = {
           type = "app";
           program = "${self.packages.${system}.hypodj}/bin/hypodj";

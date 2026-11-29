@@ -1,0 +1,73 @@
+# Evaluation test of the NixOS module's feature wiring (`nix build
+# .#checks.<system>.module`). Pure evaluation, nothing is built or run: each case
+# evaluates a minimal NixOS system and the check fails at EVAL time when a claim
+# does not hold.
+{ nixpkgs, system, module, package }:
+
+let
+  inherit (nixpkgs) lib;
+  eval = cfg: (lib.nixosSystem {
+    modules = [
+      module
+      {
+        nixpkgs.hostPlatform = system;
+        boot.loader.grub.enable = false;
+        fileSystems."/" = { device = "none"; fsType = "tmpfs"; };
+        system.stateVersion = "25.05";
+        services.hypodj.package = package;
+      }
+      cfg
+    ];
+  }).config;
+  failing = c: map (a: a.message) (lib.filter (a: !a.assertion) c.assertions);
+  expect = name: ok: if ok then name else throw "module test failed: ${name}";
+
+  # The local batch and the pull both write one features dir: refused.
+  twoWriters = eval {
+    services.hypodj.features = { enable = true; pull.url = "https://music.example/hypodj-features/"; };
+  };
+  # The laptop shape: the pull alone, no batch unit.
+  pullOnly = eval {
+    services.hypodj.features.pull.url = "https://music.example/hypodj-features/";
+  };
+  # The server shape: a library batch with no daemon, published through Caddy.
+  server = eval {
+    services.caddy.enable = true;
+    services.caddy.virtualHosts."music.example".extraConfig = "reverse_proxy http://127.0.0.1:4533";
+    services.hypodj.features = {
+      enable = true;
+      source.library = { musicDir = "/srv/music"; username = "u"; passwordFile = "/run/secrets/pw"; };
+      publish = { enable = true; caddyHost = "music.example"; };
+    };
+  };
+  mir = server.systemd.services.hypodj-mir.serviceConfig;
+  route = server.services.caddy.virtualHosts."music.example".extraConfig;
+
+  checks = [
+    (expect "two writers are refused"
+      (lib.any (m: lib.hasInfix "both write" m) (failing twoWriters)))
+    (expect "pull alone passes" (failing pullOnly == [ ]))
+    (expect "pull alone has a pull unit and no batch"
+      (pullOnly.systemd.services ? hypodj-features-pull && !(pullOnly.systemd.services ? hypodj-mir)
+        && !(pullOnly.systemd.services ? hypodj)))
+    (expect "server passes" (failing server == [ ]))
+    (expect "server batch runs without a daemon" (!(server.systemd.services ? hypodj)))
+    (expect "server batch is the static user, not on AC"
+      (mir.User == "hypodj-mir" && !(mir ? DynamicUser)
+        && !(server.systemd.services.hypodj-mir.unitConfig ? ConditionACPower)))
+    (expect "server batch reads the library through a credential"
+      (lib.hasInfix "--library /srv/music" mir.ExecStart
+        && lib.hasInfix "--password-file %d/hypodj-mir-password" mir.ExecStart
+        && mir.LoadCredential == "hypodj-mir-password:/run/secrets/pw"
+        && !(lib.hasInfix "/run/secrets/pw" mir.ExecStart)))
+    (expect "the route is tailnet-only and the proxy stays"
+      (lib.hasInfix "@offnet not remote_ip 100.64.0.0/10 fd7a:115c:a1e0::/48" route
+        && lib.hasInfix "respond @offnet 403" route
+        && lib.hasInfix "root * /var/lib/hypodj-mir/features" route
+        && lib.hasInfix "reverse_proxy http://127.0.0.1:4533" route))
+    (expect "caddy may read the published dir" (lib.elem "hypodj-mir" server.users.users.caddy.extraGroups))
+  ];
+in
+nixpkgs.legacyPackages.${system}.runCommand "hypodj-module-test" { } ''
+  printf '%s\n' ${lib.escapeShellArgs checks} > $out
+''

@@ -1,8 +1,10 @@
 # hypodj-mir: measured audio features
 
 First slice of docs/design/audio-features/design.md. `hypodj-mir` is an offline
-batch that analyses the audio files already in the offline mirror and writes one
-`<song_id>.json` per song into a features directory. The daemon only READS that
+batch that analyses audio files and writes one `<song_id>.json` per song into a
+features directory. It has two sources: the offline mirror (`--store`, a single
+machine) or the whole library on the music server (`--library`, below), whose
+output a laptop mirrors with `hypodj-mir pull`. The daemon only READS that
 directory (`[features].dir`, default `<state_dir>/features`, a sibling of
 `store/`, never inside it) and re-reads it when its mtime moves.
 
@@ -76,6 +78,51 @@ headroom inside those bounds. `models = false` is the classic extractor only.
 On NixOS it runs as the daemon's dynamic user with no network. Watch a run with
 `journalctl --user -u hypodj-mir` (Home-Manager).
 
+## On the music server (the whole library)
+
+The mirror holds a fraction of the library and a laptop is a poor batch host
+(battery, sleep, a session cgroup). So the batch runs where the music lives:
+
+```
+hypodj-mir --library /mnt/storage/Music --subsonic-url http://127.0.0.1:4533 \
+           --subsonic-user U --password-file FILE --out DIR [--models ...]
+```
+
+It pages the library with search3 (empty query), building each song's store
+fingerprint exactly as the mirror would (`subsonic::LibraryEntry`), so the
+validity key, and every existing feature file, is unchanged. Each song's bytes are
+found under the music dir: the reported `path` when it is a regular file of the
+reported size, confined under the root (no absolute path, no `..`, no symlink
+out). Navidrome reports the real path only to a player with "report real path"
+on; otherwise `path` is a synthesized `artist/album/nn - title.suffix`, and the
+file is the ONE file of the reported size and suffix under the root (among
+several, the one with the reported basename, or the first when all hold the same
+bytes, a duplicated album). Anything else is skipped and logged, never analysed:
+a wrong-size file is mid-copy or another song. Measured on canned-ideapad
+2026-11-29 (`scripts/mir-library-paths`): 2140 of 2140 songs resolve. After a
+COMPLETE, non-empty listing it deletes files for ids the library no longer has.
+
+The module: `features.source.library = { musicDir; url; username; passwordFile; }`
+(NixOS: static `hypodj-mir` user, `/var/lib/hypodj-mir/features`, password as a
+systemd credential, loopback-only network, no AC condition, no daemon needed), and
+`features.publish = { enable = true; caddyHost = "..."; }`, a `/hypodj-features/`
+route on an existing Caddy vhost (`file_server browse`) that answers 403 to every
+client outside the tailnet (100.64.0.0/10, fd7a:115c:a1e0::/48).
+
+The laptop sets `features.pull.url = "https://HOST/hypodj-features/"` instead of
+`features.enable` (the module refuses both: one writer per features dir). The
+hourly `hypodj-features-pull` unit reads the JSON listing, fetches only files
+whose size or mod_time changed (recorded in `.pull-index`), validates each as the
+feature file it is named for before an atomic rename, and removes local files the
+listing no longer names. Unreachable server: exit 0, nothing touched; the daemon
+keeps serving what it has. A file stale against the laptop's copy of a song is
+still caught by the daemon's own size/suffix check.
+
+Migration from a laptop batch: copy its features dir to the server's once
+(`rsync -a ~/.local/state/hypodj/features/ server:/var/lib/hypodj-mir/features/`,
+then `chown -R hypodj-mir:hypodj-mir`); the server counts them fresh when the
+fingerprints match and re-analyses otherwise.
+
 ## Models and licence
 
 The model weights are MTG's, **CC BY-NC-SA 4.0** (https://essentia.upf.edu/models):
@@ -104,4 +151,5 @@ Extrapolated to the 422-track mirror: about 3 CPU-hours with the heads.
   shown, not yet a `CurateFilter`.
 - Similar re-rank by the embedding (0ginfsh item 1), PullField voice/bpm axes,
   transition planner reading beats/key.
-- `download` for songs outside the mirror.
+- `djc features` counts coverage over the mirror only, so library-wide files for
+  unmirrored songs do not show in its number yet.

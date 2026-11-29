@@ -1646,10 +1646,12 @@ dependencies = [
  "hypodj-nl",
  "libc",
  "opensubsonic",
+ "reqwest",
  "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]

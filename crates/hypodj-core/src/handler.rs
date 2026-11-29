@@ -10565,9 +10565,16 @@ impl HypodjHandler {
     /// track's features and whether they were MEASURED or guessed from metadata.
     /// The honest-coverage posture: an unanalysed track says `metadata`, never a
     /// number that looks measured.
-    fn features_status(&self) -> MpdResponse {
+    ///
+    /// The scan runs to completion BEFORE the answer (on the blocking pool, never
+    /// a tokio worker): a background refresh would make this verb report the
+    /// snapshot from before a batch or pull that just landed.
+    async fn features_status(&self) -> MpdResponse {
         let store = self.feature_store();
-        store.refresh();
+        let scan = store.clone();
+        if tokio::task::spawn_blocking(move || scan.refresh_blocking()).await.is_err() {
+            store.refresh();
+        }
         let mut b = MpdResponse::pairs();
         let entries = self.audio_store().map(|m| m.entries());
         let cov = store.measured_coverage(entries.as_deref());
@@ -16074,7 +16081,7 @@ impl MpdHandler for HypodjHandler {
             MpdCommand::Wake(cmd) => self.handle_wake(cmd),
             MpdCommand::Field(cmd) => self.handle_field(cmd),
             MpdCommand::Identify => self.identify().await,
-            MpdCommand::Features => self.features_status(),
+            MpdCommand::Features => self.features_status().await,
             MpdCommand::Mark(target) => self.mark(target).await,
             MpdCommand::Heard(q) => self.heard(q).await,
             MpdCommand::Arc(cmd) => self.handle_arc(cmd).await,

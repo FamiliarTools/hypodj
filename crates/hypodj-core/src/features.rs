@@ -317,8 +317,15 @@ fn read_bounded(path: &Path) -> Option<Vec<u8>> {
 pub fn read_file(path: &Path) -> Option<FeatureFile> {
     let raw = read_bounded(path)?;
     let ff: FeatureFile = serde_json::from_slice(&raw).ok()?;
+    is_readable(&ff).then_some(ff)
+}
+
+/// The checks [`read_file`] applies after parsing: this schema, in-range values,
+/// a well-formed embedding. Shared with `hypodj-mir pull`, which validates a body
+/// before it lands rather than after.
+pub fn is_readable(ff: &FeatureFile) -> bool {
     let sane = ff.scalars.is_sane() && ff.embedding.as_deref().is_none_or(embedding_ok);
-    (ff.schema == FEATURES_SCHEMA && sane).then_some(ff)
+    ff.schema == FEATURES_SCHEMA && sane
 }
 
 /// The path of `song_id`'s file under `dir`.
@@ -583,6 +590,10 @@ impl FeatureStore for FileFeatureStore {
 
     fn refresh(&self) {
         self.reload_in_background();
+    }
+
+    fn refresh_blocking(&self) {
+        self.reload_now();
     }
 
     fn measured_voices(&self) -> Vec<(String, f32)> {
