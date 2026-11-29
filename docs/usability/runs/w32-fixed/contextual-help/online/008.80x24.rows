@@ -1,0 +1,24 @@
+  nothing playing
+~ press : and say what to play, or Tab to browse albums
+~ next  Harbour Lights · Fixture Band · on disk · +2 more
+>  Queue  Albums  Lists  DJ  Find                                    server online
+  Queue - 3┌Help (1/49)  j/k scroll  Esc closes────────────────────────┐
+>   1. Harb│Queue keys                                                 │  on disk
+~   2. Moor│P              jump to the playing song                    │  on disk
+~   3. Low │d / del        remove the selected track from the queue    │  on disk
+           │                                                           │
+           │View                                                       │
+~          │tab            next view                                   │
+~          │S-tab          previous view                               │
+           │1 / F1         Queue                                       │
+           │2 / F2         Albums                                      │
+~          │3 / F3         Lists (playlists)                           │
+~          │4 / F4         DJ (ask in words)                           │
+~          │5 / F5         Find (library query)                        │
+           │                                                           │
+           │Navigation                                                 │
+~          │j / down / C-n move cursor down                            │
+~          │k / up / C-p   move cursor up                              │
+~          │g              jump to top                                 │
+           └───────────────────────────────────────────────────────────┘
+~ ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁  offline: all 3 songs  ? help

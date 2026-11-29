@@ -1,0 +1,3 @@
+{"n":0,"step":"start","t_ms":5842,"settled":true,"settle_ms":5829}
+{"n":1,"step":"wait 4","t_ms":10500,"settled":true,"settle_ms":632}
+{"n":2,"step":"snap deck","t_ms":11117,"settled":true,"settle_ms":607}

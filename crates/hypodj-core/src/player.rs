@@ -762,12 +762,28 @@ impl PlayerHandle {
         url: &str,
         local: bool,
     ) -> Result<(), PlayerError> {
+        self.play_url_at(_key, song, queue_id, url, local, None).await
+    }
+
+    /// [`play_url`](Self::play_url) starting `start` seconds into the file, as a
+    /// per-file `start=` option on the load itself (see [`PlayerCommand::PlayUrl`]),
+    /// so the playhead is already there when the file opens. A seek issued right
+    /// after a load races the open and is lost; this cannot be.
+    pub(crate) async fn play_url_at(
+        &self,
+        _key: &HeadKey,
+        song: Option<SongId>,
+        queue_id: Option<QueueId>,
+        url: &str,
+        local: bool,
+        start: Option<f64>,
+    ) -> Result<(), PlayerError> {
         self.request(|reply| PlayerCommand::PlayUrl {
             song,
             queue_id,
             url: url.to_string(),
             local,
-            start: None,
+            start,
             reply,
         })
         .await
@@ -1044,7 +1060,7 @@ impl NullPlayer {
             let mut current_local = false;
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
-                    PlayerCommand::PlayUrl { song, queue_id, url: _, local, start: _, reply } => {
+                    PlayerCommand::PlayUrl { song, queue_id, url: _, local, start, reply } => {
                         #[cfg(test)]
                         if let Some(p) = probe.as_ref() {
                             p.load.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1063,6 +1079,11 @@ impl NullPlayer {
                         current_qid = queue_id;
                         current_local = local;
                         let _ = state_tx.send(PlayState::Playing);
+                        // A load into the file reports its playhead, as the mpv actor
+                        // does (and as a seek does): before the reply, never blocking.
+                        if let Some(pos) = start.filter(|s| s.is_finite() && *s > 0.0) {
+                            let _ = evt_tx.try_send(PlayerEvent::TimePos { pos, queue_id });
+                        }
                         // Reply BEFORE the (bounded) event send so a full event
                         // channel can never wedge the caller's play_url().await
                         // (the deadlock-avoidance discipline; mirrors the mpv actor).
@@ -1975,6 +1996,14 @@ fn handle_cmd(
                     *current_local = local;
                     *playing = true;
                     let _ = state_tx.send(PlayState::Playing);
+                    // A load that starts INTO the file reports where its playhead is,
+                    // exactly as a seek does, and BEFORE the reply so the caller's
+                    // await already orders it. `try_send`, never a blocking send ahead
+                    // of the reply (the deadlock note below): a full ring only drops
+                    // this one position, which the next tick restates.
+                    if let Some(pos) = start.filter(|s| s.is_finite() && *s > 0.0) {
+                        let _ = evt_tx.try_send(PlayerEvent::TimePos { pos, queue_id });
+                    }
                     // Reply BEFORE the StateChanged blocking_send: the spine's
                     // play_url().await must complete and return to draining before
                     // the state edge is pushed, or a full event ring would wedge

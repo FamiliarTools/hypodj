@@ -1,0 +1,10 @@
+key 2
+wait 8
+snap grid
+key Right
+key Right
+key j
+snap moved
+key l
+wait 4
+snap opened

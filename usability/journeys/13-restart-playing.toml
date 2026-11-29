@@ -1,0 +1,30 @@
+id = "restart-playing"
+goal = "Music is playing near the end of a song when the laptop rebuilds and the daemon restarts. It fades back in where it was, not from the top."
+# The smooth-restart wake: the previous session was playing at ~60 s. The restore
+# starts the head (saved elapsed - LEAD) into the file ON THE LOAD; a seek issued
+# after the load raced the open and was lost, so it woke at 0:00 (task 01m8jjj).
+start = "online"
+states = ["online"]
+before_restart = [
+  'findadd album "Held Harbour"',
+  'play 0',
+  'sleep 3',
+  'seekcur 60',
+  'sleep 2',
+]
+min_steps = 0
+step_budget = 1
+script = [
+  "wait 4",
+  "snap deck",
+]
+
+[[check]]
+name = "it wakes playing the same song"
+severity = "S0"
+truth = ["status.state == play", "status.song == 0"]
+
+[[check]]
+name = "near where it was, not from the top"
+severity = "S0"
+truth = ["status.elapsed >= 55", "status.elapsed <= 90"]

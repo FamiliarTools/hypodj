@@ -1,0 +1,40 @@
+ nothing playing                   Queue  Albums  Lists  DJ  Find                                                   server online
+ press : and say what to play,    Albums · Smart┌Help (1/34)  j/k scroll  Esc closes──────────────────────────────┐
+ or Tab to browse albums          ╱╱╲╲╲╲╱╱╱╱╱╱╱╱│Albums keys                                                      │╲╲╲╱╱╲╲
+ next  Harbour Lights · Fixture   ╲╲╲╲╱╱╱╱╱╱╲╲╱╱│left           previous cover (cover grid)                       │╲╱╱╲╲╲╲
+ Band · on disk · +2 more         ╱╱╲╲╱╱╲╲╱╱╱╱╱╱│right          next cover (cover grid)                           │╲╱╱╲╲╲╲
+                                  ╱╱╲╲╲╲╱╱╲╲╲╲╲╲│j / down / C-n cover row below (cover grid)                      │╱╲╲╱╱╲╲
+                                  ╱╱╲╲╱╱╱╱╱╱╱╱╱╱│k / up / C-p   cover row above (cover grid)                      │╲╲╲╱╱╱╱
+                                  ╱╱╲╲╱╱╱╱╲╲╱╱╲╲│}              next result section (Search)                      │╱╲╲╱╱╱╱
+                                  ╱╱╲╲╲╲╲╲╲╲╲╲╲╲│{              previous result section (Search)                  │╱╱╱╱╱╲╲
+                                  ╱╱╱╱╱╱╱╱╱╱╲╲╲╲│space          enqueue the selected row                          │╲╲╲╲╲╱╱
+                                  Smart lists…  │l / right      drill into a directory                            │ 02
+                                                │h / left / esc back out one browse level                         │ly
+                                                │                                                                 │
+                                  ╲╲╲╲╲╲╲╲╲╲╲╲╱╱│View                                                             │╲╲╲╲╲╲╲
+                                  ╱╱╲╲╲╲╲╲╲╲╲╲╱╱│tab            next view                                         │╲╱╱╱╱╱╱
+                                  ╱╱╱╱╲╲╱╱╲╲╱╱╱╱│S-tab          previous view                                     │╲╲╲╲╲╲╲
+                                  ╲╲╱╱╱╱╲╲╲╲╲╲╱╱│1 / F1         Queue                                             │╲╲╲╲╲╱╱
+                                  ╱╱╱╱╱╱╱╱╱╱╱╱╱╱│2 / F2         Albums                                            │╲╲╲╱╱╲╲
+                                  ╲╲╲╲╱╱╲╲╱╱╱╱╲╲│3 / F3         Lists (playlists)                                 │╲╲╲╲╲╲╲
+                                  ╱╱╱╱╲╲╲╲╱╱╱╱╱╱│4 / F4         DJ (ask in words)                                 │╲╱╱╱╱╱╱
+                                  ╲╲╲╲╲╲╲╲╲╲╱╱╱╱│5 / F5         Find (library query)                              │╲╱╱╱╱╱╱
+                                  Tidewater 03  │                                                                 │ 07
+                                  stream only   │Navigation                                                       │ly
+                                                │j / down / C-n move cursor down                                  │
+                                  ╱╱╱╱╲╲╱╱╲╲╲╲╱╱│k / up / C-p   move cursor up                                    │╱╱╱╱╱╱╱
+                                  ╱╱╱╱╱╱╲╲╱╱╱╱╱╱│g              jump to top                                       │╱╲╲╱╱╱╱
+                                  ╱╱╱╱╱╱╲╲╱╱╲╲╱╱│G              jump to bottom                                    │╱╲╲╱╱╱╱
+                                  ╱╱╱╱╱╱╱╱╲╲╱╱╱╱│P              jump to the playing song [queue]                  │╱╲╲╲╲╱╱
+                                  ╱╱╲╲╱╱╲╲╲╲╲╲╱╱│                                                                 │╱╱╱╱╱╱╱
+                                  ╱╱╲╲╲╲╲╲╱╱╱╱╱╱│Playback                                                         │╲╲╲╲╲╱╱
+                                  ╱╱╱╱╲╲╲╲╱╱╱╱╲╲│p              play / pause                                      │╱╲╲╲╲╲╲
+                                  ╱╱╱╱╲╲╱╱╲╲╱╱╲╲│>              next track                                        │╱╲╲╲╲╲╲
+                                  Tidewater 08  │<              previous track                                    │ 12
+                                  stream only   │C-f            scrub forward 5s                                  │ly
+                                                │C-b            scrub back 5s                                     │
+                                                │r              endless radio from this row                       │
+                                                │z              toggle random order                               │
+                                                │e              toggle repeat (the queue)                         │
+                                                └─────────────────────────────────────────────────────────────────┘
+▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁  offline: all 3 songs  ? help

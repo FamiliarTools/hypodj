@@ -202,9 +202,10 @@ struct State {
     /// is Stopped (a `fade out`, which also leaves under a Stop intent, is a slow
     /// wind-down and keeps reporting Playing).
     stop_epoch: Option<u64>,
-    /// Where the NEXT crossfade into this row starts, seconds into the file (an undo
-    /// putting a track back at its playhead). Consumed by the engine's arm; the
-    /// declarer clears it once its declaration returns.
+    /// Where the next load of this row starts, seconds into the file (an undo or a
+    /// restore putting a track back at its playhead). Set inside the declaration by
+    /// [`HypodjHandler::declare_play_at`], consumed by the engine's crossfade arm or
+    /// plain load, and retired by the next declaration.
     head_start: Option<(QueueId, f64)>,
     /// The declaration rev whose crossfade arm failed: the ladder continues below it.
     xf_failed_rev: Option<u64>,
@@ -12643,15 +12644,14 @@ impl HypodjHandler {
             // Silence BEFORE the first buffer: mpv volume 0 persists across the
             // loadfile so the wake ramp owns the rise.
             let _ = self.player.set_volume(0).await;
-            if let Err(e) = self.declare_play(idx, Cause::FromSilence).await {
-                return Err(e);
-            }
-            // A library song seeks to (saved elapsed - LEAD), clamped >= 0 so it
-            // never seeks before the track start; a raw Stream restarts from 0 (no
-            // seek - a live stream has no seekable saved offset).
-            if current_is_song && elapsed > 0.0 {
-                let target = (elapsed - lead.as_secs_f64()).max(0.0);
-                let _ = self.player.seek(target).await;
+            // A library song starts at (saved elapsed - LEAD), clamped >= 0 so it
+            // never starts before the track; a raw Stream restarts from 0 (a live
+            // stream has no seekable saved offset).
+            let start = (current_is_song && elapsed > 0.0)
+                .then(|| (elapsed - lead.as_secs_f64()).max(0.0));
+            self.declare_play_at(idx, Cause::FromSilence, start).await?;
+            if let Some(t) = start {
+                self.note_elapsed_ms((t * 1000.0) as u64);
             }
             let intent = FadeIntent::WakeTo { target_db, vol: saved_vol };
             let _ = self.start_fade_spec(FadeRequest { intent, dur, commit_logical: None }).await;
@@ -12672,6 +12672,53 @@ impl HypodjHandler {
                 }
             }
             let _ = self.player.set_volume(v).await;
+            // A saved PAUSE with a playable current comes back a genuinely paused deck
+            // at the saved playhead (task 01m8jjj): load it silently, seek, freeze -
+            // the same move `install_snapshot` makes for a Paused snapshot. Leaving it
+            // unloaded reported Stopped, which drops `elapsed` from `status` and has
+            // the next checkpoint write `stopped` over the saved position, so one
+            // restart while paused quietly turned a pause into a stop at 0:00.
+            let saved_pause = !offline_paused
+                && new_current.is_some()
+                && s.play_state == ResumePlayState::Paused;
+            if saved_pause {
+                let idx = new_current.expect("saved_pause implies a current index");
+                let elapsed = s.elapsed_secs.max(0.0);
+                let _ = self.player.set_volume(0).await;
+                // The playhead rides the LOAD (see `declare_play_at`). A raw stream
+                // has no seekable offset.
+                let start = (current_is_song && elapsed > 0.0).then_some(elapsed);
+                let loaded = match self.declare_play_at(idx, Cause::FromSilence, start).await {
+                    Ok(()) => self.player.pause().await.is_ok(),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "resume: could not load the paused entry; holding it paused unloaded");
+                        false
+                    }
+                };
+                if !loaded {
+                    // Whatever the load did, nothing may sound: stop the deck and hold
+                    // the entry under the pending-pause terminal instead, which a play
+                    // gesture resolves by loading it (`resume_by_loading_current`).
+                    let _ = self.player.stop().await;
+                }
+                // Paused is silent, so the real gain goes back now (mirrors
+                // `Terminal::Pause`) and a resume starts at the saved level.
+                let _ = self.player.set_volume(v).await;
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.live_gain_db = mpv_volume_to_db(v as f64);
+                    st.fading = false;
+                    // `declare_play` (from silence) retires the intent on its way in;
+                    // the saved state says Paused, so re-assert it.
+                    st.pending_pause = true;
+                    if !loaded {
+                        let head = st.head_qid();
+                        st.hold_head(head);
+                    }
+                }
+                self.note_elapsed_ms((elapsed * 1000.0) as u64);
+                self.notify_change();
+            }
             if offline_paused {
                 // Seeding the live-elapsed atomic with the saved position completes the
                 // pair the checkpoint reads - Paused plus a real elapsed - so the
@@ -12813,13 +12860,7 @@ impl HypodjHandler {
                     && self.player.can_crossfade()
                     && self.crossfade_skip_dur().is_some_and(|d| !d.is_zero());
                 if overlap {
-                    let qid = self.state.lock().unwrap().queue.get(idx).map(|it| QueueId(it.id));
-                    if let Some(q) = qid {
-                        self.state.lock().unwrap().head_start = Some((q, elapsed));
-                    }
-                    let r = self.declare_play(idx, Cause::Gesture).await;
-                    self.state.lock().unwrap().head_start = None;
-                    r?;
+                    self.declare_play_at(idx, Cause::Gesture, Some(elapsed)).await?;
                     self.note_elapsed_ms(snap.elapsed_ms);
                     self.notify_change();
                     self.reschedule_continuation_warm().await;
@@ -12838,11 +12879,8 @@ impl HypodjHandler {
                     .ok()
                     .and_then(|spec| spec.time_to_reach_db(AUDIBILITY_DB))
                     .unwrap_or(Duration::ZERO);
-                self.declare_play(idx, Cause::FromSilence).await?;
                 let seek_to = (elapsed - lead.as_secs_f64()).max(0.0);
-                if seek_to > 0.0 {
-                    let _ = self.player.seek(seek_to).await;
-                }
+                self.declare_play_at(idx, Cause::FromSilence, (seek_to > 0.0).then_some(seek_to)).await?;
                 self.note_elapsed_ms((seek_to * 1000.0) as u64);
                 let intent = FadeIntent::WakeTo { target_db, vol };
                 let _ = self
@@ -12854,11 +12892,8 @@ impl HypodjHandler {
                 // genuinely paused deck at the saved position rather than a stopped one
                 // pretending to be one. Nothing audible escapes - the load runs at mpv
                 // volume 0 and the pause lands before any ramp is installed.
-                self.declare_play(idx, Cause::FromSilence).await?;
                 let seek_to = snap.elapsed_ms as f64 / 1000.0;
-                if seek_to > 0.0 {
-                    let _ = self.player.seek(seek_to).await;
-                }
+                self.declare_play_at(idx, Cause::FromSilence, (seek_to > 0.0).then_some(seek_to)).await?;
                 if let Err(e) = self.player.pause().await {
                     return Err(e.to_string());
                 }
@@ -14287,6 +14322,32 @@ impl HypodjHandler {
     /// "play this" site makes (play N, playid, next/previous, MPRIS, plan Play /
     /// PlayNow, radio, autofill, continuation, the EOF advance). The cause says why;
     /// the engine decides how it sounds.
+    /// [`declare_play`](Self::declare_play) with the head starting `start` seconds in.
+    /// The position rides the LOAD itself (`head_start`, taken by the engine's load as
+    /// mpv's per-file `start=`), never a seek after it: a seek issued while the file
+    /// is still opening is silently lost, which is how a smooth restart used to wake
+    /// at 0:00 and a restored pause sat at the top of the track (task 01m8jjj).
+    ///
+    /// The start is set INSIDE the declaration and is retired by the next one, never
+    /// cleared when this call returns: the load may run later (a dip from a playing
+    /// deck loads in the fade terminal), and it must still find it.
+    async fn declare_play_at(&self, idx: usize, cause: Cause, start: Option<f64>) -> Result<(), String> {
+        let start = start.filter(|s| s.is_finite() && *s > 0.0);
+        let declared = self
+            .declare(cause, |st| {
+                let r = st.declare_head_at(idx, cause);
+                if let Some(secs) = start {
+                    st.head_start = st.queue.get(idx).map(|it| (QueueId(it.id), secs));
+                }
+                r
+            })
+            .await?;
+        match declared {
+            Some(_) => Ok(()),
+            None => Err("Bad song index".into()),
+        }
+    }
+
     async fn declare_play(&self, idx: usize, cause: Cause) -> Result<(), String> {
         let declared = self.declare(cause, |st| st.declare_head_at(idx, cause)).await?;
         match declared {
@@ -28522,11 +28583,10 @@ mod tests {
         assert_eq!(h.state.lock().unwrap().target_volume, 55);
     }
 
-    // restore of a Paused/Stopped snapshot rebuilds the queue + baseline volume
-    // but leaves playback STOPPED - no autoplay, no fade (an explicit stop
-    // survives the rebuild).
+    // restore of a Paused snapshot rebuilds the queue + baseline volume with no
+    // autoplay and no wake ramp: nothing becomes AUDIBLE on a paused resume.
     #[tokio::test(start_paused = true)]
-    async fn restore_paused_stays_stopped() {
+    async fn restore_paused_never_autoplays() {
         let Some((h, _events)) = handler_with_null_player() else { return };
         let s = ResumeState {
             schema_version: RESUME_SCHEMA_VERSION,
@@ -28542,10 +28602,41 @@ mod tests {
             excludes: Vec::new(),
         };
         h.restore(&s).await.unwrap();
-        assert_eq!(h.player.state(), PlayState::Stopped, "no autoplay on a paused resume");
+        assert_ne!(h.player.state(), PlayState::Playing, "no autoplay on a paused resume");
         assert!(!h.fade_active().await, "no wake ramp on a paused resume");
         assert_eq!(h.state.lock().unwrap().target_volume, 42);
         assert_eq!(h.state.lock().unwrap().queue.len(), 1);
+    }
+
+    /// TASK 01m8jjj, observed live: paused mid-song, a deploy restarted the daemon,
+    /// and it came back `state: stop` - which drops `elapsed` from `status`, and whose
+    /// next checkpoint writes `stopped` at 0 over the saved playhead. A saved PAUSE
+    /// must come back a PAUSE at the saved position, and round-trip through the very
+    /// next checkpoint unchanged. (The cached current makes this the online-shaped
+    /// arm: nothing about it is degraded, so the offline-paused path must not be what
+    /// carries it.)
+    #[tokio::test(start_paused = true)]
+    async fn restore_of_a_saved_pause_comes_back_paused_at_the_saved_playhead() {
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let dir = store_tmpdir("restore-saved-pause");
+        let store = open_store(&dir);
+        let cached = store_song("p-cached", 16);
+        commit_into(&store, &cached);
+        h.set_audio_store(store.clone());
+        let mut s = offline_resume_state(&["p-cached"], Some(0));
+        s.play_state = ResumePlayState::Paused;
+        s.elapsed_secs = 110.5;
+        h.restore(&s).await.expect("restore succeeds");
+
+        assert_eq!(h.reported_play_state(), PlayState::Paused, "a saved pause is not a stop");
+        assert_ne!(h.player.state(), PlayState::Playing, "and nothing plays");
+        let status = h.handle(MpdCommand::Status).await;
+        assert_eq!(pair(&status, "state"), Some("pause"));
+        assert_eq!(pair(&status, "elapsed"), Some("110.500"), "at the saved playhead");
+        let snap = h.resume_snapshot(h.last_elapsed_secs());
+        assert_eq!(snap.play_state, ResumePlayState::Paused, "the next checkpoint keeps the pause");
+        assert_eq!(snap.elapsed_secs, 110.5, "and the playhead");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // checkpoint() writes a real resume.toml to disk that loads back equal, and a

@@ -389,12 +389,20 @@ def truth_get(truth, path):
 
 
 def eval_truth(expr, truth):
-    m = re.fullmatch(r"\s*(\S+(?:\[[^\]]*\]\.\S+)?)\s*(==|!=|~|exists|absent)\s*(.*?)\s*", expr)
+    m = re.fullmatch(r"\s*(\S+(?:\[[^\]]*\]\.\S+)?)\s*(==|!=|>=|<=|~|exists|absent)\s*(.*?)\s*", expr)
     if not m:
         return False, f"bad expr {expr!r}"
     path, op, want = m.groups()
     got = truth_get(truth, path)
+    def num(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+    g, w = num(got), num(want)
     ok = {
+        ">=": g is not None and w is not None and g >= w,
+        "<=": g is not None and w is not None and g <= w,
         "==": got == want, "!=": got != want, "~": got is not None and want.lower() in got.lower(),
         "exists": got is not None, "absent": got is None,
     }[op]
@@ -520,10 +528,20 @@ def run_journey(bins, spec, state, work, seed, outroot):
         prev = start_daemon(bins, run, store, spec.get("store_queue_ahead"))
         try:
             for cmd in spec["before_restart"]:
-                mpd(cmd, timeout=30)
+                # `sleep N` lets the previous session's deck settle (a load, a pause
+                # fade) before the next command; everything else goes to the socket.
+                if cmd.startswith("sleep "):
+                    time.sleep(float(cmd.split()[1]))
+                else:
+                    mpd(cmd, timeout=30)
             time.sleep(2)
         finally:
             stop(prev)
+        saved = run / "state" / "resume.toml"
+        if saved.exists():
+            keep = [l for l in saved.read_text().splitlines()
+                    if l.startswith(("play_state", "elapsed_secs", "current"))]
+            log(f"{tag}: persisted", "; ".join(keep))
     set_net(start, work)
     daemon = start_daemon(bins, run, store, spec.get("store_queue_ahead"))
     try:

@@ -437,6 +437,9 @@ impl HypodjHandler {
                     || matches!(state.lock().unwrap().transit, Some(Transit::Overlap(_))),
                     || {
                         let mut st = self.state.lock().unwrap();
+                        // A start position belongs to the ONE declaration that names
+                        // it (see `declare_play_at`); every new declaration retires it.
+                        st.head_start = None;
                         let r = mutate(&mut st);
                         let v = st.target_volume;
                         st.logical_gain_db = mpv_volume_to_db(v as f64);
@@ -449,6 +452,7 @@ impl HypodjHandler {
                 .await
         } else {
             let mut st = self.state.lock().unwrap();
+            st.head_start = None;
             mutate(&mut st)
         };
         if cause.is_gesture() {
@@ -660,10 +664,22 @@ impl HypodjHandler {
     /// the caller to surface.
     async fn load(&self, play: &ResolvedPlay, rev: u64) -> Result<(), String> {
         self.set_store_playback_remote(!play.local);
-        self.state.lock().unwrap().loading_rev = Some(rev);
+        // A start position declared for THIS row (a restore into a saved pause) rides
+        // the load itself; taken here so it can never apply to a later load.
+        let start = {
+            let mut st = self.state.lock().unwrap();
+            st.loading_rev = Some(rev);
+            match st.head_start {
+                Some((q, secs)) if q == play.qid => {
+                    st.head_start = None;
+                    Some(secs)
+                }
+                _ => None,
+            }
+        };
         let loaded = self
             .player
-            .play_url(&KEY, play.song_id.clone(), Some(play.qid), &play.url, play.local)
+            .play_url_at(&KEY, play.song_id.clone(), Some(play.qid), &play.url, play.local, start)
             .await
             .map_err(|e| e.to_string());
         let mut st = self.state.lock().unwrap();

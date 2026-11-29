@@ -1,0 +1,48 @@
+id = "restart-paused"
+goal = "You paused near the end of a song, then the laptop rebuilt and the daemon restarted. It comes back paused at the same spot, ready to carry on."
+# The previous session played, scrubbed to ~110 s and paused; SIGTERM persisted
+# resume.toml. An explicit pause must survive the restart as a PAUSE at that
+# playhead, never a stop (which drops the position) nor an autoplay (task 01m8jjj).
+start = "online"
+states = ["online"]
+before_restart = [
+  'findadd album "Held Harbour"',
+  'play 0',
+  'sleep 3',
+  'seekcur 110',
+  'sleep 1',
+  'pause 1',
+  'sleep 2',
+]
+min_steps = 0
+step_budget = 1
+script = [
+  "wait 3",
+  "snap deck",
+  "mpd pause 0",
+  "wait 2",
+  "snap resumed",
+]
+
+[[check]]
+name = "the daemon comes back paused, not stopped"
+severity = "S0"
+at = 2
+truth = ["status.state == pause", "status.song == 0"]
+
+[[check]]
+name = "at the playhead it was paused on"
+severity = "S0"
+at = 2
+truth = ["status.elapsed >= 105", "status.elapsed <= 115"]
+
+[[check]]
+name = "the screen says paused"
+severity = "S1"
+at = 2
+transport_matches = true
+
+[[check]]
+name = "play carries on from that spot, not from the top"
+severity = "S0"
+truth = ["status.state == play", "status.song == 0", "status.elapsed >= 105"]

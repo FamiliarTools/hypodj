@@ -1,0 +1,5 @@
+wait 3
+snap deck
+exec python3 -I /tmp/hypodj-usability-3914247/mpdsend.py 'pause 0'
+wait 2
+snap resumed

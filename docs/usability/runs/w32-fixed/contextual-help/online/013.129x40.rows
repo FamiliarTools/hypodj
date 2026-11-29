@@ -1,0 +1,40 @@
+>  nothing playing                   Queue  Albums  Lists  DJ  Find                                                   server online
+   press : and say what to play,    Queue - 3 song┌Help (1/34)  j/k scroll  Esc closes──────────────────────────────┐
+>  or Tab to browse albums            1. Harbour L│Info keys                                                        │      on disk
+~  next  Harbour Lights · Fixture     2. Moorings │j / k          scroll a line                                     │      on disk
+~  Band · on disk · +2 more           3. Low Tide │pgdn / pgup    scroll a page                                     │      on disk
+~                                                 │i / esc / q    close the card                                    │
+~                                                 │?              this help                                         │
+                                                  │                                                                 │
+                                                  │View                                                             │
+~                                                 │tab            next view                                         │
+~                                                 │S-tab          previous view                                     │
+                                                  │1 / F1         Queue                                             │
+                                                  │2 / F2         Albums                                            │
+~                                                 │3 / F3         Lists (playlists)                                 │
+~                                                 │4 / F4         DJ (ask in words)                                 │
+~                                                 │5 / F5         Find (library query)                              │
+                                                  │                                                                 │
+                                                  │Navigation                                                       │
+~                                                 │j / down / C-n move cursor down                                  │
+~                                                 │k / up / C-p   move cursor up                                    │
+~                                                 │g              jump to top                                       │
+~                                                 │G              jump to bottom                                    │
+~                                                 │P              jump to the playing song [queue]                  │
+~                                                 │}              next result section (Search) [browse]             │
+~                                                 │{              previous result section (Search) [browse]         │
+                                                  │                                                                 │
+                                                  │Playback                                                         │
+~                                                 │p              play / pause                                      │
+~                                                 │>              next track                                        │
+~                                                 │<              previous track                                    │
+~                                                 │C-f            scrub forward 5s                                  │
+~                                                 │C-b            scrub back 5s                                     │
+~                                                 │r              endless radio from this row                       │
+~                                                 │z              toggle random order                               │
+~                                                 │e              toggle repeat (the queue)                         │
+~                                                 │y              toggle single (stop after this track)             │
+~                                                 │R              toggle consume (drop played tracks)               │
+                                                  │                                                                 │
+                                                  └─────────────────────────────────────────────────────────────────┘
+~ ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁  offline: all 3 songs  ? help

@@ -1,0 +1,40 @@
+ nothing playing                   Queue  Albums  Lists  DJ  Find                                                      no network
+ press : and say what to play,    Queue - 6 songs
+ or Tab to browse albums            1. Harbour Lights - Fixture Band                                                     on disk
+ next  Harbour Lights · Fixture     2. Moorings - Fixture Band                                                           on disk
+ Band · on disk · +5 more           3. Low Tide - Fixture Band                                                           on disk
+                                    4. Ascent - Fixture Band                                                             on disk
+                                    5. Ridge Line - Fixture Band                                                     stream only
+                                    6. Thin Air - Fixture Band                                                       stream only
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Tab or 1-5 switch views now; F1-F5 retire next release

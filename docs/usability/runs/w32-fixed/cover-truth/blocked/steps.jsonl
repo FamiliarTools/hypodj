@@ -1,0 +1,15 @@
+{"n":0,"step":"start","t_ms":640,"settled":true,"settle_ms":630}
+{"n":1,"step":"key F2","t_ms":1431,"settled":true,"settle_ms":781}
+{"n":2,"step":"wait 6","t_ms":8141,"settled":true,"settle_ms":666}
+{"n":3,"step":"key Right","t_ms":8755,"settled":true,"settle_ms":604}
+{"n":4,"step":"key Enter","t_ms":9539,"settled":true,"settle_ms":775}
+{"n":5,"step":"key Right","t_ms":10165,"settled":true,"settle_ms":616}
+{"n":6,"step":"key Space","t_ms":10856,"settled":true,"settle_ms":681}
+{"n":7,"step":"wait 10","t_ms":21570,"settled":true,"settle_ms":651}
+{"n":8,"step":"snap cover-drawn","t_ms":22198,"settled":true,"settle_ms":617}
+{"n":9,"step":"exec nft delete table inet hjblock 2>/dev/null; ip addr replace 10.77.0.1/24 dev srv0 2>/dev/null; nft -f /tmp/hypodj-usability-3914247/block.nft; echo blocked > /tmp/hypodj-usability-3914247/world","t_ms":22856,"settled":true,"settle_ms":629,"exit":0}
+{"n":10,"step":"key >","t_ms":23540,"settled":true,"settle_ms":675}
+{"n":11,"step":"key >","t_ms":24838,"settled":true,"settle_ms":1288}
+{"n":12,"step":"key >","t_ms":26577,"settled":true,"settle_ms":1720}
+{"n":13,"step":"wait 3","t_ms":30296,"settled":true,"settle_ms":700}
+{"n":14,"step":"snap after-the-skip","t_ms":30912,"settled":true,"settle_ms":606}
