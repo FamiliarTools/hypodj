@@ -1634,6 +1634,15 @@ where
     F: std::future::Future<Output = ()>,
 {
     r.play(0).await;
+    adv_start_from_pause_at(r, 0, tag, trigger).await
+}
+
+/// [`adv_start_from_pause`] over a row the caller already started (`_row` names it
+/// for the reader).
+async fn adv_start_from_pause_at<F>(r: &Rig, _row: usize, tag: &str, trigger: F) -> (f64, f64, Vec<f64>)
+where
+    F: std::future::Future<Output = ()>,
+{
     tokio::time::sleep(Duration::from_millis(1500)).await;
     r.h.handle(MpdCommand::Pause(Some(true))).await;
     adv_fade_landed(r, &format!("{tag}-pause")).await;
@@ -1659,6 +1668,19 @@ where
     }
     eprintln!("ADV {tag}: before={before} after={after} vols[..12]={:?}", &vols[..vols.len().min(12)]);
     (before, after, vols)
+}
+
+/// The loudest audible deck volume every sample for 2 s.
+async fn adv_sample_vols(r: &Rig) -> Vec<f64> {
+    let t0 = tokio::time::Instant::now();
+    let mut vols = Vec::new();
+    while t0.elapsed() < Duration::from_millis(2000) {
+        let (probes, _) = r.h.player.witness_probe().await;
+        vols.push(probes.iter().filter(|p| src_of(p).is_some()).map(|p| p.volume).fold(0.0, f64::max));
+        tokio::time::sleep(Duration::from_millis(SAMPLE_MS)).await;
+    }
+    eprintln!("ADV vols[..12]={:?}", &vols[..vols.len().min(12)]);
+    vols
 }
 
 /// A start out of a pause is startle-safe: the first ~60 ms are far below the level
@@ -1724,5 +1746,59 @@ fn adv_explicit_play_while_paused_restarts_ramped() {
             adv_start_from_pause(&r, "play-1", async { r.h.handle(MpdCommand::Play(Some(1))).await; }).await;
         assert!(after < 1.5, "play 1 starts B at its top: {after}");
         assert_ramped("play-1", &vols);
+    }));
+}
+
+/// t:01m8k2v. `next` / `previous` while paused PLAY the target, as real MPD does
+/// (`PlayerControl::Play` unpauses a paused player), rising from silence through the
+/// fade slot - they used to load it at the full baseline.
+#[test]
+#[ignore = "live libmpv ao=null: skip while paused plays the target, ramped"]
+fn adv_skip_while_paused_plays_ramped() {
+    adv_run(|port| Box::pin(async move {
+        let r = Rig::new(port, &["A", "B"]).await;
+        let (_, after, vols) =
+            adv_start_from_pause(&r, "next-paused", async { r.h.handle(MpdCommand::Next).await; }).await;
+        assert!(after < 1.5, "next starts B at its top: {after}");
+        assert_ramped("next-paused", &vols);
+        let st = snap(&r.h, "next-paused-final").await;
+        assert_eq!(st.get("state").map(String::as_str), Some("play"));
+        assert_eq!(st.get("song").map(String::as_str), Some("1"));
+
+        let r = Rig::new(port, &["A", "B"]).await;
+        r.h.handle(MpdCommand::Play(Some(1))).await;
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let (_, after, vols) = adv_start_from_pause_at(&r, 1, "prev-paused", async {
+            r.h.handle(MpdCommand::Previous).await;
+        })
+        .await;
+        assert!(after < 1.5, "previous starts A at its top: {after}");
+        assert_ramped("prev-paused", &vols);
+        assert_eq!(snap(&r.h, "prev-paused-final").await.get("song").map(String::as_str), Some("0"));
+    }));
+}
+
+/// t:01m8k2v. A start from a STOPPED deck (`play`, `play N`, `next`) rises from silence
+/// too: there is no stopped-deck exception to the startle-safe rule.
+#[test]
+#[ignore = "live libmpv ao=null: play from a stopped deck ramps"]
+fn adv_play_from_stopped_ramped() {
+    adv_run(|port| Box::pin(async move {
+        for (tag, cmd) in [
+            ("play-stopped", MpdCommand::Play(None)),
+            ("play-1-stopped", MpdCommand::Play(Some(1))),
+            ("next-stopped", MpdCommand::Next),
+        ] {
+            let r = Rig::new(port, &["A", "B", "C"]).await;
+            r.play(0).await;
+            r.h.handle(MpdCommand::Stop).await;
+            adv_fade_landed(&r, &format!("{tag}-stop")).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(snap(&r.h, tag).await.get("state").map(String::as_str), Some("stop"));
+            r.h.handle(cmd).await;
+            let vols = adv_sample_vols(&r).await;
+            assert_ramped(tag, &vols);
+            assert_eq!(snap(&r.h, &format!("{tag}-final")).await.get("state").map(String::as_str), Some("play"));
+        }
     }));
 }

@@ -1,0 +1,37 @@
+id = "restart-offline-no-store"
+goal = "A daemon with no offline mirror restarts while the server is gone. Your queue still comes back, every song named, held where you were, and it plays on once the server is back."
+# No [store]: before t:01m8hrd a transient failure aborted the whole restore, so the
+# queue came back EMPTY. The rows are now rebuilt from the metadata resume.toml saved,
+# held PAUSED (nothing can play until the server answers).
+start = "{state}"
+states = ["blocked", "no_network"]
+store = false
+before_restart = [
+  'findadd album "Held Harbour"',
+  'findadd album "Stream Summit"',
+  'play 1',
+  'sleep 3',
+]
+min_steps = 0
+step_budget = 1
+script = [
+  "wait 3",
+  "key F1",
+  "wait 2",
+  "snap queue",
+]
+
+[[check]]
+name = "the whole queue came back, held at the saved row"
+severity = "S0"
+truth = ["status.playlistlength >= 2", "status.song == 1", "status.state == pause"]
+
+[[check]]
+name = "the rows keep their names (no raw ids)"
+severity = "S0"
+truth = ["playlistinfo[Title=Thin Air].Album == Stream Summit", "playlistinfo[Title=Ridge Line].Artist == Fixture Band"]
+
+[[check]]
+name = "the queue on screen names them"
+severity = "S0"
+screen_require_re = ["Thin Air", "Ridge Line"]

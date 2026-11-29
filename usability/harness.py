@@ -247,7 +247,7 @@ def deck_region(text):
     return split_regions(text)[0]
 
 
-def start_daemon(bins, run, store, queue_ahead=None):
+def start_daemon(bins, run, store, queue_ahead=None, store_enable=True):
     home, xdg, state = run / "home", run / "xdg", run / "state"
     for d in (home, xdg, state):
         d.mkdir(parents=True, exist_ok=True)
@@ -272,7 +272,7 @@ auto = false
 state_dir = "{state}"
 
 [store]
-enable = true
+enable = {"true" if store_enable else "false"}
 dir = "{store}"
 """ + (f"queue_ahead = {queue_ahead}\n" if queue_ahead is not None else ""))
     env = {"HOME": str(home), "XDG_RUNTIME_DIR": str(xdg), "HYPODJ_AUDIO": "null",
@@ -525,7 +525,7 @@ def run_journey(bins, spec, state, work, seed, outroot):
         # A previous session, online: queue what the spec asks, let SIGTERM persist
         # resume.toml, then the journey's daemon starts on that same state dir.
         set_net("online", work)
-        prev = start_daemon(bins, run, store, spec.get("store_queue_ahead"))
+        prev = start_daemon(bins, run, store, spec.get("store_queue_ahead"), spec.get("store", True))
         try:
             for cmd in spec["before_restart"]:
                 # `sleep N` lets the previous session's deck settle (a load, a pause
@@ -543,7 +543,7 @@ def run_journey(bins, spec, state, work, seed, outroot):
                     if l.startswith(("play_state", "elapsed_secs", "current"))]
             log(f"{tag}: persisted", "; ".join(keep))
     set_net(start, work)
-    daemon = start_daemon(bins, run, store, spec.get("store_queue_ahead"))
+    daemon = start_daemon(bins, run, store, spec.get("store_queue_ahead"), spec.get("store", True))
     try:
         script = outdir / "script.pump"
         script.write_text(render_script(spec, state, work))

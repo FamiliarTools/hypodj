@@ -76,7 +76,7 @@ use crate::station_identity::{
     StationIdentity, NTS_CATALOGUE_CACHE_KEY, NTS_LIVE_URL, NTS_MIXTAPES_URL,
 };
 use crate::resume::{
-    build_shutdown_fade, store_atomic, ResumeItem, ResumePlayState, ResumeState,
+    build_shutdown_fade, ResumeItem, ResumePlayState, ResumeState,
     RESUME_SCHEMA_VERSION,
 };
 use crate::store::{AudioStore, StoreWaiting};
@@ -3332,6 +3332,9 @@ pub struct HypodjHandler {
     /// store's server-back edge. Purely COSMETIC state - persistence stores ids, so a
     /// placeholder that is never refreshed costs a title, never a lost entry.
     restore_placeholders: Mutex<Vec<SongId>>,
+    /// What the last resume checkpoint WROTE (see [`Self::checkpoint`]), so an
+    /// unchanged snapshot is never rewritten and a position-only one is paced by size.
+    checkpoint_memo: Mutex<Option<CheckpointMemo>>,
     /// How many CONSECUTIVE errored EOFs the auto-advance has taken with NO audio
     /// flowing in between. The fuse behind [`MAX_CONSECUTIVE_EOF_FAILURES`]: reset by
     /// any evidence that a track actually PLAYED - a live playback position
@@ -4048,6 +4051,7 @@ impl HypodjHandler {
             ),
             store_skip_pin: Mutex::new(None),
             restore_placeholders: Mutex::new(Vec::new()),
+            checkpoint_memo: Mutex::new(None),
             consecutive_eof_failures: AtomicU32::new(0),
             walk_origin_qid: AtomicU64::new(0),
             audible_qid: AtomicU64::new(0),
@@ -10464,6 +10468,7 @@ impl HypodjHandler {
     /// by the daemon when a state dir resolves; absent => resume disabled.
     pub fn set_state_path(&self, p: PathBuf) {
         *self.state_path.lock().unwrap() = Some(p);
+        *self.checkpoint_memo.lock().unwrap() = None;
     }
 
     /// Register the configured end-of-queue CONTINUATION station (a Navidrome station
@@ -10626,6 +10631,11 @@ impl HypodjHandler {
 
     /// The store handle, CLONED OUT under a short lock so no store call ever runs
     /// with a handler lock held.
+    /// Whether an offline store is registered.
+    pub fn has_audio_store(&self) -> bool {
+        self.audio_store.lock().unwrap().is_some()
+    }
+
     pub(crate) fn audio_store(&self) -> Option<Arc<AudioStore>> {
         self.audio_store.lock().unwrap().clone()
     }
@@ -11443,11 +11453,17 @@ impl HypodjHandler {
         }
     }
 
+    /// How many offline-restored rows still await the server's metadata.
+    pub fn restore_refresh_pending(&self) -> usize {
+        self.restore_placeholders.lock().unwrap().len()
+    }
+
     /// Refresh the ID-ONLY PLACEHOLDERS an offline [`Self::restore`] installed, now
     /// that the server has answered again. Returns how many entries were filled in.
     ///
     /// Driven by the store's server-back edge (the reconciler fires it after a pass
-    /// whose `getStarred2` succeeded), so no new timer and no polling exists for it.
+    /// whose `getStarred2` succeeded) or, with no store, by the daemon's bounded retry
+    /// loop ([`Self::restore_refresh_pending`] says when it can stop).
     /// Cheap and idempotent: with nothing pending it returns at once, which is the
     /// case on every pass but the one after an offline start.
     ///
@@ -12690,6 +12706,16 @@ impl HypodjHandler {
     /// [`store_atomic`]. A missing state path (resume disabled) is a silent no-op;
     /// a write error is logged warn, NEVER fatal.
     pub async fn checkpoint(&self, elapsed_secs: f64) {
+        self.checkpoint_inner(elapsed_secs, false).await
+    }
+
+    /// The SHUTDOWN checkpoint: [`Self::checkpoint`] with the size pacing off, so the
+    /// final playhead always lands (an unchanged snapshot is still skipped).
+    pub async fn checkpoint_final(&self, elapsed_secs: f64) {
+        self.checkpoint_inner(elapsed_secs, true).await
+    }
+
+    async fn checkpoint_inner(&self, elapsed_secs: f64, force: bool) {
         let path = self.state_path.lock().unwrap().clone();
         let Some(path) = path else { return };
         let snap = self.resume_snapshot(elapsed_secs);
@@ -12703,8 +12729,42 @@ impl HypodjHandler {
             tracing::debug!(path = %path.display(), "resume checkpoint skipped (empty stopped deck; preserving saved queue)");
             return;
         }
-        if let Err(e) = store_atomic(&path, &snap) {
-            tracing::warn!(error = %e, path = %path.display(), "resume checkpoint write failed");
+        // WRITE ONLY WHAT CHANGED (t:01m8hrm). The file is a whole-file rewrite of
+        // ~380 B per row, and the loop asks every 12 s while playing: 20k rows was 7.7 MB
+        // every 12 s, 55 GB a day of SSD wear for a playhead. MPD's own rule is the
+        // seed (`StateFile::IsModified`: a hash of the queue version, the state and the
+        // elapsed second - an unchanged state is never written; its interval is 2 min):
+        //   - a snapshot identical to the last write (paused, stopped, idle) is skipped;
+        //   - a POSITION-ONLY change is paced by size: at most every
+        //     `max(12 s, bytes / CHECKPOINT_BYTES_PER_SEC)`, so a 20-row file keeps the
+        //     12 s cadence and a 7.7 MB one rewrites about every half hour;
+        //   - every other change (a row, the current entry, the state, the volume) is
+        //     written at once, so a crash loses at most the position inside the
+        //     current track, never a queue edit. Shutdown is the same call, and its
+        //     final position is a position-only change, so it is forced below.
+        // ONE serialization: both hashes read the body itself, minus its top-level
+        // timestamp line (and, for the shape, the playhead line).
+        let body = crate::resume::to_toml(&snap);
+        let (full, shape) = checkpoint_hashes(&body);
+        let now = tokio::time::Instant::now();
+        {
+            let memo = self.checkpoint_memo.lock().unwrap();
+            if let Some(m) = memo.as_ref() {
+                if m.full == full {
+                    return;
+                }
+                if !force && m.shape == shape {
+                    let pace = Duration::from_secs(12)
+                        .max(Duration::from_secs_f64(body.len() as f64 / CHECKPOINT_BYTES_PER_SEC));
+                    if now.saturating_duration_since(m.at) < pace {
+                        return;
+                    }
+                }
+            }
+        }
+        match crate::resume::atomic_write_bytes(&path, body.as_bytes()) {
+            Ok(()) => *self.checkpoint_memo.lock().unwrap() = Some(CheckpointMemo { full, shape, at: now }),
+            Err(e) => tracing::warn!(error = %e, path = %path.display(), "resume checkpoint write failed"),
         }
     }
 
@@ -12736,14 +12796,10 @@ impl HypodjHandler {
     /// Failure handling distinguishes the TWO reasons a persisted song fails to
     /// re-resolve, by error KIND (not a count heuristic):
     ///
-    /// - A TRANSIENT failure ([`SubsonicError::Request`] surfaced as a non-
-    ///   NotFound error - the backend not yet reachable at daemon start, a
-    ///   transport error) ABORTS the WHOLE restore with Err WITHOUT mutating
-    ///   State, leaving resume.toml intact so the next start retries once the
-    ///   backend is up. A transient outage must never drop entries and let the
-    ///   checkpoint loop clobber the saved session with an empty queue. (With an
-    ///   offline store registered this becomes the OFFLINE ARM below, which keeps
-    ///   every id instead of aborting - a strictly better answer to the same fact.)
+    /// - A TRANSIENT failure (the backend not yet reachable at daemon start, a
+    ///   transport error) switches to the OFFLINE ARM below: it never drops an entry,
+    ///   so the checkpoint loop can never clobber the saved session with a short or
+    ///   empty queue.
     /// - A PERMANENT NotFound ([`SubsonicError::NotFound`], Subsonic API code 70
     ///   - the song was authoritatively deleted from the library) SKIPS just that
     ///   one entry and keeps rebuilding the rest. All-or-nothing here would let a
@@ -12751,17 +12807,17 @@ impl HypodjHandler {
     ///   empty-stopped checkpoint guard refuses to rewrite resume.toml, so the
     ///   dead id is never pruned), permanently losing the whole saved session.
     ///
-    /// THE OFFLINE ARM (only when an [`AudioStore`] is registered): the first
-    /// transient failure flips the rest of the restore OFFLINE instead of aborting.
-    /// Each remaining id then resolves store-first, from the sidecar-embedded `Song`;
-    /// an id with NO cached entry becomes a MINIMAL ID-ONLY PLACEHOLDER rather than
-    /// being dropped, so the installed queue has exactly the saved queue's length and
-    /// the checkpoint loop cannot persist a shrunken session - the never-shrink
-    /// guarantee is preserved, not traded away. A placeholder is still attempt-playable
-    /// (a stream URL needs only the id) and its title falls back to the id until
-    /// [`Self::refresh_restore_placeholders`] fills it in on the server-back edge.
-    /// With no store the transient abort stands exactly as before - there is nothing
-    /// local to degrade to, and the saved file must survive for the next start.
+    /// THE OFFLINE ARM: the first transient failure flips the rest of the restore
+    /// OFFLINE instead of aborting. Each remaining id then resolves store-first (when an
+    /// [`AudioStore`] is registered), from the sidecar-embedded `Song`; any other id is
+    /// rebuilt from the display metadata resume.toml saved beside it (a bare id for an
+    /// older file), so the installed queue has exactly the saved queue's length and the
+    /// checkpoint loop cannot persist a shrunken session. With no store this used to
+    /// ABORT, which came up empty on every restart while the server was down
+    /// (t:01m8hrd); the abort bought nothing once the rows themselves are kept. A held
+    /// current entry that is not playable from local bytes restores PAUSED at the saved
+    /// playhead, and every offline-restored id waits on the refresh list for
+    /// [`Self::refresh_restore_placeholders`].
     pub async fn restore(&self, s: &ResumeState) -> Result<(), String> {
         // 1. Rebuild the queue entries. A raw Stream is verbatim; a Song is
         //    re-resolved from Subsonic (we persisted only its id). Track how the
@@ -12785,9 +12841,9 @@ impl HypodjHandler {
                     let song_id = SongId(id.clone());
                     // Already degraded: no server call at all for the rest of the
                     // queue. Store-first, else a placeholder.
-                    if let (true, Some(store)) = (offline, store.as_ref()) {
+                    if offline {
                         entries.push(QueueEntry::Song(offline_restore_song(
-                            store,
+                            store.as_deref(),
                             &song_id,
                             item,
                             &mut placeholders,
@@ -12817,32 +12873,22 @@ impl HypodjHandler {
                             }
                             continue;
                         }
-                        Err(e) => match store.as_ref() {
-                            // OFFLINE DEGRADE: keep every id, resolve what is cached,
-                            // placeholder the rest. Nothing is dropped, so a transient
-                            // outage can never shrink the saved queue.
-                            Some(store) => {
-                                tracing::warn!(id, error = %e, "resume: server unreachable; restoring the rest of the queue from the offline store");
-                                offline = true;
-                                QueueEntry::Song(offline_restore_song(
-                                    store,
-                                    &song_id,
-                                    item,
-                                    &mut placeholders,
-                                ))
-                            }
-                            // A TRANSIENT re-resolution failure (backend not yet
-                            // reachable when the daemon restarts before Navidrome
-                            // is up, a transport error) MUST NOT drop the song:
-                            // dropping entries yields a short/empty queue that the
-                            // checkpoint loop then writes back over the good
-                            // resume.toml. Abort the WHOLE restore without mutating
-                            // State so the on-disk file survives for the next start
-                            // (a retry once the backend is up).
-                            None => {
-                                tracing::warn!(id, error = %e, "resume: song not resolvable (transient); aborting restore to preserve saved queue");
-                                return Err(format!("resume: song {id} unresolvable: {e}"));
-                            }
+                        // OFFLINE DEGRADE: keep every id. What the mirror holds
+                        // resolves from its sidecar; every other row is rebuilt from
+                        // the metadata resume.toml saved beside its id and held
+                        // (t:01m8hrd: with no store this used to ABORT the whole
+                        // restore, so a restart while the server was down came up
+                        // empty). Nothing is dropped, so a transient outage can never
+                        // shrink the saved queue the checkpoint then persists.
+                        Err(e) => {
+                            tracing::warn!(id, error = %e, store = store.is_some(), "resume: server unreachable; holding the rest of the queue from saved metadata");
+                            offline = true;
+                            QueueEntry::Song(offline_restore_song(
+                                store.as_deref(),
+                                &song_id,
+                                item,
+                                &mut placeholders,
+                            ))
                         },
                     }
                 }
@@ -13458,6 +13504,9 @@ impl HypodjHandler {
     #[cfg(test)]
     pub(crate) async fn play_for_test(&self, idx: usize) {
         let _ = self.declare_play(idx, Cause::Gesture).await;
+        // A start from rest rises through the fade slot; a test that asks for a
+        // playing deck means one settled at the baseline, with an empty slot.
+        self.settle_fades_for_test().await;
     }
 
     /// TEST-ONLY: perform an off-spine `next` (mutates the current index while
@@ -14754,39 +14803,50 @@ impl HypodjHandler {
     /// which is exactly `pause 0` (the same ramp through the one fade slot, and the
     /// nothing-loaded terminal's load); with no argument otherwise it plays the
     /// current row (or the first). An EXPLICIT row while paused restarts that row as
-    /// real MPD does, but from silence: a FromSilence declaration (the engine takes a
-    /// mid-fade deck down first and loads at the floor) and then the resume ramp up to
-    /// the baseline - never the hard load at full level a paused deck used to get.
+    /// real MPD does; [`Self::declare_play`] makes that start rise from silence.
     async fn play_gesture(&self, idx: Option<usize>) -> Result<(), String> {
-        let paused = self.reported_play_state() == PlayState::Paused;
         let Some(idx) = idx else {
-            if paused {
+            if self.reported_play_state() == PlayState::Paused {
                 return self.set_pause(Some(false)).await.map_err(|e| e.to_string());
             }
             let idx = self.state.lock().unwrap().current().unwrap_or(0);
             return self.declare_play(idx, Cause::Gesture).await;
         };
-        if !paused {
-            return self.declare_play(idx, Cause::Gesture).await;
-        }
-        self.declare_play(idx, Cause::FromSilence).await?;
-        let vol = self.state.lock().unwrap().target_volume;
-        let dur = self.pause_fade_dur();
-        let intent = FadeIntent::ResumeIn { target_db: mpv_volume_to_db(vol as f64), vol };
-        let _ = self.start_fade_spec(FadeRequest { intent, dur, commit_logical: None }).await;
-        Ok(())
+        self.declare_play(idx, Cause::Gesture).await
     }
 
     /// DECLARE the row at `idx` the head and drive the room to it: the call every
     /// "play this" site makes (play N, playid, next/previous, MPRIS, plan Play /
     /// PlayNow, radio, autofill, continuation, the EOF advance). The cause says why;
     /// the engine decides how it sounds.
+    ///
+    /// EVERY START IS STARTLE-SAFE (t:01m8k2v). A human gesture onto a deck that is not
+    /// running - paused, or stopped - has nothing to crossfade or dip from, and
+    /// the engine's Gesture path re-asserts the full baseline before loading: a `next`
+    /// while paused, a `play` from a stopped deck, a plan Play, an MPRIS skip, all used
+    /// to land the first buffer at full level. Such a gesture is declared FROM SILENCE
+    /// instead (the engine takes any mid-fade deck down and loads at the floor) and then
+    /// rises through the ONE fade slot on the same ResumeIn ramp `pause 0` uses. It
+    /// PLAYS, as real MPD does: `PlayerControl::Play` unpauses a paused player, so `next`
+    /// while paused starts the next song.
     async fn declare_play(&self, idx: usize, cause: Cause) -> Result<(), String> {
+        // The RAW deck decides, not the reported state: a deck still sounding (a
+        // clear or pause fading out) is carried by the engine's own crossfade/dip,
+        // which already rises the new source; only a deck that is silent by
+        // construction (paused, stopped, idle) needs the rise from here.
+        let from_rest = cause == Cause::Gesture && self.player.state() != PlayState::Playing;
+        let cause = if from_rest { Cause::FromSilence } else { cause };
         let declared = self.declare(cause, |st| st.declare_head_at(idx, cause)).await?;
-        match declared {
-            Some(_) => Ok(()),
-            None => Err("Bad song index".into()),
+        if declared.is_none() {
+            return Err("Bad song index".into());
         }
+        if from_rest {
+            let vol = self.state.lock().unwrap().target_volume;
+            let dur = self.pause_fade_dur();
+            let intent = FadeIntent::ResumeIn { target_db: mpv_volume_to_db(vol as f64), vol };
+            let _ = self.start_fade_spec(FadeRequest { intent, dur, commit_logical: None }).await;
+        }
+        Ok(())
     }
 
     /// Remove queue entry `pos` AS A DECLARATION OF THE NEW STATE. A row that is not
@@ -14978,6 +15038,41 @@ impl HypodjHandler {
     }
 }
 
+/// The average write rate a POSITION-ONLY resume checkpoint may cost (see
+/// [`HypodjHandler::checkpoint`]): 4 KiB/s keeps the 12 s cadence up to a 48 KiB file
+/// (about 130 rows) and stretches it linearly beyond.
+const CHECKPOINT_BYTES_PER_SEC: f64 = 4096.0;
+
+/// What the last resume checkpoint wrote: the hash of the whole snapshot (minus its
+/// timestamp), of its shape (minus the playhead too), and when.
+struct CheckpointMemo {
+    full: u64,
+    shape: u64,
+    at: tokio::time::Instant,
+}
+
+/// (whole-snapshot hash, shape hash) of a serialized resume body: the
+/// `saved_at_unix` line never counts, and the shape also skips `elapsed_secs`. Both
+/// keys are plain top-level values, so they are whole lines before any table.
+fn checkpoint_hashes(body: &str) -> (u64, u64) {
+    use std::hash::Hasher;
+    let mut full = std::collections::hash_map::DefaultHasher::new();
+    let mut shape = std::collections::hash_map::DefaultHasher::new();
+    for line in body.lines() {
+        if line.starts_with("saved_at_unix = ") {
+            continue;
+        }
+        full.write(line.as_bytes());
+        full.write_u8(b'\n');
+        if line.starts_with("elapsed_secs = ") {
+            continue;
+        }
+        shape.write(line.as_bytes());
+        shape.write_u8(b'\n');
+    }
+    (full.finish(), shape.finish())
+}
+
 /// Resolve ONE saved song id with no server: the offline restore arm's per-entry
 /// decision. The sidecar-embedded [`Song`] is real metadata (title, artist, duration,
 /// everything the mirror recorded); with no cached entry the id becomes a
@@ -14988,17 +15083,19 @@ impl HypodjHandler {
 /// Dropping the id instead is what this exists to prevent: a shrunken queue is what
 /// the checkpoint loop would then persist over the good resume.toml.
 fn offline_restore_song(
-    store: &AudioStore,
+    store: Option<&AudioStore>,
     id: &SongId,
     saved: &ResumeItem,
     placeholders: &mut Vec<SongId>,
 ) -> Song {
-    match store.cached_song(id) {
+    // EVERY offline-restored id joins the refresh list, mirror-held or not: the
+    // sidecar is the metadata of the day it was cached (a retag, a new cover, a star
+    // flipped elsewhere), and a row restored from it would otherwise never hear from
+    // the server again for the life of the process (t:01m8hrm).
+    placeholders.push(id.clone());
+    match store.and_then(|s| s.cached_song(id)) {
         Some(song) => song,
-        None => {
-            placeholders.push(id.clone());
-            remembered_song(id, saved)
-        }
+        None => remembered_song(id, saved),
     }
 }
 
@@ -16096,8 +16193,8 @@ impl MpdHandler for HypodjHandler {
                 self.note_early_skip();
                 // A manual `next` always advances (single governs only auto-advance);
                 // random/repeat/consume are honored via plan_next. The transition
-                // itself is startle-safe: declare_play dips through silence when
-                // playing, falling back to a plain load when paused/stopped.
+                // itself is startle-safe: declare_play dips or crossfades when
+                // playing, and rises from silence when paused/stopped.
                 match self.plan_next(false) {
                     Some(idx) => match self.declare_play(idx, Cause::Gesture).await {
                         Ok(()) => MpdResponse::ok(),
@@ -18983,6 +19080,8 @@ mod tests {
             h.handle(MpdCommand::Add(NTS.to_string())).await;
         }
         h.handle(MpdCommand::Play(Some(0))).await;
+        // The start rises from silence; "playing" means settled at the baseline.
+        h.settle_fades_for_test().await;
         Some((h, events))
     }
 
@@ -19179,6 +19278,7 @@ mod tests {
         h.enqueue_song_for_test(playlist_test_song("s-0")).await;
         h.enqueue_song_for_test(playlist_test_song("s-1")).await;
         h.handle(MpdCommand::Play(Some(0))).await;
+        h.settle_fades_for_test().await;
 
         h.on_position(Duration::from_secs(30)).await;
         assert!(!overlapping(&h), "not near the end yet");
@@ -21521,6 +21621,8 @@ mod tests {
         // Genuinely play C (the last / draining Song) so the deck is Playing (the arm
         // predicate gates on it); the warmed slot then models a landed prefetch.
         h.play_for_test(2).await;
+        // Count only what the edit below drops (the start's own funnel may drop first).
+        probe.drop.store(0, std::sync::atomic::Ordering::Relaxed);
         install_warmed_slot(&h, 500, NTS);
         // Remove A (position 1): C stays the last draining Song, so the warm re-arms.
         h.plan_queue_edit(&crate::plan::Action::Remove {
@@ -27880,6 +27982,7 @@ mod tests {
         let Some((h, _events)) = handler_with_null_player() else { return };
         h.handle(MpdCommand::Add(NTS.to_string())).await;
         h.handle(MpdCommand::Play(Some(0))).await;
+        h.settle_fades_for_test().await;
         h.start_fade(fade_args(FadeKind::Out, 120)).await.unwrap();
         pump(250, 8).await;
         assert!(h.live_gain_db() < 0.0, "fade lowered the live gain");
@@ -27957,6 +28060,7 @@ mod tests {
         let Some((h, _events)) = handler_with_null_player() else { return };
         h.handle(MpdCommand::Add(NTS.to_string())).await;
         h.handle(MpdCommand::Play(Some(0))).await;
+        h.settle_fades_for_test().await;
         assert_eq!(h.player.state(), PlayState::Playing);
 
         // Pause: installs the fade-to-silence; the pause runs in its terminal.
@@ -28089,6 +28193,7 @@ mod tests {
         let Some((h, _events)) = handler_with_null_player() else { return };
         h.handle(MpdCommand::Add(NTS.to_string())).await;
         h.handle(MpdCommand::Play(Some(0))).await;
+        h.settle_fades_for_test().await;
         assert_eq!(h.state.lock().unwrap().reported_volume(), 100);
 
         h.handle(MpdCommand::Knob(KnobDir::Down)).await;
@@ -28245,6 +28350,7 @@ mod tests {
         let Some((h, _events)) = handler_with_null_player() else { return };
         h.handle(MpdCommand::Add(NTS.to_string())).await;
         h.handle(MpdCommand::Play(Some(0))).await;
+        h.settle_fades_for_test().await;
         assert_eq!(h.state.lock().unwrap().reported_volume(), 100);
         // Three rapid detents down (each supersedes the last in-flight fade). From
         // 0 dB the rungs are -3, -6, -9; -9 dB = mpv vol 71.
@@ -28311,6 +28417,7 @@ mod tests {
         let Some((h, _events)) = handler_with_null_player() else { return };
         h.handle(MpdCommand::Add(NTS.to_string())).await;
         h.handle(MpdCommand::Play(Some(0))).await;
+        h.settle_fades_for_test().await;
         // Descend two detents to the -6 dB rung, letting EACH settle so logical is
         // the re-quantized off-grid value (exactly the state the finding hits).
         h.handle(MpdCommand::Knob(KnobDir::Down)).await;
@@ -28469,6 +28576,7 @@ mod tests {
         let Some((h, _events)) = handler_with_null_player() else { return };
         h.handle(MpdCommand::Add(NTS.to_string())).await;
         h.handle(MpdCommand::Play(Some(0))).await;
+        h.settle_fades_for_test().await;
 
         // Request the pause and let only a tick or two elapse - the fade is still in
         // flight and mpv is still raw-Playing.
@@ -28549,6 +28657,7 @@ mod tests {
         let Some((h, _events)) = handler_with_null_player() else { return };
         h.handle(MpdCommand::Add(NTS.to_string())).await;
         h.handle(MpdCommand::Play(Some(0))).await;
+        h.settle_fades_for_test().await;
 
         // Pause, then advance the clock so the PauseOut is roughly halfway down: the
         // gain is well above silence and the deck is STILL raw-Playing (fade THEN
@@ -28603,6 +28712,7 @@ mod tests {
         h.handle(MpdCommand::Add(NTS.to_string())).await;
         h.handle(MpdCommand::Add(NTS.to_string())).await;
         h.handle(MpdCommand::Play(Some(0))).await;
+        h.settle_fades_for_test().await;
 
         h.set_pause(Some(true)).await.unwrap();
         h.wait_for_fade().await;
@@ -28612,12 +28722,14 @@ mod tests {
         h.handle(MpdCommand::Stop).await;
         assert_eq!(h.reported_play_state(), PlayState::Stopped);
 
-        // A fresh play starts audible at the baseline, not silent.
+        // A fresh play rises from silence (t:01m8k2v) and lands AT the baseline, never
+        // stuck silent.
         h.handle(MpdCommand::Play(Some(0))).await;
         assert_eq!(h.player.state(), PlayState::Playing);
         assert_eq!(h.reported_play_state(), PlayState::Playing);
+        h.wait_for_fade().await;
         assert_eq!(h.state.lock().unwrap().reported_volume(), 100);
-        assert!(h.live_gain_db() > SYNTH_FLOOR_DB + 5.0, "fresh play not silent");
+        assert!(h.live_gain_db() > -1.0, "fresh play risen to the baseline: {}", h.live_gain_db());
     }
 
     // A natural EOF advance must NOT cancel an in-flight fade or snap mpv's gain back
@@ -28681,6 +28793,7 @@ mod tests {
         let Some((h, _events)) = handler_with_null_player() else { return };
         h.handle(MpdCommand::Add(NTS.to_string())).await;
         h.handle(MpdCommand::Play(Some(0))).await;
+        h.settle_fades_for_test().await;
 
         h.set_pause(Some(true)).await.unwrap();
         pump(20, 2).await;
@@ -28749,6 +28862,7 @@ mod tests {
         let Some((h, _events)) = handler_with_null_player() else { return };
         h.handle(MpdCommand::Add(NTS.to_string())).await;
         h.handle(MpdCommand::Play(Some(0))).await;
+        h.settle_fades_for_test().await;
         assert_eq!(h.player.state(), PlayState::Playing);
 
         // Fade OUT: on completion it would stop playback + restore the baseline.
@@ -29191,7 +29305,7 @@ mod tests {
 
     // BUG 1 (waq4th1) drain regression: a Playing snapshot whose song ids can no
     // longer resolve (the offline client at 127.0.0.1:1 fails every song()) must
-    // (a) ABORT restore with Err WITHOUT installing a partial/empty queue, and
+    // (a) never install a partial/empty queue (it holds every saved row), and
     // (b) a checkpoint taken in the resulting empty+stopped state must NOT clobber
     // a pre-written good resume.toml. This reproduces the exact drain (all songs
     // skipped -> empty queue -> checkpoint overwrites the saved file) and proves
@@ -29216,14 +29330,14 @@ mod tests {
             continuation_walk: false,
             excludes: Vec::new(),
         };
-        // (a) restore aborts and leaves State untouched (no drain to empty, no
-        // partial install).
-        assert!(h.restore(&s).await.is_err(), "an unresolvable song must abort restore");
-        assert_eq!(
-            h.state.lock().unwrap().queue.len(),
-            0,
-            "restore must not install a partial/empty queue"
-        );
+        // (a) restore never drains: an unreachable server holds EVERY saved row
+        // (t:01m8hrd - it used to abort and install nothing).
+        h.restore(&s).await.expect("an unreachable server holds the saved rows");
+        assert_eq!(h.state.lock().unwrap().queue.len(), 3, "no partial/empty queue");
+        let h = match handler_with_null_player() {
+            Some((h, _)) => h,
+            None => return,
+        };
 
         // (b) a pre-written GOOD file survives a checkpoint taken while the deck is
         // empty + stopped (the failed-restore aftermath).
@@ -29611,6 +29725,7 @@ mod tests {
             h.handle(MpdCommand::Add(NTS.to_string())).await;
         }
         h.handle(MpdCommand::Play(Some(2))).await;
+        h.settle_fades_for_test().await;
         let ver = h.state.lock().unwrap().playlist_version;
 
         h.handle(MpdCommand::Delete(Some("0".into()))).await;
@@ -29633,6 +29748,8 @@ mod tests {
             h.handle(MpdCommand::Add(NTS.to_string())).await;
         }
         h.handle(MpdCommand::Play(Some(0))).await;
+        // The start rises from silence; "playing" means settled at the baseline.
+        h.settle_fades_for_test().await;
         Some((h, events))
     }
 
@@ -29738,16 +29855,43 @@ mod tests {
         assert_eq!(deck_qid(&h), Some(2));
     }
 
-    // A skip while PAUSED is a plain load (nothing audible to transition from).
+    // A skip while PAUSED plays the target (MPD's PlayerControl::Play unpauses), and
+    // rises from silence through the fade slot: nothing audible to transition from, so
+    // no dip, but never a first buffer at the full baseline either (t:01m8k2v).
     #[tokio::test(start_paused = true)]
-    async fn skip_while_paused_is_plain_play() {
+    async fn skip_while_paused_plays_and_rises_from_silence() {
         let Some((h, _ev)) = single_playing(2).await else { return };
         h.handle(MpdCommand::Pause(Some(true))).await;
         h.wait_for_fade().await;
         h.handle(MpdCommand::Next).await;
-        assert!(!h.fade_active().await || !h.state.lock().unwrap().fading, "no dip");
         assert_eq!(deck_qid(&h), Some(1));
         assert_eq!(h.reported_play_state(), PlayState::Playing);
+        {
+            let st = h.state.lock().unwrap();
+            assert!(st.fading, "a ramp is running");
+            assert!(st.live_gain_db < -20.0, "from silence, not the baseline: {}", st.live_gain_db);
+        }
+        h.wait_for_fade().await;
+        let st = h.state.lock().unwrap();
+        assert!(!st.fading && st.live_gain_db > -1.0, "risen to the baseline: {}", st.live_gain_db);
+    }
+
+    // `play` from a STOPPED deck is a start too: it rises from silence.
+    #[tokio::test(start_paused = true)]
+    async fn play_from_a_stopped_deck_rises_from_silence() {
+        let Some((h, _ev)) = single_playing(2).await else { return };
+        h.stop_playback().await;
+        h.wait_for_fade().await;
+        assert_eq!(h.reported_play_state(), PlayState::Stopped);
+        h.handle(MpdCommand::Play(None)).await;
+        assert_eq!(h.reported_play_state(), PlayState::Playing);
+        {
+            let st = h.state.lock().unwrap();
+            assert!(st.fading, "a ramp is running");
+            assert!(st.live_gain_db < -20.0, "from silence: {}", st.live_gain_db);
+        }
+        h.wait_for_fade().await;
+        assert!(!h.state.lock().unwrap().fading);
     }
 
     // An autonomous EOF advance never ducks: the track already ended, so the next one
@@ -31635,6 +31779,12 @@ mod tests {
         // is honored (this is the everyday offline start).
         assert_eq!(h.state.lock().unwrap().current(), Some(0));
         assert_eq!(h.reported_play_state(), PlayState::Playing, "a cached current wakes normally");
+        // t:01m8hrm: the mirror-held row joins the refresh list too - its sidecar is
+        // the metadata of the day it was cached.
+        assert_eq!(
+            h.restore_placeholders.lock().unwrap().clone(),
+            vec![SongId("r-cached".into()), SongId("r-gone-1".into()), SongId("r-gone-2".into())],
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -31888,16 +32038,97 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
-    async fn a_store_less_transient_restore_still_aborts() {
+    /// t:01m8hrm. The checkpoint writes only what changed: an identical snapshot is
+    /// never rewritten, a position-only change waits out a size-scaled pace (12 s for a
+    /// small file), any other change lands at once, and the shutdown write is forced.
+    #[tokio::test(start_paused = true)]
+    async fn the_checkpoint_writes_only_what_changed() {
         let Some((h, _rx)) = handler_with_null_player() else { return };
-        // No store: there is nothing local to degrade to, so the hard-won abort (which
-        // preserves resume.toml for the next start) must stand exactly as before.
-        assert!(
-            h.restore(&offline_resume_state(&["x-1"], Some(0))).await.is_err(),
-            "without a store a transient failure still aborts the whole restore"
+        h.enqueue_song_for_test(playlist_test_song("c-1")).await;
+        let dir = std::env::temp_dir().join(format!("hypodj-ckpt-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("resume.toml");
+        h.set_state_path(path.clone());
+        let written = |p: &std::path::Path| {
+            let w = p.exists();
+            let _ = std::fs::remove_file(p);
+            w
+        };
+        h.checkpoint(1.0).await;
+        assert!(written(&path), "the first checkpoint writes");
+        h.checkpoint(1.0).await;
+        assert!(!written(&path), "an identical snapshot is not rewritten");
+        h.checkpoint(2.0).await;
+        assert!(!written(&path), "a position-only change inside the pace waits");
+        tokio::time::advance(Duration::from_secs(13)).await;
+        h.checkpoint(3.0).await;
+        assert!(written(&path), "and lands once the pace has passed");
+        h.checkpoint(4.0).await;
+        assert!(!written(&path));
+        h.checkpoint_final(4.0).await;
+        assert!(written(&path), "the shutdown write is never paced");
+        h.enqueue_song_for_test(playlist_test_song("c-2")).await;
+        h.checkpoint(4.5).await;
+        assert!(written(&path), "a queue change lands at once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_hashes_ignore_the_timestamp_and_shape_ignores_the_playhead() {
+        let a = "schema_version = 1\nelapsed_secs = 1.0\nsaved_at_unix = 5\n";
+        let b = "schema_version = 1\nelapsed_secs = 1.0\nsaved_at_unix = 9\n";
+        let c = "schema_version = 1\nelapsed_secs = 2.0\nsaved_at_unix = 9\n";
+        assert_eq!(checkpoint_hashes(a), checkpoint_hashes(b));
+        assert_ne!(checkpoint_hashes(a).0, checkpoint_hashes(c).0);
+        assert_eq!(checkpoint_hashes(a).1, checkpoint_hashes(c).1);
+    }
+
+    /// t:01m8hrd. With NO offline store a transient failure used to abort the whole
+    /// restore, so a restart while the server was down came up with an empty queue.
+    /// resume.toml carries each row's display metadata, so the rows are rebuilt from
+    /// it instead: every row held, the deck PAUSED at the saved playhead (nothing can
+    /// play until the server answers), and every id on the refresh list.
+    #[tokio::test(start_paused = true)]
+    async fn a_store_less_transient_restore_holds_every_row_from_saved_metadata() {
+        let Some((h, _rx)) = handler_with_null_player() else { return };
+        let mut s = offline_resume_state(&["x-1", "x-2"], Some(1));
+        s.queue[0] = ResumeItem::Song {
+            id: "x-1".into(),
+            title: Some("First".into()),
+            artist: Some("Artist".into()),
+            album: Some("Album".into()),
+            album_id: Some("al-1".into()),
+            track: Some(1),
+            duration_secs: Some(200),
+            cover_art: None,
+        };
+        s.queue.push(ResumeItem::Stream { url: NTS.into(), title: "radio".into() });
+        s.elapsed_secs = 42.0;
+        h.restore(&s).await.expect("a store-less offline restore still installs the session");
+        {
+            let st = h.state.lock().unwrap();
+            assert_eq!(st.queue.len(), 3, "no row dropped");
+            assert_eq!(st.current(), Some(1), "at the saved entry");
+            match &st.queue[0].entry {
+                QueueEntry::Song(song) => {
+                    assert_eq!(song.title, "First", "the saved title, not the id");
+                    assert_eq!(song.artist.as_deref(), Some("Artist"));
+                    assert_eq!(song.duration_secs, Some(200));
+                }
+                other => panic!("a song row: {other:?}"),
+            }
+        }
+        assert_eq!(h.reported_play_state(), PlayState::Paused, "held, never a load into a dead server");
+        assert_eq!(h.player.state(), PlayState::Stopped, "nothing loaded");
+        assert_eq!(
+            h.restore_placeholders.lock().unwrap().clone(),
+            vec![SongId("x-1".into()), SongId("x-2".into())],
+            "every song awaits the server's metadata"
         );
-        assert_eq!(h.state.lock().unwrap().queue.len(), 0, "and installs nothing");
+        let snap = h.resume_snapshot(h.last_elapsed_secs());
+        assert_eq!(snap.queue.len(), 3, "the checkpoint persists the whole session");
+        assert_eq!(snap.elapsed_secs, 42.0, "and the playhead");
+        assert_eq!(snap.play_state, ResumePlayState::Paused);
     }
 
     /// THE FUSE (the sting the offline restore's paused-if-uncached arm only covers for
@@ -32542,6 +32773,7 @@ mod tests {
             h.enqueue_song_for_test(playlist_test_song(&format!("e-{i}"))).await;
         }
         h.handle(MpdCommand::Play(Some(0))).await;
+        h.settle_fades_for_test().await;
         h.set_pause(Some(true)).await.expect("pause");
         assert!(h.fade_active().await, "the PauseOut fade is descending");
 
@@ -32567,6 +32799,7 @@ mod tests {
         let Some((h, _rx)) = handler_with_null_player() else { return };
         h.enqueue_song_for_test(playlist_test_song("last")).await;
         h.handle(MpdCommand::Play(Some(0))).await;
+        h.settle_fades_for_test().await;
         let baseline = h.state.lock().unwrap().target_volume;
         h.set_pause(Some(true)).await.expect("pause");
         pump(20, 2).await;

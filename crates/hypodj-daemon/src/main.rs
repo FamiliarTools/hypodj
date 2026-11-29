@@ -520,6 +520,20 @@ async fn main() -> anyhow::Result<()> {
                 tracing::warn!(error = %e, "resume restore failed; continuing cold");
             }
         }
+        // The store's server-back edge refreshes offline-restored rows; with NO store
+        // nothing fires it, so a held session would show its saved metadata for the
+        // life of the process. A bounded retry: one batch per minute (a batch stops at
+        // the first transient failure, so a dead server costs one request), ending the
+        // moment nothing is pending.
+        if !handler.has_audio_store() && handler.restore_refresh_pending() > 0 {
+            let h = handler.clone();
+            tokio::spawn(async move {
+                while h.restore_refresh_pending() > 0 {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    h.refresh_restore_placeholders().await;
+                }
+            });
+        }
         // Best-effort checkpoint task: persists on state-EDGE events + a coarse
         // periodic elapsed refresh, so even an ungraceful SIGKILL resumes from the
         // last checkpoint.
@@ -654,7 +668,7 @@ async fn greet_server(client: &mut SubsonicClient, url: &str) -> bool {
 async fn graceful_shutdown(handler: Arc<HypodjHandler>, resume_enabled: bool, budget: Duration) -> ! {
     tracing::info!("shutdown signal received; persisting resume state then fading out");
     if resume_enabled {
-        handler.checkpoint(handler.last_elapsed_secs()).await;
+        handler.checkpoint_final(handler.last_elapsed_secs()).await;
     }
     // A second signal (or the budget) cuts straight to exit.
     let second = async {
