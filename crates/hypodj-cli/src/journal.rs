@@ -12,7 +12,7 @@
 //! verb-vs-NL split shared with dj-gui and knows no journal verb, so `djc journal`
 //! would otherwise be handed to the NL translator, which has no journal action.
 
-use hypodj_client::model::{journal_lines, parse_journal, JournalEntry};
+use hypodj_client::model::{journal_lines, parse_journal, why_lines, JournalEntry};
 use hypodj_client::mpd::{MpdConn, MpdError};
 
 const USAGE: &str = "\
@@ -37,6 +37,32 @@ pub fn run(conn: &mut MpdConn, words: &[String]) -> Result<bool, MpdError> {
         // printing an empty ring, which reads as "nothing happened".
         Err(MpdError::Ack(_)) => {
             println!("this daemon keeps no journal yet");
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Run `djc why [<id>]`: the newest entry's witnessed reason, or entry `<id>`'s.
+/// A refusal (empty journal, unknown id, an older daemon) is printed verbatim.
+pub fn why(conn: &mut MpdConn, id: Option<&str>) -> Result<bool, MpdError> {
+    let cmd = match id {
+        Some(n) => format!("why {n}"),
+        None => "why".to_string(),
+    };
+    match conn.command(&cmd) {
+        Ok(pairs) => match parse_journal(&pairs).first() {
+            Some(e) => {
+                println!("{}", why_lines(e).join("\n"));
+                Ok(true)
+            }
+            None => {
+                println!("the daemon answered with no journal entry");
+                Ok(false)
+            }
+        },
+        Err(MpdError::Ack(msg)) => {
+            println!("no reason to show: {msg}");
             Ok(false)
         }
         Err(e) => Err(e),
@@ -89,6 +115,7 @@ mod tests {
             act: "clear".to_string(),
             did: did.to_string(),
             undoable,
+            ..Default::default()
         }
     }
 

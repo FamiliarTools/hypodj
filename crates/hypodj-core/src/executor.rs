@@ -175,7 +175,7 @@ impl<C: Clock> Executor<C> {
         let pending = self.handler.plan_pending_handle();
         // The plan's ORIGIN rides along with its action: the journal records who
         // caused each effect, and this path fires with NO client connected.
-        let mut fired: Vec<(PlanId, Action, String)> = Vec::new();
+        let mut fired: Vec<(PlanId, Action, String, crate::journal::Why)> = Vec::new();
         let mut dropped = false;
         {
             // ONE short lock: collect fired ids + drop once/stale plans, mirroring
@@ -184,10 +184,18 @@ impl<C: Clock> Executor<C> {
             let handler = &self.handler;
             g.retain_mut(|pp| match fires(&pp.armed, ev, &snap) {
                 Fire::Yes => {
+                    // The witnessed reason is fixed HERE, at the edge that fired it.
+                    let why = handler.fired_why(
+                        pp.armed.id,
+                        &crate::echo::describe_when(&pp.armed.raw.trigger),
+                        &pp.armed.raw.origin,
+                        pp.armed.raw.trigger.is_recurring(),
+                    );
                     fired.push((
                         pp.armed.id,
                         pp.armed.raw.action.clone(),
                         pp.armed.raw.origin.clone(),
+                        why,
                     ));
                     // An armed anchor (a concrete QueueId/AlbumId/absolute
                     // deadline) fires exactly once. A single-use plan is removed
@@ -219,7 +227,7 @@ impl<C: Clock> Executor<C> {
             self.handler.persist_plans();
         }
         // Stable total order: ascending PlanId, reproducible across runs.
-        fired.sort_by_key(|(id, _, _)| *id);
+        fired.sort_by_key(|(id, _, _, _)| *id);
         if !fired.is_empty() {
             self.execute_batch(fired);
         }
@@ -309,7 +317,8 @@ impl<C: Clock> Executor<C> {
         // Run OFF the select loop (an Immediate Enqueue does network calls): a slow
         // add-time action must not wedge the loop either.
         if let Some((a, origin)) = armed {
-            self.execute_batch(vec![(id, a, origin)]);
+            let why = self.handler.fired_why(id, "now", &origin, false);
+            self.execute_batch(vec![(id, a, origin, why)]);
         }
     }
 
@@ -353,11 +362,11 @@ impl<C: Clock> Executor<C> {
     /// are isolated (fades still serialize through the single
     /// [`HypodjHandler::start_fade_spec`] slot / one envelope), so the end state does
     /// not depend on completion order.
-    fn execute_batch(&self, fired: Vec<(PlanId, Action, String)>) {
-        for (id, action, origin) in fired {
+    fn execute_batch(&self, fired: Vec<(PlanId, Action, String, crate::journal::Why)>) {
+        for (id, action, origin, why) in fired {
             let h = self.handler.clone();
             tokio::spawn(async move {
-                let jh = tokio::spawn(run_action(h, id, action, origin));
+                let jh = tokio::spawn(run_action(h, id, action, origin, why));
                 if let Err(e) = jh.await {
                     tracing::error!(plan = id.0, error = %e, "plan action task panicked");
                 }
@@ -429,8 +438,14 @@ pub(crate) fn map_fade(ir: &FadeIntentIr) -> FadeRequest {
 /// ([`HypodjHandler::run_action_outcome`]). An arm-and-forget plan ignores the
 /// outcome except to log a failure (log-and-continue); the `plan add` reporting path
 /// threads the same outcome back to the client.
-async fn run_action(handler: Arc<HypodjHandler>, id: PlanId, action: Action, origin: String) {
-    if let PlanOutcome::Failed(e) = handler.run_action_outcome(&action, &origin).await {
+async fn run_action(
+    handler: Arc<HypodjHandler>,
+    id: PlanId,
+    action: Action,
+    origin: String,
+    why: crate::journal::Why,
+) {
+    if let PlanOutcome::Failed(e) = handler.run_action_why(&action, &origin, why).await {
         tracing::error!(plan = id.0, error = %e, "plan action failed (log-and-continue)");
     }
 }

@@ -87,6 +87,12 @@ fn respond(w: &mut Wire, line: &str) -> String {
         "search" => "file: song/99\nTitle: Good Vibes\nArtist: Someone\nAlbum: An Album\nOK\n".into(),
         "store" => "OfflineSummary: 1 album plays offline (3 songs)\nOfflineAlbum: Kind of Blue - 3 songs\nOfflineAlbumUri: album/kob\nOfflineAlbumName: Kind of Blue\nOfflineAlbumSongs: 3\nOK\n".into(),
         "heard" => "heard: 3 rows, this session\nheard: 18:02  Miles Davis - So What\nOK\n".into(),
+        "why" => concat!(
+            "jid: 4\njage: 9\njorigin: nl:rules\njact: playnow\njdid: playing \"Teardrop\"\n",
+            "jwhy: you asked\njcause: you asked\njask: play something calmer\njvia: the rules translator\n",
+            "jevidence: seed: \"Angel\" by Massive Attack\njundoable: 1\nOK\n"
+        )
+        .into(),
         "journal" => {
             let mut s = String::new();
             for (id, origin, act, did, undoable) in w.journal.iter().rev() {
@@ -228,6 +234,10 @@ fn handshake(s: &mut Server) {
     s.notify(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
 }
 
+fn hint_of(tools: &[serde_json::Value], n: &str) -> Option<bool> {
+    tools.iter().find(|t| t["name"] == n).and_then(|t| t["annotations"]["readOnlyHint"].as_bool())
+}
+
 fn log_of(d: &Daemon) -> Vec<String> {
     d.wire.lock().expect("wire").log.clone()
 }
@@ -238,10 +248,11 @@ fn the_whole_surface_over_a_real_pipe() {
     let mut s = Server::start(d.port);
     handshake(&mut s);
 
-    // tools/list: fourteen, with the read-only hints harn's auto-approval trusts.
+    // tools/list: fifteen, with the read-only hints harn's auto-approval trusts.
     let list = s.call(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 15);
+    assert_eq!(hint_of(tools, "dj_why"), Some(true));
     let hint = |n: &str| {
         tools
             .iter()
@@ -258,6 +269,15 @@ fn the_whole_surface_over_a_real_pipe() {
     assert!(!err);
     assert_eq!(q["total"], 2);
     assert_eq!(q["items"][1]["qid"], 12);
+
+    // The reason read: the daemon's witnessed words, structured, and a read verb.
+    let (err, w, _) = s.tool("dj_why", serde_json::json!({}));
+    assert!(!err);
+    assert_eq!(w["ask"], "play something calmer");
+    assert_eq!(w["via"], "the rules translator");
+    assert_eq!(w["evidence"][0], "seed: \"Angel\" by Massive Attack");
+    let (err, _, _) = s.tool("dj_why", serde_json::json!({"id": 4, "extra": 1}));
+    assert!(err, "unknown fields are refused");
     assert_eq!(q["items"][1]["title"], "So What");
 
     // dj_offline is a plain `store albums` read: no plan, nothing journaled.

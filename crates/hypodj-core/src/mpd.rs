@@ -236,6 +236,13 @@ pub enum MpdCommand {
     /// one thing a retraction verb must never do. NOT a standard MPD command; a
     /// hypodj extension.
     Undo(Option<String>),
+    /// `why [<jid>]` - the WITNESSED reason behind the newest journal entry, or the
+    /// named one: what set it in motion, his words and the translator that read
+    /// them when there were any, and the evidence the action consulted. Read-only.
+    /// The argument is carried RAW like [`MpdCommand::Undo`]'s, so `why 3x` ACKs
+    /// instead of answering for an entry nobody named. NOT a standard MPD command;
+    /// a hypodj extension.
+    Why(Option<String>),
 
     /// `nl "<request>"` / `nl confirm <token>` / `nl cancel <token>` - the P3
     /// OPTIONAL natural-language surface. Translate EMITS a validated plan echoed
@@ -1698,6 +1705,7 @@ pub fn parse(line: &str) -> MpdCommand {
         // non-numeric one (see [`MpdCommand::Undo`]).
         "journal" => MpdCommand::Journal,
         "undo" => MpdCommand::Undo(arg(0)),
+        "why" => MpdCommand::Why(arg(0)),
         "nl" => parse_nl(&args, line),
         "sleep" => parse_sleep(&args, line),
         "winddown" => parse_winddown(&args, line),
@@ -2615,6 +2623,19 @@ mod parse_tests {
     fn parses_journal_and_undo() {
         assert!(matches!(parse("journal"), MpdCommand::Journal));
         assert!(matches!(parse("undo"), MpdCommand::Undo(None)));
+        assert!(matches!(parse("why"), MpdCommand::Why(None)));
+        match parse("why 12") {
+            MpdCommand::Why(Some(s)) => assert_eq!(s, "12"),
+            other => panic!("expected why 12, got {other:?}"),
+        }
+        match parse("why \"7\"") {
+            MpdCommand::Why(Some(s)) => assert_eq!(s, "7", "a quoted id is unquoted like any arg"),
+            other => panic!("expected why 7, got {other:?}"),
+        }
+        match parse("why soon") {
+            MpdCommand::Why(Some(s)) => assert_eq!(s, "soon", "carried raw so the handler can ACK it"),
+            other => panic!("expected raw why arg, got {other:?}"),
+        }
         match parse("undo 7") {
             MpdCommand::Undo(Some(s)) => assert_eq!(s, "7"),
             other => panic!("got {other:?}"),

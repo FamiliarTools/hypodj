@@ -49,6 +49,13 @@ struct NoArgs {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct WhyArgs {
+    #[serde(default)]
+    id: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct QueueArgs {
     #[serde(default)]
     offset: i64,
@@ -239,6 +246,15 @@ pub fn catalog() -> Vec<Value> {
              daemon's OWN description of what it did and whether it can still be retracted.",
             s(json!({}), json!([])),
         ),
+        read(
+            "dj_why",
+            "Why the daemon did something: the newest journal entry (or the one with this id) \
+             with its WITNESSED reason - what set it in motion, the human's words and the \
+             translator that read them when there were any, and the evidence the action \
+             consulted (seed, held need, time band). Quote it rather than paraphrase it: an \
+             absent part is absent because the daemon did not witness it.",
+            s(json!({"id": {"type": "integer", "minimum": 1}}), json!([])),
+        ),
         write(
             "dj_enqueue",
             "Add music to the end of the queue without interrupting what is playing. The \
@@ -345,6 +361,10 @@ fn run(dj: &mut Dj, origin: &str, name: &str, args: Value) -> Result<Value, Stri
         "dj_journal" => {
             decode::<NoArgs>(args)?;
             journal(dj)
+        }
+        "dj_why" => {
+            let a = decode::<WhyArgs>(args)?;
+            why(dj, a.id)
         }
         "dj_offline" => {
             decode::<NoArgs>(args)?;
@@ -559,10 +579,26 @@ fn journal(dj: &mut Dj) -> Result<Value, String> {
         .into_iter()
         .map(|e| {
             json!({"id": e.id, "age_s": e.age_s, "origin": e.origin,
-                   "act": e.act, "did": e.did, "undoable": e.undoable})
+                   "act": e.act, "did": e.did, "why": e.why, "undoable": e.undoable})
         })
         .collect();
     Ok(json!({"entries": entries}))
+}
+
+/// One entry's witnessed reason, structured. Read-only: `why` mutates nothing.
+fn why(dj: &mut Dj, id: Option<u64>) -> Result<Value, String> {
+    let line = match id {
+        Some(n) => format!("why {n}"),
+        None => "why".to_string(),
+    };
+    let pairs = dj.read(&line).map_err(|e| e.message())?;
+    let e = parse_journal(&pairs)
+        .into_iter()
+        .next()
+        .ok_or_else(|| "the daemon answered with no journal entry".to_string())?;
+    Ok(json!({"id": e.id, "age_s": e.age_s, "origin": e.origin, "act": e.act, "did": e.did,
+              "why": e.why, "cause": e.cause, "ask": e.ask, "via": e.via,
+              "evidence": e.evidence, "undoable": e.undoable}))
 }
 
 // ── writes ──────────────────────────────────────────────────────────────────────
@@ -850,16 +886,16 @@ mod tests {
     }
 
     #[test]
-    fn the_catalog_is_fourteen_tools_with_honest_read_only_hints() {
+    fn the_catalog_is_fifteen_tools_with_honest_read_only_hints() {
         let c = catalog();
-        assert_eq!(c.len(), 14);
+        assert_eq!(c.len(), 15);
         let hint = |n: &str| {
             c.iter()
                 .find(|t| t["name"] == json!(n))
                 .unwrap_or_else(|| panic!("{n} missing"))["annotations"]["readOnlyHint"]
                 .clone()
         };
-        for r in ["dj_now", "dj_queue", "dj_search", "dj_heard", "dj_journal", "dj_offline"] {
+        for r in ["dj_now", "dj_queue", "dj_search", "dj_heard", "dj_journal", "dj_why", "dj_offline"] {
             assert_eq!(hint(r), json!(true), "{r} issues no write verb");
         }
         for w in [

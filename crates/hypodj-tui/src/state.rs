@@ -587,6 +587,8 @@ pub enum Panel {
     Marks,
     /// The undo ring, opened with `U`.
     Journal,
+    /// The newest entry's witnessed reason, opened with `w`.
+    Why,
 }
 
 impl Panel {
@@ -595,6 +597,7 @@ impl Panel {
         match self {
             Panel::Marks => "Marks",
             Panel::Journal => "Journal",
+            Panel::Why => "Why",
         }
     }
 
@@ -603,6 +606,7 @@ impl Panel {
         match self {
             Panel::Marks => 't',
             Panel::Journal => 'U',
+            Panel::Why => 'w',
         }
     }
 }
@@ -1499,6 +1503,11 @@ impl TuiState {
         self.open_panel(Panel::Journal, lines);
     }
 
+    /// The newest entry's reason, in the same overlay under its own title. Opened by `w`.
+    pub fn open_why(&mut self, lines: Vec<String>) {
+        self.open_panel(Panel::Why, lines);
+    }
+
     fn open_panel(&mut self, panel: Panel, lines: Vec<String>) {
         if lines.is_empty() {
             return;
@@ -1859,6 +1868,8 @@ impl TuiState {
             // a sentence rather than with silence.
             Act::Undo => Some(Intent::Command("undo".into())),
             Act::Journal => Some(Intent::Command("journal".into())),
+            // Read-only: the daemon's witnessed reason for its newest entry.
+            Act::Why => Some(Intent::Command("why".into())),
             Act::PlaySel => self.enter_action(),
             // `d` / Delete removes the selected QUEUE row (elsewhere a deliberate no-op:
             // a browse row is not IN the queue, so there is nothing to remove). The

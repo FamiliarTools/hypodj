@@ -638,7 +638,7 @@ pub fn parse_plan_list(pairs: &[(String, String)]) -> Vec<HeldPlan> {
 /// surface may show as what happened - never a DSL echo (which is a partial,
 /// non-injective renderer and not an inverse of the parser) and never a caller's
 /// claim about its own action.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JournalEntry {
     pub id: u64,
     pub age_s: u64,
@@ -647,6 +647,15 @@ pub struct JournalEntry {
     pub origin: String,
     pub act: String,
     pub did: String,
+    /// The daemon's own one-line rendering of WHY it happened (`jwhy`): only what it
+    /// witnessed - the ask and its reader, the trigger, the evidence consulted. Empty
+    /// from a daemon that records no reasons.
+    pub why: String,
+    /// The parts of `why`, for a surface that lays them out.
+    pub cause: String,
+    pub ask: Option<String>,
+    pub via: Option<String>,
+    pub evidence: Vec<String>,
     /// Computed by the daemon against the LIVE world at read time, so a surface
     /// that offers "u to undo" is only ever offering one that would be accepted.
     pub undoable: bool,
@@ -673,6 +682,11 @@ pub fn parse_journal(pairs: &[(String, String)]) -> Vec<JournalEntry> {
                 origin: find(b, "jorigin").unwrap_or("").to_string(),
                 act: find(b, "jact").unwrap_or("").to_string(),
                 did: find(b, "jdid").unwrap_or("").to_string(),
+                why: find(b, "jwhy").unwrap_or("").to_string(),
+                cause: find(b, "jcause").unwrap_or("").to_string(),
+                ask: find(b, "jask").map(str::to_string),
+                via: find(b, "jvia").map(str::to_string),
+                evidence: b.iter().filter(|(k, _)| k == "jevidence").map(|(_, v)| v.clone()).collect(),
                 undoable: find(b, "jundoable") == Some("1"),
             })
         })
@@ -717,6 +731,32 @@ pub fn journal_lines(entries: &[JournalEntry], mark: &str) -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// One journal entry's reason laid out for reading, one line per part: what it did,
+/// why (the cause), his words and their reader, then each piece of evidence. The
+/// daemon's words only - nothing here is composed client-side beyond the labels -
+/// and an absent part is SAID ("no words of yours were witnessed"), because a
+/// reason with a silent hole reads as a complete one.
+pub fn why_lines(e: &JournalEntry) -> Vec<String> {
+    let mut out = vec![format!("[{}] {} ({} ago, {})", e.id, e.did, fmt_remaining(e.age_s), journal_who(e))];
+    if e.cause.is_empty() && e.why.is_empty() {
+        out.push("  why: this daemon records no reasons".to_string());
+        return out;
+    }
+    out.push(format!("  why: {}", if e.cause.is_empty() { &e.why } else { &e.cause }));
+    match (&e.ask, &e.via) {
+        (Some(a), Some(v)) => out.push(format!("  you asked: \"{a}\" (read by {v})")),
+        (Some(a), None) => out.push(format!("  you asked: \"{a}\"")),
+        _ => out.push("  you asked: no words of yours were witnessed for this".to_string()),
+    }
+    if e.evidence.is_empty() {
+        out.push("  evidence: none recorded".to_string());
+    }
+    for ev in &e.evidence {
+        out.push(format!("  evidence: {ev}"));
+    }
+    out
 }
 
 /// The one-line footer badge for the retraction currently on offer, or `None` when
@@ -1413,7 +1453,44 @@ mod tests {
             act: "clear".to_string(),
             did: did.to_string(),
             undoable,
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_journal_record_carries_its_witnessed_reason_and_why_lines_lays_it_out() {
+        let pairs = p(&[
+            ("jid", "4"),
+            ("jage", "30"),
+            ("jorigin", "nl:rules"),
+            ("jact", "playnow"),
+            ("jdid", "playing \"Teardrop\""),
+            ("jwhy", "you asked; asked \"play something calmer\" (read by the rules translator); seed: x"),
+            ("jcause", "you asked"),
+            ("jask", "play something calmer"),
+            ("jvia", "the rules translator"),
+            ("jevidence", "seed: \"Angel\" by Massive Attack (what was playing when asked)"),
+            ("jevidence", "candidates from the server's similar tracks for the seed"),
+            ("jundoable", "1"),
+            ("jid", "3"),
+            ("jdid", "cleared 2"),
+            ("jundoable", "0"),
+        ]);
+        let js = parse_journal(&pairs);
+        assert_eq!(js[0].ask.as_deref(), Some("play something calmer"));
+        assert_eq!(js[0].evidence.len(), 2, "repeated evidence stays per record, in order");
+        assert!(js[1].evidence.is_empty(), "the next record's evidence does not bleed in");
+        let lines = why_lines(&js[0]);
+        assert!(lines[1].ends_with("why: you asked"), "{lines:?}");
+        assert!(lines[2].contains("\"play something calmer\" (read by the rules translator)"), "{lines:?}");
+        assert!(lines[3].contains("Massive Attack"), "{lines:?}");
+        // An old daemon (no reason pairs) says so instead of an empty reason.
+        assert!(why_lines(&js[1])[1].contains("records no reasons"));
+        // A cause with no ask says the absence out loud.
+        let bare = JournalEntry { cause: "plan 2 fired (in 20m)".into(), ..js[1].clone() };
+        let l = why_lines(&bare);
+        assert!(l[2].contains("no words of yours were witnessed"), "{l:?}");
+        assert_eq!(l[3], "  evidence: none recorded");
     }
 
     #[test]

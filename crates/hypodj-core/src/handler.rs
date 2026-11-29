@@ -42,9 +42,10 @@ use crate::fade::{
     FadeProgress, FadeSpec, FadeTarget, StartleBounds,
 };
 use crate::event::{Cursor, EntrySnapshot, QueueId, QueueSnapshot, TimerId};
+use crate::journal::witness;
 use crate::journal::{
     action_shape, action_verb, changed_anything, queue_effect_holds, restores_volume, Journal, Modes,
-    Snapshot, UndoRefusal, WorldKey,
+    Snapshot, UndoRefusal, Why, WorldKey,
 };
 use crate::intelligence::{
     lexicon_pull, pull_reweight, FeatureStore, MOOD_SELECT_WEIGHT, MetadataStore, Pull, PullField, TrackFeatures,
@@ -3145,6 +3146,11 @@ pub struct HypodjHandler {
     /// unbounded or arm a stale intent. A short std-`Mutex` scope, never across an
     /// `.await`.
     nl_pending: Mutex<HashMap<String, PendingNl>>,
+    /// The witnessed ask behind each DEFERRED plan an `nl confirm` armed, by plan id,
+    /// so the journal entry its trigger produces later still carries his words.
+    /// In memory only: a plan restored after a restart fires without one, and its
+    /// reason says so rather than guessing.
+    plan_asks: Mutex<HashMap<u64, PlanAsk>>,
     /// Monotonic counter feeding the token minter (uniqueness); NEVER the token
     /// itself - the emitted token is the counter hashed under `nl_token_hasher`.
     next_nl_token: AtomicU64,
@@ -3401,6 +3407,9 @@ pub struct HypodjHandler {
 /// to the connection that created it (no cross-connection arming).
 struct PendingNl {
     plans: Vec<RawPlan>,
+    /// His words, verbatim as received: the witnessed ask every plan this token arms
+    /// carries into its journal reason.
+    ask: String,
     /// The single-instance feature this utterance named, if any. Confirm then arms
     /// `plans[0]`'s trigger through [`HypodjHandler::nl_arm_feature`] (the server's
     /// own singleton path) instead of as a client plan.
@@ -3408,6 +3417,39 @@ struct PendingNl {
     created: Instant,
     source: NlSource,
     owner: u64,
+}
+
+/// Append a [`Why`] to a journal record: `jwhy` is the daemon's own one-line
+/// rendering (what a surface shows), and `jcause` / `jask` / `jvia` / `jevidence`
+/// (repeated, in the order consulted) are its parts for a surface that lays them
+/// out. An absent part emits no pair rather than an empty one.
+fn why_block(mut b: crate::mpd::PairsBuilder, why: &Why) -> crate::mpd::PairsBuilder {
+    b = b.pair("jwhy", why.render()).pair("jcause", why.cause.clone());
+    if let Some(a) = &why.ask {
+        b = b.pair("jask", a.clone());
+    }
+    if let Some(v) = &why.via {
+        b = b.pair("jvia", v.clone());
+    }
+    for e in &why.evidence {
+        b = b.pair("jevidence", e.clone());
+    }
+    b
+}
+
+/// A witnessed ask: his words verbatim, and the translator that read them.
+#[derive(Clone, Debug)]
+struct PlanAsk {
+    text: String,
+    via: &'static str,
+}
+
+/// The human name of a translator, for a reason's "read by".
+fn nl_source_name(src: NlSource) -> &'static str {
+    match src {
+        NlSource::Rules => "the rules translator",
+        NlSource::Llm => "the local model",
+    }
 }
 
 /// How long an echoed `nl` token stays confirmable (single-use + TTL-bounded).
@@ -3718,6 +3760,28 @@ fn shuffled(songs: Vec<Song>) -> Vec<Song> {
     keyed.into_iter().map(|(_, s)| s).collect()
 }
 
+/// A span as a reason says it: "40s", "12m", "2h".
+fn human_age(d: Duration) -> String {
+    let s = d.as_secs();
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m", s / 60)
+    } else if s % 3600 == 0 {
+        format!("{}h", s / 3600)
+    } else {
+        format!("{}h{}m", s / 3600, (s % 3600) / 60)
+    }
+}
+
+/// A song as a reason names it: title and, when known, artist.
+fn seed_label(s: &Song) -> String {
+    match &s.artist {
+        Some(a) => format!("\"{}\" by {a}", s.title),
+        None => format!("\"{}\"", s.title),
+    }
+}
+
 fn calmer_rerank(
     store: &dyn FeatureStore,
     seed: &Song,
@@ -3742,6 +3806,16 @@ fn calmer_rerank(
     // only to log the honest split (how many were genuinely calmer).
     let calmer_count = pool.iter().filter(|s| energy(s) < seed_e).count();
     tracing::debug!(calmer_count, pool = pool.len(), want, "calmer re-rank");
+    let measured = pool.iter().filter(|s| store.features(s).is_some_and(|f| f.measured)).count();
+    let seed_how = match store.features(seed) {
+        Some(f) if f.measured => "measured",
+        Some(_) => "estimated from genre",
+        None => "unknown, taken as middling",
+    };
+    crate::journal::witness(format!(
+        "ranked by energy: {calmer_count} of {} candidates sit below the seed's (seed energy {seed_how}; {measured} candidates measured)",
+        pool.len()
+    ));
     pool.truncate(want);
     pool
 }
@@ -3892,6 +3966,7 @@ impl HypodjHandler {
             plan_immediate: OnceLock::new(),
             translator: OnceLock::new(),
             nl_pending: Mutex::new(HashMap::new()),
+            plan_asks: Mutex::new(HashMap::new()),
             next_nl_token: AtomicU64::new(0),
             nl_token_hasher: RandomState::new(),
             state_path: Mutex::new(None),
@@ -4036,7 +4111,26 @@ impl HypodjHandler {
         &self,
         raws: Vec<RawPlan>,
     ) -> Result<Vec<(PlanId, Option<PlanOutcome>)>, PlanError> {
+        self.plan_add_batch_asked(raws, None).await
+    }
+
+    /// [`Self::plan_add_batch_reporting`] carrying the witnessed ask behind the batch
+    /// (an `nl confirm`): an Immediate runs with it as its reason now, and a deferred
+    /// plan keeps it under its id until its trigger fires (see [`Self::fired_why`]).
+    async fn plan_add_batch_asked(
+        &self,
+        raws: Vec<RawPlan>,
+        ask: Option<PlanAsk>,
+    ) -> Result<Vec<(PlanId, Option<PlanOutcome>)>, PlanError> {
         let (pendings, ids, immediates) = self.prepare_batch(raws)?;
+        if let Some(a) = &ask {
+            let mut g = self.plan_asks.lock().unwrap();
+            for p in &pendings {
+                if !immediates.contains(&p.armed.id) {
+                    g.insert(p.armed.id.0, a.clone());
+                }
+            }
+        }
         let mut run = Vec::new();
         let mut deferred = Vec::new();
         for p in pendings {
@@ -4050,7 +4144,16 @@ impl HypodjHandler {
         self.persist_plans();
         let mut outcomes = std::collections::HashMap::new();
         for (id, raw) in immediates.iter().zip(run) {
-            outcomes.insert(*id, self.run_action_outcome(&raw.action, &raw.origin).await);
+            let why = match &ask {
+                Some(a) => Why {
+                    cause: "you asked".to_string(),
+                    ask: Some(a.text.clone()),
+                    via: Some(a.via.to_string()),
+                    evidence: Vec::new(),
+                },
+                None => Why::claimed(&raw.origin),
+            };
+            outcomes.insert(*id, self.run_action_why(&raw.action, &raw.origin, why).await);
         }
         Ok(ids.into_iter().map(|id| (id, outcomes.remove(&id))).collect())
     }
@@ -4074,6 +4177,38 @@ impl HypodjHandler {
         action: &'a Action,
         origin: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PlanOutcome> + Send + 'a>> {
+        self.run_action_why(action, origin, Why::claimed(origin))
+    }
+
+    /// [`Self::run_action_outcome`] with the WITNESSED cause the caller holds (the
+    /// ask it received, the trigger that fired, the arc it was told to replay). The
+    /// action runs inside a fresh evidence sink ([`crate::journal::witnessing`]), so
+    /// whatever its selection consults lands in THIS entry's reason and no other.
+    /// Still the one dispatch: every path, reasoned or not, goes through here.
+    pub(crate) fn run_action_why<'a>(
+        &'a self,
+        action: &'a Action,
+        origin: &'a str,
+        mut why: Why,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PlanOutcome> + Send + 'a>> {
+        Box::pin(async move {
+        let ((outcome, pre), evidence) = crate::journal::witnessing(self.run_action_inner(action)).await;
+        why.evidence = evidence;
+        if let Some((snap, pre_key)) = pre {
+            self.journal_record(action, origin, snap, pre_key, &outcome, why);
+        }
+        outcome
+        })
+    }
+
+    /// The action dispatch itself: the pre-world capture and the real outcome. Only
+    /// [`Self::run_action_why`] calls it, which is what keeps the journal UNCONDITIONAL.
+    fn run_action_inner<'a>(
+        &'a self,
+        action: &'a Action,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = (PlanOutcome, Option<(Snapshot, WorldKey)>)> + Send + 'a>,
+    > {
         Box::pin(async move {
         // THE GATE (see [`crate::journal`]). Capture the world BEFORE, record the
         // REAL outcome AFTER. UNCONDITIONAL on `origin` - the origin is written into
@@ -4208,11 +4343,36 @@ impl HypodjHandler {
                 PlanOutcome::Effect(effect_mode(mode.word(), *on))
             }
         };
-        if let Some((snap, pre_key)) = pre {
-            self.journal_record(action, origin, snap, pre_key, &outcome);
-        }
-        outcome
+        (outcome, pre)
         })
+    }
+
+    /// The reason for a plan its TRIGGER fired: which plan, on what edge, and - when
+    /// an `nl confirm` armed it in this daemon's lifetime - his words and their
+    /// reader. A single-use plan's ask is consumed here; a recurring one keeps it for
+    /// the next occurrence.
+    pub(crate) fn fired_why(&self, id: PlanId, when: &str, origin: &str, recurring: bool) -> Why {
+        let ask = {
+            let mut g = self.plan_asks.lock().unwrap();
+            if recurring { g.get(&id.0).cloned() } else { g.remove(&id.0) }
+        };
+        let mut why = Why::cause(format!("plan {} fired ({when})", id.0));
+        match ask {
+            Some(a) => {
+                why.ask = Some(a.text);
+                why.via = Some(a.via.to_string());
+            }
+            None => {
+                let from = match origin {
+                    ORIGIN_SLEEP | ORIGIN_WINDDOWN | ORIGIN_WAKE => format!("armed by the {origin} command"),
+                    o if o.starts_with("nl:") => "armed from an ask whose words this daemon no longer holds (it restarted since)".to_string(),
+                    "" => "armed with no origin given".to_string(),
+                    o => format!("armed with origin \"{o}\", as the client stated it"),
+                };
+                why.cause.push_str(&format!(", {from}"));
+            }
+        }
+        why
     }
 
     /// Capture the world an [`Action`] is about to replace: the whole queue (rows
@@ -4314,6 +4474,7 @@ impl HypodjHandler {
         mut snap: Snapshot,
         pre_key: WorldKey,
         outcome: &PlanOutcome,
+        why: Why,
     ) {
         let pre_ids: Vec<u64> = snap.queue.iter().map(|it| it.id).collect();
         let (post_ids, raw_post_key) = self.world_rows();
@@ -4370,6 +4531,7 @@ impl HypodjHandler {
             origin,
             action_verb(action),
             outcome.render(),
+            why,
             ours.then_some(snap),
             post_key,
         );
@@ -5173,6 +5335,11 @@ impl HypodjHandler {
                 // tracks ("chill"/"electronic" hits) that the glued phrase never would.
                 let keywords = query_content_keywords(q);
                 if keywords.include.is_empty() {
+                    witness(format!("searched the library for \"{q}\""));
+                } else {
+                    witness(format!("searched the library for: {}", keywords.include.join(", ")));
+                }
+                if keywords.include.is_empty() {
                     // No wanted content keywords (e.g. an explicit title that is all
                     // filler, or an empty ask) - fall back to the literal whole-phrase
                     // search so an exact title/artist ask still resolves as before.
@@ -5236,7 +5403,10 @@ impl HypodjHandler {
                 .take(want)
                 .collect(),
             Selector::Radio => self.behavior_rerank(drop_excluded(
-                &self.held_excludes(),
+                &{
+                    witness("picked from random library songs");
+                    self.held_excludes()
+                },
                 self.client.random_songs(Some(want as i32)).await.map_err(|e| e.to_string())?,
             )),
             Selector::Starred => self
@@ -5260,10 +5430,13 @@ impl HypodjHandler {
                 // genre pick and then random - NEVER an error on a plain-Subsonic
                 // backend that lacks the endpoint.
                 let seed = self.client.song(id).await.map_err(|e| e.to_string())?;
+                witness(format!("seed: {}", seed_label(&seed)));
                 let mut songs = self.client.similar(id, Some(want as i32)).await.unwrap_or_default();
+                let mut pool_from = "the server's similar tracks for the seed".to_string();
                 if songs.is_empty() {
                     if let Some(g) = &seed.genre {
                         songs = self.client.songs_by_genre(g).await.map_err(|e| e.to_string())?;
+                        pool_from = format!("the seed's genre \"{g}\" (the server had no similar tracks)");
                     }
                 }
                 if songs.is_empty() {
@@ -5272,7 +5445,9 @@ impl HypodjHandler {
                         .random_songs(Some(want as i32))
                         .await
                         .map_err(|e| e.to_string())?;
+                    pool_from = "random songs (no similar tracks and no genre to fall back on)".to_string();
                 }
+                witness(format!("picked from {pool_from}"));
                 // "More like this" must not re-enqueue the seed itself, nor a track
                 // a held curation filter keeps out.
                 songs.retain(|s| &s.id != id);
@@ -5290,12 +5465,15 @@ impl HypodjHandler {
                         // then the seed's genre, then random - never an error on a
                         // plain-Subsonic backend that lacks the endpoint.
                         let seed = self.client.song(&id).await.map_err(|e| e.to_string())?;
+                        witness(format!("seed: {} (what was playing or first queued)", seed_label(&seed)));
                         let mut songs =
                             self.client.similar(&id, Some(want as i32)).await.unwrap_or_default();
+                        let mut pool_from = "the server's similar tracks for the seed".to_string();
                         if songs.is_empty() {
                             if let Some(g) = &seed.genre {
                                 songs =
                                     self.client.songs_by_genre(g).await.map_err(|e| e.to_string())?;
+                                pool_from = format!("the seed's genre \"{g}\" (the server had no similar tracks)");
                             }
                         }
                         if songs.is_empty() {
@@ -5304,7 +5482,9 @@ impl HypodjHandler {
                                 .random_songs(Some(want as i32))
                                 .await
                                 .map_err(|e| e.to_string())?;
+                            pool_from = "random songs (no similar tracks and no genre to fall back on)".to_string();
                         }
+                        witness(format!("picked from {pool_from}"));
                         // Never re-enqueue the seed (the track already playing/queued).
                         songs.retain(|s| s.id != id);
                         let mut songs =
@@ -5319,14 +5499,17 @@ impl HypodjHandler {
                 // Over-fetch the candidate pool (2x) so the calmer half can still
                 // fill `count`; same graceful genre/random fallback as Similar.
                 let seed = self.client.song(id).await.map_err(|e| e.to_string())?;
+                witness(format!("seed: {} (what was playing when asked)", seed_label(&seed)));
                 let mut pool = self
                     .client
                     .similar(id, Some((want * 2) as i32))
                     .await
                     .unwrap_or_default();
+                let mut pool_from = "the server's similar tracks for the seed".to_string();
                 if pool.is_empty() {
                     if let Some(g) = &seed.genre {
                         pool = self.client.songs_by_genre(g).await.map_err(|e| e.to_string())?;
+                        pool_from = format!("the seed's genre \"{g}\" (the server had no similar tracks)");
                     }
                 }
                 if pool.is_empty() {
@@ -5335,7 +5518,9 @@ impl HypodjHandler {
                         .random_songs(Some((want * 2) as i32))
                         .await
                         .map_err(|e| e.to_string())?;
+                    pool_from = "random songs (no similar tracks and no genre to fall back on)".to_string();
                 }
+                witness(format!("candidates from {pool_from}"));
                 // "Something calmer" must not re-enqueue the seed itself.
                 pool.retain(|s| &s.id != id);
                 let pool = drop_excluded(&self.held_excludes(), pool);
@@ -5347,6 +5532,7 @@ impl HypodjHandler {
                 calmer_rerank(store.as_ref(), &seed, pool, want)
             }
             Selector::Mood(mood) => {
+                witness(format!("the need you named: {}", mood.label()));
                 let pool = self.mood_pool(want).await?;
                 let store = self.feature_store();
                 store.refresh();
@@ -5359,6 +5545,11 @@ impl HypodjHandler {
                 songs.truncate(want);
                 if !songs.is_empty() {
                     self.state.lock().unwrap().held_mood = Some((*mood, Instant::now()));
+                    witness(format!(
+                        "holding {} for the continuation for {}",
+                        mood.label(),
+                        human_age(MOOD_HOLD)
+                    ));
                 }
                 songs
             }
@@ -5442,6 +5633,9 @@ impl HypodjHandler {
                 (self.pull_rerank(songs), true)
             }
             Selector::Similar(_) | Selector::SimilarToCurrent | Selector::Radio => {
+                if self.pulls.lock().unwrap().is_active(Instant::now()) {
+                    witness("a lingering lean from an earlier ask reordered the picks");
+                }
                 (self.pull_rerank(songs), true)
             }
             // Already ranked toward its own target; a lingering pull would argue with
@@ -5781,8 +5975,14 @@ impl HypodjHandler {
             (st.held_mood, songs)
         };
         if let Some((m, at)) = held {
-            if Instant::now().saturating_duration_since(at) < MOOD_HOLD {
-                return (m.target(), None, 0, format!("{} (asked)", m.label()));
+            let age = Instant::now().saturating_duration_since(at);
+            if age < MOOD_HOLD {
+                return (
+                    m.target(),
+                    None,
+                    0,
+                    format!("leaning toward {}, the need you named {} ago", m.label(), human_age(age)),
+                );
             }
         }
         let local = crate::clock::civil_now().with_timezone(&chrono::Local);
@@ -5799,24 +5999,34 @@ impl HypodjHandler {
             }
         }
         let target = habit.target(band);
-        let label = format!(
-            "{} {} ({} heard then)",
-            band.name(),
-            band.prior().label(),
-            habit.samples(band)
-        );
+        let label = match habit.samples(band) {
+            0 => format!(
+                "leaning toward the {} default ({}): no plays of yours in this part of the day were seen",
+                band.name(),
+                band.prior().label()
+            ),
+            n => format!(
+                "leaning toward what you play in the {} ({} default), from {n} {} of yours in that band",
+                band.name(),
+                band.prior().label(),
+                if n == 1 { "play" } else { "plays" }
+            ),
+        };
         (target, Some(band), offset, label)
     }
 
     /// The autofill candidates nudged toward [`Self::continuation_lean`] at
     /// [`crate::intelligence::TOD_WEIGHT`].
-    fn continuation_rerank(&self, songs: Vec<Song>) -> Vec<Song> {
+    ///
+    /// Returns the lean's witnessed label beside the order, or `None` when there was
+    /// nothing to order (no lean was consulted, so none is claimed).
+    fn continuation_rerank(&self, songs: Vec<Song>) -> (Vec<Song>, Option<String>) {
         if songs.len() <= 1 {
-            return songs;
+            return (songs, None);
         }
         let (target, band, offset, label) = self.continuation_lean(&songs);
         tracing::info!(lean = %label, energy = target[0], valence = target[1], "autofill: leaning the continuation");
-        self.tod_rank(songs, target, crate::intelligence::TOD_WEIGHT, band, offset)
+        (self.tod_rank(songs, target, crate::intelligence::TOD_WEIGHT, band, offset), Some(label))
     }
 
     /// A snapshot of the held curation exclusions (one short lock).
@@ -6260,10 +6470,41 @@ impl HypodjHandler {
                 .pair("jage", v.age_secs.to_string())
                 .pair("jorigin", v.origin)
                 .pair("jact", v.act.to_string())
-                .pair(PAIR_JDID, v.did)
-                .pair("jundoable", if v.undoable { "1" } else { "0" }.to_string());
+                .pair(PAIR_JDID, v.did);
+            b = why_block(b, &v.why).pair("jundoable", if v.undoable { "1" } else { "0" }.to_string());
         }
         b.build()
+    }
+
+    /// `why [<jid>]` - one journal record (the newest, or the named one) with its
+    /// witnessed reason. The same pairs as a `journal` record, so one parser reads
+    /// both. Every miss is a loud ACK: an empty answer would read as "no reason".
+    fn why_pairs(&self, arg: Option<String>) -> MpdResponse {
+        let want = match arg.as_deref() {
+            None => None,
+            Some(s) => match s.parse::<u64>() {
+                Ok(n) => Some(n),
+                Err(_) => return ack(ACK_ERROR_ARG, "why", "journal id must be a number"),
+            },
+        };
+        let live = self.world_key();
+        let views = self.journal.views(Instant::now(), &live);
+        let Some(v) = (match want {
+            None => views.into_iter().next(),
+            Some(id) => views.into_iter().find(|v| v.id == id),
+        }) else {
+            return match want {
+                None => ack(ACK_ERROR_NO_EXIST, "why", "nothing has run yet, so there is nothing to explain"),
+                Some(_) => ack(ACK_ERROR_NO_EXIST, "why", "no such journal entry (it may have aged out)"),
+            };
+        };
+        let b = MpdResponse::pairs()
+            .pair("jid", v.id.to_string())
+            .pair("jage", v.age_secs.to_string())
+            .pair("jorigin", v.origin)
+            .pair("jact", v.act.to_string())
+            .pair(PAIR_JDID, v.did);
+        why_block(b, &v.why).pair("jundoable", if v.undoable { "1" } else { "0" }.to_string()).build()
     }
 
     /// `undo [<jid>]` - retract the top undoable journal entry (or the named one,
@@ -6304,6 +6545,7 @@ impl HypodjHandler {
             "undo",
             "undo",
             format!("undone: {}", taken.did),
+            Why::cause(format!("you asked to undo entry {}", taken.id)),
             None,
             post,
         );
@@ -6459,6 +6701,7 @@ impl HypodjHandler {
         if let Some(q) = translator.query(&req) {
             return self.nl_answer(q).await;
         }
+        let ask_text = req.clone();
         let mut ctx = self.nl_context();
         // The library artist index (cached; best effort - a failed fetch leaves
         // only the queue credits to resolve "no <artist>" against).
@@ -6519,6 +6762,7 @@ impl HypodjHandler {
                 token.clone(),
                 PendingNl {
                     plans: vec![plan],
+                    ask: ask_text.clone(),
                     session: Some(session),
                     created: Instant::now(),
                     source: hit.source,
@@ -6554,7 +6798,14 @@ impl HypodjHandler {
             prune_expired_nl(&mut g);
             g.insert(
                 token.clone(),
-                PendingNl { plans, session: None, created: Instant::now(), source: hit.source, owner },
+                PendingNl {
+                    plans,
+                    ask: ask_text,
+                    session: None,
+                    created: Instant::now(),
+                    source: hit.source,
+                    owner,
+                },
             );
         }
         MpdResponse::pairs()
@@ -6637,17 +6888,20 @@ impl HypodjHandler {
             Some(p) => p,
             None => return ack(ACK_ERROR_NO_EXIST, "nl", ACK_NL_NO_TOKEN),
         };
-        let _ = pending.source;
+        let ask = PlanAsk { text: pending.ask.clone(), via: nl_source_name(pending.source) };
         if let (Some(session), Some(plan)) = (pending.session, pending.plans.first()) {
             return match self.nl_arm_feature(session, plan.trigger.clone()) {
-                Ok(id) => MpdResponse::pairs().pair(PAIR_PLAN_ID, id.0.to_string()).build(),
+                Ok(id) => {
+                    self.plan_asks.lock().unwrap().insert(id.0, ask);
+                    MpdResponse::pairs().pair(PAIR_PLAN_ID, id.0.to_string()).build()
+                }
                 Err(e) => ack(ACK_ERROR_UNKNOWN, "nl", &format!("{ACK_NL_STALE}: {e}")),
             };
         }
         // SAFETY (atomic batch): arm ALL plans or NONE. `plan_add_batch`
         // pre-validates every plan against ONE current snapshot and only then arms
         // them; a single invalid plan arms nothing (no partial, inconsistent arm).
-        match self.plan_add_batch_reporting(pending.plans).await {
+        match self.plan_add_batch_asked(pending.plans, Some(ask)).await {
             Ok(armed) => {
                 let mut b = MpdResponse::pairs();
                 for (id, outcome) in armed {
@@ -8612,10 +8866,10 @@ impl HypodjHandler {
                 }
             }
             ArcCmd::Play(name) => {
-                let ids = match arcs::find(&saved, &name) {
-                    Some(a) => a.kept_ids(),
+                let (ids, which) = match arcs::find(&saved, &name) {
+                    Some(a) => (a.kept_ids(), format!("the saved arc \"{}\"", a.name)),
                     None => match name.parse::<usize>().ok().and_then(|n| arcs::nth_recent(&sessions, n)) {
-                        Some(s) => s.kept_ids(),
+                        Some(s) => (s.kept_ids(), format!("recent session {name}")),
                         None => return ack(ACK_ERROR_NO_EXIST, "arc", &format!("no arc named \"{name}\" (see: arc saved)")),
                     },
                 };
@@ -8627,7 +8881,8 @@ impl HypodjHandler {
                     selector: Selector::Exact(ids.into_iter().map(SongId).collect()),
                     count,
                 };
-                match self.run_action_outcome(&action, "wire:arc play").await {
+                let why = Why::cause(format!("you asked to replay {which}"));
+                match self.run_action_why(&action, "wire:arc play", why).await {
                     PlanOutcome::Failed(e) => ack(ACK_ERROR_UNKNOWN, "arc", &e),
                     out => lines(vec![format!("replaying \"{name}\": {}", out.render())]),
                 }
@@ -11778,8 +12033,12 @@ impl HypodjHandler {
             // `radio beyond`: the SAME journaled action an agent's plan would run, so a
             // human's tune-in is undoable exactly like the agent's and there is one path.
             RadioCmd::Beyond(lane) => {
+                let why = Why::cause(match &lane {
+                    Some(l) => format!("you asked for a station beyond your own, lane \"{l}\""),
+                    None => "you asked for a station beyond your own, in the lane of what was playing".to_string(),
+                });
                 let action = Action::PlayNow { selector: Selector::Station(lane), count: 1 };
-                match self.run_action_outcome(&action, "wire:radio beyond").await {
+                match self.run_action_why(&action, "wire:radio beyond", why).await {
                     PlanOutcome::Failed(e) => ack(ACK_ERROR_UNKNOWN, "radio", &e),
                     out => MpdResponse::pairs().pair("radio", out.render()).build(),
                 }
@@ -13787,6 +14046,7 @@ impl HypodjHandler {
         // one, else the recency seed (its own short lock inside seed_source). No seed -
         // nothing ever played / empty deck / streams-only session - is the genuine empty
         // case.
+        let explicit_seed = seed_override.is_some();
         let Some(seed) = seed_override.or_else(|| self.similar_seed_id()) else {
             tracing::info!("autofill: no seed (nothing played / empty deck); ending stopped");
             return 0;
@@ -13820,7 +14080,31 @@ impl HypodjHandler {
         //     time of day. Bounded by TOD_WEIGHT so similarity still leads, and the
         //     identity when no candidate carries a usable signal. Applies to both the
         //     album candidates and the track walk below.
-        let fetched = self.continuation_rerank(fetched);
+        let (fetched, lean) = self.continuation_rerank(fetched);
+        // THE REASON this refill will carry in the journal: only what this walk
+        // consulted - its trigger, the seed it walked from, the lean it took.
+        let mut why = Why::cause(match (explicit_seed, start) {
+            (true, _) => "you started radio from a seed".to_string(),
+            (false, AutofillStart::Walk) => "the queue ran dry with continuation on".to_string(),
+            (false, AutofillStart::Gesture) => "you started radio with nothing queued".to_string(),
+            (false, AutofillStart::Behind) => "continuation topped up the queue before it ran dry".to_string(),
+        });
+        let seed_song = {
+            let st = self.state.lock().unwrap();
+            st.queue.iter().find_map(|q| match &q.entry {
+                QueueEntry::Song(s) if s.id == seed => Some(seed_label(s)),
+                _ => None,
+            })
+        };
+        why.evidence.push(format!(
+            "seed: {}",
+            seed_song.unwrap_or_else(|| format!("song {} (no longer in the queue to name)", seed.0))
+        ));
+        why.evidence.push(format!("similar tracks fetched for the seed: {}", fetched.len()));
+        match lean {
+            Some(l) => why.evidence.push(l),
+            None => why.evidence.push("no lean consulted (one candidate, nothing to order)".to_string()),
+        }
         // 3a. ALBUM MODE: the user is playing records, so append a RECORD - a whole
         //     album, in disc/track order - instead of compiling a mixtape out of other
         //     people's albums. The similar-track fetch above is reused as the SUGGESTION
@@ -13887,7 +14171,11 @@ impl HypodjHandler {
         //    SKIPS this: a record is appended whole, including a track the walk happens
         //    to have played recently.
         if !picked.is_empty() {
-            return self.autofill_append(picked, chosen_album, start).await;
+            why.evidence.push(format!(
+                "album mode: you were playing a record, so it appended one whole ({} tracks)",
+                picked.len()
+            ));
+            return self.autofill_append(picked, chosen_album, start, why).await;
         }
         let mut batch_seen: std::collections::HashSet<SongId> = std::collections::HashSet::new();
         for song in self.behavior_rerank(fetched) {
@@ -13903,7 +14191,7 @@ impl HypodjHandler {
             tracing::info!(seed = %seed.0, "autofill: all similar songs already recently seen; ending stopped");
             return 0;
         }
-        self.autofill_append(picked, None, start).await
+        self.autofill_append(picked, None, start, why).await
     }
 
     /// Append one resolved autofill batch and (unless it is a prefetch) continue onto it.
@@ -13917,6 +14205,7 @@ impl HypodjHandler {
         picked: Vec<Song>,
         album: Option<AlbumId>,
         start: AutofillStart,
+        why: Why,
     ) -> usize {
         // 4. Append the picked Songs as ordinary library entries in ONE short lock scope
         //    (never across an await). Each id is recorded in the dedup ring so the NEXT
@@ -13941,6 +14230,12 @@ impl HypodjHandler {
         };
         self.notify_change();
         let appended = appended_ids.len();
+        // A READ-ONLY reason record: autofill is an autonomous loop, not an Action, so
+        // it is NOT retractable (no snapshot, and `undo` never offers it) - but "why
+        // is this playing?" must still have an honest answer. Recorded at the append,
+        // the one moment its effect is exactly its own.
+        let did = if appended == 1 { "added 1 track".to_string() } else { format!("added {appended} tracks") };
+        self.journal.push(Instant::now(), "daemon:autofill", "autofill", did, why, None, self.world_key());
         // A gesture-time PREFETCH loads nothing: the thing the user pointed at is already
         // playing (or the deck is deliberately left as it was), and this batch sits behind
         // it waiting for the drain edge. Nothing was loaded, so there is nothing to roll
@@ -15704,6 +15999,7 @@ impl MpdHandler for HypodjHandler {
             }
             MpdCommand::Plan(cmd) => self.handle_plan(cmd).await,
             MpdCommand::Journal => self.journal_pairs(),
+            MpdCommand::Why(arg) => self.why_pairs(arg),
             MpdCommand::Undo(jid) => self.undo(jid).await,
             MpdCommand::Nl(cmd) => self.handle_nl(cmd).await,
             MpdCommand::Sleep(cmd) => self.handle_sleep(cmd),
@@ -32374,6 +32670,180 @@ mod tests {
         h.state.lock().unwrap().queue[idx].id
     }
 
+    // ── WHY: every journal entry carries its WITNESSED reason ─────────────────
+    //
+    // The lens (Memoria m:01m8bjb): asked "why did you do that?", the answer must be
+    // recognisably true about the listener. So each origin is driven through the REAL
+    // path that witnesses it, and each test asserts both what is said AND what is not
+    // claimed (an absent ask is said, never invented).
+
+    fn all(pairs: &[(String, String)], key: &str) -> Vec<String> {
+        pairs.iter().filter(|(k, _)| k == key).map(|(_, v)| v.clone()).collect()
+    }
+
+    // An `nl` ask: his words verbatim and the translator that read them reach the
+    // entry, and `why` (no id) answers for the newest.
+    #[tokio::test(start_paused = true)]
+    async fn why_an_nl_ask_carries_his_words_and_its_reader() {
+        let Some((h, _e)) = handler_with_null_player() else { return };
+        seed_queue(&h, 3).await;
+        let plan = RawPlan {
+            version: 1,
+            trigger: crate::plan::RawTrigger::Immediate,
+            action: Action::Clear { scope: crate::plan::ClearScope::All },
+            once: true,
+            origin: String::new(),
+        };
+        h.set_translator(Arc::new(StubTranslator(plan)));
+        let resp = h.handle(MpdCommand::Nl(NlCmd::Translate { req: "wipe it all".into(), owner: 1 })).await;
+        let token = pair(&resp, "nl_token").expect("token").to_string();
+        h.handle(MpdCommand::Nl(NlCmd::Confirm { token, owner: 1 })).await;
+        tokio::time::advance(Duration::from_secs(7)).await;
+        let w = pairs_of(h.handle(MpdCommand::Why(None)).await);
+        assert_eq!(newest(&w, "jdid").as_deref(), Some("cleared 3 tracks"));
+        assert_eq!(newest(&w, "jcause").as_deref(), Some("you asked"));
+        assert_eq!(newest(&w, "jask").as_deref(), Some("wipe it all"), "verbatim, not paraphrased");
+        assert_eq!(newest(&w, "jvia").as_deref(), Some("the rules translator"));
+        assert_eq!(newest(&w, "jage").as_deref(), Some("7"), "age off the fake clock");
+        let line = newest(&w, "jwhy").unwrap();
+        assert!(line.contains("asked \"wipe it all\" (read by the rules translator)"), "{line}");
+        assert!(line.contains("no further evidence recorded"), "a clear consults nothing: {line}");
+        // The same reason rides on every `journal` record.
+        let j = pairs_of(h.handle(MpdCommand::Journal).await);
+        assert_eq!(newest(&j, "jask").as_deref(), Some("wipe it all"));
+    }
+
+    // A plan sent as DSL: the origin is the CLIENT's word, quoted as a claim, and no
+    // ask is invented for it.
+    #[tokio::test(start_paused = true)]
+    async fn why_a_wire_plan_quotes_its_origin_as_a_claim_and_claims_no_ask() {
+        let Some((h, _e)) = handler_with_null_player() else { return };
+        seed_queue(&h, 2).await;
+        h.run_action_outcome(&Action::Clear { scope: crate::plan::ClearScope::All }, "mcp:sess-9").await;
+        let w = pairs_of(h.handle(MpdCommand::Why(None)).await);
+        let cause = newest(&w, "jcause").unwrap();
+        assert!(cause.contains("origin \"mcp:sess-9\", as the client stated it"), "{cause}");
+        assert!(newest(&w, "jask").is_none(), "no words of his were witnessed");
+        assert!(newest(&w, "jvia").is_none());
+    }
+
+    // A deferred plan armed from an ask keeps his words until its TRIGGER fires, and
+    // the reason names the plan and the edge. A recurring plan keeps the ask for its
+    // next occurrence; a single-use one consumes it.
+    #[tokio::test(start_paused = true)]
+    async fn why_a_fired_trigger_names_the_plan_and_keeps_the_ask_it_was_armed_with() {
+        let Some((h, _e)) = handler_with_null_player() else { return };
+        let raw = RawPlan {
+            version: 1,
+            trigger: crate::plan::RawTrigger::SpanElapsed { secs: 1200.0 },
+            action: Action::Stop,
+            once: true,
+            origin: "nl:rules".into(),
+        };
+        let ask = PlanAsk { text: "stop in 20 minutes".into(), via: "the rules translator" };
+        let armed = h.plan_add_batch_asked(vec![raw], Some(ask)).await.expect("arms");
+        let (id, outcome) = &armed[0];
+        assert!(outcome.is_none(), "deferred: nothing ran yet");
+        let why = h.fired_why(*id, "in 20m", "nl:rules", false);
+        assert_eq!(why.cause, format!("plan {} fired (in 20m)", id.0));
+        assert_eq!(why.ask.as_deref(), Some("stop in 20 minutes"));
+        assert_eq!(why.via.as_deref(), Some("the rules translator"));
+        // Consumed: a second firing of a single-use id has no ask, and SAYS why.
+        let again = h.fired_why(*id, "in 20m", "nl:rules", false);
+        assert!(again.ask.is_none());
+        assert!(again.cause.contains("no longer holds"), "{}", again.cause);
+        // A daemon singleton names its command, never a guessed human.
+        let sleep = h.fired_why(PlanId(99), "in 30m", ORIGIN_SLEEP, false);
+        assert!(sleep.cause.contains(&format!("armed by the {ORIGIN_SLEEP} command")), "{}", sleep.cause);
+        // And the reason the executor hands over is what lands in the entry.
+        seed_queue(&h, 1).await;
+        h.run_action_why(&Action::Clear { scope: crate::plan::ClearScope::All }, "nl:rules", why).await;
+        let w = pairs_of(h.handle(MpdCommand::Why(None)).await);
+        assert_eq!(newest(&w, "jask").as_deref(), Some("stop in 20 minutes"));
+    }
+
+    // Evidence is per ACTION: two actions running concurrently on two tasks never
+    // write into each other's reason.
+    #[tokio::test(start_paused = true)]
+    async fn why_evidence_is_scoped_to_the_action_that_witnessed_it() {
+        let a = crate::journal::witnessing(async {
+            crate::journal::witness("a1");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            crate::journal::witness("a2");
+        });
+        let b = crate::journal::witnessing(async {
+            crate::journal::witness("b1");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            crate::journal::witness("b2");
+        });
+        let ((_, ea), (_, eb)) = tokio::join!(a, b);
+        assert_eq!(ea, vec!["a1", "a2"]);
+        assert_eq!(eb, vec!["b1", "b2"]);
+        // Outside any action, witnessing is a no-op rather than a panic.
+        crate::journal::witness("nobody listening");
+    }
+
+    // An autonomous AUTOFILL refill is recorded with the evidence it used - the seed
+    // it walked from and the held need with WHEN he named it - and is NOT undoable:
+    // it is not an Action and nothing retracts it.
+    #[tokio::test(start_paused = true)]
+    async fn why_an_autofill_refill_is_a_read_only_record_with_its_seed_and_lean() {
+        let Some((h, _e)) = handler_with_null_player() else { return };
+        h.enqueue_song_for_test(Song { title: "Seed Song".into(), artist: Some("Seed Artist".into()), ..autofill_song("seed") }).await;
+        h.state.lock().unwrap().set_current(Some(0));
+        arm_autofill(&h);
+        h.state.lock().unwrap().held_mood = Some((crate::intelligence::Mood::Night, Instant::now()));
+        tokio::time::advance(Duration::from_secs(4 * 60)).await;
+        h.push_autofill_batch(Ok((0..4).map(|i| autofill_song(&format!("z{i}"))).collect()));
+        h.advance_on_eof(EofSignal::default()).await;
+        let w = pairs_of(h.handle(MpdCommand::Why(None)).await);
+        assert_eq!(newest(&w, "jact").as_deref(), Some("autofill"));
+        assert_eq!(newest(&w, "jorigin").as_deref(), Some("daemon:autofill"));
+        assert_eq!(newest(&w, "jundoable").as_deref(), Some("0"), "a refill is never offered for undo");
+        assert_eq!(newest(&w, "jcause").as_deref(), Some("the queue ran dry with continuation on"));
+        let ev = all(&w, "jevidence");
+        assert!(ev.iter().any(|e| e == "seed: \"Seed Song\" by Seed Artist"), "{ev:?}");
+        let night = crate::intelligence::Mood::Night.label();
+        assert!(
+            ev.iter().any(|e| e == &format!("leaning toward {night}, the need you named 4m ago")),
+            "the held need AND when he named it: {ev:?}"
+        );
+        // `undo` does not reach for it.
+        assert!(matches!(h.handle(MpdCommand::Undo(None)).await, MpdResponse::Ack { .. }));
+    }
+
+    // Past the hold, the lean is the clock's, and the reason says how many of HIS
+    // plays informed the band - here none, and it says so rather than implying a habit.
+    #[tokio::test(start_paused = true)]
+    async fn why_a_time_band_lean_says_how_many_plays_informed_it() {
+        let Some((h, _e)) = handler_with_null_player() else { return };
+        h.enqueue_song_for_test(autofill_song("seed")).await;
+        h.state.lock().unwrap().set_current(Some(0));
+        arm_autofill(&h);
+        h.push_autofill_batch(Ok((0..4).map(|i| autofill_song(&format!("t{i}"))).collect()));
+        h.advance_on_eof(EofSignal::default()).await;
+        let w = pairs_of(h.handle(MpdCommand::Why(None)).await);
+        let ev = all(&w, "jevidence");
+        assert!(
+            ev.iter().any(|e| e.contains("no plays of yours in this part of the day were seen")),
+            "{ev:?}"
+        );
+    }
+
+    // `why` misses are loud and well-formed: an empty journal, an unknown id, a
+    // non-numeric id.
+    #[tokio::test(start_paused = true)]
+    async fn why_refuses_loudly_rather_than_answering_for_nothing() {
+        let Some((h, _e)) = handler_with_null_player() else { return };
+        assert!(matches!(h.handle(MpdCommand::Why(None)).await, MpdResponse::Ack { .. }));
+        seed_queue(&h, 1).await;
+        h.run_action_outcome(&Action::Clear { scope: crate::plan::ClearScope::All }, "mpd").await;
+        assert!(matches!(h.handle(MpdCommand::Why(Some("99".into()))).await, MpdResponse::Ack { .. }));
+        assert!(matches!(h.handle(MpdCommand::Why(Some("x".into()))).await, MpdResponse::Ack { .. }));
+        let w = pairs_of(h.handle(MpdCommand::Why(Some("1".into()))).await);
+        assert_eq!(newest(&w, "jid").as_deref(), Some("1"));
+    }
+
     fn version(h: &HypodjHandler) -> u64 {
         h.state.lock().unwrap().playlist_version
     }
@@ -32785,6 +33255,7 @@ mod tests {
             snap,
             key,
             &PlanOutcome::Added { n: 3, selector: "\"calm\"".into() },
+            Why::default(),
         );
 
         // Recorded - it happened, it is attributable, and it says so in the daemon's
@@ -32816,7 +33287,7 @@ mod tests {
         assert_eq!(n, 1);
         // His hand on the knob, inside the same window.
         h.state.lock().unwrap().set_manual_volume(25, true);
-        h.journal_record(&Action::Remove { sel }, "mcp:s", snap, key, &PlanOutcome::Removed(1));
+        h.journal_record(&Action::Remove { sel }, "mcp:s", snap, key, &PlanOutcome::Removed(1), Why::default());
 
         let j = pairs_of(h.handle(MpdCommand::Journal).await);
         assert_eq!(newest(&j, "jdid").as_deref(), Some("removed 1 track"));
@@ -33127,6 +33598,7 @@ mod tests {
             snap.clone(),
             key,
             &PlanOutcome::Added { n: 0, selector: "\"calm\"".into() },
+            Why::default(),
         );
         assert!(pairs_of(h.handle(MpdCommand::Journal).await).is_empty(), "added 0 takes no slot");
         // The three rows the enqueue really appended. They have to BE there: an
@@ -33139,6 +33611,7 @@ mod tests {
             snap,
             key,
             &PlanOutcome::Added { n: 3, selector: "\"calm\"".into() },
+            Why::default(),
         );
         let j = pairs_of(h.handle(MpdCommand::Journal).await);
         assert_eq!(newest(&j, "jact").as_deref(), Some("enqueue"));

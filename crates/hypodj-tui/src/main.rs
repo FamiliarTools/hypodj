@@ -820,6 +820,7 @@ fn apply_resp(tx: &Sender<Req>, state: &mut TuiState, kind: RespKind) {
             // and `heard` cannot move the queue.
             state.open_heard(lines);
         }
+        RespKind::Why(lines) => state.open_why(lines),
         RespKind::Journal(lines) => {
             // The undo ring, in the same full-frame overlay the ledger uses. Opens ON
             // ARRIVAL for the same reason: a panel that stood empty around an answer

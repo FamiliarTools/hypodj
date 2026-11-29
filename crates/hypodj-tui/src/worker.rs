@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use hypodj_client::mpd::{MpdConn, MpdError};
 use hypodj_client::viz::{VizConn, VizSample};
 use hypodj_client::model::{
-    journal_lines, now_playing, parse_journal, parse_queue, undo_badge, NowPlaying, QueueItem,
+    journal_lines, now_playing, parse_journal, parse_queue, undo_badge, why_lines, NowPlaying, QueueItem,
 };
 use hypodj_client::nl::{
     answer_from_pairs, echo_from_pairs, map_ack_reason, nl_request, quote_arg, split_echo,
@@ -165,6 +165,8 @@ pub enum RespKind {
     Heard(Vec<String>),
     /// The undo ring as listing rows, for the same overlay under its own title.
     Journal(Vec<String>),
+    /// One entry's witnessed reason, for the same overlay under its own title.
+    Why(Vec<String>),
     /// An old daemon ACKed `unknown command "knob"`; render computes a setvol
     /// fallback from the last-known volume.
     KnobUnknown(String),
@@ -501,6 +503,8 @@ pub enum Reply {
     /// The undo ring as listing rows, for the same overlay. Same reason: thirty-two
     /// entries do not fit a one-line banner.
     Journal(Vec<String>),
+    /// One entry's witnessed reason: several lines (cause, ask, evidence).
+    Why(Vec<String>),
 }
 
 /// The reply a SUCCESSFUL command deserves, or None when the verb had nothing to say
@@ -540,6 +544,11 @@ pub fn command_reply(line: &str, pairs: &[(String, String)]) -> Option<Reply> {
             )));
         }
         return Some(Reply::Journal(journal_lines(&entries, "  <- u")));
+    }
+    // `why` answers with ONE `jid`-keyed record (an empty journal is an ACK, which
+    // the error path already speaks).
+    if line.split_whitespace().next() == Some("why") {
+        return parse_journal(pairs).first().map(|e| Reply::Why(why_lines(e)));
     }
     let heard: Vec<String> = pairs
         .iter()
@@ -599,6 +608,9 @@ fn handle_req(conn: &mut MpdConn, tx: &Sender<Inbound>, epoch: u64, req: Req) ->
                     }
                     Some(Reply::Journal(lines)) => {
                         send(RespKind::Journal(lines));
+                    }
+                    Some(Reply::Why(lines)) => {
+                        send(RespKind::Why(lines));
                     }
                     None => {}
                 }
@@ -1358,6 +1370,28 @@ mod tests {
             )))
         );
         assert!(matches!(command_reply("heard keep 2", &[]), Some(Reply::Banner(_))));
+    }
+
+    #[test]
+    fn a_why_reply_opens_the_reason_panel_with_the_ask_and_evidence() {
+        use super::{command_reply, Reply};
+        let rec = pairs(&[
+            ("jid", "5"),
+            ("jdid", "added 3 tracks"),
+            ("jcause", "you asked"),
+            ("jask", "something calmer"),
+            ("jvia", "the rules translator"),
+            ("jevidence", "seed: \"Angel\" by Massive Attack"),
+            ("jundoable", "1"),
+        ]);
+        match command_reply("why", &rec) {
+            Some(Reply::Why(lines)) => {
+                let all = lines.join("\n");
+                assert!(all.contains("\"something calmer\" (read by the rules translator)"), "{all}");
+                assert!(all.contains("Massive Attack"), "{all}");
+            }
+            other => panic!("expected the why panel, got {other:?}"),
+        }
     }
 
     #[test]

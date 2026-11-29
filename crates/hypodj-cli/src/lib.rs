@@ -68,6 +68,8 @@ USAGE:
                            daemon's OWN words for what happened, not a guess
   djc undo                retract the newest thing that can still be retracted
                            (it expires the moment anything else touches the world)
+  djc why [<id>]          why the daemon did the newest thing (or entry <id>): the
+                           cause, your words and who read them, the evidence used
   djc <anything else>     natural language: e.g. \"fade out\", \"stop after this
                            album\", \"wake me at 7 with jazz\" - echoed + confirmed
 
@@ -307,7 +309,7 @@ fn run(raw: Vec<String>) -> Result<(), MpdError> {
     if parsed
         .words
         .first()
-        .is_some_and(|w| w == "journal" || w == "undo")
+        .is_some_and(|w| w == "journal" || w == "undo" || is_why_verb(&parsed.words))
     {
         let env = Env {
             get: &|k| std::env::var(k).ok(),
@@ -316,6 +318,8 @@ fn run(raw: Vec<String>) -> Result<(), MpdError> {
         let mut conn = MpdConn::connect(&host, port)?;
         let ok = if parsed.words[0] == "journal" {
             journal::run(&mut conn, &parsed.words[1..])?
+        } else if parsed.words[0] == "why" {
+            journal::why(&mut conn, parsed.words.get(1).map(String::as_str))?
         } else if parsed.words.len() == 1 {
             journal::undo(&mut conn)?
         } else {
@@ -640,7 +644,10 @@ fn cc_nl_handshake(conn: &mut MpdConn, phrase: &str) -> Result<bool, MpdError> {
     ]);
 
     if read_answer() {
-        let cmd = format!("plan add {dsl}");
+        // Name the translator in the plan's origin, so the daemon's `why` can say which
+        // door this came through. The daemon quotes it as the client's claim; it never
+        // sees the phrase on this path, and its reason says so.
+        let cmd = format!("plan add {dsl} origin cli:claude-code");
         match conn.command(&cmd) {
             Ok(plan_pairs) => {
                 println!(
@@ -656,6 +663,16 @@ fn cc_nl_handshake(conn: &mut MpdConn, phrase: &str) -> Result<bool, MpdError> {
         println!("cancelled");
     }
     Ok(true)
+}
+
+/// `why` alone or `why <number>` is the reason verb; anything longer ("why is it
+/// so loud") is a sentence and stays natural language.
+fn is_why_verb(words: &[String]) -> bool {
+    match words {
+        [w] => w == "why",
+        [w, n] => w == "why" && n.parse::<u64>().is_ok(),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -769,6 +786,15 @@ mod tests {
             route::route(&v(&["heard", "all"])),
             Action::Command("heard all".into())
         );
+    }
+
+    #[test]
+    fn why_is_the_reason_verb_only_bare_or_with_an_id() {
+        assert!(is_why_verb(&v(&["why"])));
+        assert!(is_why_verb(&v(&["why", "12"])));
+        // A sentence is a sentence: it stays natural language.
+        assert!(!is_why_verb(&v(&["why", "is", "it", "loud"])));
+        assert!(!is_why_verb(&v(&["why", "this"])));
     }
 
     #[test]

@@ -25,6 +25,7 @@
 //! failure - a multi-track enqueue that errored after the third append - is still
 //! journaled.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
@@ -332,6 +333,89 @@ pub(crate) fn restores_volume(action: &Action) -> bool {
     matches!(action, Action::Fade(_) | Action::SetVolume(_) | Action::Wake { .. })
 }
 
+/// WHY one thing happened, in what the daemon actually WITNESSED and nothing else.
+///
+/// The seed (Memoria m:01m8bjb): the player "shows its reasons the moment it is
+/// asked", and the lens is whether the honest answer to "why did you do that?"
+/// would be recognisably true about the listener. So every field is a RECORD, never
+/// a paraphrase: `ask` is his words verbatim as the daemon received them, `via` is
+/// the translator that read them, `evidence` is what the action itself consulted
+/// while it ran (the seed it walked from, the need it leaned toward and when he
+/// named it, the time band and how many plays informed it). A field the daemon did
+/// not witness stays EMPTY and the render says so; nothing here is inferred from an
+/// origin string a client chose (that is quoted as a claim, see [`Why::claimed`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Why {
+    /// What set it in motion: "you asked", "plan 7 fired: in 20m", "the queue ran
+    /// dry with continuation on". Always present.
+    pub(crate) cause: String,
+    /// His words, verbatim, when the daemon itself received them (an `nl` ask).
+    pub(crate) ask: Option<String>,
+    /// The translator that read `ask` ("rules", "local model").
+    pub(crate) via: Option<String>,
+    /// What the action consulted while it ran, one witnessed fact per line, in the
+    /// order it consulted them.
+    pub(crate) evidence: Vec<String>,
+}
+
+impl Why {
+    /// A cause with nothing else witnessed.
+    pub(crate) fn cause(cause: impl Into<String>) -> Self {
+        Self { cause: cause.into(), ..Self::default() }
+    }
+
+    /// A plan that reached the daemon as DSL (`plan add ... origin X`): the origin is
+    /// the CLIENT's word, so it is quoted as a claim rather than believed. No ask was
+    /// witnessed - a plan carries no words of his.
+    pub(crate) fn claimed(origin: &str) -> Self {
+        let who = if origin.trim().is_empty() { "no origin given".to_string() } else { format!("origin \"{origin}\"") };
+        Self::cause(format!("a plan sent over the wire ({who}, as the client stated it)"))
+    }
+
+    /// The reason as one human line: the cause, then the ask and its reader, then
+    /// the evidence - each absent part said, never silently dropped.
+    pub(crate) fn render(&self) -> String {
+        let mut out = self.cause.clone();
+        match (&self.ask, &self.via) {
+            (Some(a), Some(v)) => out.push_str(&format!("; asked \"{a}\" (read by {v})")),
+            (Some(a), None) => out.push_str(&format!("; asked \"{a}\"")),
+            _ => {}
+        }
+        if self.evidence.is_empty() {
+            out.push_str("; no further evidence recorded");
+        } else {
+            out.push_str("; ");
+            out.push_str(&self.evidence.join("; "));
+        }
+        out
+    }
+}
+
+tokio::task_local! {
+    /// The evidence sink for the action running on THIS task: set by
+    /// `run_action_why` around exactly one action, so concurrent actions on other
+    /// connections can never write into each other's reason.
+    static EVIDENCE: RefCell<Vec<String>>;
+}
+
+/// Record one witnessed fact for the action running on this task. A no-op outside
+/// an action scope (an autonomous loop builds its own [`Why`] directly), so the
+/// selection code can call it unconditionally.
+pub(crate) fn witness(fact: impl Into<String>) {
+    let _ = EVIDENCE.try_with(|e| e.borrow_mut().push(fact.into()));
+}
+
+/// Run `fut` with a fresh evidence sink, returning its output and everything it
+/// witnessed.
+pub(crate) async fn witnessing<F: std::future::Future>(fut: F) -> (F::Output, Vec<String>) {
+    EVIDENCE
+        .scope(RefCell::new(Vec::new()), async move {
+            let out = fut.await;
+            (out, EVIDENCE.with(|e| e.take()))
+        })
+        .await
+}
+
 /// One thing that happened: attributable, and (while its key holds) retractable.
 pub(crate) struct JournalEntry {
     /// Monotonic id, minted per push and never reused. `undo <jid>` names it.
@@ -347,6 +431,8 @@ pub(crate) struct JournalEntry {
     /// The daemon's OWN words: [`PlanOutcome::render`], never `echo::render_dsl`
     /// (a partial, non-injective renderer) and never a caller's claim.
     pub(crate) did: String,
+    /// Why it happened, in what the daemon witnessed (see [`Why`]).
+    pub(crate) why: Why,
     /// The world to put back, or `None` when this entry is not undoable (a claimed
     /// entry, or the record of an undo).
     pub(crate) snap: Option<Snapshot>,
@@ -394,6 +480,7 @@ pub(crate) struct JournalView {
     pub(crate) origin: String,
     pub(crate) act: &'static str,
     pub(crate) did: String,
+    pub(crate) why: Why,
     pub(crate) undoable: bool,
 }
 
@@ -446,6 +533,7 @@ impl Journal {
         origin: &str,
         act: &'static str,
         did: String,
+        why: Why,
         snap: Option<Snapshot>,
         post_key: WorldKey,
     ) -> u64 {
@@ -461,6 +549,7 @@ impl Journal {
             origin: origin.to_string(),
             act,
             did,
+            why,
             snap,
             post_key,
         });
@@ -485,6 +574,7 @@ impl Journal {
                 origin: e.origin.clone(),
                 act: e.act,
                 did: e.did.clone(),
+                why: e.why.clone(),
                 undoable: top == Some(i) && e.is_live(live),
             })
             .collect()
@@ -625,7 +715,7 @@ mod tests {
         let j = Journal::new();
         let k = key(1, None, PlayState::Stopped, 50);
         for _ in 0..(RING_CAP + 5) {
-            j.push(Instant::now(), "mcp:t", "clear", "cleared 1".into(), Some(snap(50)), k);
+            j.push(Instant::now(), "mcp:t", "clear", "cleared 1".into(), Why::default(), Some(snap(50)), k);
         }
         assert_eq!(j.len(), RING_CAP, "the ring never grows past its cap");
         let views = j.views(Instant::now(), &k);
@@ -643,9 +733,9 @@ mod tests {
         let j = Journal::new();
         let k = key(1, None, PlayState::Stopped, 50);
         let older =
-            j.push(Instant::now(), "mcp:t", "remove", "removed 1".into(), Some(snap(50)), k);
+            j.push(Instant::now(), "mcp:t", "remove", "removed 1".into(), Why::default(), Some(snap(50)), k);
         let newer =
-            j.push(Instant::now(), "mcp:t", "clear", "cleared 3".into(), Some(snap(50)), k);
+            j.push(Instant::now(), "mcp:t", "clear", "cleared 3".into(), Why::default(), Some(snap(50)), k);
 
         // Naming an older entry refuses rather than silently discarding the newer.
         assert_eq!(j.take_undoable(Some(older), &k).err(), Some(UndoRefusal::NotTop));
@@ -666,7 +756,7 @@ mod tests {
         // Pre-volume 55, post 40: the two halves of a fade's own lifetime.
         let mk = || {
             let j = Journal::new();
-            j.push(Instant::now(), "mcp:t", "fade", "fading".into(), Some(snap(55)), post);
+            j.push(Instant::now(), "mcp:t", "fade", "fading".into(), Why::default(), Some(snap(55)), post);
             j
         };
         // A human `add` (or an autofill top-up): the version moved.
@@ -701,8 +791,8 @@ mod tests {
     async fn only_the_live_top_advertises_itself_as_undoable() {
         let j = Journal::new();
         let k = key(1, None, PlayState::Stopped, 50);
-        j.push(Instant::now(), "mcp:t", "remove", "removed 1".into(), Some(snap(50)), k);
-        j.push(Instant::now(), "mcp:t", "clear", "cleared 3".into(), Some(snap(50)), k);
+        j.push(Instant::now(), "mcp:t", "remove", "removed 1".into(), Why::default(), Some(snap(50)), k);
+        j.push(Instant::now(), "mcp:t", "clear", "cleared 3".into(), Why::default(), Some(snap(50)), k);
         let v = j.views(Instant::now(), &k);
         assert!(v[0].undoable, "the top is undoable");
         assert!(!v[1].undoable, "an entry buried under a newer one is not");
@@ -717,7 +807,7 @@ mod tests {
     async fn the_age_comes_off_the_fake_clock() {
         let j = Journal::new();
         let k = key(1, None, PlayState::Stopped, 50);
-        j.push(Instant::now(), "mcp:t", "clear", "cleared 3".into(), Some(snap(50)), k);
+        j.push(Instant::now(), "mcp:t", "clear", "cleared 3".into(), Why::default(), Some(snap(50)), k);
         tokio::time::advance(std::time::Duration::from_secs(12)).await;
         assert_eq!(j.views(Instant::now(), &k)[0].age_secs, 12);
     }
