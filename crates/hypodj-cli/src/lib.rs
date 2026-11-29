@@ -112,6 +112,7 @@ pub fn main() {
 /// The jukebox CLI run under the name `prog` (`djc`, or `dj` falling back to it):
 /// the name only shapes `--version` and the generated completions.
 pub fn main_as(prog: &str) {
+    hypodj_client::quiet_on_broken_pipe();
     let raw: Vec<String> = std::env::args().skip(1).collect();
     // --version short-circuits before any socket work. Enriched display version:
     // base semver + commits-since-tag + git short hash on source builds.

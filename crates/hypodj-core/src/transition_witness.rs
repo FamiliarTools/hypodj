@@ -1624,3 +1624,105 @@ fn adv_paused_restore_saved_elapsed_past_end() {
         assert!(el(&m) < 2.5, "resumed inside the track, not past it: {}", el(&m));
     }));
 }
+
+/// Drive `trigger` against a SETTLED pause of A at ~3 s and return (elapsed at the
+/// pause, elapsed 600 ms after the trigger, the audible volume of every sample taken
+/// in the first 2 s after it). The pause is settled first (the deck is frozen at
+/// silence), which is the state the bare-`play` restart bug was observed in.
+async fn adv_start_from_pause<F>(r: &Rig, tag: &str, trigger: F) -> (f64, f64, Vec<f64>)
+where
+    F: std::future::Future<Output = ()>,
+{
+    r.play(0).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    r.h.handle(MpdCommand::Pause(Some(true))).await;
+    adv_fade_landed(r, &format!("{tag}-pause")).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = el(&snap(&r.h, &format!("{tag}-paused")).await);
+    assert!(before > 2.0, "{tag}: the pause sits inside the track: {before}");
+    trigger.await;
+    let t0 = tokio::time::Instant::now();
+    let mut vols = Vec::new();
+    let mut after = -1.0;
+    while t0.elapsed() < Duration::from_millis(2000) {
+        let (probes, _) = r.h.player.witness_probe().await;
+        let v = probes
+            .iter()
+            .filter(|p| src_of(p).is_some())
+            .map(|p| p.volume)
+            .fold(0.0, f64::max);
+        vols.push(v);
+        if after < 0.0 && t0.elapsed() >= Duration::from_millis(600) {
+            after = el(&snap(&r.h, &format!("{tag}-after")).await);
+        }
+        tokio::time::sleep(Duration::from_millis(SAMPLE_MS)).await;
+    }
+    eprintln!("ADV {tag}: before={before} after={after} vols[..12]={:?}", &vols[..vols.len().min(12)]);
+    (before, after, vols)
+}
+
+/// A start out of a pause is startle-safe: the first ~60 ms are far below the level
+/// it settles at (a ramp), never a step to the full baseline.
+fn assert_ramped(tag: &str, vols: &[f64]) {
+    let settled = *vols.last().expect("samples");
+    assert!(settled > 50.0, "{tag}: playback settles audible: {settled}");
+    let early = vols.iter().take(6).cloned().fold(0.0, f64::max);
+    assert!(early < settled * 0.5, "{tag}: a step, not a ramp: early {early} vs settled {settled}");
+}
+
+/// t:01m8jrs. A bare MPD `play` while paused RESUMES (MPD semantics), from where it
+/// paused, ramping up through the fade slot - it used to reload the track at 0:00 at
+/// the full baseline (elapsed 3.749 -> 0.203 at once).
+#[test]
+#[ignore = "live libmpv ao=null: bare play while paused resumes, ramped"]
+fn adv_bare_play_while_paused_resumes() {
+    adv_run(|port| Box::pin(async move {
+        let r = Rig::new(port, &["A", "B"]).await;
+        let (before, after, vols) =
+            adv_start_from_pause(&r, "bare-play", async { r.h.handle(MpdCommand::Play(None)).await; }).await;
+        assert!(after >= before, "bare play resumed in place, not restarted: {before} -> {after}");
+        assert_ramped("bare-play", &vols);
+        assert_eq!(snap(&r.h, "bare-play-final").await.get("song").map(String::as_str), Some("0"));
+    }));
+}
+
+/// Bare `playid` while paused is the same resume.
+#[test]
+#[ignore = "live libmpv ao=null: bare playid while paused resumes, ramped"]
+fn adv_bare_playid_while_paused_resumes() {
+    adv_run(|port| Box::pin(async move {
+        let r = Rig::new(port, &["A", "B"]).await;
+        let (before, after, vols) =
+            adv_start_from_pause(&r, "bare-playid", async { r.h.handle(MpdCommand::PlayId(None)).await; }).await;
+        assert!(after >= before, "bare playid resumed in place: {before} -> {after}");
+        assert_ramped("bare-playid", &vols);
+    }));
+}
+
+/// An EXPLICIT `play <current pos>` / `playid <current id>` while paused restarts the
+/// track, as real MPD does - but the start ramps from silence like every other start.
+#[test]
+#[ignore = "live libmpv ao=null: explicit play of the paused row restarts it, ramped"]
+fn adv_explicit_play_while_paused_restarts_ramped() {
+    adv_run(|port| Box::pin(async move {
+        let r = Rig::new(port, &["A", "B"]).await;
+        let (before, after, vols) =
+            adv_start_from_pause(&r, "play-0", async { r.h.handle(MpdCommand::Play(Some(0))).await; }).await;
+        assert!(after < before && after < 1.5, "play 0 restarts the row: {before} -> {after}");
+        assert_ramped("play-0", &vols);
+
+        let r = Rig::new(port, &["A", "B"]).await;
+        let id = qid_at(&r.h, 0);
+        let (before, after, vols) =
+            adv_start_from_pause(&r, "playid-cur", async { r.h.handle(MpdCommand::PlayId(Some(id))).await; }).await;
+        assert!(after < before && after < 1.5, "playid <cur> restarts the row: {before} -> {after}");
+        assert_ramped("playid-cur", &vols);
+
+        // A different row out of a pause ramps too.
+        let r = Rig::new(port, &["A", "B"]).await;
+        let (_, after, vols) =
+            adv_start_from_pause(&r, "play-1", async { r.h.handle(MpdCommand::Play(Some(1))).await; }).await;
+        assert!(after < 1.5, "play 1 starts B at its top: {after}");
+        assert_ramped("play-1", &vols);
+    }));
+}

@@ -53,6 +53,7 @@ const REFRESH_SAFETY: Duration = Duration::from_secs(5);
 const KNOB_STEP: i32 = 5;
 
 fn main() {
+    hypodj_client::quiet_on_broken_pipe();
     // --version/--help short-circuit before the terminal is taken over. Enriched
     // display version: base semver + commits-since-tag + git short hash on source
     // builds (bare semver otherwise).

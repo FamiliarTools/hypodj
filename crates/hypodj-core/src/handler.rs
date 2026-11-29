@@ -14401,6 +14401,34 @@ impl HypodjHandler {
         }
     }
 
+    /// The MPD `play [POS]` / `playid [ID]` gesture, startle-safe out of a pause
+    /// (t:01m8jrs). MPD semantics: with NO argument while paused it RESUMES in place,
+    /// which is exactly `pause 0` (the same ramp through the one fade slot, and the
+    /// nothing-loaded terminal's load); with no argument otherwise it plays the
+    /// current row (or the first). An EXPLICIT row while paused restarts that row as
+    /// real MPD does, but from silence: a FromSilence declaration (the engine takes a
+    /// mid-fade deck down first and loads at the floor) and then the resume ramp up to
+    /// the baseline - never the hard load at full level a paused deck used to get.
+    async fn play_gesture(&self, idx: Option<usize>) -> Result<(), String> {
+        let paused = self.reported_play_state() == PlayState::Paused;
+        let Some(idx) = idx else {
+            if paused {
+                return self.set_pause(Some(false)).await.map_err(|e| e.to_string());
+            }
+            let idx = self.state.lock().unwrap().current().unwrap_or(0);
+            return self.declare_play(idx, Cause::Gesture).await;
+        };
+        if !paused {
+            return self.declare_play(idx, Cause::Gesture).await;
+        }
+        self.declare_play(idx, Cause::FromSilence).await?;
+        let vol = self.state.lock().unwrap().target_volume;
+        let dur = self.pause_fade_dur();
+        let intent = FadeIntent::ResumeIn { target_db: mpv_volume_to_db(vol as f64), vol };
+        let _ = self.start_fade_spec(FadeRequest { intent, dur, commit_logical: None }).await;
+        Ok(())
+    }
+
     /// DECLARE the row at `idx` the head and drive the room to it: the call every
     /// "play this" site makes (play N, playid, next/previous, MPRIS, plan Play /
     /// PlayNow, radio, autofill, continuation, the EOF advance). The cause says why;
@@ -15645,33 +15673,26 @@ impl MpdHandler for HypodjHandler {
             }
 
             // ── playback ──────────────────────────────────────────────────
-            MpdCommand::Play(pos) => {
-                let idx = pos.unwrap_or_else(|| {
-                    self.state.lock().unwrap().current().unwrap_or(0)
-                });
-                // If already have a current and no explicit pos, resume.
-                match self.declare_play(idx, Cause::Gesture).await {
-                    Ok(()) => MpdResponse::ok(),
-                    Err(e) => ack(ACK_ERROR_NO_EXIST, "play", &e),
-                }
-            }
+            MpdCommand::Play(pos) => match self.play_gesture(pos).await {
+                Ok(()) => MpdResponse::ok(),
+                Err(e) => ack(ACK_ERROR_NO_EXIST, "play", &e),
+            },
             MpdCommand::PlayId(id) => {
+                // A bare `playid` is a bare `play` (MPD: resume when paused, else the
+                // current row).
                 let idx = match id {
-                    Some(id) => self
-                        .state
-                        .lock()
-                        .unwrap()
-                        .queue
-                        .iter()
-                        .position(|it| it.id == id),
-                    None => Some(0),
+                    Some(id) => {
+                        let st = self.state.lock().unwrap();
+                        match st.queue.iter().position(|it| it.id == id) {
+                            Some(i) => Some(i),
+                            None => return ack(ACK_ERROR_NO_EXIST, "playid", "No such song"),
+                        }
+                    }
+                    None => None,
                 };
-                match idx {
-                    Some(idx) => match self.declare_play(idx, Cause::Gesture).await {
-                        Ok(()) => MpdResponse::ok(),
-                        Err(e) => ack(ACK_ERROR_NO_EXIST, "playid", &e),
-                    },
-                    None => ack(ACK_ERROR_NO_EXIST, "playid", "No such song"),
+                match self.play_gesture(idx).await {
+                    Ok(()) => MpdResponse::ok(),
+                    Err(e) => ack(ACK_ERROR_NO_EXIST, "playid", &e),
                 }
             }
             MpdCommand::Pause(want) => {
@@ -27274,10 +27295,12 @@ mod tests {
         // not the floor.
         assert!(h.live_gain_db() > SYNTH_FLOOR_DB + 5.0, "paused deck restored to baseline gain");
 
-        // A fresh play (not resume) plays at the baseline so the track is audible.
+        // A fresh play (not resume) out of the pause ramps from silence (t:01m8jrs:
+        // never a step to full) and LANDS at the baseline, so the track is audible.
         h.handle(MpdCommand::Play(Some(1))).await;
         assert_eq!(h.player.state(), PlayState::Playing);
-        assert!(!h.fade_active().await);
+        assert!(h.fade_active().await, "the start ramps");
+        h.wait_for_fade().await;
         assert_eq!(h.state.lock().unwrap().reported_volume(), 100);
         assert!(h.live_gain_db() > SYNTH_FLOOR_DB + 5.0, "gain restored to audible");
     }
@@ -27631,6 +27654,50 @@ mod tests {
         h.wait_for_fade().await;
         // Ramp restored the pre-pause baseline.
         assert_eq!(h.state.lock().unwrap().target_volume, 100);
+        assert_eq!(h.state.lock().unwrap().reported_volume(), 100);
+    }
+
+    // t:01m8jrs: a bare `play` / `playid` while paused is `pause 0` (MPD resumes in
+    // place): no re-declaration of the head (so no reload at 0:00), and the start
+    // ramps up from silence through the fade slot instead of stepping to full level.
+    #[tokio::test(start_paused = true)]
+    async fn bare_play_while_paused_resumes_ramped_in_place() {
+        for bare in [MpdCommand::Play(None), MpdCommand::PlayId(None)] {
+            let Some((h, _events)) = handler_with_null_player() else { return };
+            h.handle(MpdCommand::Add(NTS.to_string())).await;
+            h.handle(MpdCommand::Play(Some(0))).await;
+            h.handle(MpdCommand::Pause(Some(true))).await;
+            h.wait_for_fade().await;
+            assert_eq!(h.player.state(), PlayState::Paused);
+            let rev = h.state.lock().unwrap().declared.rev;
+
+            h.handle(bare).await;
+            assert_eq!(h.player.state(), PlayState::Playing, "resumed");
+            assert_eq!(h.state.lock().unwrap().declared.rev, rev, "no re-declaration, no reload");
+            assert!(h.fade_active().await, "the resume ramps");
+            assert!(h.live_gain_db() <= h.fade_cfg.synth_floor_db + 1e-9, "from silence");
+            h.wait_for_fade().await;
+            assert_eq!(h.state.lock().unwrap().reported_volume(), 100);
+        }
+    }
+
+    // An explicit `play <pos>` while paused restarts the row (real MPD), from silence
+    // and ramped, never a hard load at the baseline.
+    #[tokio::test(start_paused = true)]
+    async fn explicit_play_while_paused_restarts_from_silence() {
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        h.handle(MpdCommand::Add(NTS.to_string())).await;
+        h.handle(MpdCommand::Play(Some(0))).await;
+        h.handle(MpdCommand::Pause(Some(true))).await;
+        h.wait_for_fade().await;
+        let rev = h.state.lock().unwrap().declared.rev;
+
+        h.handle(MpdCommand::Play(Some(0))).await;
+        assert!(h.state.lock().unwrap().declared.rev > rev, "the row is re-declared: a restart");
+        assert_eq!(h.reported_play_state(), PlayState::Playing);
+        assert!(h.fade_active().await, "the restart ramps");
+        assert!(h.live_gain_db() <= h.fade_cfg.synth_floor_db + 1e-9, "from silence");
+        h.wait_for_fade().await;
         assert_eq!(h.state.lock().unwrap().reported_volume(), 100);
     }
 

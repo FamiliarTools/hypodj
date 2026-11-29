@@ -12,3 +12,20 @@ pub mod nl;
 pub mod route;
 pub mod spoken;
 pub mod viz;
+
+/// Make the process exit QUIETLY when its stdout reader goes away, as `cat`, `ls`
+/// and every other Unix filter do (`djc status | head`).
+///
+/// Rust ignores SIGPIPE at startup, so a write to a closed pipe returns EPIPE and
+/// `println!` turns that into a panic ("failed printing to stdout: Broken pipe",
+/// exit 101). Restoring the default disposition lets the kernel end the process on
+/// the first such write, silently, which is the only correct reaction: nobody is
+/// left to read the rest. Call it first thing in `main` of every client bin that
+/// prints to stdout.
+pub fn quiet_on_broken_pipe() {
+    // SAFETY: restoring SIGPIPE to SIG_DFL installs no handler code; the disposition
+    // is process-wide and `signal` is safe to call with other threads running.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}

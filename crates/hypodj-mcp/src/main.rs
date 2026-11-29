@@ -54,6 +54,8 @@ CONFIG precedence: flags > HYPODJ_HOST/HYPODJ_PORT > MPD_HOST/MPD_PORT
 ";
 
 fn main() {
+    // A closed stdout is the MCP peer gone: end quietly rather than panic.
+    hypodj_client::quiet_on_broken_pipe();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print!("{HELP}");

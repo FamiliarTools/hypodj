@@ -219,6 +219,7 @@ impl Provider {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> zbus::Result<()> {
+    hypodj_client::quiet_on_broken_pipe();
     for arg in std::env::args().skip(1) {
         if arg == "-h" || arg == "--help" {
             println!(

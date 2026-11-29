@@ -6,10 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 
 # The single blocking hypodj client, shared by hjq (CLI) and hypodj-tui. Model-free
-# by construction: std::net + thiserror only. NO dependency on hypodj-nl,
+# by construction: std::net + thiserror (+ libc for one signal call) only. NO dependency on hypodj-nl,
 # hypodj-core, or any model, so the default workspace build stays model-free.
 # NO async, NO TUI, NO JSON.
 [dependencies]
 hypodj-dsl = { path = "../hypodj-dsl" }
 hypodj-style = { path = "../hypodj-style" }
 thiserror.workspace = true
+# One call, `signal(SIGPIPE, SIG_DFL)`: see `quiet_on_broken_pipe`.
+libc = "0.2"
