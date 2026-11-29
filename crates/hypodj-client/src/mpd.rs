@@ -188,7 +188,10 @@ pub fn parse_changed(lines: &[String]) -> Vec<String> {
 /// Extract the human message from an ACK line: everything after the LAST '}'
 /// (the `{command}` field), trimmed. Falls back to the raw line if no brace.
 pub fn ack_message(line: &str) -> String {
-    match line.rfind('}') {
+    // The FIRST `}` closes `{command}` (a command word never contains one); the
+    // message after it is free text that may well contain `}` itself - his words
+    // echoed back - so searching from the end would cut into it.
+    match line.find('}') {
         Some(i) => line[i + 1..].trim().to_string(),
         None => line.trim_start_matches("ACK").trim().to_string(),
     }

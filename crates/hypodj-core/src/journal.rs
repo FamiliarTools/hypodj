@@ -372,7 +372,7 @@ impl Why {
     /// the CLIENT's word, so it is quoted as a claim rather than believed. No ask was
     /// witnessed - a plan carries no words of his.
     pub(crate) fn claimed(origin: &str) -> Self {
-        let who = if origin.trim().is_empty() { "no origin given".to_string() } else { format!("origin \"{origin}\"") };
+        let who = if origin.trim().is_empty() { "no origin given".to_string() } else { format!("origin {}", hypodj_dsl::quote_display(origin)) };
         Self::cause(format!("a plan sent over the wire ({who}, as the client stated it)"))
     }
 
@@ -380,15 +380,21 @@ impl Why {
     /// the evidence - each absent part said, never silently dropped.
     pub(crate) fn render(&self) -> String {
         let mut out = self.cause.clone();
+        // Every piece of text from outside the daemon (his words, a client's
+        // translator name) goes through `quote_display`, so it can never close its
+        // quote and forge a "(read by ...)" or an evidence line after it.
+        let q = hypodj_dsl::quote_display;
         match (&self.ask, &self.via, self.ask_claimed) {
             (Some(a), Some(v), true) => out.push_str(&format!(
-                "; the client says you asked \"{a}\" (read by {v}; not witnessed by the daemon)"
+                "; the client says you asked {} (read by {}, not witnessed by the daemon)",
+                q(a),
+                q(v)
             )),
             (Some(a), None, true) => {
-                out.push_str(&format!("; the client says you asked \"{a}\" (not witnessed by the daemon)"))
+                out.push_str(&format!("; the client says you asked {} (not witnessed by the daemon)", q(a)))
             }
-            (Some(a), Some(v), false) => out.push_str(&format!("; asked \"{a}\" (read by {v})")),
-            (Some(a), None, false) => out.push_str(&format!("; asked \"{a}\"")),
+            (Some(a), Some(v), false) => out.push_str(&format!("; asked {} (read by {v})", q(a))),
+            (Some(a), None, false) => out.push_str(&format!("; asked {}", q(a))),
             _ => {}
         }
         if self.evidence.is_empty() {

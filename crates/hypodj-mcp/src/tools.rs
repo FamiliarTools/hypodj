@@ -252,7 +252,8 @@ pub fn catalog() -> Vec<Value> {
              with its WITNESSED reason - what set it in motion, the human's words and the \
              translator that read them when there were any, and the evidence the action \
              consulted (seed, held need, time band). Quote it rather than paraphrase it: an \
-             absent part is absent because the daemon did not witness it.",
+             absent part is absent because the daemon did not witness it. When ask_claimed is \
+             true the ask is a client's claim the daemon did NOT witness; say so.",
             s(json!({"id": {"type": "integer", "minimum": 1}}), json!([])),
         ),
         write(
@@ -579,7 +580,8 @@ fn journal(dj: &mut Dj) -> Result<Value, String> {
         .into_iter()
         .map(|e| {
             json!({"id": e.id, "age_s": e.age_s, "origin": e.origin,
-                   "act": e.act, "did": e.did, "why": e.why, "undoable": e.undoable})
+                   "act": e.act, "did": e.did, "why": e.why, "ask": e.ask, "via": e.via,
+                   "ask_claimed": e.ask_claimed, "undoable": e.undoable})
         })
         .collect();
     Ok(json!({"entries": entries}))
@@ -598,6 +600,9 @@ fn why(dj: &mut Dj, id: Option<u64>) -> Result<Value, String> {
         .ok_or_else(|| "the daemon answered with no journal entry".to_string())?;
     Ok(json!({"id": e.id, "age_s": e.age_s, "origin": e.origin, "act": e.act, "did": e.did,
               "why": e.why, "cause": e.cause, "ask": e.ask, "via": e.via,
+              // A CLIENT's claim (a client-side translator's word), not words the
+              // daemon received: an agent must not read `ask` as witnessed then.
+              "ask_claimed": e.ask_claimed,
               "evidence": e.evidence, "undoable": e.undoable}))
 }
 

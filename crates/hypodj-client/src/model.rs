@@ -748,15 +748,20 @@ pub fn why_lines(e: &JournalEntry) -> Vec<String> {
         return out;
     }
     out.push(format!("  why: {}", if e.cause.is_empty() { &e.why } else { &e.cause }));
+    // His words (and a client's translator name) are outside text: quoted by the
+    // one display rule so they cannot close their quote and forge a reader.
+    let q = hypodj_dsl::quote_display;
     match (&e.ask, &e.via, e.ask_claimed) {
         (Some(a), Some(v), true) => out.push(format!(
-            "  the client says you asked: \"{a}\" (read by {v}; not witnessed by the daemon)"
+            "  the client says you asked: {} (read by {}, not witnessed by the daemon)",
+            q(a),
+            q(v)
         )),
         (Some(a), None, true) => {
-            out.push(format!("  the client says you asked: \"{a}\" (not witnessed by the daemon)"))
+            out.push(format!("  the client says you asked: {} (not witnessed by the daemon)", q(a)))
         }
-        (Some(a), Some(v), false) => out.push(format!("  you asked: \"{a}\" (read by {v})")),
-        (Some(a), None, false) => out.push(format!("  you asked: \"{a}\"")),
+        (Some(a), Some(v), false) => out.push(format!("  you asked: {} (read by {v})", q(a))),
+        (Some(a), None, false) => out.push(format!("  you asked: {}", q(a))),
         _ => out.push("  you asked: no words of yours were witnessed for this".to_string()),
     }
     if e.evidence.is_empty() {
@@ -1510,7 +1515,7 @@ mod tests {
         let l = why_lines(&claimed);
         assert_eq!(
             l[2],
-            "  the client says you asked: \"play something calm\" (read by cli:claude-code; not witnessed by the daemon)"
+            "  the client says you asked: \"play something calm\" (read by \"cli:claude-code\", not witnessed by the daemon)"
         );
     }
 

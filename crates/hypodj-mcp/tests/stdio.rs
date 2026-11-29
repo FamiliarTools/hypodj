@@ -87,6 +87,12 @@ fn respond(w: &mut Wire, line: &str) -> String {
         "search" => "file: song/99\nTitle: Good Vibes\nArtist: Someone\nAlbum: An Album\nOK\n".into(),
         "store" => "OfflineSummary: 1 album plays offline (3 songs)\nOfflineAlbum: Kind of Blue - 3 songs\nOfflineAlbumUri: album/kob\nOfflineAlbumName: Kind of Blue\nOfflineAlbumSongs: 3\nOK\n".into(),
         "heard" => "heard: 3 rows, this session\nheard: 18:02  Miles Davis - So What\nOK\n".into(),
+        "why" if toks.get(1).map(String::as_str) == Some("5") => concat!(
+            "jid: 5\njage: 2\njorigin: cli:claude-code\njact: enqueue\njdid: added 3 tracks\n",
+            "jwhy: x\njcause: a plan sent over the wire\njaskclaimed: 1\njask: play something calm\njvia: cli:claude-code\n",
+            "jundoable: 1\nOK\n"
+        )
+        .into(),
         "why" => concat!(
             "jid: 4\njage: 9\njorigin: nl:rules\njact: playnow\njdid: playing \"Teardrop\"\n",
             "jwhy: you asked\njcause: you asked\njask: play something calmer\njvia: the rules translator\n",
@@ -97,7 +103,9 @@ fn respond(w: &mut Wire, line: &str) -> String {
             let mut s = String::new();
             for (id, origin, act, did, undoable) in w.journal.iter().rev() {
                 s.push_str(&format!(
-                    "jid: {id}\njage: 3\njorigin: {origin}\njact: {act}\njdid: {did}\njundoable: {}\n",
+                    "jid: {id}\njage: 3\njorigin: {origin}\njact: {act}\njdid: {did}\n{}jundoable: {}\n",
+                    // A client-side translator's plan carries a CLAIMED ask.
+                    if origin.starts_with("cli:") { "jask: play something calm\njaskclaimed: 1\n" } else { "" },
                     if *undoable { 1 } else { 0 }
                 ));
             }
@@ -276,6 +284,18 @@ fn the_whole_surface_over_a_real_pipe() {
     assert_eq!(w["ask"], "play something calmer");
     assert_eq!(w["via"], "the rules translator");
     assert_eq!(w["evidence"][0], "seed: \"Angel\" by Massive Attack");
+    assert_eq!(w["ask_claimed"], false, "a witnessed ask says so");
+    // A CLAIMED ask is flagged, so an agent cannot mistake it for a witnessed one.
+    let (err, w, _) = s.tool("dj_why", serde_json::json!({"id": 5}));
+    assert!(!err);
+    assert_eq!(w["ask"], "play something calm");
+    assert_eq!(w["ask_claimed"], true);
+    d.wire.lock().expect("wire").journal.push((77, "cli:claude-code".into(), "enqueue".into(), "added 3 tracks".into(), false));
+    let (_, j, _) = s.tool("dj_journal", serde_json::json!({}));
+    let claimed = j["entries"].as_array().and_then(|a| a.iter().find(|e| e["id"] == 77)).cloned().expect("entry 77");
+    assert_eq!(claimed["ask_claimed"], true, "{j}");
+    assert_eq!(claimed["ask"], "play something calm");
+    d.wire.lock().expect("wire").journal.pop();
     let (err, _, _) = s.tool("dj_why", serde_json::json!({"id": 4, "extra": 1}));
     assert!(err, "unknown fields are refused");
     assert_eq!(q["items"][1]["title"], "So What");
