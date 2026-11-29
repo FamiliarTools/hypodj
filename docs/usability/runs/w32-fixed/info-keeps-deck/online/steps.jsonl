@@ -1,7 +1,0 @@
-{"n":0,"step":"start","t_ms":635,"settled":true,"settle_ms":626}
-{"n":1,"step":"exec python3 -I /tmp/hypodj-usability-3914247/mpdsend.py 'findadd album \"Held Harbour\" ; play'","t_ms":1391,"settled":true,"settle_ms":727,"exit":0}
-{"n":2,"step":"wait 4","t_ms":6067,"settled":true,"settle_ms":627}
-{"n":3,"step":"key 1","t_ms":6675,"settled":true,"settle_ms":601}
-{"n":4,"step":"key i","t_ms":7437,"settled":true,"settle_ms":752}
-{"n":5,"step":"wait 3","t_ms":11080,"settled":true,"settle_ms":627}
-{"n":6,"step":"snap info-open","t_ms":11690,"settled":true,"settle_ms":602}

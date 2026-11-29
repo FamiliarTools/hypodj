@@ -1,6 +1,0 @@
-{"n":0,"step":"start","t_ms":822,"settled":true,"settle_ms":803}
-{"n":1,"step":"wait 3","t_ms":4467,"settled":true,"settle_ms":627}
-{"n":2,"step":"snap deck","t_ms":5083,"settled":true,"settle_ms":603}
-{"n":3,"step":"exec python3 -I /tmp/hypodj-usability-3914247/mpdsend.py 'pause 0'","t_ms":6511,"settled":true,"settle_ms":1355,"exit":0}
-{"n":4,"step":"wait 2","t_ms":9154,"settled":true,"settle_ms":627}
-{"n":5,"step":"snap resumed","t_ms":9770,"settled":true,"settle_ms":603}

@@ -1,5 +1,0 @@
-{"n":0,"step":"start","t_ms":644,"settled":true,"settle_ms":626}
-{"n":1,"step":"wait 3","t_ms":4292,"settled":true,"settle_ms":626}
-{"n":2,"step":"key F1","t_ms":4906,"settled":true,"settle_ms":601}
-{"n":3,"step":"wait 2","t_ms":7546,"settled":true,"settle_ms":626}
-{"n":4,"step":"snap queue","t_ms":8159,"settled":true,"settle_ms":601}

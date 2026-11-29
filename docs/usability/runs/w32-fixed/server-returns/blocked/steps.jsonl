@@ -1,7 +1,0 @@
-{"n":0,"step":"start","t_ms":646,"settled":true,"settle_ms":633}
-{"n":1,"step":"key F2","t_ms":1292,"settled":true,"settle_ms":637}
-{"n":2,"step":"wait 1","t_ms":6313,"settled":true,"settle_ms":4010}
-{"n":3,"step":"snap fallback","t_ms":6940,"settled":true,"settle_ms":622}
-{"n":4,"step":"exec nft delete table inet hjblock 2>/dev/null; ip addr replace 10.77.0.1/24 dev srv0 2>/dev/null; echo online > /tmp/hypodj-usability-3914247/world","t_ms":7575,"settled":true,"settle_ms":622,"exit":0}
-{"n":5,"step":"wait 20","t_ms":28383,"settled":true,"settle_ms":784}
-{"n":6,"step":"snap server-back","t_ms":29028,"settled":true,"settle_ms":629}
