@@ -1,4 +1,4 @@
-//! The tool surface: five reads, eight writes, and the four rules that make the
+//! The tool surface: eight reads, nine writes, and the four rules that make the
 //! surface the whole of the agent's reach.
 //!
 //! 1. **`deny_unknown_fields` on EVERY args struct.** harn forwards the model's
@@ -69,6 +69,12 @@ struct SearchArgs {
     query: String,
     #[serde(default = "ten")]
     limit: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArcArgs {
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -241,6 +247,14 @@ pub fn catalog() -> Vec<Value> {
             s(json!({}), json!([])),
         ),
         read(
+            "dj_arcs",
+            "His listening arcs: the recent listening sessions (newest first) with the shape \
+             each traced - time of day, the mood or genre movements, the energy trajectory - \
+             and the arcs he SAVED under a name. Lines are the daemon's own words; quote them. \
+             Pass a saved arc's `name` to dj_play_arc to replay it.",
+            s(json!({}), json!([])),
+        ),
+        read(
             "dj_journal",
             "The undo ring: the last actions the daemon executed, newest first, each with the \
              daemon's OWN description of what it did and whether it can still be retracted.",
@@ -267,6 +281,13 @@ pub fn catalog() -> Vec<Value> {
             "Add music AND start playing it immediately, interrupting the current track. Use \
              dj_enqueue unless the human asked for something right now.",
             s(what_props(1, "how many tracks to add"), json!([])),
+        ),
+        write(
+            "dj_play_arc",
+            "Replay one of his SAVED arcs by its exact name from dj_arcs: its tracks, in the \
+             order he heard them, minus the ones he skipped, starting now. Journaled like any \
+             other write, so dj_undo takes it back.",
+            s(json!({"name": {"type": "string", "maxLength": MAX_STR}}), json!(["name"])),
         ),
         write(
             "dj_jump",
@@ -378,6 +399,17 @@ fn run(dj: &mut Dj, origin: &str, name: &str, args: Value) -> Result<Value, Stri
         "dj_play_now" => {
             let a = decode::<AddArgs>(args)?;
             add(dj, origin, "playnow", a, 1)
+        }
+        "dj_arcs" => {
+            decode::<NoArgs>(args)?;
+            arcs(dj)
+        }
+        "dj_play_arc" => {
+            let a = decode::<ArcArgs>(args)?;
+            let name = text("name", &a.name)?;
+            // The daemon resolves the name to the arc's tracks at execute time and
+            // takes at most this many; an arc is bounded to the same ceiling.
+            write_plan(dj, origin, &format!("playnow arc {} {ARC_MAX_TRACKS}", value("name", &name)?))
         }
         "dj_jump" => {
             let a = decode::<QidArgs>(args)?;
@@ -538,6 +570,42 @@ fn heard(dj: &mut Dj, limit: i64) -> Result<Value, String> {
         .map(|(_, v)| v.as_str())
         .collect();
     Ok(json!({"lines": lines}))
+}
+
+/// The ceiling a replay asks for: the daemon's `plan::MAX_ENQUEUE`, which a saved arc
+/// is bounded to on save (this crate cannot name it: it never links hypodj-core).
+const ARC_MAX_TRACKS: u32 = 100;
+
+/// `arc` and `arc saved` are plain reads: the listing touches no `Action` and writes
+/// nothing. The forget and save verbs are deliberately NOT on this surface: they
+/// rewrite his local arcs file outside the journal, so an agent could not retract
+/// them (the retractability invariant), and naming an arc is his act, not an agent's.
+fn arcs(dj: &mut Dj) -> Result<Value, String> {
+    let recent = dj.read("arc").map_err(|e| e.message())?;
+    let saved = dj.read("arc saved").map_err(|e| e.message())?;
+    Ok(json!({"sessions": parse_arc_rows(&recent, "ArcSession"), "saved": parse_arc_rows(&saved, "ArcName")}))
+}
+
+/// Rows of `<handle>: x` then `arc: <line>`. A line with no handle before it (the
+/// daemon's "nothing yet" sentence) becomes `note`.
+fn parse_arc_rows(pairs: &[(String, String)], handle: &str) -> Value {
+    let mut rows = Vec::new();
+    let mut note = None;
+    let mut pending: Option<&str> = None;
+    for (k, v) in pairs {
+        if k == handle {
+            pending = Some(v);
+        } else if k == "arc" {
+            match pending.take() {
+                Some(h) if handle == "ArcSession" => {
+                    rows.push(json!({"n": h.parse::<u64>().ok(), "line": v}))
+                }
+                Some(h) => rows.push(json!({"name": h, "line": v})),
+                None => note = Some(v.clone()),
+            }
+        }
+    }
+    json!({"rows": rows, "note": note})
 }
 
 /// `store albums` is a plain read on the wire (no plan, no `Action`), so this tool
@@ -848,6 +916,7 @@ mod tests {
         for tail in [
             "enqueue query \"good vibes\" 3",
             "playnow radio 1",
+            "playnow arc \"Warm Room\" 100",
             "play id 88",
             "fade to 40 8",
             "pause",
@@ -891,20 +960,20 @@ mod tests {
     }
 
     #[test]
-    fn the_catalog_is_fifteen_tools_with_honest_read_only_hints() {
+    fn the_catalog_is_seventeen_tools_with_honest_read_only_hints() {
         let c = catalog();
-        assert_eq!(c.len(), 15);
+        assert_eq!(c.len(), 17);
         let hint = |n: &str| {
             c.iter()
                 .find(|t| t["name"] == json!(n))
                 .unwrap_or_else(|| panic!("{n} missing"))["annotations"]["readOnlyHint"]
                 .clone()
         };
-        for r in ["dj_now", "dj_queue", "dj_search", "dj_heard", "dj_journal", "dj_why", "dj_offline"] {
+        for r in ["dj_now", "dj_queue", "dj_search", "dj_heard", "dj_arcs", "dj_journal", "dj_why", "dj_offline"] {
             assert_eq!(hint(r), json!(true), "{r} issues no write verb");
         }
         for w in [
-            "dj_enqueue", "dj_play_now", "dj_jump", "dj_volume", "dj_transport", "dj_undo",
+            "dj_enqueue", "dj_play_now", "dj_play_arc", "dj_jump", "dj_volume", "dj_transport", "dj_undo",
             "dj_remove", "dj_clear",
         ] {
             assert_eq!(hint(w), json!(false), "{w} mutates");
@@ -916,6 +985,19 @@ mod tests {
             assert_eq!(t["inputSchema"]["type"], json!("object"));
             assert!(t["description"].as_str().is_some_and(|d| !d.is_empty()));
         }
+    }
+
+    #[test]
+    fn arc_rows_keep_their_handles_and_the_empty_sentence_is_a_note() {
+        let p = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        let saved = parse_arc_rows(&p(&[("ArcName", "Warm Room"), ("arc", "Warm Room: 9 kept of 10 | ...")]), "ArcName");
+        assert_eq!(saved["rows"][0]["name"], json!("Warm Room"));
+        assert_eq!(saved["note"], Value::Null);
+        let recent = parse_arc_rows(&p(&[("arc", "no listening sessions recorded yet")]), "ArcSession");
+        assert_eq!(recent["rows"], json!([]));
+        assert!(recent["note"].as_str().unwrap().starts_with("no listening"));
+        let recent = parse_arc_rows(&p(&[("ArcSession", "1"), ("arc", "[1] evening ...")]), "ArcSession");
+        assert_eq!(recent["rows"][0]["n"], json!(1));
     }
 
     #[test]

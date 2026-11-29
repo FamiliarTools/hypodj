@@ -645,7 +645,9 @@ fn parse_arc(args: &[String], line: &str) -> MpdCommand {
             _ => MpdCommand::Unsupported(line.to_string()),
         },
         Some("saved") if args.len() == 1 => MpdCommand::Arc(ArcCmd::Saved),
+        Some("all") if args.len() == 1 => MpdCommand::Arc(ArcCmd::All),
         Some("play") if args.len() >= 2 && !rest().is_empty() => MpdCommand::Arc(ArcCmd::Play(rest())),
+        Some("forget") if args.len() >= 2 && !rest().is_empty() => MpdCommand::Arc(ArcCmd::Forget(rest())),
         Some("save") if args.len() >= 3 => match args[1].parse::<usize>() {
             Ok(n) if n > 0 => {
                 let name = args[2..].join(" ").trim().to_string();
@@ -1105,6 +1107,7 @@ fn parse_plan_action(toks: &[String]) -> Option<Action> {
                 "starred" => (Selector::Starred, 2),
                 "instrumental" => (Selector::Instrumental, 2),
                 "mood" => (Selector::Mood(crate::intelligence::Mood::parse(toks.get(2)?)?), 3),
+                "arc" => (Selector::Arc(toks.get(2)?.clone()), 3),
                 // `playnow station <lane|current>`: tune in to a suggested station.
                 // PlayNow only - a stream is tuned, never queued behind music.
                 "station" => {
@@ -1998,6 +2001,7 @@ mod parse_tests {
         assert!(matches!(parse("arc"), MpdCommand::Arc(ArcCmd::Recent(5))));
         assert!(matches!(parse("arc limit 9"), MpdCommand::Arc(ArcCmd::Recent(9))));
         assert!(matches!(parse("arc saved"), MpdCommand::Arc(ArcCmd::Saved)));
+        assert!(matches!(parse("arc all"), MpdCommand::Arc(ArcCmd::All)));
         match parse("arc save 2 \"Warm Room\"") {
             MpdCommand::Arc(ArcCmd::Save { n: 2, name }) => assert_eq!(name, "Warm Room"),
             other => panic!("{other:?}"),
@@ -2006,7 +2010,11 @@ mod parse_tests {
             MpdCommand::Arc(ArcCmd::Play(name)) => assert_eq!(name, "Warm Room"),
             other => panic!("{other:?}"),
         }
-        for bad in ["arc limit 0", "arc save x name", "arc save 1", "arc play", "arc nope"] {
+        match parse("arc forget \"Warm Room\"") {
+            MpdCommand::Arc(ArcCmd::Forget(name)) => assert_eq!(name, "Warm Room"),
+            other => panic!("{other:?}"),
+        }
+        for bad in ["arc limit 0", "arc save x name", "arc save 1", "arc play", "arc forget", "arc nope"] {
             assert!(matches!(parse(bad), MpdCommand::Unsupported(_)), "{bad}");
         }
     }

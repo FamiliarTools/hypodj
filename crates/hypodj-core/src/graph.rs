@@ -319,6 +319,7 @@ pub fn synthetic_cases(n: usize, pool: usize, mut seed: u64) -> Vec<EvalCase> {
             bpm: Some(bpm),
             camelot: Some(Camelot { number: number.clamp(1, 12), minor: rnd() < 0.5 }),
             measured: true,
+            valence_measured: false,
         }
     };
     let mut cases = Vec::with_capacity(n);

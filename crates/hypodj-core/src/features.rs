@@ -561,7 +561,8 @@ impl FileFeatureStore {
             return None;
         }
         let energy = ff.energy()?;
-        let valence = ff.valence01().unwrap_or_else(|| crate::intelligence::valence_score(song));
+        let measured_valence = ff.valence01();
+        let valence = measured_valence.unwrap_or_else(|| crate::intelligence::valence_score(song));
         Some(TrackFeatures {
             energy,
             valence,
@@ -573,6 +574,7 @@ impl FileFeatureStore {
                 _ => None,
             },
             measured: true,
+            valence_measured: measured_valence.is_some(),
         })
     }
 }

@@ -158,6 +158,15 @@ pub struct HeardRow {
     /// [`crate::arc`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub energy_pct: Option<u8>,
+    /// On a `play` row: valence 0..=100, stamped beside `energy_pct` from the same
+    /// feature lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valence_pct: Option<u8>,
+    /// On a `play` row: `energy_pct` / `valence_pct` were MEASURED from the audio
+    /// (the FeatureStore), not the genre heuristic. Absent on rows written before
+    /// this field existed, which [`crate::arc`] then treats as unmeasured.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub measured: bool,
     /// The configured recognize interval at session open, so the coverage line can name
     /// the clock it is modelling even on a session with too few samples to derive one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -277,15 +286,35 @@ impl HeardLedger {
 /// `interval_secs` is recorded on the session row purely so the coverage line can name
 /// the sampling clock it models.
 pub fn spawn_heard_ledger(dir: PathBuf, keep_sessions: u32, interval_secs: u64) -> HeardLedger {
+    spawn_heard_ledger_bounded(dir, keep_sessions, interval_secs, MAX_SESSION_FILE_BYTES)
+}
+
+/// The most bytes one session file takes before the task ROTATES to a fresh file.
+/// `keep_sessions` bounds the file COUNT, and a file only ever ends with its daemon,
+/// so without this a daemon left up for months (the box rarely reboots) grows one
+/// file with no ceiling. Rotation opens the next file through the same
+/// [`open_session`], whose sweep then holds the whole ledger to roughly
+/// `keep_sessions` x this. 8 MiB is months of rows at the real write rate.
+pub const MAX_SESSION_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// [`spawn_heard_ledger`] with the per-file byte ceiling as a parameter (tests).
+pub fn spawn_heard_ledger_bounded(dir: PathBuf, keep_sessions: u32, interval_secs: u64, max_file_bytes: u64) -> HeardLedger {
     let (tx, mut rx) = mpsc::unbounded_channel::<HeardRow>();
     tokio::spawn(async move {
         let open_dir = dir.clone();
         let opened = tokio::task::spawn_blocking(move || {
-            open_session(&open_dir, keep_sessions, interval_secs)
+            open_session(&open_dir, keep_sessions, interval_secs, 0)
         })
         .await;
+        // Bytes in the open file, seeded from its length (a same-minute restart
+        // appends to an existing file), and how many rotations this run has made.
+        let mut written: u64 = 0;
+        let mut rotations: u32 = 0;
         let mut file = match opened {
-            Ok(Ok(f)) => Some(f),
+            Ok(Ok(f)) => {
+                written = f.metadata().map(|m| m.len()).unwrap_or(0);
+                Some(f)
+            }
             Ok(Err(e)) => {
                 tracing::warn!(dir = %dir.display(), error = %e, "heard ledger unavailable; listening is not recorded this session");
                 None
@@ -316,6 +345,27 @@ pub fn spawn_heard_ledger(dir: PathBuf, keep_sessions: u32, interval_secs: u64) 
                 Some(f) => f,
                 None => continue,
             };
+            // Rotate BEFORE the write that would cross the ceiling, so no file passes
+            // it by more than one batch. A failed rotation keeps the old handle: an
+            // over-size file is a smaller loss than a silent end of the recording.
+            let f = if written > 0 && written.saturating_add(buf.len() as u64) > max_file_bytes {
+                rotations = rotations.saturating_add(1);
+                let (d, seq) = (dir.clone(), rotations);
+                match tokio::task::spawn_blocking(move || open_session(&d, keep_sessions, interval_secs, seq)).await {
+                    Ok(Ok(next)) => {
+                        tracing::info!(bytes = written, "heard ledger file reached its size bound; rotated");
+                        written = next.metadata().map(|m| m.len()).unwrap_or(0);
+                        next
+                    }
+                    _ => {
+                        tracing::warn!("heard ledger rotation failed; appending to the full file");
+                        f
+                    }
+                }
+            } else {
+                f
+            };
+            let len = buf.len() as u64;
             match tokio::task::spawn_blocking(move || {
                 let mut f = f;
                 let r = f.write_all(buf.as_bytes());
@@ -325,7 +375,10 @@ pub fn spawn_heard_ledger(dir: PathBuf, keep_sessions: u32, interval_secs: u64) 
             {
                 // The handle is KEPT on a write error: a transient ENOSPC can recover,
                 // and dropping it would silently end the session's recording.
-                Ok((f, Ok(()))) => file = Some(f),
+                Ok((f, Ok(()))) => {
+                    written = written.saturating_add(len);
+                    file = Some(f)
+                }
                 Ok((f, Err(e))) => {
                     tracing::warn!(error = %e, "heard ledger append failed; the row is lost");
                     file = Some(f);
@@ -381,21 +434,27 @@ fn encode_batch(rows: &[HeardRow]) -> String {
     buf
 }
 
-/// The session file name: `YYYY-MM-DD-HHMM-<pid>.jsonl`.
+/// The session file name: `YYYY-MM-DD-HHMM-<pid>.jsonl`, or for the `seq`th size
+/// rotation of this run `YYYY-MM-DD-HHMM-<pid>~<seq>.jsonl`. `~` sorts after `.`, so
+/// a rotation inside the same minute still sorts AFTER the file it continues and the
+/// lexical-is-chronological rule the sweep relies on holds.
 ///
 /// The pid suffix makes two daemons structurally unable to interleave even if a
 /// directory is shared by accident, which is also what makes an isolated test daemon
 /// safe beside a real one. The STATION is deliberately not in the name: at file-open
 /// time it is not reliably known (a `QueueEntry::Stream` carries only a url and a
 /// display title), so a station in the filename would lie.
-fn session_file_name(now: chrono::DateTime<chrono::Local>, pid: u32) -> String {
-    format!("{}-{}.jsonl", now.format("%Y-%m-%d-%H%M"), pid)
+fn rotated_file_name(now: chrono::DateTime<chrono::Local>, pid: u32, seq: u32) -> String {
+    match seq {
+        0 => format!("{}-{}.jsonl", now.format("%Y-%m-%d-%H%M"), pid),
+        n => format!("{}-{}~{:04}.jsonl", now.format("%Y-%m-%d-%H%M"), pid, n),
+    }
 }
 
 /// Sync, using `std::fs` throughout: the caller runs it in `spawn_blocking`.
-fn open_session(dir: &Path, keep_sessions: u32, interval_secs: u64) -> std::io::Result<std::fs::File> {
+fn open_session(dir: &Path, keep_sessions: u32, interval_secs: u64, seq: u32) -> std::io::Result<std::fs::File> {
     std::fs::create_dir_all(dir)?;
-    let path = dir.join(session_file_name(chrono::Local::now(), std::process::id()));
+    let path = dir.join(rotated_file_name(chrono::Local::now(), std::process::id(), seq));
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -2130,6 +2189,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ledger_rotates_by_size_and_the_sweep_bounds_the_whole_dir() {
+        let dir = test_dir("rotate");
+        // A ceiling of ~3 rows per file and room for 3 files.
+        let ledger = spawn_heard_ledger_bounded(dir.clone(), 3, 300, 600);
+        for i in 0..40u64 {
+            let raw = format!("Artist {i} - Title {i}");
+            ledger.append(row(1000 + i, "heard", &raw));
+            // Wait for THIS row before the next, so every row is its own batch and
+            // every write meets the rotation check.
+            let d = dir.clone();
+            settle_until("the row lands", || {
+                newest_session(&d)
+                    .map(|p| read_session(&p).0.iter().any(|r| r.raw.as_deref() == Some(raw.as_str())))
+                    .unwrap_or(false)
+            })
+            .await;
+        }
+        let names = session_files(&dir);
+        assert!(names.len() <= 3, "the sweep holds the count: {names:?}");
+        assert!(names.iter().any(|n| n.contains('~')), "a rotation happened: {names:?}");
+        for n in &names {
+            let len = std::fs::metadata(dir.join(n)).unwrap().len();
+            assert!(len <= 600, "{n} is {len} bytes, past the ceiling");
+        }
+        drop(ledger);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rotation_sorts_after_the_file_it_continues() {
+        use chrono::TimeZone;
+        let t = chrono::Local.with_ymd_and_hms(2026, 8, 4, 9, 5, 0).unwrap();
+        let base = rotated_file_name(t, 7, 0);
+        let r1 = rotated_file_name(t, 7, 1);
+        let r2 = rotated_file_name(t, 7, 2);
+        assert_eq!(r1, "2026-08-04-0905-7~0001.jsonl");
+        assert!(base < r1 && r1 < r2);
+    }
+
+    #[tokio::test]
     async fn ledger_appends_rather_than_rewrites_across_sessions() {
         // The direct inverse of `atomic_write_bytes_overwrite_is_whole_or_nothing_and_
         // never_appends`: a second handle on the SAME path must EXTEND the file.
@@ -2251,7 +2350,7 @@ mod tests {
         use chrono::TimeZone;
         let a = chrono::Local.with_ymd_and_hms(2026, 8, 4, 9, 5, 0).unwrap();
         let b = chrono::Local.with_ymd_and_hms(2026, 8, 4, 21, 14, 0).unwrap();
-        let (a, b) = (session_file_name(a, 7), session_file_name(b, 7));
+        let (a, b) = (rotated_file_name(a, 7, 0), rotated_file_name(b, 7, 0));
         assert_eq!(a, "2026-08-04-0905-7.jsonl");
         assert!(a < b, "lexical order must be chronological order");
     }

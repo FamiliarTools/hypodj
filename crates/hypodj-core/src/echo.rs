@@ -89,6 +89,7 @@ fn action_dsl(a: &Action) -> Option<String> {
             Selector::Starred => format!("action playnow starred {count}"),
             Selector::Instrumental => format!("action playnow instrumental {count}"),
             Selector::Mood(m) => format!("action playnow mood {} {count}", m.name()),
+            Selector::Arc(n) => format!("action playnow arc {} {count}", dsl_value(n)?),
             Selector::Station(None) => format!("action playnow station current {count}"),
             Selector::Station(Some(l)) => format!("action playnow station {} {count}", dsl_value(l)?),
             // Exact/Similar/Calmer are not expressible in the keyword DSL.
@@ -219,6 +220,7 @@ pub fn describe_action(raw: &RawPlan) -> String {
                 Selector::Exact(_) => "tracks".to_string(),
                 Selector::Starred => "favorite (starred) tracks".to_string(),
                 Selector::Instrumental => "measured-instrumental tracks".to_string(),
+                Selector::Arc(n) => format!("the saved arc \"{n}\""),
                 Selector::Mood(m) => format!("{} tracks", m.label()),
                 Selector::Station(_) => "stations".to_string(),
             };
@@ -253,6 +255,7 @@ pub fn describe_action(raw: &RawPlan) -> String {
                 Selector::Exact(_) => "tracks".to_string(),
                 Selector::Starred => "favorite (starred) tracks".to_string(),
                 Selector::Instrumental => "measured-instrumental tracks".to_string(),
+                Selector::Arc(n) => format!("the saved arc \"{n}\""),
                 Selector::Mood(m) => format!("{} tracks", m.label()),
                 Selector::Station(lane) => {
                     return format!(
@@ -547,6 +550,8 @@ mod tests {
         assert_round_trip(&imm(Action::PlayNow { selector: Selector::Starred, count: 20 }));
         assert_round_trip(&imm(Action::Enqueue { selector: Selector::Instrumental, count: 5 }));
         assert_round_trip(&imm(Action::PlayNow { selector: Selector::Instrumental, count: 5 }));
+        // A saved arc replays by its name, quoted when it has a space.
+        assert_round_trip(&imm(Action::PlayNow { selector: Selector::Arc("Warm Room".into()), count: 100 }));
         // A suggested station tunes in by lane, or by the lane he is in.
         assert_round_trip(&imm(Action::PlayNow { selector: Selector::Station(None), count: 1 }));
         assert_round_trip(&imm(Action::PlayNow { selector: Selector::Station(Some("ambient".into())), count: 1 }));

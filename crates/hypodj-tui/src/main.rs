@@ -841,6 +841,7 @@ fn apply_resp(tx: &Sender<Req>, state: &mut TuiState, kind: RespKind) {
             state.open_heard(lines);
         }
         RespKind::Why(lines) => state.open_why(lines),
+        RespKind::Arcs { rows, notes } => state.open_arcs(rows, notes),
         RespKind::Journal(lines) => {
             // The undo ring, in the same full-frame overlay the ledger uses. Opens ON
             // ARRIVAL for the same reason: a panel that stood empty around an answer
