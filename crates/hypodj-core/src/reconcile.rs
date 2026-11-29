@@ -666,20 +666,20 @@ impl HypodjHandler {
         self.set_store_playback_remote(!play.local);
         // A start position declared for THIS row (a restore into a saved pause) rides
         // the load itself; taken here so it can never apply to a later load.
-        let start = {
+        let (start, paused) = {
             let mut st = self.state.lock().unwrap();
             st.loading_rev = Some(rev);
             match st.head_start {
-                Some((q, secs)) if q == play.qid => {
+                Some(h) if h.qid == play.qid => {
                     st.head_start = None;
-                    Some(secs)
+                    (h.at, h.paused)
                 }
-                _ => None,
+                _ => (None, false),
             }
         };
         let loaded = self
             .player
-            .play_url_at(&KEY, play.song_id.clone(), Some(play.qid), &play.url, play.local, start)
+            .play_url_at(&KEY, play.song_id.clone(), Some(play.qid), &play.url, play.local, start, paused)
             .await
             .map_err(|e| e.to_string());
         let mut st = self.state.lock().unwrap();
@@ -705,9 +705,9 @@ impl HypodjHandler {
         let start = {
             let mut st = self.state.lock().unwrap();
             match st.head_start {
-                Some((q, secs)) if q == play.qid => {
+                Some(h) if h.qid == play.qid => {
                     st.head_start = None;
-                    Some(secs)
+                    h.at
                 }
                 _ => None,
             }

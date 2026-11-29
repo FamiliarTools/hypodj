@@ -297,6 +297,9 @@ enum PlayerCommand {
         /// load itself, so the first buffer is already at that position (no audible
         /// seek after the fact). `None` starts from the top.
         start: Option<f64>,
+        /// Load FROZEN: pause is set before the load and never released, so the
+        /// file neither sounds nor advances (a paused restore). Reports Paused.
+        paused: bool,
         reply: oneshot::Sender<Result<(), PlayerError>>,
     },
     /// Emit this deck's entry's [`PlayerEvent::Eof`] with `crossfaded: true`, then
@@ -618,6 +621,7 @@ impl PlayerHandle {
             url: url.to_string(),
             local,
             start,
+            paused: false,
             reply,
         })
         .await
@@ -762,7 +766,7 @@ impl PlayerHandle {
         url: &str,
         local: bool,
     ) -> Result<(), PlayerError> {
-        self.play_url_at(_key, song, queue_id, url, local, None).await
+        self.play_url_at(_key, song, queue_id, url, local, None, false).await
     }
 
     /// [`play_url`](Self::play_url) starting `start` seconds into the file, as a
@@ -777,6 +781,7 @@ impl PlayerHandle {
         url: &str,
         local: bool,
         start: Option<f64>,
+        paused: bool,
     ) -> Result<(), PlayerError> {
         self.request(|reply| PlayerCommand::PlayUrl {
             song,
@@ -784,6 +789,7 @@ impl PlayerHandle {
             url: url.to_string(),
             local,
             start,
+            paused,
             reply,
         })
         .await
@@ -1060,7 +1066,7 @@ impl NullPlayer {
             let mut current_local = false;
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
-                    PlayerCommand::PlayUrl { song, queue_id, url: _, local, start, reply } => {
+                    PlayerCommand::PlayUrl { song, queue_id, url: _, local, start, paused, reply } => {
                         #[cfg(test)]
                         if let Some(p) = probe.as_ref() {
                             p.load.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1078,7 +1084,8 @@ impl NullPlayer {
                         current = song.clone();
                         current_qid = queue_id;
                         current_local = local;
-                        let _ = state_tx.send(PlayState::Playing);
+                        let loaded_state = if paused { PlayState::Paused } else { PlayState::Playing };
+                        let _ = state_tx.send(loaded_state);
                         // A load into the file reports its playhead, as the mpv actor
                         // does (and as a seek does): before the reply, never blocking.
                         if let Some(pos) = start.filter(|s| s.is_finite() && *s > 0.0) {
@@ -1089,7 +1096,7 @@ impl NullPlayer {
                         // (the deadlock-avoidance discipline; mirrors the mpv actor).
                         let _ = reply.send(Ok(()));
                         let _ = evt_tx
-                            .send(PlayerEvent::StateChanged(PlayState::Playing, song, queue_id))
+                            .send(PlayerEvent::StateChanged(loaded_state, song, queue_id))
                             .await;
                     }
                     PlayerCommand::Reannounce { reply } => {
@@ -1968,7 +1975,7 @@ fn handle_cmd(
     cmd: PlayerCommand,
 ) -> bool {
     match cmd {
-        PlayerCommand::PlayUrl { song, queue_id, url, local, start, reply } => {
+        PlayerCommand::PlayUrl { song, queue_id, url, local, start, paused, reply } => {
             // A fresh play REPLACES the current entry; also drop any leftover warmed
             // entry (playlist-clear keeps only the current) so a stale prefetch can
             // never auto-advance behind this track, and restore keep-open=no (a prior
@@ -1979,14 +1986,18 @@ fn handle_cmd(
                 gain.before_load(mpv);
             }
             let start_opt = start.filter(|s| s.is_finite() && *s > 0.0).map(|s| format!("start={s:.3}"));
-            let loaded = match &start_opt {
+            // A FROZEN load pauses BEFORE the file opens (mpv's `pause` persists across
+            // `loadfile`), so not one buffer plays and the file cannot run to an EOF
+            // whose advance would sound behind a reported pause.
+            let frozen = if paused { mpv.set_property("pause", true) } else { Ok(()) };
+            let loaded = frozen.and_then(|_| match &start_opt {
                 Some(opt) => mpv.command("loadfile", &[&quote(&url), "replace", "-1", opt]),
                 None => mpv.command("loadfile", &[&quote(&url), "replace"]),
-            };
+            });
             let res = loaded
                 .and_then(|_| mpv.command("playlist-clear", &[]))
                 .and_then(|_| mpv.set_property("keep-open", "no"))
-                .and_then(|_| mpv.set_property("pause", false))
+                .and_then(|_| mpv.set_property("pause", paused))
                 .map_err(|e| PlayerError::Backend(e.to_string()));
             *warm = WarmKind::None;
             match &res {
@@ -1994,8 +2005,9 @@ fn handle_cmd(
                     *current = song.clone();
                     *current_qid = queue_id;
                     *current_local = local;
-                    *playing = true;
-                    let _ = state_tx.send(PlayState::Playing);
+                    *playing = !paused;
+                    let loaded_state = if paused { PlayState::Paused } else { PlayState::Playing };
+                    let _ = state_tx.send(loaded_state);
                     // A load that starts INTO the file reports where its playhead is,
                     // exactly as a seek does, and BEFORE the reply so the caller's
                     // await already orders it. `try_send`, never a blocking send ahead
@@ -2010,7 +2022,7 @@ fn handle_cmd(
                     // advance (deadlock-avoidance).
                     let _ = reply.send(res);
                     let _ = evt_tx.blocking_send(PlayerEvent::StateChanged(
-                        PlayState::Playing,
+                        loaded_state,
                         song,
                         queue_id,
                     ));

@@ -177,6 +177,33 @@ const DEFAULT_COVER_PREFETCH_AHEAD: usize = 3;
 /// enqueue, a skip landing mid-walk) while keeping the task's lifetime bounded.
 const COVER_PREFETCH_ROUNDS: usize = 3;
 
+/// A start position (and freeze) declared for ONE row's next load: see
+/// [`HypodjHandler::declare_play_at`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct HeadStart {
+    pub(crate) qid: QueueId,
+    /// Seconds into the file, already clamped; `None` is the top.
+    pub(crate) at: Option<f64>,
+    /// Load frozen: the deck never runs (a paused restore / undo).
+    pub(crate) paused: bool,
+}
+
+/// The tail a start offset must leave before a track's known end. Under it mpv
+/// reaches EOF within a buffer or two and the advance moves on, so such an offset is
+/// not a position worth resuming at.
+pub(crate) const START_END_MARGIN_SECS: f64 = 2.0;
+
+/// Clamp a load's start offset to its entry: non-finite, non-positive, or within
+/// [`START_END_MARGIN_SECS`] of a KNOWN duration is the top (`None`). An unknown
+/// duration keeps the offset (mpv clamps a library file's start itself).
+pub(crate) fn clamp_start(start: Option<f64>, duration_secs: Option<u32>) -> Option<f64> {
+    let s = start.filter(|s| s.is_finite() && *s > 0.0)?;
+    match duration_secs {
+        Some(d) if s >= d as f64 - START_END_MARGIN_SECS => None,
+        _ => Some(s),
+    }
+}
+
 struct State {
     queue: Vec<QueueItem>,
     next_id: u64,
@@ -206,7 +233,7 @@ struct State {
     /// restore putting a track back at its playhead). Set inside the declaration by
     /// [`HypodjHandler::declare_play_at`], consumed by the engine's crossfade arm or
     /// plain load, and retired by the next declaration.
-    head_start: Option<(QueueId, f64)>,
+    head_start: Option<HeadStart>,
     /// The declaration rev whose crossfade arm failed: the ladder continues below it.
     xf_failed_rev: Option<u64>,
     /// The declaration rev that failed at the bottom of the ladder: nothing retries it.
@@ -12541,6 +12568,17 @@ impl HypodjHandler {
                     QueueEntry::Stream { .. } => false,
                 })
                 .unwrap_or(false);
+        // The saved playhead, CLAMPED to the current entry once for every arm below: a
+        // position at or past the track's known end is no position in it (mpv would
+        // EOF at once and the advance would sound), so it is the top - and status then
+        // never claims an elapsed beyond the duration it reports beside it.
+        let saved_elapsed = {
+            let duration = new_current.and_then(|c| entries.get(c)).and_then(|e| match e {
+                QueueEntry::Song(song) => song.duration_secs,
+                QueueEntry::Stream { .. } => None,
+            });
+            clamp_start(Some(s.elapsed_secs), duration).unwrap_or(0.0)
+        };
         let synth_floor = self.fade_cfg.synth_floor_db;
         let playing =
             s.play_state == ResumePlayState::Playing && new_current.is_some() && !current_uncached;
@@ -12620,7 +12658,7 @@ impl HypodjHandler {
 
         if playing {
             let idx = new_current.expect("playing implies a current index");
-            let elapsed = s.elapsed_secs.max(0.0);
+            let elapsed = saved_elapsed;
             let saved_vol = s.volume.min(100);
             let target_db = mpv_volume_to_db(saved_vol as f64);
             // Smooth-restart ramp-IN: a QUICK deliberate ramp from silence to the
@@ -12649,7 +12687,7 @@ impl HypodjHandler {
             // stream has no seekable saved offset).
             let start = (current_is_song && elapsed > 0.0)
                 .then(|| (elapsed - lead.as_secs_f64()).max(0.0));
-            self.declare_play_at(idx, Cause::FromSilence, start).await?;
+            self.declare_play_at(idx, Cause::FromSilence, start, false).await?;
             if let Some(t) = start {
                 self.note_elapsed_ms((t * 1000.0) as u64);
             }
@@ -12683,12 +12721,12 @@ impl HypodjHandler {
                 && s.play_state == ResumePlayState::Paused;
             if saved_pause {
                 let idx = new_current.expect("saved_pause implies a current index");
-                let elapsed = s.elapsed_secs.max(0.0);
+                let elapsed = saved_elapsed;
                 let _ = self.player.set_volume(0).await;
                 // The playhead rides the LOAD (see `declare_play_at`). A raw stream
                 // has no seekable offset.
                 let start = (current_is_song && elapsed > 0.0).then_some(elapsed);
-                let loaded = match self.declare_play_at(idx, Cause::FromSilence, start).await {
+                let loaded = match self.declare_play_at(idx, Cause::FromSilence, start, true).await {
                     Ok(()) => self.player.pause().await.is_ok(),
                     Err(e) => {
                         tracing::warn!(error = %e, "resume: could not load the paused entry; holding it paused unloaded");
@@ -12725,7 +12763,7 @@ impl HypodjHandler {
                 // playhead survives an offline start the way it survives a pause. Notify
                 // so a client watching `idle` sees the Paused edge rather than the
                 // momentary Stopped published above.
-                self.note_elapsed_ms((s.elapsed_secs.max(0.0) * 1000.0) as u64);
+                self.note_elapsed_ms((saved_elapsed * 1000.0) as u64);
                 self.notify_change();
             }
         }
@@ -12860,7 +12898,7 @@ impl HypodjHandler {
                     && self.player.can_crossfade()
                     && self.crossfade_skip_dur().is_some_and(|d| !d.is_zero());
                 if overlap {
-                    self.declare_play_at(idx, Cause::Gesture, Some(elapsed)).await?;
+                    self.declare_play_at(idx, Cause::Gesture, Some(elapsed), false).await?;
                     self.note_elapsed_ms(snap.elapsed_ms);
                     self.notify_change();
                     self.reschedule_continuation_warm().await;
@@ -12880,7 +12918,7 @@ impl HypodjHandler {
                     .and_then(|spec| spec.time_to_reach_db(AUDIBILITY_DB))
                     .unwrap_or(Duration::ZERO);
                 let seek_to = (elapsed - lead.as_secs_f64()).max(0.0);
-                self.declare_play_at(idx, Cause::FromSilence, (seek_to > 0.0).then_some(seek_to)).await?;
+                self.declare_play_at(idx, Cause::FromSilence, (seek_to > 0.0).then_some(seek_to), false).await?;
                 self.note_elapsed_ms((seek_to * 1000.0) as u64);
                 let intent = FadeIntent::WakeTo { target_db, vol };
                 let _ = self
@@ -12893,7 +12931,7 @@ impl HypodjHandler {
                 // pretending to be one. Nothing audible escapes - the load runs at mpv
                 // volume 0 and the pause lands before any ramp is installed.
                 let seek_to = snap.elapsed_ms as f64 / 1000.0;
-                self.declare_play_at(idx, Cause::FromSilence, (seek_to > 0.0).then_some(seek_to)).await?;
+                self.declare_play_at(idx, Cause::FromSilence, (seek_to > 0.0).then_some(seek_to), true).await?;
                 if let Err(e) = self.player.pause().await {
                     return Err(e.to_string());
                 }
@@ -14318,11 +14356,9 @@ impl HypodjHandler {
         FadeSpec::new(from_db, target, eff_dur, tick, Curve::DbLinear, bounds)
     }
 
-    /// DECLARE the row at `idx` the head and drive the room to it: the call every
-    /// "play this" site makes (play N, playid, next/previous, MPRIS, plan Play /
-    /// PlayNow, radio, autofill, continuation, the EOF advance). The cause says why;
-    /// the engine decides how it sounds.
-    /// [`declare_play`](Self::declare_play) with the head starting `start` seconds in.
+    /// [`declare_play`](Self::declare_play) with the head starting `start` seconds in,
+    /// and, when `paused`, loading FROZEN (the deck never runs, so nothing can sound
+    /// or reach EOF behind a reported pause).
     /// The position rides the LOAD itself (`head_start`, taken by the engine's load as
     /// mpv's per-file `start=`), never a seek after it: a seek issued while the file
     /// is still opening is silently lost, which is how a smooth restart used to wake
@@ -14331,13 +14367,30 @@ impl HypodjHandler {
     /// The start is set INSIDE the declaration and is retired by the next one, never
     /// cleared when this call returns: the load may run later (a dip from a playing
     /// deck loads in the fade terminal), and it must still find it.
-    async fn declare_play_at(&self, idx: usize, cause: Cause, start: Option<f64>) -> Result<(), String> {
-        let start = start.filter(|s| s.is_finite() && *s > 0.0);
+    ///
+    /// The offset is CLAMPED to the entry: a saved position at or past the track's
+    /// known end (a stale resume.toml, a re-encoded file) starts it from the top
+    /// instead, since mpv would hit EOF at once and the advance would play the next
+    /// track (see [`clamp_start`]).
+    async fn declare_play_at(
+        &self,
+        idx: usize,
+        cause: Cause,
+        start: Option<f64>,
+        paused: bool,
+    ) -> Result<(), String> {
         let declared = self
             .declare(cause, |st| {
                 let r = st.declare_head_at(idx, cause);
-                if let Some(secs) = start {
-                    st.head_start = st.queue.get(idx).map(|it| (QueueId(it.id), secs));
+                if let Some(it) = st.queue.get(idx) {
+                    let duration = match &it.entry {
+                        QueueEntry::Song(s) => s.duration_secs,
+                        QueueEntry::Stream { .. } => None,
+                    };
+                    let at = clamp_start(start, duration);
+                    if at.is_some() || paused {
+                        st.head_start = Some(HeadStart { qid: QueueId(it.id), at, paused });
+                    }
                 }
                 r
             })
@@ -14348,6 +14401,10 @@ impl HypodjHandler {
         }
     }
 
+    /// DECLARE the row at `idx` the head and drive the room to it: the call every
+    /// "play this" site makes (play N, playid, next/previous, MPRIS, plan Play /
+    /// PlayNow, radio, autofill, continuation, the EOF advance). The cause says why;
+    /// the engine decides how it sounds.
     async fn declare_play(&self, idx: usize, cause: Cause) -> Result<(), String> {
         let declared = self.declare(cause, |st| st.declare_head_at(idx, cause)).await?;
         match declared {
@@ -28606,6 +28663,17 @@ mod tests {
         assert!(!h.fade_active().await, "no wake ramp on a paused resume");
         assert_eq!(h.state.lock().unwrap().target_volume, 42);
         assert_eq!(h.state.lock().unwrap().queue.len(), 1);
+    }
+
+    #[test]
+    fn clamp_start_refuses_offsets_past_a_known_end() {
+        assert_eq!(clamp_start(Some(110.5), Some(3)), None, "past the end is the top");
+        assert_eq!(clamp_start(Some(119.0), Some(120)), None, "inside the end margin too");
+        assert_eq!(clamp_start(Some(60.0), Some(120)), Some(60.0));
+        assert_eq!(clamp_start(Some(60.0), None), Some(60.0), "unknown length keeps it");
+        assert_eq!(clamp_start(Some(0.0), Some(120)), None);
+        assert_eq!(clamp_start(Some(f64::NAN), Some(120)), None);
+        assert_eq!(clamp_start(None, Some(120)), None);
     }
 
     /// TASK 01m8jjj, observed live: paused mid-song, a deploy restarted the daemon,

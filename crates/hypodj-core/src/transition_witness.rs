@@ -92,6 +92,8 @@ fn library() -> Vec<(&'static str, &'static str, u32, u32)> {
         ("Y", "alb-8", 1, 8),
         ("P", "alb-9", 1, 3),
         ("Q", "alb-9", 2, 8),
+        // A longer follower for the paused-restore-past-the-end proof.
+        ("L", "alb-10", 1, 30),
     ]
 }
 
@@ -114,6 +116,22 @@ fn song(id: &str) -> Song {
 /// (honouring a `Range: bytes=N-` so mpv may seek); everything else is a 404, which
 /// the scrobbler and the autofill simply log.
 fn serve_tones() -> u16 {
+    let meta: Arc<Map<String, String>> = Arc::new(
+        library()
+            .into_iter()
+            .map(|(id, alb, track, secs)| {
+                let song = serde_json::json!({
+                    "id": id, "isDir": false, "title": format!("Tone {id}"), "album": alb,
+                    "albumId": alb, "artist": "Witness", "track": track, "duration": secs,
+                });
+                let body = serde_json::json!({"subsonic-response": {
+                    "status": "ok", "version": "1.16.1", "type": "witness",
+                    "serverVersion": "0", "openSubsonic": true, "song": song,
+                }});
+                (id.to_string(), body.to_string())
+            })
+            .collect(),
+    );
     let lib: Arc<Map<String, Vec<u8>>> = Arc::new(
         library()
             .into_iter()
@@ -126,6 +144,7 @@ fn serve_tones() -> u16 {
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
             let lib = lib.clone();
+            let meta = meta.clone();
             std::thread::spawn(move || {
                 let mut rd = BufReader::new(conn.try_clone().expect("clone"));
                 let mut line = String::new();
@@ -149,6 +168,18 @@ fn serve_tones() -> u16 {
                     .find_map(|kv| kv.strip_prefix("id="))
                     .unwrap_or("");
                 let mut c = conn;
+                // `getSong`, so a restore can re-resolve a saved queue against this
+                // server exactly as it does against Navidrome.
+                if path.contains("/rest/getSong") {
+                    if let Some(body) = meta.get(id) {
+                        let _ = write!(
+                            c,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        return;
+                    }
+                }
                 match lib.get(id).filter(|_| path.contains("/rest/stream")) {
                     Some(body) => {
                         let from = range_from.min(body.len());
@@ -1548,4 +1579,48 @@ fn adv_scenarios() {
         }
     }); rt.shutdown_timeout(Duration::from_secs(2)); }).unwrap();
     big.join().unwrap();
+}
+
+/// Review finding on task 01m8jjj: a restored PAUSE whose saved elapsed lies past its
+/// track's end (110.5 s on a 3 s track) loaded with an unchecked `start=110.5` and an
+/// UNPAUSED deck, so mpv hit EOF at once and the advance played the NEXT track aloud
+/// while `status` said `pause`. A paused restore makes no sound, and status matches the
+/// deck: polled for 3 s, the player never runs and the head never moves.
+#[test]
+#[ignore = "live libmpv ao=null: a paused restore past the track end stays silent and put"]
+fn adv_paused_restore_saved_elapsed_past_end() {
+    adv_run(|port| Box::pin(async move {
+        let r = Rig::new(port, &[]).await;
+        let s = crate::resume::ResumeState {
+            schema_version: crate::resume::RESUME_SCHEMA_VERSION,
+            queue: vec![crate::resume::ResumeItem::song("X"), crate::resume::ResumeItem::song("L")],
+            current: Some(0),
+            elapsed_secs: 110.5,
+            volume: 50,
+            play_state: crate::resume::ResumePlayState::Paused,
+            playlist_version: 1,
+            saved_at_unix: 1,
+            continuation: false,
+            continuation_walk: false,
+            excludes: Vec::new(),
+        };
+        r.h.restore(&s).await.expect("restore resolves against the tone server");
+        let t0 = tokio::time::Instant::now();
+        while t0.elapsed() < Duration::from_secs(3) {
+            let m = snap(&r.h, "paused-restore").await;
+            assert_eq!(m.get("state").map(String::as_str), Some("pause"), "status stays paused");
+            assert_eq!(m.get("song").map(String::as_str), Some("0"), "the head never moves");
+            assert_ne!(r.h.player.state(), PlayState::Playing, "the deck never runs");
+            assert!(el(&m) <= 3.0, "status claims no elapsed past the 3 s track: {}", el(&m));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // And a play gesture resumes the SAVED row, from the top (the offset was not a
+        // position inside it).
+        r.h.set_pause(Some(false)).await.expect("resume");
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let m = snap(&r.h, "resumed").await;
+        assert_eq!(m.get("state").map(String::as_str), Some("play"));
+        assert_eq!(m.get("song").map(String::as_str), Some("0"));
+        assert!(el(&m) < 2.5, "resumed inside the track, not past it: {}", el(&m));
+    }));
 }
