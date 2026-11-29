@@ -881,20 +881,38 @@ impl HypodjHandler {
     /// The single-deck floor. A manual volume or pause that takes the gain mid-duck
     /// aborts it, and the next plan starts again from wherever the gain was left.
     async fn begin_dip(&self, play: &ResolvedPlay, d: &Declared, dur: Duration) -> Result<(), String> {
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let duck = self
-            .install_engine_fade(FadeTarget::Db(SKIP_DIP_DB), dur, Terminal::Trough(tx))
-            .await;
-        if duck.is_err() {
-            // An unbuildable duck must not turn the gesture into a no-op: cut.
-            return self.load(play, d.rev).await;
-        }
-        self.state.lock().unwrap().transit = Some(Transit::Dip);
-        let reached = rx.await.is_ok();
-        let still = self.state.lock().unwrap().declared.rev == d.rev;
-        if !(reached && still) {
-            self.state.lock().unwrap().transit = None;
-            return Ok(());
+        // A deck already AT or below the trough (a start ramp out of a pause still
+        // rising from silence) has nothing to duck: "ducking" to the fixed trough
+        // would RAISE it before the swap. Swap at the live gain and rise from there
+        // (review of t:01m8jrs). The in-flight ramp is superseded by the rise below,
+        // through the one slot, validate-before-abort and epoch-guarded.
+        let live = self.state.lock().unwrap().live_gain_db;
+        if live > SKIP_DIP_DB {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let duck = self
+                .install_engine_fade(FadeTarget::Db(SKIP_DIP_DB), dur, Terminal::Trough(tx))
+                .await;
+            if duck.is_err() {
+                // An unbuildable duck must not turn the gesture into a no-op: cut.
+                return self.load(play, d.rev).await;
+            }
+            self.state.lock().unwrap().transit = Some(Transit::Dip);
+            let reached = rx.await.is_ok();
+            let still = self.state.lock().unwrap().declared.rev == d.rev;
+            if !(reached && still) {
+                self.state.lock().unwrap().transit = None;
+                return Ok(());
+            }
+        } else {
+            // Freeze the rising ramp where it is, so the swap happens at the level
+            // the listener hears now, then load and rise.
+            self.fade
+                .cancel_with(|| {
+                    let mut st = self.state.lock().unwrap();
+                    st.fade_epoch += 1;
+                    st.transit = Some(Transit::Dip);
+                })
+                .await;
         }
         let loaded = self.load(play, d.rev).await;
         self.state.lock().unwrap().transit = None;

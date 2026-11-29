@@ -27701,6 +27701,37 @@ mod tests {
         assert_eq!(h.state.lock().unwrap().reported_volume(), 100);
     }
 
+    // A second gesture during a start ramp out of a pause CONTINUES from the live
+    // gain: it never steps the level up (review of t:01m8jrs). Both the explicit
+    // restart ramp and the `pause 0` resume ramp are covered.
+    #[tokio::test(start_paused = true)]
+    async fn a_gesture_over_a_start_ramp_continues_from_the_live_gain() {
+        for first in [MpdCommand::Play(Some(1)), MpdCommand::Pause(Some(false))] {
+            let Some((h, _events)) = handler_with_null_player() else { return };
+            h.handle(MpdCommand::Add(NTS.to_string())).await;
+            h.handle(MpdCommand::Add(NTS.to_string())).await;
+            h.handle(MpdCommand::Play(Some(0))).await;
+            h.handle(MpdCommand::Pause(Some(true))).await;
+            h.wait_for_fade().await;
+            h.handle(first.clone()).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let g1 = h.live_gain_db();
+            h.handle(MpdCommand::Play(Some(0))).await;
+            let g2 = h.live_gain_db();
+            assert!(g2 <= g1 + 3.0, "{first:?} then play 0 stepped {g1} -> {g2}");
+            // And every later tick rises smoothly: no single tick jumps more than 6 dB.
+            let mut prev = g2;
+            for _ in 0..200 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let g = h.live_gain_db();
+                assert!(g <= prev + 6.0, "{first:?}: a step {prev} -> {g}");
+                prev = g;
+            }
+            h.wait_for_fade().await;
+            assert_eq!(h.state.lock().unwrap().reported_volume(), 100, "{first:?} lands at the baseline");
+        }
+    }
+
     // The knob steps in EQUAL PERCEPTUAL dB, not linearly: one `knob down` from full
     // (0 dB, vol 100) lands on the -3 dB detent = mpv vol 89, NOT the linear vol 95.
     // This is the cure for "frustrating small increments between volume values".

@@ -20,8 +20,11 @@ pub mod viz;
 /// `println!` turns that into a panic ("failed printing to stdout: Broken pipe",
 /// exit 101). Restoring the default disposition lets the kernel end the process on
 /// the first such write, silently, which is the only correct reaction: nobody is
-/// left to read the rest. Call it first thing in `main` of every client bin that
-/// prints to stdout.
+/// left to read the rest. Call it first thing in `main` of the short-lived CLIs and
+/// of dj-gui/dj-mcp, whose sockets are std `TcpStream`s (written with MSG_NOSIGNAL,
+/// so a daemon hang-up stays an error, never this signal). NEVER in a long-lived
+/// service writing through a library that sends without MSG_NOSIGNAL (zbus in
+/// dj-search-provider): there a dead bus would kill the service outright.
 pub fn quiet_on_broken_pipe() {
     // SAFETY: restoring SIGPIPE to SIG_DFL installs no handler code; the disposition
     // is process-wide and `signal` is safe to call with other threads running.
