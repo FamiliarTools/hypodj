@@ -26,6 +26,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 const GIB: u64 = 1 << 30;
@@ -144,6 +145,41 @@ fn mem_available() -> u64 {
         })
         .map(|kb| kb * 1024)
         .unwrap_or(0)
+}
+
+/// CPUs online system-wide: the denominator `/proc/loadavg` is measured over.
+fn online_cpus() -> usize {
+    // SAFETY: sysconf has no preconditions.
+    let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    if n > 0 { n as usize } else { 1 }
+}
+
+/// CPUs this process may actually use: its affinity mask, narrowed by the
+/// cgroup v2 `cpu.max` quota (rounded up) of its own cgroup and every ancestor.
+fn usable_cpus() -> usize {
+    let mut n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let rel = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("0::").map(str::to_owned)));
+    if let Some(rel) = rel {
+        let mut dir = PathBuf::from("/sys/fs/cgroup").join(rel.trim_start_matches('/'));
+        loop {
+            if let Ok(s) = std::fs::read_to_string(dir.join("cpu.max")) {
+                let mut f = s.split_whitespace();
+                if let (Some(q), Some(p)) = (f.next(), f.next()) {
+                    if let (Ok(q), Ok(p)) = (q.parse::<u64>(), p.parse::<u64>()) {
+                        if p > 0 {
+                            n = n.min((q.div_ceil(p) as usize).max(1));
+                        }
+                    }
+                }
+            }
+            if dir == Path::new("/sys/fs/cgroup") || !dir.pop() {
+                break;
+            }
+        }
+    }
+    n
 }
 
 fn load1() -> f64 {
@@ -331,19 +367,29 @@ fn main() {
     let tmp = std::env::temp_dir().join(format!("hypodj-mir-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).expect("temp dir");
     let (cpus, per_mem) = if a.tf.is_some() { (TF_CPUS, PER_WORKER_TF) } else { (1, PER_WORKER_CLASSIC) };
-    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let (online, usable) = (online_cpus(), usable_cpus());
+    println!("hypodj-mir: {usable} usable of {online} online CPUs");
+    let running = std::sync::atomic::AtomicUsize::new(0);
     let queue = Mutex::new(jobs.into_iter().collect::<VecDeque<_>>());
     let done = Mutex::new((0usize, 0usize, Duration::ZERO)); // (written, failed, wall sum)
     let started = Instant::now();
     std::thread::scope(|s| {
         for w in 0..a.jobs {
-            let (a, models, tmp, queue, done) = (&a, &models, &tmp, &queue, &done);
+            let (a, models, tmp, queue, done, running) = (&a, &models, &tmp, &queue, &done, &running);
             s.spawn(move || loop {
                 // Measure BEFORE taking a track: worker w runs only while the
                 // headroom allows more than w workers.
                 loop {
                     let allowed = features::workers_for(
-                        cores, load1(), cpus, mem_available(), RESERVE, per_mem, a.jobs,
+                        online,
+                        usable,
+                        load1(),
+                        running.load(Ordering::SeqCst) * cpus,
+                        cpus,
+                        mem_available(),
+                        RESERVE,
+                        per_mem,
+                        a.jobs,
                     );
                     if w < allowed {
                         break;
@@ -360,6 +406,7 @@ fn main() {
                 }
                 let Some(job) = queue.lock().unwrap().pop_front() else { return };
                 let t0 = Instant::now();
+                running.fetch_add(1, Ordering::SeqCst);
                 let res = analyse(a, models, tmp, w, &job).and_then(|ff| {
                     let bytes = serde_json::to_vec(&ff).map_err(|e| e.to_string())?;
                     hypodj_core::resume::atomic_write_bytes(
@@ -369,6 +416,7 @@ fn main() {
                     .map_err(|e| e.to_string())?;
                     Ok(ff)
                 });
+                running.fetch_sub(1, Ordering::SeqCst);
                 let dt = t0.elapsed();
                 let mut d = done.lock().unwrap();
                 match res {

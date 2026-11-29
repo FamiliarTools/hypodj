@@ -329,27 +329,44 @@ pub fn file_path(dir: &Path, song_id: &str) -> PathBuf {
 /// How many analysis workers the measured headroom allows right now (the design's
 /// "match force to headroom": a level computed from data, never a constant).
 ///
-/// - CPU: cores not already busy, `cores - ceil(load1)`, each worker needing
-///   `cpus_per_worker` of them;
-/// - RAM: `mem_available` minus a `reserve` left for everything else, divided by
-///   the measured per-worker peak;
-/// - never more than `cap`.
+/// The batch runs idle-class (nice 19, SCHED_IDLE, idle I/O), so the kernel
+/// already yields it to every other task; gating the FIRST worker on load as well
+/// would yield twice and cost the whole analysis. So:
 ///
-/// `0` means "yield": the caller sleeps and measures again. Saturating
-/// throughout, so no input can wrap.
+/// - RAM decides whether anything runs: `mem_available` minus a `reserve` left for
+///   everything else, divided by the measured per-worker peak. RAM is the one
+///   resource the scheduler cannot give back.
+/// - Worker 0 always runs when RAM allows.
+/// - Extra workers need measured CPU headroom. `load1` is system-wide, so it is
+///   read against the `online` CPU count (not our own, possibly narrower, view):
+///   the busy fraction is `load1 / online`, after first removing `own_busy`, the
+///   CPUs our own running workers account for (yield only what we took, never to
+///   ourselves). That fraction of our `usable` CPUs (affinity and cgroup quota) is
+///   taken as busy; the rest, in units of `cpus_per_worker`, is the count.
+/// - Never more than `usable / cpus_per_worker` (at least 1), nor `cap`.
+///
+/// Saturating throughout, so no input can wrap or panic.
+#[allow(clippy::too_many_arguments)]
 pub fn workers_for(
-    cores: usize,
+    online: usize,
+    usable: usize,
     load1: f64,
+    own_busy: usize,
     cpus_per_worker: usize,
     mem_available: u64,
     reserve: u64,
     per_worker_mem: u64,
     cap: usize,
 ) -> usize {
-    let busy = if load1.is_finite() && load1 > 0.0 { load1.ceil() as usize } else { 0 };
-    let by_cpu = cores.saturating_sub(busy) / cpus_per_worker.max(1);
+    let cpw = cpus_per_worker.max(1);
     let by_mem = (mem_available.saturating_sub(reserve) / per_worker_mem.max(1)) as usize;
-    by_cpu.min(by_mem).min(cap)
+    let usable = usable.min(online.max(1)).max(1);
+    let foreign = if load1.is_finite() { (load1 - own_busy as f64).max(0.0) } else { f64::INFINITY };
+    let frac = (foreign / online.max(1) as f64).min(1.0);
+    let busy = (frac * usable as f64).ceil() as usize;
+    let by_cpu = (usable.saturating_sub(busy) / cpw).max(1);
+    let by_usable = (usable / cpw).max(1);
+    by_cpu.min(by_usable).min(by_mem).min(cap)
 }
 
 /// One directory entry as last seen: the identity of the bytes (inode, length,
@@ -733,15 +750,26 @@ mod tests {
     #[test]
     fn workers_follow_measured_headroom() {
         const G: u64 = 1 << 30;
-        // Idle 8-core box, 38 GiB free: the cap binds.
-        assert_eq!(workers_for(8, 0.3, 2, 38 * G, 3 * G, 3 * G, 2), 2);
-        // Busy CPU: 8 cores, load 6.2 -> 1 free core, 2 needed per worker -> yield.
-        assert_eq!(workers_for(8, 6.2, 2, 38 * G, 3 * G, 3 * G, 2), 0);
-        // Tight RAM: 5 GiB free, 3 reserved, 3 per worker -> yield.
-        assert_eq!(workers_for(8, 0.0, 1, 5 * G, 3 * G, 3 * G, 4), 0);
-        assert_eq!(workers_for(8, 0.0, 1, 7 * G, 1 * G, 3 * G, 4), 2);
+        // The live bug (t:01m8kdf): 16 online, 6 usable, foreign load 5, 2 CPUs a
+        // worker. The old formula gave (6 - 5) / 2 = 0 forever. Measured against
+        // 16 CPUs, 5/16 of our 6 is busy (2), 4 free -> 2 workers.
+        assert_eq!(workers_for(16, 6, 5.0, 0, 2, 28 * G, 3 * G, 3 * G, 4), 2);
+        // Under the unit's CPUQuota=200% the quota makes 2 usable: 1 worker.
+        assert_eq!(workers_for(16, 2, 5.0, 0, 2, 28 * G, 3 * G, 3 * G, 4), 1);
+        // Our own running worker's load is not a reason to yield to ourselves.
+        assert_eq!(workers_for(16, 6, 7.0, 2, 2, 28 * G, 3 * G, 3 * G, 4), 2);
+        // Saturated box: worker 0 still runs (it is idle-class), no extras.
+        assert_eq!(workers_for(16, 6, 40.0, 0, 2, 28 * G, 3 * G, 3 * G, 4), 1);
+        assert_eq!(workers_for(8, 6, f64::NAN, 0, 2, 28 * G, 3 * G, 3 * G, 4), 1);
+        // Idle 8-core box: the cap binds; uncapped, load 0.3 rounds up to 1 busy CPU, so 7 free -> 3.
+        assert_eq!(workers_for(8, 8, 0.3, 0, 2, 38 * G, 3 * G, 3 * G, 2), 2);
+        assert_eq!(workers_for(8, 8, 0.3, 0, 2, 38 * G, 3 * G, 3 * G, 9), 3);
+        // Memory-short: 5 GiB free, 3 reserved, 3 per worker -> 0, even idle.
+        assert_eq!(workers_for(16, 6, 0.0, 0, 2, 5 * G, 3 * G, 3 * G, 4), 0);
+        assert_eq!(workers_for(8, 8, 0.0, 0, 1, 7 * G, 1 * G, 3 * G, 4), 2);
         // Degenerate inputs never panic or wrap.
-        assert_eq!(workers_for(0, f64::NAN, 0, 0, u64::MAX, 0, 4), 0);
+        assert_eq!(workers_for(0, 0, f64::NAN, usize::MAX, 0, 0, u64::MAX, 0, 4), 0);
+        assert_eq!(workers_for(0, 0, -1.0, 0, 0, u64::MAX, 0, 1, 4), 1);
     }
 
     #[test]
