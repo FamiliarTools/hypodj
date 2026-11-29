@@ -213,7 +213,7 @@ mod tests {
         // The notification is answered with silence, not with an empty result.
         assert!(serve(&mut dj, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
         let list = serve(&mut dj, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().map(|a| a.len()), Some(14));
+        assert_eq!(list["result"]["tools"].as_array().map(|a| a.len()), Some(15));
     }
 
     #[test]

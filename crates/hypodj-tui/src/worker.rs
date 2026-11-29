@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use hypodj_client::mpd::{MpdConn, MpdError};
 use hypodj_client::viz::{VizConn, VizSample};
 use hypodj_client::model::{
-    journal_lines, now_playing, parse_journal, parse_queue, undo_badge, NowPlaying, QueueItem,
+    journal_lines, now_playing, parse_journal, parse_queue, undo_badge, why_lines, NowPlaying, QueueItem,
 };
 use hypodj_client::nl::{
     answer_from_pairs, echo_from_pairs, map_ack_reason, nl_request, quote_arg, split_echo,
@@ -57,6 +57,10 @@ pub enum Req {
     Command(String),
     /// Send the phrase through the NL handshake; on a token, reply with a Confirm.
     Nl(String),
+    /// RULES FIRST: the daemon's `nl` reads the phrase (so it WITNESSES the words and
+    /// `why` can show them); only a rules MISS hands it to the Claude Code worker,
+    /// with the small context that worker needs.
+    NlFirst { phrase: String, queue_len: usize, is_playing: bool },
     /// Arm the pending plan (direct command OR `nl confirm <token>`), then refresh.
     Arm(Pending),
     /// Best-effort `nl cancel <token>` on the command socket (render already reset).
@@ -165,6 +169,8 @@ pub enum RespKind {
     Heard(Vec<String>),
     /// The undo ring as listing rows, for the same overlay under its own title.
     Journal(Vec<String>),
+    /// One entry's witnessed reason, for the same overlay under its own title.
+    Why(Vec<String>),
     /// An old daemon ACKed `unknown command "knob"`; render computes a setvol
     /// fallback from the last-known volume.
     KnobUnknown(String),
@@ -236,12 +242,17 @@ pub fn spawn(host: &str, port: u16) -> Result<Workers, MpdError> {
     let (grid_art_tx, grid_art_rx) = mpsc::channel::<String>();
     let stop = Arc::new(AtomicBool::new(false));
 
+    // The CC channel exists before the command worker, because a daemon rules MISS
+    // on the command socket is what hands a phrase to Claude Code (rules first).
+    let (cc_tx, cc_rx) = mpsc::channel::<Req>();
+
     // Command worker.
     {
         let in_tx = in_tx.clone();
         let host = host.to_string();
         let stop = stop.clone();
-        thread::spawn(move || command_worker(cmd_conn, req_rx, in_tx, &host, port, stop));
+        let cc = cc_tx.clone();
+        thread::spawn(move || command_worker(cmd_conn, req_rx, in_tx, cc, &host, port, stop));
     }
 
     // Idle worker: pre-connect the second socket (clearing its read timeout so idle
@@ -294,7 +305,6 @@ pub fn spawn(host: &str, port: u16) -> Result<Workers, MpdError> {
     // Dedicated CC worker: owns NO socket (it only shells out to `claude` and posts
     // progress/confirm frames), so it can block for seconds without touching the
     // command or idle sockets.
-    let (cc_tx, cc_rx) = mpsc::channel::<Req>();
     {
         let stop = stop.clone();
         let host = host.to_string();
@@ -382,7 +392,12 @@ fn cc_worker(rx: Receiver<Req>, tx: Sender<Inbound>, host: &str, port: u16, stop
                         let _ = tx.send(Inbound::CcLine(format!("plan: {}", steps[0])));
                         let _ = tx.send(Inbound::CcConfirm(Pending {
                             token: None,
-                            command: Some(format!("plan add {dsl}")),
+                            // His words ride along as the client's CLAIM (the daemon
+                            // never read them on this path); `why` labels them so.
+                            command: Some(format!(
+                                "plan add {dsl} {}",
+                                hypodj_client::nl::claimed_plan_tail(&phrase, "dj-gui:claude-code")
+                            )),
                             trust: Some("via Claude Code".into()),
                             steps,
                             note: None,
@@ -458,6 +473,7 @@ fn command_worker(
     mut conn: MpdConn,
     rx: Receiver<Req>,
     tx: Sender<Inbound>,
+    cc: Sender<Req>,
     host: &str,
     port: u16,
     stop: Arc<AtomicBool>,
@@ -467,7 +483,7 @@ fn command_worker(
         if stop.load(Ordering::Relaxed) || matches!(req, Req::Shutdown) {
             break;
         }
-        let dropped = handle_req(&mut conn, &tx, epoch, req);
+        let dropped = handle_req(&mut conn, &tx, &cc, epoch, req);
         if dropped {
             if tx.send(Inbound::Disconnected).is_err() {
                 break;
@@ -490,133 +506,16 @@ fn command_worker(
     }
 }
 
-/// What a SUCCESSFUL command reply is worth saying, and on which surface.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Reply {
-    /// One line for the bottom bar - transient, dismissed by the next keypress.
-    Banner(hypodj_style::Spoken),
-    /// The daemon's whole `heard` render, one entry per line, for the scrollable
-    /// overlay. A ledger takes longer to read than the next keypress.
-    Heard(Vec<String>),
-    /// The undo ring as listing rows, for the same overlay. Same reason: thirty-two
-    /// entries do not fit a one-line banner.
-    Journal(Vec<String>),
-}
-
-/// The reply a SUCCESSFUL command deserves, or None when the verb had nothing to say
-/// (which is almost all of them - `play`, `next`, `setvol` answer with a bare OK and the
-/// queue itself is the feedback).
-///
-/// Two hypodj verbs exist precisely to answer in words:
-/// - `mark` returns `mark_result`, the one sentence the human reads - including, when
-///   the press kept audio, what was kept and how honest its boundaries are. Without this
-///   the press would be exactly as silent as the bug it replaces.
-/// - `heard` returns one `heard` pair per rendered line. A SINGLE line (a pin
-///   confirmation, "no marks recorded yet", a daemon with no ledger) is a banner; more
-///   than one is the ledger itself and goes to the overlay, because collapsing it to
-///   "the first line, +N more - run `dj heard`" was a running instruction to leave this
-///   program to read an answer this program asked for.
-///
-/// `line` is the request, and it is what makes an EMPTY reply speakable: only the caller
-/// knows a bare OK came back from a verb that was supposed to answer. That case is an
-/// older daemon, and saying so is the difference between a key that failed and a key
-/// that did nothing.
-///
-/// Pure over the request and the pairs, so the whole rule is testable without a socket.
-pub fn command_reply(line: &str, pairs: &[(String, String)]) -> Option<Reply> {
-    // Mark, sleep, wake, an answer, undo, and a mode flip. The same
-    // `command_spoken` the CLI calls.
-    if let Some(spoken) = hypodj_client::spoken::command_spoken(line, pairs) {
-        return Some(Reply::Banner(spoken));
-    }
-    // `journal` answers with `jid`-keyed records, and an EMPTY ring is a real answer
-    // rather than nothing to say - a panel that never opened would read as "the key
-    // is broken", which is the same silent-success hole `mark` shipped with.
-    if line.split_whitespace().next() == Some("journal") {
-        let entries = parse_journal(pairs);
-        if entries.is_empty() {
-            return Some(Reply::Banner(hypodj_client::spoken::live_text(
-                "nothing to retract - the journal records plan actions, and none have run",
-            )));
-        }
-        return Some(Reply::Journal(journal_lines(&entries, "  <- u")));
-    }
-    let heard: Vec<String> = pairs
-        .iter()
-        .filter(|(k, _)| k == "heard")
-        .map(|(_, v)| v.clone())
-        .collect();
-    match heard.len() {
-        0 if line.split_whitespace().next() == Some("heard") => Some(Reply::Banner(
-            hypodj_client::spoken::live_text(
-                "nothing to read back (is the daemon new enough to keep a heard ledger?)",
-            ),
-        )),
-        0 => None,
-        1 => Some(Reply::Banner(hypodj_client::spoken::live_text(
-            heard.into_iter().next().unwrap_or_default(),
-        ))),
-        _ => Some(Reply::Heard(heard)),
-    }
-}
-
-/// Run one Req against the command socket, sending any response(s) on `tx`. Returns
-/// true iff a transport drop was seen (caller reconnects). An ACK becomes a friendly
-/// Banner (never a drop); the socket stays live.
-fn handle_req(conn: &mut MpdConn, tx: &Sender<Inbound>, epoch: u64, req: Req) -> bool {
-    let send = |kind: RespKind| tx.send(Inbound::Resp { epoch, kind }).is_ok();
-    match req {
-        Req::Shutdown => false,
-        // Never reaches the command socket: the render thread routes it to info_tx,
-        // exactly as it does Find. Reaching here would mean a routing bug, and doing
-        // nothing is the safe shape of that bug - no ACK, no drop, no freeze.
-        Req::Info(_) => false,
-        Req::InfoMore(_) => false,
-        Req::Refresh { known_version } => match do_refresh(conn, known_version) {
-            Ok(kind) => {
-                send(kind);
-                false
-            }
-            Err(Fail::Ack(m)) => {
-                send(RespKind::Banner(hypodj_client::spoken::refused_text(m).into()));
-                false
-            }
-            Err(Fail::Down) => true,
-        },
-        Req::Command(line) => match conn.command(&line) {
-            Ok(pairs) => {
-                // A command that SUCCEEDED and had something to say must say it. Most
-                // MPD verbs answer with nothing and stay silent, but `mark` and `heard`
-                // exist to tell the human something, and dropping their pairs on the
-                // floor is the silent-success hole a radio star shipped with: it worked,
-                // and nothing on screen changed at all.
-                match command_reply(&line, &pairs) {
-                    Some(Reply::Banner(spoken)) => {
-                        send(RespKind::Banner(spoken.into()));
-                    }
-                    Some(Reply::Heard(lines)) => {
-                        send(RespKind::Heard(lines));
-                    }
-                    Some(Reply::Journal(lines)) => {
-                        send(RespKind::Journal(lines));
-                    }
-                    None => {}
-                }
-                false
-            }
-            Err(MpdError::Ack(m)) => {
-                // Graceful knob -> setvol fallback for an old daemon: hand the render
-                // thread the line so it can compute a setvol from the last volume.
-                if (line == "knob up" || line == "knob down") && m.contains("unknown command") {
-                    send(RespKind::KnobUnknown(line));
-                } else {
-                    send(RespKind::Banner(hypodj_client::spoken::refusal_ack(&m).into()));
-                }
-                false
-            }
-            Err(_) => true,
-        },
-        Req::Nl(phrase) => {
+/// One `nl` ask on the command socket: an answer, a plan to confirm, or a refusal.
+/// `fallback` is `Some` for a RULES-FIRST ask, and then a rules miss forwards the
+/// phrase to the Claude Code worker instead of being spoken as a refusal.
+fn nl_ask(
+    conn: &mut MpdConn,
+    send: &dyn Fn(RespKind) -> bool,
+    cc: &Sender<Req>,
+    phrase: String,
+    fallback: Option<(usize, bool)>,
+) -> bool {
             // NOTE: the latent-field pull is set DAEMON-SIDE at the confirmed enqueue
             // (`plan_enqueue`), never primed here before the user confirms - a rejected
             // or non-enqueue ask must never leave a lingering bias behind.
@@ -659,12 +558,160 @@ fn handle_req(conn: &mut MpdConn, tx: &Sender<Inbound>, epoch: u64, req: Req) ->
                 }
                 false
             }
+            // A rules MISS (not a real, specific refusal) is the one case Claude Code
+            // gets the phrase - and only when this ask came in rules-first.
+            Err(MpdError::Ack(m)) if fallback.is_some() && hypodj_client::nl::is_rules_miss(&m) => {
+                let (queue_len, is_playing) = fallback.unwrap_or_default();
+                let _ = cc.send(Req::Cc { phrase, queue_len, is_playing });
+                false
+            }
             Err(MpdError::Ack(m)) => {
                 send(RespKind::Banner(hypodj_client::spoken::refusal_ack(&m).into()));
                 false
             }
             Err(_) => true,
             }
+}
+
+/// What a SUCCESSFUL command reply is worth saying, and on which surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reply {
+    /// One line for the bottom bar - transient, dismissed by the next keypress.
+    Banner(hypodj_style::Spoken),
+    /// The daemon's whole `heard` render, one entry per line, for the scrollable
+    /// overlay. A ledger takes longer to read than the next keypress.
+    Heard(Vec<String>),
+    /// The undo ring as listing rows, for the same overlay. Same reason: thirty-two
+    /// entries do not fit a one-line banner.
+    Journal(Vec<String>),
+    /// One entry's witnessed reason: several lines (cause, ask, evidence).
+    Why(Vec<String>),
+}
+
+/// The reply a SUCCESSFUL command deserves, or None when the verb had nothing to say
+/// (which is almost all of them - `play`, `next`, `setvol` answer with a bare OK and the
+/// queue itself is the feedback).
+///
+/// Two hypodj verbs exist precisely to answer in words:
+/// - `mark` returns `mark_result`, the one sentence the human reads - including, when
+///   the press kept audio, what was kept and how honest its boundaries are. Without this
+///   the press would be exactly as silent as the bug it replaces.
+/// - `heard` returns one `heard` pair per rendered line. A SINGLE line (a pin
+///   confirmation, "no marks recorded yet", a daemon with no ledger) is a banner; more
+///   than one is the ledger itself and goes to the overlay, because collapsing it to
+///   "the first line, +N more - run `dj heard`" was a running instruction to leave this
+///   program to read an answer this program asked for.
+///
+/// `line` is the request, and it is what makes an EMPTY reply speakable: only the caller
+/// knows a bare OK came back from a verb that was supposed to answer. That case is an
+/// older daemon, and saying so is the difference between a key that failed and a key
+/// that did nothing.
+///
+/// Pure over the request and the pairs, so the whole rule is testable without a socket.
+pub fn command_reply(line: &str, pairs: &[(String, String)]) -> Option<Reply> {
+    // Mark, sleep, wake, an answer, undo, and a mode flip. The same
+    // `command_spoken` the CLI calls.
+    if let Some(spoken) = hypodj_client::spoken::command_spoken(line, pairs) {
+        return Some(Reply::Banner(spoken));
+    }
+    // `journal` answers with `jid`-keyed records, and an EMPTY ring is a real answer
+    // rather than nothing to say - a panel that never opened would read as "the key
+    // is broken", which is the same silent-success hole `mark` shipped with.
+    if line.split_whitespace().next() == Some("journal") {
+        let entries = parse_journal(pairs);
+        if entries.is_empty() {
+            return Some(Reply::Banner(hypodj_client::spoken::live_text(
+                "nothing to retract - the journal records plan actions, and none have run",
+            )));
+        }
+        return Some(Reply::Journal(journal_lines(&entries, "  <- u")));
+    }
+    // `why` answers with ONE `jid`-keyed record (an empty journal is an ACK, which
+    // the error path already speaks).
+    if line.split_whitespace().next() == Some("why") {
+        return parse_journal(pairs).first().map(|e| Reply::Why(why_lines(e)));
+    }
+    let heard: Vec<String> = pairs
+        .iter()
+        .filter(|(k, _)| k == "heard")
+        .map(|(_, v)| v.clone())
+        .collect();
+    match heard.len() {
+        0 if line.split_whitespace().next() == Some("heard") => Some(Reply::Banner(
+            hypodj_client::spoken::live_text(
+                "nothing to read back (is the daemon new enough to keep a heard ledger?)",
+            ),
+        )),
+        0 => None,
+        1 => Some(Reply::Banner(hypodj_client::spoken::live_text(
+            heard.into_iter().next().unwrap_or_default(),
+        ))),
+        _ => Some(Reply::Heard(heard)),
+    }
+}
+
+/// Run one Req against the command socket, sending any response(s) on `tx`. Returns
+/// true iff a transport drop was seen (caller reconnects). An ACK becomes a friendly
+/// Banner (never a drop); the socket stays live.
+fn handle_req(conn: &mut MpdConn, tx: &Sender<Inbound>, cc: &Sender<Req>, epoch: u64, req: Req) -> bool {
+    let send = |kind: RespKind| tx.send(Inbound::Resp { epoch, kind }).is_ok();
+    match req {
+        Req::Shutdown => false,
+        // Never reaches the command socket: the render thread routes it to info_tx,
+        // exactly as it does Find. Reaching here would mean a routing bug, and doing
+        // nothing is the safe shape of that bug - no ACK, no drop, no freeze.
+        Req::Info(_) => false,
+        Req::InfoMore(_) => false,
+        Req::Refresh { known_version } => match do_refresh(conn, known_version) {
+            Ok(kind) => {
+                send(kind);
+                false
+            }
+            Err(Fail::Ack(m)) => {
+                send(RespKind::Banner(hypodj_client::spoken::refused_text(m).into()));
+                false
+            }
+            Err(Fail::Down) => true,
+        },
+        Req::Command(line) => match conn.command(&line) {
+            Ok(pairs) => {
+                // A command that SUCCEEDED and had something to say must say it. Most
+                // MPD verbs answer with nothing and stay silent, but `mark` and `heard`
+                // exist to tell the human something, and dropping their pairs on the
+                // floor is the silent-success hole a radio star shipped with: it worked,
+                // and nothing on screen changed at all.
+                match command_reply(&line, &pairs) {
+                    Some(Reply::Banner(spoken)) => {
+                        send(RespKind::Banner(spoken.into()));
+                    }
+                    Some(Reply::Heard(lines)) => {
+                        send(RespKind::Heard(lines));
+                    }
+                    Some(Reply::Journal(lines)) => {
+                        send(RespKind::Journal(lines));
+                    }
+                    Some(Reply::Why(lines)) => {
+                        send(RespKind::Why(lines));
+                    }
+                    None => {}
+                }
+                false
+            }
+            Err(MpdError::Ack(m)) => {
+                // Graceful knob -> setvol fallback for an old daemon: hand the render
+                // thread the line so it can compute a setvol from the last volume.
+                if (line == "knob up" || line == "knob down") && m.contains("unknown command") {
+                    send(RespKind::KnobUnknown(line));
+                } else {
+                    send(RespKind::Banner(hypodj_client::spoken::refusal_ack(&m).into()));
+                }
+                false
+            }
+            Err(_) => true,
+        },
+        Req::Nl(phrase) => nl_ask(conn, &send, cc, phrase, None),
+        Req::NlFirst { phrase, queue_len, is_playing } => {
+            nl_ask(conn, &send, cc, phrase, Some((queue_len, is_playing)))
         }
         Req::Arm(pending) => {
             let result = match (&pending.command, &pending.token) {
@@ -1358,6 +1405,99 @@ mod tests {
             )))
         );
         assert!(matches!(command_reply("heard keep 2", &[]), Some(Reply::Banner(_))));
+    }
+
+    use super::{nl_ask, MpdConn, Req, RespKind};
+
+    /// A loopback daemon that greets like MPD and answers ONE `nl` line with `reply`,
+    /// returning the line it received.
+    fn nl_daemon(reply: &'static str) -> (u16, std::thread::JoinHandle<String>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let h = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            sock.write_all(b"OK MPD 0.24.0\n").expect("greet");
+            let mut rx = BufReader::new(sock.try_clone().expect("clone"));
+            let mut line = String::new();
+            rx.read_line(&mut line).expect("read");
+            sock.write_all(reply.as_bytes()).expect("reply");
+            line
+        });
+        (port, h)
+    }
+
+    // RULES FIRST: a phrase the daemon's rules translate is confirmed off the
+    // daemon's own echo and NEVER reaches Claude Code.
+    #[test]
+    fn a_rules_handled_ask_never_reaches_claude_code() {
+        let (port, srv) = nl_daemon("nl_echo: via rules | play 5 calmer tracks NOW\nnl_token: nl-1\nOK\n");
+        let mut conn = MpdConn::connect("127.0.0.1", port).expect("connect");
+        let (cc_tx, cc_rx) = std::sync::mpsc::channel::<Req>();
+        let sent = std::cell::RefCell::new(Vec::new());
+        let send = |k: RespKind| {
+            sent.borrow_mut().push(k);
+            true
+        };
+        let dropped = nl_ask(&mut conn, &send, &cc_tx, "play something calmer".into(), Some((3, true)));
+        assert!(!dropped);
+        assert!(srv.join().unwrap().starts_with("nl \"play something calmer\""), "the daemon read the words");
+        assert!(cc_rx.try_recv().is_err(), "Claude Code was never asked");
+        assert!(matches!(sent.borrow().first(), Some(RespKind::Confirm(_))));
+    }
+
+    // A rules MISS hands the phrase (with its context) to Claude Code; a specific
+    // refusal does not.
+    #[test]
+    fn a_rules_miss_reaches_claude_code_and_a_refusal_does_not() {
+        let (port, srv) = nl_daemon("ACK [5@0] {nl} not understood\n");
+        let mut conn = MpdConn::connect("127.0.0.1", port).expect("connect");
+        let (cc_tx, cc_rx) = std::sync::mpsc::channel::<Req>();
+        let send = |_k: RespKind| true;
+        nl_ask(&mut conn, &send, &cc_tx, "put on that thing from the film".into(), Some((2, false)));
+        srv.join().unwrap();
+        match cc_rx.try_recv() {
+            Ok(Req::Cc { phrase, queue_len, is_playing }) => {
+                assert_eq!(phrase, "put on that thing from the film");
+                assert_eq!((queue_len, is_playing), (2, false));
+            }
+            _ => panic!("the miss must reach Claude Code"),
+        }
+
+        let (port, srv) = nl_daemon("ACK [5@0] {nl} nothing to act on: nothing playing to match\n");
+        let mut conn = MpdConn::connect("127.0.0.1", port).expect("connect");
+        nl_ask(&mut conn, &send, &cc_tx, "something calmer".into(), Some((0, false)));
+        srv.join().unwrap();
+        assert!(cc_rx.try_recv().is_err(), "a real refusal is the daemon's answer, not a miss");
+
+        // And a plain (non rules-first) ask never falls back, even on a miss.
+        let (port, srv) = nl_daemon("ACK [5@0] {nl} not understood\n");
+        let mut conn = MpdConn::connect("127.0.0.1", port).expect("connect");
+        nl_ask(&mut conn, &send, &cc_tx, "zzz".into(), None);
+        srv.join().unwrap();
+        assert!(cc_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_why_reply_opens_the_reason_panel_with_the_ask_and_evidence() {
+        use super::{command_reply, Reply};
+        let rec = pairs(&[
+            ("jid", "5"),
+            ("jdid", "added 3 tracks"),
+            ("jcause", "you asked"),
+            ("jask", "something calmer"),
+            ("jvia", "the rules translator"),
+            ("jevidence", "seed: \"Angel\" by Massive Attack"),
+            ("jundoable", "1"),
+        ]);
+        match command_reply("why", &rec) {
+            Some(Reply::Why(lines)) => {
+                let all = lines.join("\n");
+                assert!(all.contains("\"something calmer\" (read by the rules translator)"), "{all}");
+                assert!(all.contains("Massive Attack"), "{all}");
+            }
+            other => panic!("expected the why panel, got {other:?}"),
+        }
     }
 
     #[test]

@@ -372,6 +372,12 @@ fn dispatch(
                 let _ = tx.send(Req::Command(line));
                 sent_mutation = true;
             }
+            // Auto is RULES FIRST everywhere: the daemon reads the phrase (and so
+            // witnesses it for `why`); only its miss reaches Claude Code.
+            #[cfg(feature = "cc")]
+            Intent::Nl(phrase) if state.nl_translator == NlTranslatorPin::Auto => {
+                let _ = tx.send(nl_first(state, phrase));
+            }
             Intent::Nl(phrase) => {
                 let _ = tx.send(Req::Nl(phrase));
             }
@@ -432,9 +438,11 @@ fn dispatch(
             // confirm); Claude only emits actions, so it would turn "what's offline"
             // into "do nothing". The one question grammar decides.
             #[cfg(feature = "cc")]
-            Intent::Cc(phrase) if hypodj_nl::daemon_first(&phrase) => {
+            Intent::Cc(phrase)
+                if state.nl_translator == NlTranslatorPin::Auto || hypodj_nl::daemon_first(&phrase) =>
+            {
                 state.dj_phase = None;
-                let _ = tx.send(Req::Nl(phrase));
+                let _ = tx.send(nl_first(state, phrase));
             }
             Intent::Cc(phrase) => {
                 // Send on the DEDICATED CC channel with the small context the render
@@ -450,6 +458,17 @@ fn dispatch(
     }
     if sent_mutation {
         request_refresh(tx, state);
+    }
+}
+
+/// A rules-first ask, carrying the context the Claude Code worker needs if the
+/// daemon's rules miss.
+#[cfg(feature = "cc")]
+fn nl_first(state: &TuiState, phrase: String) -> Req {
+    Req::NlFirst {
+        phrase,
+        queue_len: state.queue.len(),
+        is_playing: state.now.state.as_deref() == Some("play"),
     }
 }
 
@@ -821,6 +840,7 @@ fn apply_resp(tx: &Sender<Req>, state: &mut TuiState, kind: RespKind) {
             // and `heard` cannot move the queue.
             state.open_heard(lines);
         }
+        RespKind::Why(lines) => state.open_why(lines),
         RespKind::Journal(lines) => {
             // The undo ring, in the same full-frame overlay the ledger uses. Opens ON
             // ARRIVAL for the same reason: a panel that stood empty around an answer

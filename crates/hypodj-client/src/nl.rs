@@ -154,6 +154,35 @@ pub fn not_understood_hint() -> String {
     s
 }
 
+/// The tail a client-side translator appends to its `plan add <dsl>`: its own name
+/// as the origin, and the words he typed as an explicitly CLAIMED ask
+/// (`asked "<text>" via <who>`), which the daemon records and `why` renders as the
+/// client's claim, never as witnessed. Quoted through [`hypodj_dsl::dsl_value`],
+/// the one quoting rule; a phrase it refuses (a control character) is simply not
+/// claimed rather than sent half-quoted.
+pub fn claimed_plan_tail(phrase: &str, via: &str) -> String {
+    match hypodj_dsl::dsl_value(phrase) {
+        Some(q) => format!("origin {via} asked {q} via {via}"),
+        None => format!("origin {via}"),
+    }
+}
+
+/// Is this `nl` ACK a rules MISS - the daemon did not recognise the phrase at all
+/// (or has no translator) - as opposed to a real, specific refusal ("nothing
+/// playing to match", "ambiguous: ...")? Only a miss may be handed to another
+/// translator: a refusal is the daemon's answer, and re-asking elsewhere would
+/// override it.
+///
+/// The signal is STRUCTURAL: the whole ACK message (see
+/// [`crate::mpd::ack_message`]) must EQUAL one of the daemon's two fixed miss
+/// sentences (`NlError::NotUnderstood` / `NlError::NotAvailable`). Every other nl
+/// ACK carries a prefix (`ambiguous: `, `nothing to act on: `, `plan invalid`) and
+/// often his own words, so a substring test would let a refusal that merely
+/// echoes "not understood" pass as a miss and be re-asked elsewhere.
+pub fn is_rules_miss(ack: &str) -> bool {
+    matches!(ack.trim(), "not understood" | "nl translator not available")
+}
+
 /// Which NL translator path a shell should use for echo-before-arm.
 ///
 /// Shared by CLI and TUI so a probe can pin the SAME path on every surface
@@ -248,6 +277,31 @@ mod tests {
         assert_eq!(quote_arg("Chill Vibes"), "\"Chill Vibes\"");
         // Backslash escaped before quote, mirroring the daemon tokenizer.
         assert_eq!(quote_arg("a\\b\"c"), "\"a\\\\b\\\"c\"");
+    }
+
+    #[test]
+    fn a_claimed_ask_is_quoted_by_the_one_dsl_rule_and_round_trips() {
+        let tail = claimed_plan_tail("play \"x\" calmer", "cli:claude-code");
+        assert_eq!(
+            hypodj_dsl::tokenize(&tail),
+            vec!["origin", "cli:claude-code", "asked", "play \"x\" calmer", "via", "cli:claude-code"]
+        );
+        assert_eq!(claimed_plan_tail("a\nb", "cli:claude-code"), "origin cli:claude-code");
+    }
+
+    #[test]
+    fn only_a_rules_miss_may_go_on_to_another_translator() {
+        use crate::mpd::ack_message;
+        let m = |line: &str| is_rules_miss(&ack_message(line));
+        assert!(m("ACK [5@0] {nl} not understood"));
+        assert!(m("ACK [5@0] {nl} nl translator not available"));
+        assert!(!m("ACK [5@0] {nl} nothing to act on: nothing playing to match"));
+        assert!(!m("ACK [5@0] {nl} ambiguous: which one"));
+        // A refusal that ECHOES his words is not a miss, however they read - even
+        // when the words carry a brace that could fool a parse from the end.
+        assert!(!m(r#"ACK [5@0] {nl} ambiguous: no artist "cannot understood" in your library"#));
+        assert!(!m(r#"ACK [5@0] {nl} ambiguous: no artist "x} not understood""#));
+        assert!(!m(r#"ACK [5@0] {nl} ambiguous: no artist "x} not understood"#));
     }
 
     #[test]

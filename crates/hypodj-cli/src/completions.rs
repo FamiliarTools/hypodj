@@ -52,6 +52,11 @@ pub const CLI_VERBS: &[VerbSpec] = &[
         args: &[],
         help: "retract the newest retractable action",
     },
+    VerbSpec {
+        word: "why",
+        args: &[],
+        help: "why the daemon did the newest thing: cause, your words, evidence",
+    },
 ];
 
 /// The merged first-word set, in table order, each word once with its arg union.

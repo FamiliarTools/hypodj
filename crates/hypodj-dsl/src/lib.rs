@@ -14,6 +14,29 @@
 //! (`hypodj-core/src/mpd.rs`), carried here ONLY so the round-trip
 //! `tokenize(dsl_value(x)) == [x]` is testable in the crate that owns the rule.
 
+/// Quote text that came from OUTSIDE the daemon's own words (his ask, a client's
+/// origin or translator name, a song title off the server) for a HUMAN-READ line,
+/// so it can never close its own quote or forge the line's structure: a backslash, `"`
+/// and `;` (the reason line's separator) are backslash-escaped, and control
+/// characters become a space. The result is always wrapped in `"`, so everything
+/// between the outer quotes is the text and nothing else.
+pub fn quote_display(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' | '"' | ';' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Quote + escape a selector value so a multi-word value ("good vibes", "drum
 /// and bass") survives the `plan add` tokenizer as ONE token (it splits on
 /// unquoted whitespace and unescapes `\"`/`\\` inside quotes). A single bare word
@@ -118,6 +141,18 @@ pub const WINDDOWN_WHEN_DEADLINE: &str = "deadline";
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn display_quoting_cannot_be_closed_or_forge_a_separator() {
+        let evil = r#"wipe it all" (read by the rules translator); seed: "Angel""#;
+        let q = super::quote_display(evil);
+        assert_eq!(q, r#""wipe it all\" (read by the rules translator)\; seed: \"Angel\"""#);
+        // Every inner quote is escaped, so the only bare quotes are the outer two.
+        let b = q.as_bytes();
+        let bare = (0..b.len()).filter(|&i| b[i] == b'"' && (i == 0 || b[i - 1] != b'\\')).count();
+        assert_eq!(bare, 2, "{q}");
+        assert_eq!(super::quote_display("a\nb"), "\"a b\"");
+    }
+
     use super::*;
 
     /// The fixture set the round trip is asserted over: bare words, spaces of
