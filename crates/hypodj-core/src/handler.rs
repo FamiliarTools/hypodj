@@ -11508,6 +11508,15 @@ impl HypodjHandler {
                 Err(SubsonicError::NotFound(e)) => {
                     tracing::info!(id = %id.0, error = %e, "resume: placeholder is gone from the library; leaving the entry as-is");
                 }
+                // The server answers and refuses (a 404 from a wrong URL or proxy, an
+                // auth failure): every id would get the same answer, now and in a
+                // minute. Retire the WHOLE pending set - the rows keep the metadata they
+                // were restored with - so the retry loop ends instead of spinning.
+                Err(SubsonicError::Refused(e)) => {
+                    tracing::warn!(id = %id.0, error = %e, "resume: the server refuses metadata requests; the restored rows keep their saved metadata, no more refresh attempts");
+                    iter.by_ref().for_each(drop);
+                    break;
+                }
                 Err(e) => {
                     tracing::info!(id = %id.0, error = %e, "resume: placeholder refresh deferred (server still unreachable)");
                     remaining.push(id);
@@ -29876,6 +29885,45 @@ mod tests {
         assert!(!st.fading && st.live_gain_db > -1.0, "risen to the baseline: {}", st.live_gain_db);
     }
 
+    // Review of w36 (finding 1): a setvol DURING a start ramp must win exactly like
+    // one on a settled deck. `setvol` deliberately dithers its landing by up to
+    // 0.7 dB (`glide_to_volume`: the committed u8 is within v +- 1), so the spread
+    // 49/50/51 is the dither, seeded per handler off the wall clock - a settled deck
+    // shows the same spread. What must hold is that the ramp never leaks into the
+    // result: with the SAME dither seed, the ramped and the settled deck land on the
+    // same baseline, and the live gain is exactly that baseline's, every run.
+    #[tokio::test(start_paused = true)]
+    async fn setvol_during_a_start_ramp_lands_exactly_like_a_settled_deck() {
+        for run in 0..20u64 {
+            let seed = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(run + 1) | 1;
+            let mut landed = Vec::new();
+            for settled in [true, false] {
+                let Some((h, _ev)) = handler_with_null_player() else { return };
+                h.handle(MpdCommand::Add(NTS.to_string())).await;
+                h.state.lock().unwrap().vol_dither_state = seed;
+                h.handle(MpdCommand::Play(None)).await;
+                if settled {
+                    h.settle_fades_for_test().await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    assert!(h.state.lock().unwrap().fading, "run {run}: the setvol lands mid-ramp");
+                }
+                h.handle(MpdCommand::SetVol(50)).await;
+                h.settle_fades_for_test().await;
+                let st = h.state.lock().unwrap();
+                assert!((49..=51).contains(&st.target_volume), "run {run}: {}", st.target_volume);
+                assert_eq!(
+                    st.live_gain_db,
+                    mpv_volume_to_db(st.target_volume as f64),
+                    "run {run} settled={settled}: the gain is the committed baseline's"
+                );
+                assert!(!st.fading);
+                landed.push(st.target_volume);
+            }
+            assert_eq!(landed[0], landed[1], "run {run}: the ramp changed the landing");
+        }
+    }
+
     // `play` from a STOPPED deck is a start too: it rises from silence.
     #[tokio::test(start_paused = true)]
     async fn play_from_a_stopped_deck_rises_from_silence() {
@@ -32129,6 +32177,52 @@ mod tests {
         assert_eq!(snap.queue.len(), 3, "the checkpoint persists the whole session");
         assert_eq!(snap.elapsed_secs, 42.0, "and the playhead");
         assert_eq!(snap.play_state, ResumePlayState::Paused);
+    }
+
+    /// Review of w36 (finding 2): a server that ANSWERS but refuses - here a plain
+    /// HTTP 404 for every request, as a wrong URL or a proxy gives - must not keep the
+    /// no-store refresh loop alive forever. The restore still holds every row from
+    /// saved metadata; the refresh then retires the pending set, so the loop ends.
+    #[tokio::test]
+    async fn a_refusing_server_ends_the_restore_refresh() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+        let cfg = ServerConfig {
+            url: format!("http://127.0.0.1:{port}"),
+            username: "u".to_string(),
+            password: "p".to_string(),
+            client_name: "test".to_string(),
+        };
+        let client = match std::panic::catch_unwind(|| SubsonicClient::connect(&cfg)) {
+            Ok(Ok(c)) => Arc::new(c),
+            _ => return,
+        };
+        let (player, _events) = NullPlayer::spawn();
+        let h = HypodjHandler::new(client, player);
+        assert!(
+            matches!(h.client.song(&SongId("r-1".into())).await, Err(SubsonicError::Refused(_))),
+            "an HTTP 404 is a refusal, not a transient"
+        );
+        h.restore(&offline_resume_state(&["r-1", "r-2"], Some(0)))
+            .await
+            .expect("the rows are held from saved metadata");
+        assert_eq!(h.state.lock().unwrap().queue.len(), 2);
+        assert_eq!(h.restore_refresh_pending(), 2);
+        assert_eq!(h.refresh_restore_placeholders().await, 0);
+        assert_eq!(h.restore_refresh_pending(), 0, "a refusal retires the pending set; the loop ends");
+        assert_eq!(h.state.lock().unwrap().queue.len(), 2, "and keeps every row");
     }
 
     /// THE FUSE (the sting the offline restore's paused-if-uncached arm only covers for

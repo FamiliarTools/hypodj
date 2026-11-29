@@ -136,6 +136,13 @@ pub enum SubsonicError {
     /// and retrying forever.
     #[error("subsonic not found: {}", redact_secrets(.0))]
     NotFound(String),
+    /// The server answered and REFUSED, permanently as far as a retry loop is
+    /// concerned: an HTTP 401/403/404/410 (a wrong URL, a proxy in the way, a gone
+    /// endpoint) or a Subsonic auth/permission code (40 to 50). Asking again in a
+    /// minute gets the same answer, so a background retry must stop on it rather
+    /// than loop forever; unlike [`NotFound`] it says nothing about one item.
+    #[error("subsonic refused: {}", redact_secrets(.0))]
+    Refused(String),
 }
 
 impl std::fmt::Debug for SubsonicError {
@@ -144,6 +151,7 @@ impl std::fmt::Debug for SubsonicError {
             SubsonicError::Init(m) => ("Init", m),
             SubsonicError::Request(m) => ("Request", m),
             SubsonicError::NotFound(m) => ("NotFound", m),
+            SubsonicError::Refused(m) => ("Refused", m),
         };
         f.debug_tuple(name).field(&redact_secrets(msg)).finish()
     }
@@ -155,12 +163,30 @@ impl std::fmt::Debug for SubsonicError {
 /// else (transport, parse, other API codes) stays [`SubsonicError::Request`].
 fn map_request_error(e: opensubsonic::Error) -> SubsonicError {
     use opensubsonic::SubsonicErrorCode;
-    if let opensubsonic::Error::Api(ref api) = e {
-        if api.error_code() == Some(SubsonicErrorCode::NotFound) {
-            return SubsonicError::NotFound(e.to_string());
+    match &e {
+        opensubsonic::Error::Api(api) => match api.error_code() {
+            Some(SubsonicErrorCode::NotFound) => return SubsonicError::NotFound(e.to_string()),
+            Some(
+                SubsonicErrorCode::WrongCredentials
+                | SubsonicErrorCode::TokenAuthNotSupported
+                | SubsonicErrorCode::AuthMechanismNotSupported
+                | SubsonicErrorCode::ConflictingAuthentication
+                | SubsonicErrorCode::InvalidApiKey
+                | SubsonicErrorCode::NotAuthorized,
+            ) => return SubsonicError::Refused(e.to_string()),
+            _ => {}
+        },
+        opensubsonic::Error::Http(h) if h.status().is_some_and(|s| refused_status(s.as_u16())) => {
+            return SubsonicError::Refused(e.to_string());
         }
+        _ => {}
     }
     SubsonicError::Request(e.to_string())
+}
+
+/// HTTP statuses a retry cannot change: unauthorized, forbidden, not found, gone.
+fn refused_status(code: u16) -> bool {
+    matches!(code, 401 | 403 | 404 | 410)
 }
 
 pub struct SubsonicClient {
@@ -1357,6 +1383,18 @@ mod tests {
         // error, so restore aborts and preserves the saved queue for a retry.
         let other = opensubsonic::Error::Other("connection refused".into());
         assert!(matches!(map_request_error(other), SubsonicError::Request(_)));
+    }
+
+    #[test]
+    fn map_request_error_calls_an_auth_failure_refused() {
+        let auth = opensubsonic::Error::Api(opensubsonic::SubsonicApiError {
+            code: 40,
+            message: "wrong username or password".into(),
+            help_url: None,
+        });
+        assert!(matches!(map_request_error(auth), SubsonicError::Refused(_)));
+        assert!(refused_status(404) && refused_status(410) && refused_status(401));
+        assert!(!refused_status(500) && !refused_status(503) && !refused_status(429));
     }
 
     #[test]
