@@ -353,6 +353,10 @@ pub(crate) struct Why {
     pub(crate) ask: Option<String>,
     /// The translator that read `ask` ("rules", "local model").
     pub(crate) via: Option<String>,
+    /// True when `ask` and `via` are a CLIENT's claim (a client-side translator sent
+    /// the plan along with the words it says he used) rather than words the daemon
+    /// itself received. Rendered as a claim, never as witnessed.
+    pub(crate) ask_claimed: bool,
     /// What the action consulted while it ran, one witnessed fact per line, in the
     /// order it consulted them.
     pub(crate) evidence: Vec<String>,
@@ -376,9 +380,15 @@ impl Why {
     /// the evidence - each absent part said, never silently dropped.
     pub(crate) fn render(&self) -> String {
         let mut out = self.cause.clone();
-        match (&self.ask, &self.via) {
-            (Some(a), Some(v)) => out.push_str(&format!("; asked \"{a}\" (read by {v})")),
-            (Some(a), None) => out.push_str(&format!("; asked \"{a}\"")),
+        match (&self.ask, &self.via, self.ask_claimed) {
+            (Some(a), Some(v), true) => out.push_str(&format!(
+                "; the client says you asked \"{a}\" (read by {v}; not witnessed by the daemon)"
+            )),
+            (Some(a), None, true) => {
+                out.push_str(&format!("; the client says you asked \"{a}\" (not witnessed by the daemon)"))
+            }
+            (Some(a), Some(v), false) => out.push_str(&format!("; asked \"{a}\" (read by {v})")),
+            (Some(a), None, false) => out.push_str(&format!("; asked \"{a}\"")),
             _ => {}
         }
         if self.evidence.is_empty() {

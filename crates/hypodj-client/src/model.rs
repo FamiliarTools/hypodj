@@ -655,6 +655,8 @@ pub struct JournalEntry {
     pub cause: String,
     pub ask: Option<String>,
     pub via: Option<String>,
+    /// True when `ask`/`via` are a client's claim the daemon did not witness.
+    pub ask_claimed: bool,
     pub evidence: Vec<String>,
     /// Computed by the daemon against the LIVE world at read time, so a surface
     /// that offers "u to undo" is only ever offering one that would be accepted.
@@ -686,6 +688,7 @@ pub fn parse_journal(pairs: &[(String, String)]) -> Vec<JournalEntry> {
                 cause: find(b, "jcause").unwrap_or("").to_string(),
                 ask: find(b, "jask").map(str::to_string),
                 via: find(b, "jvia").map(str::to_string),
+                ask_claimed: find(b, "jaskclaimed") == Some("1"),
                 evidence: b.iter().filter(|(k, _)| k == "jevidence").map(|(_, v)| v.clone()).collect(),
                 undoable: find(b, "jundoable") == Some("1"),
             })
@@ -745,9 +748,15 @@ pub fn why_lines(e: &JournalEntry) -> Vec<String> {
         return out;
     }
     out.push(format!("  why: {}", if e.cause.is_empty() { &e.why } else { &e.cause }));
-    match (&e.ask, &e.via) {
-        (Some(a), Some(v)) => out.push(format!("  you asked: \"{a}\" (read by {v})")),
-        (Some(a), None) => out.push(format!("  you asked: \"{a}\"")),
+    match (&e.ask, &e.via, e.ask_claimed) {
+        (Some(a), Some(v), true) => out.push(format!(
+            "  the client says you asked: \"{a}\" (read by {v}; not witnessed by the daemon)"
+        )),
+        (Some(a), None, true) => {
+            out.push(format!("  the client says you asked: \"{a}\" (not witnessed by the daemon)"))
+        }
+        (Some(a), Some(v), false) => out.push(format!("  you asked: \"{a}\" (read by {v})")),
+        (Some(a), None, false) => out.push(format!("  you asked: \"{a}\"")),
         _ => out.push("  you asked: no words of yours were witnessed for this".to_string()),
     }
     if e.evidence.is_empty() {
@@ -1491,6 +1500,18 @@ mod tests {
         let l = why_lines(&bare);
         assert!(l[2].contains("no words of yours were witnessed"), "{l:?}");
         assert_eq!(l[3], "  evidence: none recorded");
+        // A claimed ask is labelled as the client's word, never as witnessed.
+        let claimed = JournalEntry {
+            ask: Some("play something calm".into()),
+            via: Some("cli:claude-code".into()),
+            ask_claimed: true,
+            ..bare
+        };
+        let l = why_lines(&claimed);
+        assert_eq!(
+            l[2],
+            "  the client says you asked: \"play something calm\" (read by cli:claude-code; not witnessed by the daemon)"
+        );
     }
 
     #[test]

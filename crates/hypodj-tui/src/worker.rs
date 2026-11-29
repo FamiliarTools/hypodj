@@ -57,6 +57,10 @@ pub enum Req {
     Command(String),
     /// Send the phrase through the NL handshake; on a token, reply with a Confirm.
     Nl(String),
+    /// RULES FIRST: the daemon's `nl` reads the phrase (so it WITNESSES the words and
+    /// `why` can show them); only a rules MISS hands it to the Claude Code worker,
+    /// with the small context that worker needs.
+    NlFirst { phrase: String, queue_len: usize, is_playing: bool },
     /// Arm the pending plan (direct command OR `nl confirm <token>`), then refresh.
     Arm(Pending),
     /// Best-effort `nl cancel <token>` on the command socket (render already reset).
@@ -238,12 +242,17 @@ pub fn spawn(host: &str, port: u16) -> Result<Workers, MpdError> {
     let (grid_art_tx, grid_art_rx) = mpsc::channel::<String>();
     let stop = Arc::new(AtomicBool::new(false));
 
+    // The CC channel exists before the command worker, because a daemon rules MISS
+    // on the command socket is what hands a phrase to Claude Code (rules first).
+    let (cc_tx, cc_rx) = mpsc::channel::<Req>();
+
     // Command worker.
     {
         let in_tx = in_tx.clone();
         let host = host.to_string();
         let stop = stop.clone();
-        thread::spawn(move || command_worker(cmd_conn, req_rx, in_tx, &host, port, stop));
+        let cc = cc_tx.clone();
+        thread::spawn(move || command_worker(cmd_conn, req_rx, in_tx, cc, &host, port, stop));
     }
 
     // Idle worker: pre-connect the second socket (clearing its read timeout so idle
@@ -296,7 +305,6 @@ pub fn spawn(host: &str, port: u16) -> Result<Workers, MpdError> {
     // Dedicated CC worker: owns NO socket (it only shells out to `claude` and posts
     // progress/confirm frames), so it can block for seconds without touching the
     // command or idle sockets.
-    let (cc_tx, cc_rx) = mpsc::channel::<Req>();
     {
         let stop = stop.clone();
         let host = host.to_string();
@@ -384,7 +392,12 @@ fn cc_worker(rx: Receiver<Req>, tx: Sender<Inbound>, host: &str, port: u16, stop
                         let _ = tx.send(Inbound::CcLine(format!("plan: {}", steps[0])));
                         let _ = tx.send(Inbound::CcConfirm(Pending {
                             token: None,
-                            command: Some(format!("plan add {dsl}")),
+                            // His words ride along as the client's CLAIM (the daemon
+                            // never read them on this path); `why` labels them so.
+                            command: Some(format!(
+                                "plan add {dsl} {}",
+                                hypodj_client::nl::claimed_plan_tail(&phrase, "dj-gui:claude-code")
+                            )),
                             trust: Some("via Claude Code".into()),
                             steps,
                             note: None,
@@ -460,6 +473,7 @@ fn command_worker(
     mut conn: MpdConn,
     rx: Receiver<Req>,
     tx: Sender<Inbound>,
+    cc: Sender<Req>,
     host: &str,
     port: u16,
     stop: Arc<AtomicBool>,
@@ -469,7 +483,7 @@ fn command_worker(
         if stop.load(Ordering::Relaxed) || matches!(req, Req::Shutdown) {
             break;
         }
-        let dropped = handle_req(&mut conn, &tx, epoch, req);
+        let dropped = handle_req(&mut conn, &tx, &cc, epoch, req);
         if dropped {
             if tx.send(Inbound::Disconnected).is_err() {
                 break;
@@ -490,6 +504,73 @@ fn command_worker(
             }
         }
     }
+}
+
+/// One `nl` ask on the command socket: an answer, a plan to confirm, or a refusal.
+/// `fallback` is `Some` for a RULES-FIRST ask, and then a rules miss forwards the
+/// phrase to the Claude Code worker instead of being spoken as a refusal.
+fn nl_ask(
+    conn: &mut MpdConn,
+    send: &dyn Fn(RespKind) -> bool,
+    cc: &Sender<Req>,
+    phrase: String,
+    fallback: Option<(usize, bool)>,
+) -> bool {
+            // NOTE: the latent-field pull is set DAEMON-SIDE at the confirmed enqueue
+            // (`plan_enqueue`), never primed here before the user confirms - a rejected
+            // or non-enqueue ask must never leave a lingering bias behind.
+            match conn.command(&nl_request(&phrase)) {
+            Ok(pairs) => {
+                // A READ-side question: show the answer, nothing to confirm.
+                if let Some(answer) = answer_from_pairs(&pairs) {
+                    send(RespKind::Banner(
+                        hypodj_client::spoken::command_spoken("nl", &pairs)
+                            .unwrap_or_else(|| hypodj_client::spoken::live_text(answer))
+                            .into(),
+                    ));
+                    return false;
+                }
+                match token_from_pairs(&pairs) {
+                    Some(token) => {
+                        let (trust, steps, note) = match echo_from_pairs(&pairs) {
+                            Some(echo) => {
+                                let parts = split_echo(&echo);
+                                (parts.trust, parts.steps, parts.note)
+                            }
+                            None => (None, Vec::new(), None),
+                        };
+                        send(RespKind::Confirm(Pending {
+                            token: Some(token),
+                            command: None,
+                            trust,
+                            steps,
+                            note,
+                        }));
+                    }
+                    None => {
+                        send(RespKind::Banner(
+                            hypodj_client::spoken::refused_text(
+                                "the server returned no plan to confirm",
+                            )
+                            .into(),
+                        ));
+                    }
+                }
+                false
+            }
+            // A rules MISS (not a real, specific refusal) is the one case Claude Code
+            // gets the phrase - and only when this ask came in rules-first.
+            Err(MpdError::Ack(m)) if fallback.is_some() && hypodj_client::nl::is_rules_miss(&m) => {
+                let (queue_len, is_playing) = fallback.unwrap_or_default();
+                let _ = cc.send(Req::Cc { phrase, queue_len, is_playing });
+                false
+            }
+            Err(MpdError::Ack(m)) => {
+                send(RespKind::Banner(hypodj_client::spoken::refusal_ack(&m).into()));
+                false
+            }
+            Err(_) => true,
+            }
 }
 
 /// What a SUCCESSFUL command reply is worth saying, and on which surface.
@@ -572,7 +653,7 @@ pub fn command_reply(line: &str, pairs: &[(String, String)]) -> Option<Reply> {
 /// Run one Req against the command socket, sending any response(s) on `tx`. Returns
 /// true iff a transport drop was seen (caller reconnects). An ACK becomes a friendly
 /// Banner (never a drop); the socket stays live.
-fn handle_req(conn: &mut MpdConn, tx: &Sender<Inbound>, epoch: u64, req: Req) -> bool {
+fn handle_req(conn: &mut MpdConn, tx: &Sender<Inbound>, cc: &Sender<Req>, epoch: u64, req: Req) -> bool {
     let send = |kind: RespKind| tx.send(Inbound::Resp { epoch, kind }).is_ok();
     match req {
         Req::Shutdown => false,
@@ -628,55 +709,9 @@ fn handle_req(conn: &mut MpdConn, tx: &Sender<Inbound>, epoch: u64, req: Req) ->
             }
             Err(_) => true,
         },
-        Req::Nl(phrase) => {
-            // NOTE: the latent-field pull is set DAEMON-SIDE at the confirmed enqueue
-            // (`plan_enqueue`), never primed here before the user confirms - a rejected
-            // or non-enqueue ask must never leave a lingering bias behind.
-            match conn.command(&nl_request(&phrase)) {
-            Ok(pairs) => {
-                // A READ-side question: show the answer, nothing to confirm.
-                if let Some(answer) = answer_from_pairs(&pairs) {
-                    send(RespKind::Banner(
-                        hypodj_client::spoken::command_spoken("nl", &pairs)
-                            .unwrap_or_else(|| hypodj_client::spoken::live_text(answer))
-                            .into(),
-                    ));
-                    return false;
-                }
-                match token_from_pairs(&pairs) {
-                    Some(token) => {
-                        let (trust, steps, note) = match echo_from_pairs(&pairs) {
-                            Some(echo) => {
-                                let parts = split_echo(&echo);
-                                (parts.trust, parts.steps, parts.note)
-                            }
-                            None => (None, Vec::new(), None),
-                        };
-                        send(RespKind::Confirm(Pending {
-                            token: Some(token),
-                            command: None,
-                            trust,
-                            steps,
-                            note,
-                        }));
-                    }
-                    None => {
-                        send(RespKind::Banner(
-                            hypodj_client::spoken::refused_text(
-                                "the server returned no plan to confirm",
-                            )
-                            .into(),
-                        ));
-                    }
-                }
-                false
-            }
-            Err(MpdError::Ack(m)) => {
-                send(RespKind::Banner(hypodj_client::spoken::refusal_ack(&m).into()));
-                false
-            }
-            Err(_) => true,
-            }
+        Req::Nl(phrase) => nl_ask(conn, &send, cc, phrase, None),
+        Req::NlFirst { phrase, queue_len, is_playing } => {
+            nl_ask(conn, &send, cc, phrase, Some((queue_len, is_playing)))
         }
         Req::Arm(pending) => {
             let result = match (&pending.command, &pending.token) {
@@ -1370,6 +1405,77 @@ mod tests {
             )))
         );
         assert!(matches!(command_reply("heard keep 2", &[]), Some(Reply::Banner(_))));
+    }
+
+    use super::{nl_ask, MpdConn, Req, RespKind};
+
+    /// A loopback daemon that greets like MPD and answers ONE `nl` line with `reply`,
+    /// returning the line it received.
+    fn nl_daemon(reply: &'static str) -> (u16, std::thread::JoinHandle<String>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let h = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            sock.write_all(b"OK MPD 0.24.0\n").expect("greet");
+            let mut rx = BufReader::new(sock.try_clone().expect("clone"));
+            let mut line = String::new();
+            rx.read_line(&mut line).expect("read");
+            sock.write_all(reply.as_bytes()).expect("reply");
+            line
+        });
+        (port, h)
+    }
+
+    // RULES FIRST: a phrase the daemon's rules translate is confirmed off the
+    // daemon's own echo and NEVER reaches Claude Code.
+    #[test]
+    fn a_rules_handled_ask_never_reaches_claude_code() {
+        let (port, srv) = nl_daemon("nl_echo: via rules | play 5 calmer tracks NOW\nnl_token: nl-1\nOK\n");
+        let mut conn = MpdConn::connect("127.0.0.1", port).expect("connect");
+        let (cc_tx, cc_rx) = std::sync::mpsc::channel::<Req>();
+        let sent = std::cell::RefCell::new(Vec::new());
+        let send = |k: RespKind| {
+            sent.borrow_mut().push(k);
+            true
+        };
+        let dropped = nl_ask(&mut conn, &send, &cc_tx, "play something calmer".into(), Some((3, true)));
+        assert!(!dropped);
+        assert!(srv.join().unwrap().starts_with("nl \"play something calmer\""), "the daemon read the words");
+        assert!(cc_rx.try_recv().is_err(), "Claude Code was never asked");
+        assert!(matches!(sent.borrow().first(), Some(RespKind::Confirm(_))));
+    }
+
+    // A rules MISS hands the phrase (with its context) to Claude Code; a specific
+    // refusal does not.
+    #[test]
+    fn a_rules_miss_reaches_claude_code_and_a_refusal_does_not() {
+        let (port, srv) = nl_daemon("ACK [5@0] {nl} not understood\n");
+        let mut conn = MpdConn::connect("127.0.0.1", port).expect("connect");
+        let (cc_tx, cc_rx) = std::sync::mpsc::channel::<Req>();
+        let send = |_k: RespKind| true;
+        nl_ask(&mut conn, &send, &cc_tx, "put on that thing from the film".into(), Some((2, false)));
+        srv.join().unwrap();
+        match cc_rx.try_recv() {
+            Ok(Req::Cc { phrase, queue_len, is_playing }) => {
+                assert_eq!(phrase, "put on that thing from the film");
+                assert_eq!((queue_len, is_playing), (2, false));
+            }
+            _ => panic!("the miss must reach Claude Code"),
+        }
+
+        let (port, srv) = nl_daemon("ACK [5@0] {nl} nothing to act on: nothing playing to match\n");
+        let mut conn = MpdConn::connect("127.0.0.1", port).expect("connect");
+        nl_ask(&mut conn, &send, &cc_tx, "something calmer".into(), Some((0, false)));
+        srv.join().unwrap();
+        assert!(cc_rx.try_recv().is_err(), "a real refusal is the daemon's answer, not a miss");
+
+        // And a plain (non rules-first) ask never falls back, even on a miss.
+        let (port, srv) = nl_daemon("ACK [5@0] {nl} not understood\n");
+        let mut conn = MpdConn::connect("127.0.0.1", port).expect("connect");
+        nl_ask(&mut conn, &send, &cc_tx, "zzz".into(), None);
+        srv.join().unwrap();
+        assert!(cc_rx.try_recv().is_err());
     }
 
     #[test]

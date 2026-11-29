@@ -478,7 +478,9 @@ fn print_card(conn: &mut MpdConn) -> Result<(), MpdError> {
     Ok(())
 }
 
-/// The full NL handshake, all on the one open socket. Under `cc` (and only when the
+/// The full NL handshake, all on the one open socket. RULES FIRST under the default
+/// `auto` pin: the daemon's `nl` reads the phrase, and only its rules MISS falls
+/// back to Claude Code (whose plan then carries the phrase as a CLAIMED ask). Under `cc` (and only when the
 /// pin prefers Claude and the `claude` CLI is present) the phrase is first translated
 /// CLIENT-SIDE by Claude Code into a validated Plan IR, echoed + confirmed here, and
 /// armed via a normal `plan add <dsl>` (re-clamped + dry-run validated daemon-side,
@@ -501,18 +503,32 @@ fn nl_handshake(
         // A QUESTION goes straight to the daemon, which answers it from live state.
         // Claude only emits actions, so handed "what's offline" it can only say
         // "do nothing" (or fail) - the daemon's question grammar must come first.
-        if pin.prefer_claude() && !hypodj_nl::daemon_first(phrase) && hypodj_nl::cc::cc_available() {
-            match cc_nl_handshake(conn, phrase)? {
-                true => return Ok(()),
-                // The CC call failed (spawn/parse/no-DSL); fall through to the daemon.
-                false => {}
-            }
+        // An explicit `claude` pin still goes to Claude Code FIRST (bar questions).
+        if pin == nl::NlTranslatorPin::Claude
+            && !hypodj_nl::daemon_first(phrase)
+            && hypodj_nl::cc::cc_available()
+            && cc_nl_handshake(conn, phrase)?
+        {
+            return Ok(());
         }
     }
-    let _ = pin; // used under feature = "cc"; keep signature stable without cc.
     let req = nl::nl_request(phrase);
     let pairs = match conn.command(&req) {
         Ok(p) => p,
+        // RULES FIRST (Auto): the daemon read the words, so whatever it arms carries
+        // them as WITNESSED. Only a rules MISS goes on to Claude Code - a specific
+        // refusal is the daemon's answer and is shown, not overridden.
+        #[cfg(feature = "cc")]
+        Err(MpdError::Ack(msg))
+            if pin == nl::NlTranslatorPin::Auto
+                && nl::is_rules_miss(&msg)
+                && hypodj_nl::cc::cc_available() =>
+        {
+            if !cc_nl_handshake(conn, phrase)? {
+                println!("{}", render::render_refusal(&msg, stdout_ansi()));
+            }
+            return Ok(());
+        }
         // An ACK here is a translate failure: map to a friendly reason.
         Err(MpdError::Ack(msg)) => {
             println!("{}", render::render_refusal(&msg, stdout_ansi()));
@@ -520,6 +536,7 @@ fn nl_handshake(
         }
         Err(e) => return Err(e),
     };
+    let _ = pin;
 
     // A READ-side question is answered immediately (no plan, nothing to confirm).
     if let Some(line) = render::render_command("nl", &pairs, stdout_ansi()) {
@@ -644,10 +661,10 @@ fn cc_nl_handshake(conn: &mut MpdConn, phrase: &str) -> Result<bool, MpdError> {
     ]);
 
     if read_answer() {
-        // Name the translator in the plan's origin, so the daemon's `why` can say which
-        // door this came through. The daemon quotes it as the client's claim; it never
-        // sees the phrase on this path, and its reason says so.
-        let cmd = format!("plan add {dsl} origin cli:claude-code");
+        // Name the translator as the origin and send his words as an explicitly
+        // CLAIMED ask: the daemon never read them on this path, so `why` renders
+        // them as the client's claim, not as witnessed.
+        let cmd = format!("plan add {dsl} {}", nl::claimed_plan_tail(phrase, "cli:claude-code"));
         match conn.command(&cmd) {
             Ok(plan_pairs) => {
                 println!(

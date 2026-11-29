@@ -811,6 +811,10 @@ pub struct FadeArgs {
 #[derive(Debug, Clone)]
 pub enum PlanCmd {
     Add(RawPlan),
+    /// `plan add ... asked "<text>" via <who>` - a plan whose CLIENT claims the human
+    /// asked for it in these words, read by `<who>` (a client-side translator the
+    /// daemon never saw). Recorded as the client's CLAIM, never as witnessed.
+    AddAsked { raw: RawPlan, asked: String, via: String },
     List,
     Cancel(PlanId),
     Replace(PlanId, RawPlan),
@@ -900,10 +904,31 @@ fn parse_plan(args: &[String], line: &str) -> MpdCommand {
             Some(n) => MpdCommand::Plan(PlanCmd::Cancel(PlanId(n))),
             None => unsupported(),
         },
-        Some("add") => match parse_raw_plan(&args[1..]) {
-            Some(r) => MpdCommand::Plan(PlanCmd::Add(r)),
-            None => unsupported(),
-        },
+        Some("add") => {
+            // The claimed-ask tail is matched ONLY as the exact last four tokens
+            // (`asked <text> via <who>`), so an action whose own words happen to
+            // include "asked" can never be misread as one.
+            let body = &args[1..];
+            let n = body.len();
+            let tail = n >= 4
+                && body[n - 4].eq_ignore_ascii_case("asked")
+                && body[n - 2].eq_ignore_ascii_case("via");
+            if tail {
+                match parse_raw_plan(&body[..n - 4]) {
+                    Some(raw) => MpdCommand::Plan(PlanCmd::AddAsked {
+                        raw,
+                        asked: body[n - 3].clone(),
+                        via: body[n - 1].clone(),
+                    }),
+                    None => unsupported(),
+                }
+            } else {
+                match parse_raw_plan(body) {
+                    Some(r) => MpdCommand::Plan(PlanCmd::Add(r)),
+                    None => unsupported(),
+                }
+            }
+        }
         Some("replace") => {
             let id = args.get(1).and_then(|s| s.parse::<u64>().ok());
             match (id, parse_raw_plan(&args[2.min(args.len())..])) {
@@ -2624,6 +2649,21 @@ mod parse_tests {
         assert!(matches!(parse("journal"), MpdCommand::Journal));
         assert!(matches!(parse("undo"), MpdCommand::Undo(None)));
         assert!(matches!(parse("why"), MpdCommand::Why(None)));
+        // A claimed ask rides as the exact trailing `asked <text> via <who>`.
+        match parse("plan add trigger immediate action enqueue query \"calm piano\" 3 origin cli:claude-code asked \"play something calm, no vocals\" via cli:claude-code") {
+            MpdCommand::Plan(PlanCmd::AddAsked { raw, asked, via }) => {
+                assert_eq!(asked, "play something calm, no vocals");
+                assert_eq!(via, "cli:claude-code");
+                assert_eq!(raw.origin, "cli:claude-code");
+            }
+            other => panic!("expected a claimed-ask plan, got {other:?}"),
+        }
+        // Without the tail it is an ordinary plan, and a query that merely CONTAINS
+        // the word is not a claim.
+        assert!(matches!(
+            parse("plan add trigger immediate action enqueue query asked 3"),
+            MpdCommand::Plan(PlanCmd::Add(_))
+        ));
         match parse("why 12") {
             MpdCommand::Why(Some(s)) => assert_eq!(s, "12"),
             other => panic!("expected why 12, got {other:?}"),

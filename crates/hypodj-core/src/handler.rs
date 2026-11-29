@@ -3425,6 +3425,9 @@ struct PendingNl {
 /// out. An absent part emits no pair rather than an empty one.
 fn why_block(mut b: crate::mpd::PairsBuilder, why: &Why) -> crate::mpd::PairsBuilder {
     b = b.pair("jwhy", why.render()).pair("jcause", why.cause.clone());
+    if why.ask_claimed {
+        b = b.pair("jaskclaimed", "1".to_string());
+    }
     if let Some(a) = &why.ask {
         b = b.pair("jask", a.clone());
     }
@@ -3437,11 +3440,40 @@ fn why_block(mut b: crate::mpd::PairsBuilder, why: &Why) -> crate::mpd::PairsBui
     b
 }
 
-/// A witnessed ask: his words verbatim, and the translator that read them.
+/// An ask behind a plan: his words verbatim, and the translator that read them.
 #[derive(Clone, Debug)]
 struct PlanAsk {
     text: String,
-    via: &'static str,
+    via: PlanVia,
+}
+
+/// Who read the words, and so how far the daemon may vouch for them.
+#[derive(Clone, Debug)]
+enum PlanVia {
+    /// The daemon's own translator: it received the words itself (WITNESSED).
+    Daemon(&'static str),
+    /// A client-side translator named by the client: the words are its CLAIM.
+    Claimed(String),
+}
+
+impl PlanAsk {
+    /// The reason this ask gives a plan it armed, with `cause` for a witnessed one.
+    fn why(&self, origin: &str, cause: &str) -> Why {
+        match &self.via {
+            PlanVia::Daemon(v) => Why {
+                cause: cause.to_string(),
+                ask: Some(self.text.clone()),
+                via: Some(v.to_string()),
+                ..Why::default()
+            },
+            PlanVia::Claimed(v) => Why {
+                ask: Some(self.text.clone()),
+                via: Some(v.clone()),
+                ask_claimed: true,
+                ..Why::claimed(origin)
+            },
+        }
+    }
 }
 
 /// The human name of a translator, for a reason's "read by".
@@ -4145,12 +4177,7 @@ impl HypodjHandler {
         let mut outcomes = std::collections::HashMap::new();
         for (id, raw) in immediates.iter().zip(run) {
             let why = match &ask {
-                Some(a) => Why {
-                    cause: "you asked".to_string(),
-                    ask: Some(a.text.clone()),
-                    via: Some(a.via.to_string()),
-                    evidence: Vec::new(),
-                },
+                Some(a) => a.why(&raw.origin, "you asked"),
                 None => Why::claimed(&raw.origin),
             };
             outcomes.insert(*id, self.run_action_why(&raw.action, &raw.origin, why).await);
@@ -4356,11 +4383,14 @@ impl HypodjHandler {
             let mut g = self.plan_asks.lock().unwrap();
             if recurring { g.get(&id.0).cloned() } else { g.remove(&id.0) }
         };
-        let mut why = Why::cause(format!("plan {} fired ({when})", id.0));
+        let fired = format!("plan {} fired ({when})", id.0);
+        let mut why = Why::cause(fired.clone());
         match ask {
             Some(a) => {
-                why.ask = Some(a.text);
-                why.via = Some(a.via.to_string());
+                why = a.why(origin, &fired);
+                if matches!(a.via, PlanVia::Claimed(_)) {
+                    why.cause = format!("{fired}, {}", why.cause);
+                }
             }
             None => {
                 let from = match origin {
@@ -6409,6 +6439,20 @@ impl HypodjHandler {
             // a `result` pair (the client shows exactly what happened - "added 0 - no
             // matches for X" on a mood that resolves to nothing, "added N" / "played
             // X" otherwise). A deferred (armed) plan carries no outcome yet.
+            PlanCmd::AddAsked { raw, asked, via } => {
+                let claim = PlanAsk { text: asked, via: PlanVia::Claimed(via) };
+                match self.plan_add_batch_asked(vec![raw], Some(claim)).await {
+                    Ok(mut armed) => {
+                        let (id, outcome) = armed.remove(0);
+                        let mut b = MpdResponse::pairs().pair(PAIR_PLAN_ID, id.0.to_string());
+                        if let Some(o) = outcome {
+                            b = b.pair(PAIR_RESULT, o.render());
+                        }
+                        b.build()
+                    }
+                    Err(e) => ack(ACK_ERROR_UNKNOWN, "plan", &e.to_string()),
+                }
+            }
             PlanCmd::Add(raw) => match self.plan_add_reporting(raw).await {
                 Ok((id, outcome)) => {
                     let mut b = MpdResponse::pairs().pair(PAIR_PLAN_ID, id.0.to_string());
@@ -6888,7 +6932,7 @@ impl HypodjHandler {
             Some(p) => p,
             None => return ack(ACK_ERROR_NO_EXIST, "nl", ACK_NL_NO_TOKEN),
         };
-        let ask = PlanAsk { text: pending.ask.clone(), via: nl_source_name(pending.source) };
+        let ask = PlanAsk { text: pending.ask.clone(), via: PlanVia::Daemon(nl_source_name(pending.source)) };
         if let (Some(session), Some(plan)) = (pending.session, pending.plans.first()) {
             return match self.nl_arm_feature(session, plan.trigger.clone()) {
                 Ok(id) => {
@@ -32740,7 +32784,7 @@ mod tests {
             once: true,
             origin: "nl:rules".into(),
         };
-        let ask = PlanAsk { text: "stop in 20 minutes".into(), via: "the rules translator" };
+        let ask = PlanAsk { text: "stop in 20 minutes".into(), via: PlanVia::Daemon("the rules translator") };
         let armed = h.plan_add_batch_asked(vec![raw], Some(ask)).await.expect("arms");
         let (id, outcome) = &armed[0];
         assert!(outcome.is_none(), "deferred: nothing ran yet");
@@ -32760,6 +32804,35 @@ mod tests {
         h.run_action_why(&Action::Clear { scope: crate::plan::ClearScope::All }, "nl:rules", why).await;
         let w = pairs_of(h.handle(MpdCommand::Why(None)).await);
         assert_eq!(newest(&w, "jask").as_deref(), Some("stop in 20 minutes"));
+    }
+
+    // A client-side translator's plan carries his words only as the CLIENT's claim:
+    // `why` says the client says he asked, and that the daemon did not witness it.
+    #[tokio::test(start_paused = true)]
+    async fn why_a_claimed_ask_is_rendered_as_the_clients_word_never_as_witnessed() {
+        let Some((h, _e)) = handler_with_null_player() else { return };
+        seed_queue(&h, 2).await;
+        let cmd = crate::mpd::parse(
+            "plan add trigger immediate action clear all origin cli:claude-code asked \"wipe the queue\" via cli:claude-code",
+        );
+        assert!(matches!(cmd, MpdCommand::Plan(crate::mpd::PlanCmd::AddAsked { .. })), "{cmd:?}");
+        let r = pairs_of(h.handle(cmd).await);
+        assert!(newest(&r, "plan_id").is_some(), "{r:?}");
+        let w = pairs_of(h.handle(MpdCommand::Why(None)).await);
+        assert_eq!(newest(&w, "jask").as_deref(), Some("wipe the queue"));
+        assert_eq!(newest(&w, "jvia").as_deref(), Some("cli:claude-code"));
+        assert_eq!(newest(&w, "jaskclaimed").as_deref(), Some("1"));
+        let line = newest(&w, "jwhy").unwrap();
+        assert!(
+            line.contains("the client says you asked \"wipe the queue\" (read by cli:claude-code; not witnessed by the daemon)"),
+            "{line}"
+        );
+        assert!(line.contains("as the client stated it"), "{line}");
+        // A daemon-read ask carries no claim marker.
+        seed_queue(&h, 1).await;
+        h.run_action_outcome(&Action::Clear { scope: crate::plan::ClearScope::All }, "mpd").await;
+        let w = pairs_of(h.handle(MpdCommand::Why(None)).await);
+        assert!(newest(&w, "jaskclaimed").is_none());
     }
 
     // Evidence is per ACTION: two actions running concurrently on two tasks never
