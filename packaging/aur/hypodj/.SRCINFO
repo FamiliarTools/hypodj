@@ -1,0 +1,25 @@
+pkgbase = hypodj-git
+	pkgdesc = MPD-speaking OpenSubsonic client daemon with a DJ brain, plus the djc/dj/dj-gui clients and dj-mcp
+	pkgver = 0.2.0.r350.g520fee7
+	pkgrel = 1
+	url = https://github.com/FamiliarTools/hypodj
+	arch = x86_64
+	license = LicenseRef-FSL-1.1-MIT
+	makedepends = git
+	makedepends = cargo
+	makedepends = pkgconf
+	makedepends = cmake
+	makedepends = clang
+	depends = mpv
+	depends = gcc-libs
+	depends = glibc
+	optdepends = ffmpeg: now-playing recognition (side-band stream capture)
+	optdepends = songrec: now-playing recognition (open-source Shazam), AUR
+	optdepends = claude-code: client-side natural-language planning backend for djc/dj
+	provides = hypodj
+	conflicts = hypodj
+	options = !lto
+	source = hypodj-git::git+https://github.com/FamiliarTools/hypodj.git
+	sha256sums = SKIP
+
+pkgname = hypodj-git

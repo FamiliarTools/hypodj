@@ -1,0 +1,95 @@
+# Maintainer: Guilherme Fontes <FILL-IN-EMAIL>
+pkgname=hypodj-git
+pkgver=0.2.0.r350.g520fee7
+pkgrel=1
+pkgdesc='MPD-speaking OpenSubsonic client daemon with a DJ brain, plus the djc/dj/dj-gui clients and dj-mcp'
+arch=('x86_64')
+url='https://github.com/FamiliarTools/hypodj'
+# Functional Source License 1.1, MIT Future License: source-available, converts
+# to MIT two years after each release. Not an SPDX id on the Arch list, so LicenseRef-.
+license=('LicenseRef-FSL-1.1-MIT')
+depends=('mpv' 'gcc-libs' 'glibc')
+makedepends=('git' 'cargo' 'pkgconf' 'cmake' 'clang')
+optdepends=('ffmpeg: now-playing recognition (side-band stream capture)'
+            'songrec: now-playing recognition (open-source Shazam), AUR'
+            'claude-code: client-side natural-language planning backend for djc/dj')
+provides=('hypodj')
+conflicts=('hypodj')
+source=("$pkgname::git+$url.git")
+sha256sums=('SKIP')
+options=('!lto')
+
+pkgver() {
+  cd "$pkgname"
+  git describe --long --tags --match 'v*' \
+    | sed 's/^v//;s/\([^-]*\)-\([0-9]*\)-g/\1.r\2.g/'
+}
+
+prepare() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  # Same set the Nix packages build: daemon + the CLI/TUI/MCP/search clients.
+  # The probe bins, hypodj-mir (needs the Essentia extractor) and the GUIs
+  # (djg GTK4, djq Qt) are deliberately left out of this lean package.
+  cargo build --frozen --release \
+    --bin hypodj --bin djc --bin dj --bin dj-gui --bin dj-mcp --bin dj-search-provider
+}
+
+package() {
+  cd "$pkgname"
+  local t=target/release
+  install -Dm755 -t "$pkgdir/usr/bin" \
+    "$t/hypodj" "$t/djc" "$t/dj" "$t/dj-gui" "$t/dj-mcp" "$t/dj-search-provider"
+
+  # Fish completions, generated from the verb tables like the Nix package does.
+  install -d "$pkgdir/usr/share/fish/vendor_completions.d"
+  "$t/djc" --completions fish > "$pkgdir/usr/share/fish/vendor_completions.d/djc.fish"
+  "$t/dj"  --completions fish > "$pkgdir/usr/share/fish/vendor_completions.d/dj.fish"
+
+  # GNOME Shell search provider: registration .ini, the .desktop it names, the
+  # D-Bus activation file, and the shared app icon.
+  local d=crates/hypodj-search/data
+  install -Dm644 "$d/tech.familiartools.HypoDJ.SearchProvider.ini" \
+    "$pkgdir/usr/share/gnome-shell/search-providers/tech.familiartools.HypoDJ.SearchProvider.ini"
+  install -Dm644 "$d/hypodj.desktop" "$pkgdir/usr/share/applications/hypodj.desktop"
+  install -Dm644 "$d/icons/hicolor/scalable/apps/hypodj.svg" \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/hypodj.svg"
+  install -Dm644 "$d/icons/hicolor/symbolic/apps/hypodj-symbolic.svg" \
+    "$pkgdir/usr/share/icons/hicolor/symbolic/apps/hypodj-symbolic.svg"
+  install -d "$pkgdir/usr/share/dbus-1/services"
+  sed 's|@bindir@|/usr/bin|' "$d/tech.familiartools.HypoDJ.SearchProvider.service" \
+    > "$pkgdir/usr/share/dbus-1/services/tech.familiartools.HypoDJ.SearchProvider.service"
+
+  # The repo ships no standalone user unit (it lives in the Nix module), so this
+  # one is written here. Config: ~/.config/hypodj/config.toml (see the example
+  # installed under /usr/share/doc/hypodj-git).
+  install -d "$pkgdir/usr/lib/systemd/user"
+  cat > "$pkgdir/usr/lib/systemd/user/hypodj.service" <<'UNIT'
+[Unit]
+Description=hypodj MPD-to-OpenSubsonic daemon
+
+[Service]
+ExecStart=/usr/bin/hypodj %E/hypodj/config.toml
+StateDirectory=hypodj
+RuntimeDirectory=hypodj
+RuntimeDirectoryMode=0700
+TimeoutStopSec=15
+KillSignal=SIGTERM
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+UNIT
+
+  install -Dm644 LICENSE.md "$pkgdir/usr/share/licenses/$pkgname/LICENSE.md"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 subsonity.toml.example "$pkgdir/usr/share/doc/$pkgname/config.toml.example"
+}
