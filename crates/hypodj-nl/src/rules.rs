@@ -595,11 +595,22 @@ fn mood(text: &str) -> Option<Result<Vec<RawPlan>, NlError>> {
         return None;
     }
     let rest = kept;
-    // "more motion" is a comparative, never a thing to play: under a play/queue verb
-    // ("play More Motion") it names an artist or album, so it is not ours.
-    if need == Mood::Motion
-        && rest.iter().any(|w| matches!(*w, "play" | "put" | "queue" | "add" | "enqueue" | "append" | "start" | "on"))
-    {
+    // "more motion" right under a play/queue verb ("play More Motion") names an
+    // artist or album, so it is not ours - UNLESS the frame marks it as the need: a
+    // count, a quantifier or a kind-of-music noun ("queue 2 more motion tracks",
+    // "play some more motion music") cannot be read as a bare name.
+    let verbed = rest
+        .iter()
+        .any(|w| matches!(*w, "play" | "put" | "queue" | "add" | "enqueue" | "append" | "start" | "on"));
+    let marked = rest.iter().any(|w| {
+        w.parse::<u32>().is_ok()
+            || matches!(
+                *w,
+                "some" | "few" | "couple" | "something" | "with" | "music" | "tracks" | "track" | "songs"
+                    | "song" | "stuff" | "beats"
+            )
+    });
+    if need == Mood::Motion && verbed && !marked {
         return None;
     }
     let framed = |w: &&str| MOOD_FRAME.contains(w) || w.parse::<u32>().is_ok();

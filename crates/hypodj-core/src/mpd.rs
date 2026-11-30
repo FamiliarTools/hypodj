@@ -148,6 +148,10 @@ pub enum MpdCommand {
     /// For `Starred`, the position is read against the last listed order and
     /// validated against a fresh fetch before the song is unstarred.
     PlaylistDelete(String, usize),
+    /// `playlistdelete Starred song/<id>` - unstar ONE song by uri (the `unfav`
+    /// verb). An extension of the synthetic `Starred` playlist only, so a client
+    /// need not list Starred to learn a position; a real playlist stays positional.
+    StarredDeleteUri(String),
     /// `playlistclear <name>` - clear a stored playlist.
     PlaylistClear(String),
 
@@ -1716,6 +1720,10 @@ pub fn parse(line: &str) -> MpdCommand {
         // Both are Navidrome writes (for Starred, an unstar): a missing name or a
         // missing / non-integer position is a no-op ACK, never "song 0".
         "playlistdelete" => match (arg(0), arg(1).as_deref().and_then(parse_unsigned)) {
+            (Some(name), None) if name == "Starred" && args.len() == 2 => match arg(1) {
+                Some(uri) if uri.starts_with("song/") => MpdCommand::StarredDeleteUri(uri),
+                _ => MpdCommand::Unsupported(line.to_string()),
+            },
             (Some(name), Some(pos)) if !name.is_empty() && args.len() == 2 => MpdCommand::PlaylistDelete(name, pos),
             _ => MpdCommand::Unsupported(line.to_string()),
         },
@@ -2432,6 +2440,9 @@ mod parse_tests {
     #[test]
     fn playlist_writes_reject_bad_arguments() {
         assert!(matches!(parse("playlistdelete Mix 3"), MpdCommand::PlaylistDelete(n, 3) if n == "Mix"));
+        assert!(matches!(parse("playlistdelete Starred song/s1"), MpdCommand::StarredDeleteUri(u) if u == "song/s1"));
+        assert!(matches!(parse("playlistdelete Mix song/s1"), MpdCommand::Unsupported(_)));
+        assert!(matches!(parse("playlistdelete Starred album/a1"), MpdCommand::Unsupported(_)));
         for bad in ["playlistdelete Mix", "playlistdelete Mix abc", "playlistdelete Mix -1", "playlistdelete Mix +1", "playlistdelete", "playlistdelete \"\" 0"] {
             assert!(matches!(parse(bad), MpdCommand::Unsupported(_)), "{bad} must ACK");
         }

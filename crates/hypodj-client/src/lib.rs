@@ -14,6 +14,25 @@ pub mod search;
 pub mod spoken;
 pub mod viz;
 
+/// The track an `unfav` names, as `(uri, title)`: the current song, or with
+/// `previous` the queue entry just before it. `None` when there is no such entry.
+/// The uri may be a stream; [`route::unfavorite_line`] decides whether it unstars.
+pub fn unfavorite_target(
+    conn: &mut mpd::MpdConn,
+    previous: bool,
+) -> Result<Option<(String, Option<String>)>, mpd::MpdError> {
+    let block = if previous {
+        let status = conn.command("status")?;
+        match model::now_playing(&status, &[]).song.and_then(|p| p.checked_sub(1)) {
+            Some(p) => conn.command(&format!("playlistinfo {p}"))?,
+            None => return Ok(None),
+        }
+    } else {
+        conn.command("currentsong")?
+    };
+    Ok(model::find(&block, "file").map(|f| (f.to_string(), model::find(&block, "Title").map(str::to_string))))
+}
+
 /// Make the process exit QUIETLY when its stdout reader goes away, as `cat`, `ls`
 /// and every other Unix filter do (`djc status | head`).
 ///

@@ -17580,6 +17580,31 @@ impl MpdHandler for HypodjHandler {
                     Err(msg) => ack(ACK_ERROR_NO_EXIST, "playlistdelete", msg),
                 }
             }
+            MpdCommand::StarredDeleteUri(uri) => {
+                // The `unfav` verb: unstar one song by uri. Refused LOUD when the song
+                // is not starred (checked against a fresh read-your-writes fetch), so
+                // "unfavorited" is never said of a song that never was.
+                let Some(id) = song_id_from_uri(&uri) else {
+                    return ack(ACK_ERROR_NO_EXIST, "playlistdelete", "unsupported uri");
+                };
+                let fresh = match self.starred_songs_read_your_writes().await {
+                    Ok(songs) => songs.into_iter().map(|s| s.id).collect::<Vec<_>>(),
+                    Err(e) => return ack(ACK_ERROR_UNKNOWN, "playlistdelete", &e.to_string()),
+                };
+                if !fresh.contains(&id) {
+                    return ack(ACK_ERROR_NO_EXIST, "playlistdelete", "that song is not starred");
+                }
+                match self.client.unstar(&Favorite::Song(id.clone())).await {
+                    Ok(()) => {
+                        self.state.lock().unwrap().last_starred_order.retain(|s| *s != id);
+                        self.bust_star_caches();
+                        self.set_queue_starred(&id, false);
+                        self.notify_change();
+                        MpdResponse::ok()
+                    }
+                    Err(e) => ack(ACK_ERROR_UNKNOWN, "playlistdelete", &e.to_string()),
+                }
+            }
             MpdCommand::PlaylistDelete(name, pos) => {
                 // A real Navidrome playlist: remove ONE song via
                 // updatePlaylist(songIndexToRemove). `pos` indexes the client's last

@@ -907,6 +907,26 @@ mod tests {
         assert!(matches!(tr("jump to pharrell", &c), Err(NlError::Ambiguous(m)) if m.contains("Happy") && m.contains("Get Lucky")));
         // "more motion" under a play verb names a thing; framed, it is the need.
         assert!(matches!(tr("play More Motion", &c), Err(NlError::NotUnderstood)));
+        // A count, a quantifier or a kind-of-music noun marks it as the need.
+        let mood_of = |u: &str| match tr(u, &c) {
+            Ok(p) => Some(serde_json::to_string(&p[0].action).unwrap()),
+            Err(_) => None,
+        };
+        assert_eq!(
+            mood_of("queue 2 more motion tracks"),
+            Some(serde_json::to_string(&Action::Enqueue { selector: Selector::Mood(Mood::Motion), count: 2 }).unwrap())
+        );
+        for u in ["play some more motion music", "put on more motion songs", "play 3 more motion tracks"] {
+            assert!(matches!(&tr(u, &c).unwrap()[0].action,
+                Action::PlayNow { selector: Selector::Mood(Mood::Motion), .. }), "{u}");
+        }
+        // Bare names stay names, and a negated need is still refused.
+        for u in ["play More Motion", "queue More Motion", "put on More Motion"] {
+            assert!(matches!(tr(u, &c), Err(NlError::NotUnderstood)), "{u}");
+        }
+        for u in ["play no more motion tracks", "queue 2 more motion tracks not"] {
+            assert!(matches!(tr(u, &c), Err(NlError::Ambiguous(_))), "{u}");
+        }
         assert!(matches!(&tr("something with more motion", &c).unwrap()[0].action,
             Action::PlayNow { selector: Selector::Mood(Mood::Motion), .. }));
         assert!(matches!(tr("save this as Warm Room", &c), Err(NlError::Unresolvable(m)) if m.contains("arc save")));
