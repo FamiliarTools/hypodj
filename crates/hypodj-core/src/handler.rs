@@ -6487,10 +6487,14 @@ impl HypodjHandler {
                         title: s.title.clone(),
                         artist: s.artist.clone(),
                         album_id: s.album_id.as_ref().map(|a| a.0.clone()),
+                        key: Some(s.id.0.clone()),
                     },
-                    QueueEntry::Stream { title, .. } => {
-                        crate::plan::RowMeta { text, title: title.clone(), ..Default::default() }
-                    }
+                    QueueEntry::Stream { url, title } => crate::plan::RowMeta {
+                        text,
+                        title: title.clone(),
+                        key: Some(url.clone()),
+                        ..Default::default()
+                    },
                 }
             })
             .collect();
@@ -6671,6 +6675,17 @@ impl HypodjHandler {
                 return 0;
             }
             let cur_id = st.current().and_then(|c| st.queue.get(c).map(|it| it.id));
+            // A RELATIVE move is anchored on the playing row, so the playing row itself
+            // never moves with it: "play <what is playing> next" is a no-op, and lifting
+            // it would drop the finished rows behind it back in front of the needle.
+            if matches!(dest, crate::plan::MoveDest::Relative(_)) {
+                if let Some(c) = st.current() {
+                    sorted.retain(|&i| i != c);
+                }
+            }
+            if sorted.is_empty() {
+                return 0;
+            }
             // Extract the moving items in order; keep the remainder.
             let selset: std::collections::HashSet<usize> = sorted.iter().copied().collect();
             let mut moving: Vec<QueueItem> = Vec::with_capacity(sorted.len());
@@ -23836,6 +23851,50 @@ mod tests {
             .unwrap();
         assert_eq!(n, 0);
         assert_eq!(ids(&h), vec!["s-1", "s-2", "s-3"]);
+    }
+
+    // W38 adversarial review probes.
+    #[tokio::test]
+    async fn w38_play_x_next_on_the_playing_row_replays_finished_rows() {
+        use crate::plan::{Action, MoveDest, QueueSelector};
+        let Some((h, _e)) = handler_with_null_player() else { return };
+        seed_queue(&h, 4).await;
+        h.play_for_test(3).await; // s-4 is playing; s-1..s-3 are behind it
+        // "play s-4 next" (the rules emit exactly this for "play <X> next").
+        h.plan_queue_edit(&Action::Move { sel: QueueSelector::QueryMatch("s-4".into()), dest: MoveDest::Relative(1) })
+            .await
+            .unwrap();
+        assert_eq!(ids(&h), vec!["s-1", "s-2", "s-3", "s-4"], "the playing row must not drag finished rows ahead");
+    }
+
+    #[tokio::test]
+    async fn w38_dedupe_removes_distinct_songs_sharing_title_artist_album() {
+        use crate::plan::{Action, QueueSelector};
+        let Some((h, _e)) = handler_with_null_player() else { return };
+        let mut a = playlist_test_song("disc1-intro");
+        a.title = "Intro".into();
+        let mut b = playlist_test_song("disc2-intro");
+        b.title = "Intro".into();
+        h.enqueue_song_for_test(a).await;
+        h.enqueue_song_for_test(b).await;
+        h.plan_queue_edit(&Action::Remove { sel: QueueSelector::Duplicates }).await.unwrap();
+        assert_eq!(ids(&h), vec!["disc1-intro", "disc2-intro"], "two different song ids are not duplicates");
+    }
+
+    #[tokio::test]
+    async fn w38_undo_of_a_dedupe_puts_the_repeats_back() {
+        use crate::plan::{Action, QueueSelector};
+        let Some((h, _e)) = handler_with_null_player() else { return };
+        h.enqueue_song_for_test(playlist_test_song("a")).await;
+        h.enqueue_song_for_test(playlist_test_song("b")).await;
+        h.enqueue_song_for_test(playlist_test_song("a")).await;
+        h.enqueue_song_for_test(playlist_test_song("b")).await;
+        let before = rows(&h);
+        let out = h.run_action_outcome(&Action::Remove { sel: QueueSelector::Duplicates }, "mcp:s").await;
+        assert_eq!(out, PlanOutcome::Removed(2));
+        assert_eq!(ids(&h), vec!["a", "b"]);
+        assert!(matches!(h.handle(MpdCommand::Undo(None)).await, MpdResponse::Pairs(_)));
+        assert_eq!(rows(&h), before, "every removed repeat is back, in place, with its id");
     }
 
     #[tokio::test]

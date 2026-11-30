@@ -115,7 +115,7 @@ mod question_tests {
     fn mood_asks_go_to_the_daemon_first_and_harder_asks_do_not_match() {
         for u in [
             "waking up music", "end of day", "calm not eerie", "music for working", "coding music no vocals",
-            "remove duplicates", "jump to Windowlicker", "play Happy next",
+            "remove duplicates", "play a station",
         ] {
             assert!(daemon_first(u), "{u}");
         }
@@ -271,6 +271,26 @@ mod tests {
 
     fn row(title: &str, artist: &str) -> hypodj_core::plan::RowMeta {
         hypodj_core::plan::RowMeta { title: title.into(), artist: Some(artist.into()), ..Default::default() }
+    }
+
+    /// W38 adversarial review: ordinary asks the master rules missed (NotUnderstood,
+    /// so the LLM fallback could take them) are now hard refusals or misreads.
+    #[test]
+    fn w38_queue_intent_and_motion_misparses() {
+        let c = ctx(Some("s1"), 4);
+        let mut bad = Vec::new();
+        for u in ["play some jazz next", "queue the beatles next", "skip to the chorus", "play from the top", "play Play Next"] {
+            if let Err(NlError::Ambiguous(m)) = tr(u, &c) {
+                bad.push(format!("{u} => Ambiguous({m})"));
+            }
+        }
+        if let Ok(p) = tr("play More Motion", &c) {
+            bad.push(format!("play More Motion (an artist) => {:?}", p[0].action));
+        }
+        if let Ok(p) = tr("jump to pharrell", &c) {
+            bad.push(format!("jump to pharrell matches 2 rows, silently plays the first => {:?}", p[0].action));
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 
     fn tr(u: &str, c: &NlContext) -> Result<Vec<RawPlan>, NlError> {
@@ -879,8 +899,15 @@ mod tests {
             let got = tr(u, &c).unwrap_or_else(|e| panic!("{u}: {e:?}"));
             assert_eq!(got.iter().map(j).collect::<Vec<_>>(), want.iter().map(j).collect::<Vec<_>>(), "{u}");
         }
-        assert!(matches!(tr("jump to Some Unqueued Song", &c), Err(NlError::Ambiguous(_))));
-        assert!(matches!(tr("put Some Unqueued Song next", &c), Err(NlError::Ambiguous(_))));
+        // Not queued: not ours, so a translator that can enqueue it still runs.
+        assert!(matches!(tr("jump to Some Unqueued Song", &c), Err(NlError::NotUnderstood)));
+        assert!(matches!(tr("put Some Unqueued Song next", &c), Err(NlError::NotUnderstood)));
+        // Several queued matches: named, never the first picked silently.
+        assert!(matches!(tr("jump to pharrell", &c), Err(NlError::Ambiguous(m)) if m.contains("Happy") && m.contains("Get Lucky")));
+        // "more motion" under a play verb names a thing; framed, it is the need.
+        assert!(matches!(tr("play More Motion", &c), Err(NlError::NotUnderstood)));
+        assert!(matches!(&tr("something with more motion", &c).unwrap()[0].action,
+            Action::PlayNow { selector: Selector::Mood(Mood::Motion), .. }));
         assert!(matches!(tr("save this as Warm Room", &c), Err(NlError::Unresolvable(m)) if m.contains("arc save")));
         // A voice word that is not ruled out is not a voiceless need.
         assert!(!matches!(tr("focus music with vocals", &c), Ok(ref p)

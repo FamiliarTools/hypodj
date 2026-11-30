@@ -320,7 +320,7 @@ fn rules_body(
     // features do not cover yet ("faster", "more vocals").
     // Its inverse first: "allow remixes again" / "clear filters" lifts a HELD
     // exclusion, and must not be read as a curation by the "no X" rule.
-    if let Some(res) = queue_intent(text, &|name| queued_in(ctx, name)) {
+    if let Some(res) = queue_intent(text, &|name| queued_in(ctx, name), true) {
         return res;
     }
     if let Some(plans) = allow_again(text) {
@@ -591,6 +591,13 @@ fn mood(text: &str) -> Option<Result<Vec<RawPlan>, NlError>> {
         return None;
     }
     let rest = kept;
+    // "more motion" is a comparative, never a thing to play: under a play/queue verb
+    // ("play More Motion") it names an artist or album, so it is not ours.
+    if need == Mood::Motion
+        && rest.iter().any(|w| matches!(*w, "play" | "put" | "queue" | "add" | "enqueue" | "append" | "start" | "on"))
+    {
+        return None;
+    }
     let framed = |w: &&str| MOOD_FRAME.contains(w) || w.parse::<u32>().is_ok();
     if !rest.iter().all(|w| framed(w) || MOOD_NEGATORS.contains(w)) {
         return None;
@@ -702,7 +709,11 @@ const STATION_ASKS: &[&str] = &[
 /// he is in. A named row must be IN the queue, checked against the same text the
 /// edit will match, so a title that is not queued is an honest refusal rather than
 /// a silent no-op. "save this as X" is answered with the verb that does it.
-fn queue_intent(text: &str, queued: &dyn Fn(&str) -> bool) -> Option<Result<Vec<RawPlan>, NlError>> {
+fn queue_intent(
+    text: &str,
+    queued: &dyn Fn(&str) -> Vec<String>,
+    named: bool,
+) -> Option<Result<Vec<RawPlan>, NlError>> {
     let t = text.trim().trim_end_matches(['.', '!', '?']).trim();
     let low = t.to_lowercase();
     let low = low.strip_suffix(" please").unwrap_or(&low).trim();
@@ -723,8 +734,23 @@ fn queue_intent(text: &str, queued: &dyn Fn(&str) -> bool) -> Option<Result<Vec<
             )));
         }
     }
-    let not_queued = |name: &str| {
-        Some(Err(NlError::Ambiguous(format!("nothing in the queue matches \"{name}\"; queue it first"))))
+    if !named {
+        return None;
+    }
+    // A named row must be exactly ONE queued row. None queued: not ours ("play some
+    // jazz next", "skip to the chorus" fall through to the translators that can
+    // enqueue or refuse). Several: name them rather than pick the first.
+    let one_row = |name: &str| -> Option<Result<(), NlError>> {
+        let hits = queued(name);
+        match hits.len() {
+            0 => None,
+            1 => Some(Ok(())),
+            _ => Some(Err(NlError::Ambiguous(format!(
+                "\"{name}\" matches {} queued tracks: {}; say which",
+                hits.len(),
+                hits.join("; ")
+            )))),
+        }
     };
     for p in ["jump to ", "skip to ", "play from "] {
         if let Some(name) = strip_prefix_ci(t, p) {
@@ -738,8 +764,9 @@ fn queue_intent(text: &str, queued: &dyn Fn(&str) -> bool) -> Option<Result<Vec<
             if positional {
                 return None;
             }
-            if !queued(name) {
-                return not_queued(name);
+            match one_row(name)? {
+                Ok(()) => {}
+                Err(e) => return Some(Err(e)),
             }
             return Some(one(plan(
                 RawTrigger::Immediate,
@@ -757,8 +784,9 @@ fn queue_intent(text: &str, queued: &dyn Fn(&str) -> bool) -> Option<Result<Vec<
         if name.is_empty() || ["the", "it", "this", "song", "track", "the song", "the track"].contains(&name.to_lowercase().as_str()) {
             return None;
         }
-        if !queued(name) {
-            return not_queued(name);
+        match one_row(name)? {
+            Ok(()) => {}
+            Err(e) => return Some(Err(e)),
         }
         return Some(one(plan(
             RawTrigger::Immediate,
@@ -769,23 +797,34 @@ fn queue_intent(text: &str, queued: &dyn Fn(&str) -> bool) -> Option<Result<Vec<
     None
 }
 
-/// Does a queued row carry `name` in its text, title or artist credit?
-fn queued_in(ctx: &NlContext, name: &str) -> bool {
+/// The queued rows carrying `name` in their text, title or artist credit, as
+/// "title - artist" labels.
+fn queued_in(ctx: &NlContext, name: &str) -> Vec<String> {
     let n = name.trim().to_lowercase();
-    !n.is_empty()
-        && ctx.queue_rows.iter().any(|r| {
+    if n.is_empty() {
+        return Vec::new();
+    }
+    ctx.queue_rows
+        .iter()
+        .filter(|r| {
             [Some(r.text.as_str()), Some(r.title.as_str()), r.artist.as_deref()]
                 .into_iter()
                 .flatten()
                 .any(|f| f.to_lowercase().contains(&n))
         })
+        .map(|r| match r.artist.as_deref() {
+            Some(a) => format!("{} - {a}", r.title),
+            None => r.title.clone(),
+        })
+        .collect()
 }
 
-/// Does the queue-intent rule own this utterance's SHAPE? For
-/// [`crate::daemon_first`], so "dedupe" or "jump to X" reaches the rules before
-/// any model. Shape only: whether X is queued is the daemon's to answer.
+/// Does the queue-intent rule own this utterance whatever the queue holds? For
+/// [`crate::daemon_first`]: "dedupe", "play a station", "save this as X". A NAMED
+/// row ("jump to X") is not routed here: when X is not queued the rules give it up
+/// so a translator that can enqueue X still runs.
 pub fn is_queue_intent(utterance: &str) -> bool {
-    queue_intent(utterance, &|_| true).is_some()
+    queue_intent(utterance, &|_| Vec::new(), false).is_some()
 }
 
 // ── curation ────────────────────────────────────────────────────────────────

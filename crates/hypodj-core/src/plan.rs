@@ -483,10 +483,11 @@ pub enum QueueSelector {
     /// [`resolve_selector`] has only text and so resolves it to the empty set - a
     /// clean no-op, never a guess.
     Upcoming(CurateFilter),
-    /// "Dedupe the queue": every row whose searchable text (title, artist, album)
+    /// "Dedupe the queue": every row whose identity (song id, or stream URL)
     /// repeats an EARLIER row's, so the first copy stays. Never the playing row: a
-    /// repeat that is playing keeps playing. Text identity, not song id, so the same
-    /// recording on a different album is not called a duplicate.
+    /// repeat that is playing keeps playing. Two different songs that share a
+    /// title, artist and album are NOT duplicates. Resolves only through
+    /// [`resolve_selector_rows`]; text alone resolves it to nothing.
     Duplicates,
 }
 
@@ -560,6 +561,7 @@ pub fn excluded_by(held: &[CurateFilter], title: &str, artist: Option<&str>) -> 
         title: title.to_string(),
         artist: artist.map(str::to_string),
         album_id: None,
+        key: None,
     };
     held.iter().any(|f| f.is_sticky() && curate_matches(f, &row, None))
 }
@@ -573,6 +575,9 @@ pub struct RowMeta {
     pub title: String,
     pub artist: Option<String>,
     pub album_id: Option<String>,
+    /// The entry's identity: the library song id, or the stream URL. What
+    /// [`QueueSelector::Duplicates`] compares; `None` is never a duplicate.
+    pub key: Option<String>,
 }
 
 /// Credit markers that separate the lead credit from featured guests, matched on
@@ -647,6 +652,15 @@ pub fn resolve_selector_rows(
             }
             let start = current.map_or(0, |c| c + 1);
             (start..rows.len()).filter(|&i| curate_matches(f, &rows[i], cur_album)).collect()
+        }
+        QueueSelector::Duplicates => {
+            let mut seen = std::collections::HashSet::new();
+            (0..rows.len())
+                .filter(|&i| match rows[i].key.as_deref() {
+                    Some(k) => !seen.insert(k) && Some(i) != current,
+                    None => false,
+                })
+                .collect()
         }
         other => {
             let texts: Vec<String> = rows.iter().map(|r| r.text.clone()).collect();
@@ -734,15 +748,7 @@ pub fn resolve_selector(
         // no-op) rather than approximate. Callers that hold rows use
         // [`resolve_selector_rows`].
         QueueSelector::Upcoming(_) => Vec::new(),
-        QueueSelector::Duplicates => {
-            let mut seen = std::collections::HashSet::new();
-            (0..n)
-                .filter(|&i| {
-                    let fresh = seen.insert(texts[i].trim().to_lowercase());
-                    !fresh && Some(i) != current
-                })
-                .collect()
-        }
+        QueueSelector::Duplicates => Vec::new(),
     }
 }
 
@@ -1695,6 +1701,7 @@ mod tests {
             title: title.into(),
             artist: Some(artist.into()),
             album_id: (!album.is_empty()).then(|| album.into()),
+            key: None,
         }
     }
 
@@ -1754,12 +1761,13 @@ mod tests {
     // is a clean EMPTY set - the caller's clean no-op, never a wrong-target edit.
     #[test]
     fn duplicates_keep_the_first_copy_and_never_the_playing_row() {
-        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let texts = t(&["A - x", "B - y", "a - X ", "C - z", "B - y", "A - x"]);
-        assert_eq!(resolve_selector(&QueueSelector::Duplicates, &texts, &[], None), vec![2, 4, 5]);
-        // The playing repeat stays.
-        assert_eq!(resolve_selector(&QueueSelector::Duplicates, &texts, &[], Some(4)), vec![2, 5]);
-        assert!(resolve_selector(&QueueSelector::Duplicates, &t(&["A", "B"]), &[], None).is_empty());
+        let r = |k: Option<&str>| RowMeta { key: k.map(str::to_string), ..Default::default() };
+        let rows = vec![r(Some("a")), r(Some("b")), r(Some("a")), r(None), r(Some("b")), r(Some("a")), r(None)];
+        let d = |cur| resolve_selector_rows(&QueueSelector::Duplicates, &rows, &[], cur);
+        assert_eq!(d(None), vec![2, 4, 5]);
+        // The playing repeat stays; rows without identity never match.
+        assert_eq!(d(Some(4)), vec![2, 5]);
+        assert!(resolve_selector(&QueueSelector::Duplicates, &["x".into(), "x".into()], &[], None).is_empty());
     }
 
     #[test]
