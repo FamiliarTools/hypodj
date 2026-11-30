@@ -50,10 +50,11 @@ pub fn art_mode() -> ArtMode {
 /// hundred pixels on an ordinary layout - so 256 was itself becoming the ceiling.
 const THUMB: u32 = 512;
 
-/// Thumbnail edge for an Albums grid cell. A cell cover is at most ~16x8 cells, i.e.
-/// 32x24 sextant subcells, so 96 px keeps headroom while a few hundred cached covers
-/// stay in the tens of MB.
-pub const GRID_THUMB: u32 = 96;
+/// Thumbnail edge for an Albums grid cell. Under sixel a grid cover is drawn at native
+/// pixels, up to 8 cell rows tall, so about 8 x 19 = 152 px at a typical cell; 192 keeps
+/// that sharp (the old 96, sized for sextant cells, made every grid cover a blur once it
+/// was a real image) and holds a screenful of covers near 110 KB each.
+pub const GRID_THUMB: u32 = 192;
 
 /// A decoded cover thumbnail, cached per track uri. Rendering downscales it to the
 /// current cell area every frame (cheap); the expensive fetch+decode happens once.
@@ -292,7 +293,7 @@ fn encode_sixel(img: &RgbImage, px_w: u32, px_h: u32) -> String {
 }
 
 /// Colour registers used by the sixel encoder. See [`encode_sixel`].
-const SIXEL_REGISTERS: usize = 64;
+const SIXEL_REGISTERS: usize = 256;
 
 /// Index of the palette entry nearest `px`, by squared distance.
 fn nearest_register(palette: &[crate::album_color::Rgb], px: crate::album_color::Rgb) -> u8 {

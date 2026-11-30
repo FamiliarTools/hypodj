@@ -174,6 +174,7 @@ fn event_loop(
     let mut spin_accum = 0.0f64;
     let mut last_frame = Instant::now();
     let mut last_size = terminal.size().ok();
+    let mut sixels = ui::SixelScreen::default();
     loop {
         let frame_now = Instant::now();
         let dt = frame_now.duration_since(last_frame).as_secs_f64();
@@ -201,6 +202,7 @@ fn event_loop(
                 last_size = size;
                 state.sixel_cell_px = cell_px(terminal);
                 let _ = terminal.clear();
+                sixels.invalidate();
             }
         } else if state.sixel_supported {
             // The terminal said it can draw images but had not published a
@@ -211,12 +213,18 @@ fn event_loop(
                 state.sixel_cell_px = Some(px);
                 last_size = terminal.size().ok();
                 let _ = terminal.clear();
+                sixels.invalidate();
             }
         }
 
         terminal
             .draw(|f| ui::render(f, state))
             .map_err(|e| MpdError::Io(e.to_string()))?;
+        // Images go out AFTER the frame, beside ratatui's diff rather than inside it
+        // (see `TuiState::sixel_frame`), and only the ones the screen does not already
+        // show.
+        let send = sixels.plan(state.sixel_frame.take(), state.sixel_covered.get());
+        ui::emit_sixels(terminal.backend_mut(), &send).map_err(|e| MpdError::Io(e.to_string()))?;
 
         // Drain ALL key events queued this frame, not just one. Holding a key
         // (autorepeat) floods events faster than one-per-frame handling drains
@@ -963,9 +971,9 @@ fn request_art(art_tx: &Sender<(String, Option<String>)>, state: &mut TuiState) 
 
 
 
-/// Most grid covers kept decoded at once. At [`art::GRID_THUMB`] px one is ~27 KB, so
+/// Most grid covers kept decoded at once. At [`art::GRID_THUMB`] px one is ~110 KB, so
 /// this bounds the cache near 10 MB however long the library is scrolled.
-const GRID_ART_CAP: usize = 384;
+const GRID_ART_CAP: usize = 160;
 
 /// Ask the grid art worker for every visible Albums cell that has never been asked.
 ///
