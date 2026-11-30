@@ -18363,8 +18363,8 @@ impl HypodjHandler {
     }
 
     /// Gather what the shelves read, all of it local: the store's sidecar songs, the
-    /// saved arcs, and the taste lanes as last built (the persisted file, so this
-    /// never waits on the network). One blocking hop for the file reads.
+    /// saved arcs, and the taste lanes as last built (the persisted file, so a
+    /// read waits on the network at most once, ever). One blocking hop for files.
     async fn shelf_data(&self) -> (Option<Arc<crate::taste::TasteLanes>>, Vec<crate::arc::SavedArc>, Vec<Song>) {
         let store = self.audio_store();
         let dir = self.heard_dir.lock().unwrap().clone();
@@ -18379,7 +18379,13 @@ impl HypodjHandler {
         })
         .await
         .unwrap_or_default();
-        (self.taste_cached(), arcs, stored)
+        // Lanes as last built; only when none were ever built (no persisted file)
+        // does this wait on one build, which persists them for every later read.
+        let lanes = match self.taste_cached() {
+            Some(l) => Some(l),
+            None => self.taste_lanes().await,
+        };
+        (lanes, arcs, stored)
     }
 
     /// `lsinfo Shelves`: one `shelf/<token>` dir per shelf with its name, its why

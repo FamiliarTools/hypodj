@@ -19,8 +19,8 @@ use crate::arc::SavedArc;
 use crate::model::{Album, AlbumId, Song};
 use crate::taste::TasteLanes;
 
-/// A thinner shelf is not rendered ("Your arcs" is exempt: two saved arcs are
-/// still the two journeys he saved).
+/// A thinner shelf is not rendered ("Your arcs" and the lanes are exempt: two
+/// saved arcs are still the two journeys he saved, and a lane is gated upstream).
 pub const MIN_SHELF: usize = 3;
 /// The most rows one shelf shows.
 pub const SHELF_CAP: usize = 40;
@@ -163,8 +163,11 @@ pub fn build(inputs: &ShelfInputs<'_>) -> Vec<Shelf> {
     }
     if let Some(l) = inputs.lanes {
         for i in 0..l.lanes.len().min(u8::MAX as usize) {
+            // A lane is exempt from MIN_SHELF like the arcs: taste already gated it
+            // on its own seed count, and a lane that lives on one or two albums
+            // (a soundtrack, one band) is still a lane he has.
             let s = lane(inputs, l, i as u8);
-            if s.rows.len() >= MIN_SHELF {
+            if !s.rows.is_empty() {
                 out.push(s);
             }
         }
