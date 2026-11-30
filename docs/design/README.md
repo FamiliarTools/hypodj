@@ -14,3 +14,4 @@ understanding evolves, unlike the dated snapshots in `../research/`.
 - [LibSearch: a first-class Find tab for the HypoDJ TUI](tui-find-tab.md) - the Find tab design.
 - [Waveform visualizer](waveform-visualizer.md) - the music-responsive HUD wave.
 - [Smart lists: shelves the library already knows](smart-lists/README.md) - fixed system-named shelves (offline, arcs, lanes) replacing the raw getAlbumList2 lists; synthesis of three candidates.
+- [Support and feedback: how HypoDJ asks](support-and-feedback.md) - one mention ever, honour-system supporters, feedback drafted locally and sent by the person's own mail or browser.
