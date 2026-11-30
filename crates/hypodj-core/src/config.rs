@@ -66,6 +66,111 @@ pub struct Config {
     /// the verb degrades instead of hanging (`docs/design/discovery/design.md`).
     #[serde(default)]
     pub discovery: DiscoveryConfig,
+    /// `[mood_volume]`: the level follows a named need (calm ~50, motion ~70) as a
+    /// bounded-rate ramp through the one fade slot. Optional; ON by default.
+    #[serde(default)]
+    pub mood_volume: MoodVolumeConfig,
+}
+
+/// VOLUME FOLLOWS MOOD. When a named need starts ("calm not eerie", "more motion"),
+/// the level ramps toward that need's target through the single fade slot, journaled
+/// with the action so `undo` ramps it back. A manual `setvol` always wins: it cancels
+/// the ramp (the manual-volume invariant) and SUSPENDS mood-volume until the next
+/// explicit mood request. Targets are on the 0..=100 `setvol` scale; the defaults are
+/// the levels he chose by hand when he listened that way.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MoodVolumeConfig {
+    /// Master switch. Default TRUE.
+    #[serde(default = "d_true_mv")]
+    pub enable: bool,
+    /// Ramp rate bound in `setvol` units per second. The ramp's length is the level
+    /// change divided by this, so a 20-point move at the default 0.5 takes 40 s.
+    /// Clamped to `[0.1, 2.0]`: never a step.
+    #[serde(default = "d_mv_rate")]
+    pub rate_per_sec: f64,
+    #[serde(default = "d_mv_50")]
+    pub calm_warm: u8,
+    #[serde(default = "d_mv_50")]
+    pub night: u8,
+    #[serde(default = "d_mv_50")]
+    pub unwind: u8,
+    #[serde(default = "d_mv_60")]
+    pub focus: u8,
+    #[serde(default = "d_mv_68")]
+    pub wake: u8,
+    #[serde(default = "d_mv_70")]
+    pub lift: u8,
+    #[serde(default = "d_mv_70")]
+    pub motion: u8,
+}
+
+fn d_true_mv() -> bool { true }
+fn d_mv_rate() -> f64 { 0.5 }
+fn d_mv_50() -> u8 { 50 }
+fn d_mv_60() -> u8 { 60 }
+fn d_mv_68() -> u8 { 68 }
+fn d_mv_70() -> u8 { 70 }
+
+/// Bounds of [`MoodVolumeConfig::rate_per_sec`].
+pub const MOOD_VOLUME_RATE_MIN: f64 = 0.1;
+pub const MOOD_VOLUME_RATE_MAX: f64 = 2.0;
+
+impl Default for MoodVolumeConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            rate_per_sec: d_mv_rate(),
+            calm_warm: 50,
+            night: 50,
+            unwind: 50,
+            focus: 60,
+            wake: 68,
+            lift: 70,
+            motion: 70,
+        }
+    }
+}
+
+impl MoodVolumeConfig {
+    /// TOTAL: a non-finite rate takes the default, a finite one is clamped into
+    /// its bounds, and every target is capped at 100.
+    pub fn normalize(&mut self) {
+        if !self.rate_per_sec.is_finite() {
+            self.rate_per_sec = d_mv_rate();
+        }
+        self.rate_per_sec = self.rate_per_sec.clamp(MOOD_VOLUME_RATE_MIN, MOOD_VOLUME_RATE_MAX);
+        for t in [
+            &mut self.calm_warm,
+            &mut self.night,
+            &mut self.unwind,
+            &mut self.focus,
+            &mut self.wake,
+            &mut self.lift,
+            &mut self.motion,
+        ] {
+            *t = (*t).min(100);
+        }
+    }
+
+    /// The target level for a need.
+    pub fn target(&self, mood: crate::intelligence::Mood) -> u8 {
+        use crate::intelligence::Mood;
+        match mood {
+            Mood::CalmWarm => self.calm_warm,
+            Mood::Night => self.night,
+            Mood::Unwind => self.unwind,
+            Mood::Focus => self.focus,
+            Mood::Wake => self.wake,
+            Mood::Lift => self.lift,
+            Mood::Motion => self.motion,
+        }
+    }
+
+    /// The ramp length for a move of `delta` setvol points at the bounded rate.
+    pub fn ramp(&self, delta: u8) -> std::time::Duration {
+        let rate = self.rate_per_sec.clamp(MOOD_VOLUME_RATE_MIN, MOOD_VOLUME_RATE_MAX);
+        std::time::Duration::try_from_secs_f64(f64::from(delta) / rate).unwrap_or(std::time::Duration::ZERO)
+    }
 }
 
 /// The two outbound sources of [`crate::beyond`].
@@ -1223,6 +1328,7 @@ impl Config {
         cfg.store.normalize();
         cfg.heard.normalize();
         cfg.tape.normalize();
+        cfg.mood_volume.normalize();
         StreamConfig::normalize_list(&mut cfg.streams);
         Ok(cfg)
     }
@@ -1241,8 +1347,30 @@ impl Config {
         cfg.store.normalize();
         cfg.heard.normalize();
         cfg.tape.normalize();
+        cfg.mood_volume.normalize();
         StreamConfig::normalize_list(&mut cfg.streams);
         Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod mood_volume_tests {
+    use super::*;
+
+    #[test]
+    fn mood_volume_defaults_on_and_normalize_is_total() {
+        let cfg = Config::from_str("[server]\nurl = \"http://x\"\nusername = \"u\"\npassword = \"p\"\n").unwrap();
+        assert!(cfg.mood_volume.enable);
+        assert_eq!(cfg.mood_volume.target(crate::intelligence::Mood::CalmWarm), 50);
+        assert_eq!(cfg.mood_volume.target(crate::intelligence::Mood::Motion), 70);
+        for r in [f64::NAN, f64::INFINITY, -1.0, 0.0, 1e9] {
+            let mut m = MoodVolumeConfig { rate_per_sec: r, motion: 255, ..Default::default() };
+            m.normalize();
+            assert!((MOOD_VOLUME_RATE_MIN..=MOOD_VOLUME_RATE_MAX).contains(&m.rate_per_sec));
+            assert_eq!(m.motion, 100);
+        }
+        let m = MoodVolumeConfig::default();
+        assert_eq!(m.ramp(20), std::time::Duration::from_secs(40));
     }
 }
 

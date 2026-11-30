@@ -831,6 +831,12 @@ pub enum Selector {
     /// [`Selector::Instrumental`]. An unanalysed song is never a candidate. Carries
     /// no id, so it is model-safe.
     MoodInstrumental(crate::intelligence::Mood),
+    /// "Something I like" / "my usual": songs from his implicit TASTE LANES
+    /// ([`crate::taste`]), derived at EXECUTE time from his favorites and play counts
+    /// clustered over the measured embeddings. No artist is ever named by the model
+    /// or by code; each pick's lane is witnessed in the journal. Carries no id, so it
+    /// is model-safe.
+    Taste,
 }
 
 /// The numeric clamps, sourced from the SAME [`FadeConfig`] knobs the fade
