@@ -267,17 +267,22 @@ Put on a track whose measured bpm you know (120 is the reference; any is fine,
 pass the real number), sit as you normally do at the laptop, then:
 
 ```
-mkdir -p ~/Videos/hypodj-sense && cd ~/Videos/hypodj-sense
-rec() { nix shell nixpkgs#ffmpeg-headless -c ffmpeg -f v4l2 -framerate 30 -video_size 640x480 -i /dev/video0 -t 30 -an -c:v libx264 -preset veryfast -crf 23 "$argv[1].mkv"; }
-rec bob      # nod along to the beat the whole 30 s
-rec typing   # music on, just work: type, read, glance at the keys
-rec still    # music on, sit and listen without moving on purpose
-rec blind    # optional: privacy switch OFF, anything
+scripts/sense-clips
 ```
 
-(`rec` is written for fish, his shell; in bash use `$1` for `$argv[1]`.)
+It asks the bpm, walks bob, typing, still (and optional blind) with one
+instruction, Enter, a 3 s countdown and 30 s at 640x480 30 fps each, saves to
+`~/Videos/hypodj-sense/` (`SENSE_CLIPS_DIR` overrides), skips clips that exist
+(`--redo` re-records), then runs the evaluation below and prints the verdict
+table. `--no-record` only evaluates. Underneath, each clip is:
+
+```
+ffmpeg -f v4l2 -framerate 30 -video_size 640x480 -i /dev/video0 -t 30 -an -c:v libx264 -preset veryfast -crf 23 bob.mkv
+```
 
 ### Evaluating them
+
+The script does this itself (bob at the real bpm plus the 0.8x control); by hand:
 
 ```
 cd ~/familiartools/hypodj

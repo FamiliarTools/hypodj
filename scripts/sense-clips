@@ -1,0 +1,128 @@
+#!/usr/bin/env nix-shell
+#! nix-shell -i bash -p ffmpeg-headless
+# Record and judge the head-bob sensing reality clips (design: docs/design/
+# sensing-and-graph/design.md). Only Guilherme runs this: it opens /dev/video0.
+# Clips stay in ~/Videos/hypodj-sense (override: SENSE_CLIPS_DIR). Nothing is
+# uploaded or copied anywhere. Existing clips are kept unless --redo.
+set -euo pipefail
+
+if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+  cat <<'USAGE'
+usage: scripts/sense-clips [--redo] [--no-record]
+  Asks the bpm of the track you will play (default 120), records bob, typing,
+  still (and optionally blind) for 30 s each from /dev/video0, then scores them
+  with dj-sense and prints a verdict table.
+  --redo       re-record clips that already exist
+  --no-record  only evaluate the clips already on disk (needs no camera)
+  SENSE_CLIPS_DIR overrides the clip directory.
+USAGE
+  exit 0
+fi
+
+redo=0
+record=1
+for a in "$@"; do
+  case "$a" in
+    --redo) redo=1 ;;
+    --no-record) record=0 ;;
+    *) echo "unknown argument: $a" >&2; exit 2 ;;
+  esac
+done
+
+[ -t 0 ] || { echo "sense-clips needs an interactive terminal (stdin is not a TTY)" >&2; exit 1; }
+
+dir="${SENSE_CLIPS_DIR:-$HOME/Videos/hypodj-sense}"
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+mkdir -p "$dir"
+
+read -r -p "bpm of the track you will play [120]: " bpm
+bpm="${bpm:-120}"
+case "$bpm" in
+  ''|*[!0-9.]*) echo "bpm must be a number" >&2; exit 2 ;;
+esac
+
+instruction() {
+  case "$1" in
+    bob) echo "Music on. Nod along to the beat for the whole 30 s." ;;
+    typing) echo "Music on. Just work: type, read, glance at the keys." ;;
+    still) echo "Music on. Sit and listen without moving on purpose." ;;
+    blind) echo "Turn the privacy switch OFF. Do anything." ;;
+  esac
+}
+
+rec() {
+  ffmpeg -nostdin -v error -y -f v4l2 -framerate 30 -video_size 640x480 -i /dev/video0 \
+    -t 30 -an -c:v libx264 -preset veryfast -crf 23 "$dir/$1.mkv"
+}
+
+clips=(bob typing still)
+if [ "$record" = 1 ]; then
+  read -r -p "also record the optional blind clip (privacy switch off)? [y/N]: " yn
+  case "$yn" in y|Y) clips+=(blind) ;; esac
+  for c in "${clips[@]}"; do
+    if [ -e "$dir/$c.mkv" ] && [ "$redo" = 0 ]; then
+      echo "$c: exists, skipping (--redo to re-record)"
+      continue
+    fi
+    echo
+    echo "[$c] $(instruction "$c")"
+    read -r -p "Press Enter when ready. " _
+    for n in 3 2 1; do echo "  $n"; sleep 1; done
+    echo "  recording 30 s..."
+    rec "$c"
+    echo "  done."
+  done
+else
+  [ -e "$dir/blind.mkv" ] && clips+=(blind)
+fi
+
+control_bpm="$(awk -v b="$bpm" 'BEGIN { printf "%g", b * 0.8 }')"
+
+# score <file> <bpm>: prints "k total blindcount" from dj-sense output.
+score() {
+  local out
+  out="$(cd "$repo" && nix run .#dj-sense -- "$1" --bpm "$2")"
+  local lock total blind
+  lock="$(sed -n 's/^lock: \([0-9]*\)\/\([0-9]*\) windows.*/\1 \2/p' <<<"$out")"
+  blind="$(grep -c '^  window .* blind ' <<<"$out" || true)"
+  echo "$lock $blind"
+}
+
+declare -A K N B
+for c in "${clips[@]}"; do
+  [ -e "$dir/$c.mkv" ] || { echo "missing $dir/$c.mkv" >&2; exit 1; }
+  echo "scoring $c at $bpm bpm..." >&2
+  read -r K[$c] N[$c] B[$c] <<<"$(score "$dir/$c.mkv" "$bpm")"
+done
+echo "scoring bob control at $control_bpm bpm..." >&2
+read -r K[control] N[control] B[control] <<<"$(score "$dir/bob.mkv" "$control_bpm")"
+
+fails=0
+row() { # name, got, need, ok
+  printf '%-16s %-8s %-10s %s\n' "$1" "$2" "$3" "$4"
+}
+echo
+printf '%-16s %-8s %-10s %s\n' clip got need verdict
+chk() { # name key mode threshold
+  local k="${K[$2]}" n="${N[$2]}" ok=FAIL
+  if [ "$3" = ge ]; then [ "$k" -ge "$4" ] && ok=pass; row "$1" "$k/$n" ">= $4/$n" "$ok"
+  else [ "$k" -le "$4" ] && ok=pass; row "$1" "$k/$n" "<= $4/$n" "$ok"; fi
+  [ "$ok" = pass ] || fails=$((fails + 1))
+}
+chk "bob@$bpm" bob ge 9
+chk "bob@$control_bpm" control le 1
+chk typing typing le 1
+chk still still le 1
+if [ -n "${K[blind]:-}" ]; then
+  ok=FAIL; [ "${B[blind]}" = "${N[blind]}" ] && ok=pass
+  row blind "${B[blind]}/${N[blind]}" "all blind" "$ok"
+  [ "$ok" = pass ] || fails=$((fails + 1))
+fi
+echo
+if [ "${K[typing]}" -gt 1 ]; then
+  echo "KILL: typing locked in ${K[typing]} of ${N[typing]} windows, so the laptop camera cannot tell work from groove and the camera path stops."
+elif [ "$fails" = 0 ]; then
+  echo "All criteria pass; the kill criterion (typing locking in more than 1 window) is not met."
+else
+  echo "$fails criterion(s) failed but typing did not lock, so the camera path stays alive; read the per-window peak columns to tune thresholds."
+fi
