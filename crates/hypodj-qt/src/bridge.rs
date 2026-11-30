@@ -401,7 +401,7 @@ impl qobject::Backend {
                             .iter()
                             .map(|h| {
                                 json!({
-                                    "kind": match h.kind { HitKind::Artist => "artist", HitKind::Album => "album", HitKind::Song => "song" },
+                                    "kind": match h.kind { HitKind::Artist => "artist", HitKind::Album => "album", HitKind::Song => "song", HitKind::Station => "station" },
                                     "title": h.title,
                                     "sub": h.subtitle.clone().unwrap_or_default(),
                                     "uri": h.uri,

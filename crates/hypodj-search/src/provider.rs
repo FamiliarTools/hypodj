@@ -11,6 +11,7 @@
 //! echoed and confirmed before anything is armed.
 
 use hypodj_client::route::{route, Action};
+use hypodj_client::search::HitKind;
 
 /// Words that address hypodj itself. A query starting with one is explicitly for
 /// us, which is what licenses the open-ended "Ask the DJ" row - without it every
@@ -193,6 +194,8 @@ pub fn meta_of(hit: &Hit) -> (String, String, &'static str) {
                 "avatar-default-symbolic"
             } else if uri.starts_with("album/") {
                 "media-optical-symbolic"
+            } else if uri.starts_with("station/") {
+                "network-wireless-symbolic"
             } else {
                 "audio-x-generic-symbolic"
             };
@@ -212,54 +215,28 @@ pub fn meta_of(hit: &Hit) -> (String, String, &'static str) {
     }
 }
 
-/// Library rows from a `searchall` answer: artists, then albums, then songs, capped
-/// so one provider never floods the Shell's overview. Tabs are stripped from the
-/// display text because they are the id separator.
+/// Library rows from a `searchall` answer, read by the SAME
+/// `hypodj_client::search::hits` djg and djq render, so the overview offers exactly
+/// what the in-app search shows (artists, albums, songs and saved stations), capped so
+/// one provider never floods the Shell. Tabs are stripped from the display text
+/// because they are the id separator.
 pub fn library_hits(pairs: &[(String, String)], cap: usize) -> Vec<Hit> {
-    struct Row {
-        uri: String,
-        name: String,
-        artist: String,
-    }
-    let mut rows: Vec<Row> = Vec::new();
-    for (k, v) in pairs {
-        match k.as_str() {
-            "directory" | "file" => rows.push(Row { uri: v.clone(), name: String::new(), artist: String::new() }),
-            "Artist" | "Album" | "Title" => {
-                if let Some(r) = rows.last_mut() {
-                    let is_artist_row = r.uri.starts_with("artist/");
-                    let names_row = match k.as_str() {
-                        "Artist" => is_artist_row,
-                        "Album" => r.uri.starts_with("album/"),
-                        _ => r.uri.starts_with("song/"),
-                    };
-                    if names_row {
-                        r.name = v.clone();
-                    } else if k == "Artist" {
-                        r.artist = v.clone();
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let rank = |u: &str| {
-        if u.starts_with("artist/") {
-            0
-        } else if u.starts_with("album/") {
-            1
-        } else if u.starts_with("song/") {
-            2
-        } else {
-            3
-        }
-    };
-    rows.retain(|r| rank(&r.uri) < 3 && !r.name.is_empty());
-    rows.sort_by_key(|r| rank(&r.uri));
     let clean = |s: &str| s.replace('\t', " ");
-    rows.into_iter()
+    hypodj_client::search::hits(pairs)
+        .into_iter()
         .take(cap)
-        .map(|r| Hit::Library { uri: clean(&r.uri), name: clean(&r.name), detail: clean(&r.artist) })
+        .map(|h| {
+            let detail = match h.kind {
+                // "artist" is the app's row label; the meta line already says "play artist".
+                HitKind::Artist => String::new(),
+                // "play station" already says what it is; keep only the stream host.
+                HitKind::Station => {
+                    h.subtitle.as_deref().and_then(|s| s.strip_prefix("radio station - ")).map(clean).unwrap_or_default()
+                }
+                _ => h.subtitle.as_deref().map(clean).unwrap_or_default(),
+            };
+            Hit::Library { uri: clean(&h.uri), name: clean(&h.title), detail }
+        })
         .collect()
 }
 
@@ -354,7 +331,7 @@ mod tests {
             ("Artist", "Klangstof"),
             ("directory", "artist/3"),
             ("Artist", "Klangstof"),
-            ("directory", "station/x"),
+            ("directory", "playlist/x"),
         ]
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -373,6 +350,31 @@ mod tests {
             Hit::Library { uri: "album/7".into(), name: "Seed".into(), detail: "Klangstof".into() }
         );
         assert_eq!(library_hits(&pairs, 1).len(), 1, "capped");
+    }
+
+    // Regression: "nts radio" found two stations in djg and nothing in the overview,
+    // because this file's own parser dropped every `station/` row. The frame is the
+    // daemon's `station_hit_pairs` shape; both must come back, ids round-trip, and
+    // the meta reads as a station.
+    #[test]
+    fn stations_reach_the_overview() {
+        let pairs: Vec<(String, String)> = [
+            ("file", "station/NTS Radio Live 1 - London"),
+            ("Title", "NTS Radio Live 1 - London"),
+            ("X-StreamHost", "stream-relay-geo.ntslive.net"),
+            ("file", "station/NTS Radio Live 2 - Los Angeles"),
+            ("Title", "NTS Radio Live 2 - Los Angeles"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let got = library_hits(&pairs, 5);
+        assert_eq!(got.len(), 2);
+        assert_eq!(hit_of(&id_of(&got[1])), Some(got[1].clone()));
+        let (name, desc, icon) = meta_of(&got[0]);
+        assert_eq!(name, "NTS Radio Live 1 - London");
+        assert_eq!(desc, "hypodj - play station - stream-relay-geo.ntslive.net");
+        assert_eq!(icon, "network-wireless-symbolic");
     }
 }
 
