@@ -440,6 +440,8 @@ pub struct Browse {
     pub path: String,
     /// Display title for the pane header.
     pub title: String,
+    /// The screen's own name ("Albums"), the first crumb of [`Browse::crumbs`].
+    pub root: String,
     /// (path, cursor) of each ancestor level, for BrowseBack.
     pub stack: Vec<(String, usize)>,
     /// Lazy-fetch guard: false until the first ShowScreen fetch lands.
@@ -472,6 +474,7 @@ impl Browse {
             selected: 0,
             path: path.to_string(),
             title: title.to_string(),
+            root: title.to_string(),
             stack: Vec::new(),
             loaded: false,
             held: std::collections::HashMap::new(),
@@ -479,6 +482,18 @@ impl Browse {
             keep_uri: None,
             offset: Cell::new(0),
             grid_cols: Cell::new(0),
+        }
+    }
+
+    /// The header: the level's title at the root, else `Albums > <level>` so a drill
+    /// always says where it came from and that Back leads there. The ancestors between
+    /// are not named: their titles are not kept, and the root plus the place he is is
+    /// what a glance needs.
+    pub fn crumbs(&self) -> String {
+        if self.stack.is_empty() || self.title == self.root {
+            self.title.clone()
+        } else {
+            format!("{} > {}", self.root, self.title)
         }
     }
 
@@ -949,13 +964,18 @@ impl ScrollBox {
     }
 }
 
-/// The sixel payload last put on screen, with the geometry it was encoded for (the
-/// pane rect and the cell size in pixels). See [`TuiState::sixel_held`]: the pin is
-/// only reusable while the geometry still matches.
+/// One sixel image this frame wants on screen: the cell rect it covers and the payload
+/// encoded for exactly that rect. The renderer only RECORDS these (every cell of the
+/// rect is left blank-and-skipped in the buffer); [`crate::ui::SixelScreen`] decides
+/// after the draw which of them the terminal actually has to be sent.
+///
+/// `on_top` marks an image that is itself part of an overlay (the info card's cover):
+/// it is drawn above the popup it belongs to, so a popup never holds it back.
 #[derive(Debug, Clone)]
-pub struct SixelHeld {
-    pub geometry: (ratatui::layout::Rect, (u16, u16)),
-    pub payload: String,
+pub struct SixelPlacement {
+    pub rect: ratatui::layout::Rect,
+    pub payload: std::sync::Arc<str>,
+    pub on_top: bool,
 }
 
 pub struct TuiState {
@@ -1184,39 +1204,22 @@ pub struct TuiState {
     /// inside that window disabled images for the whole session.
     pub sixel_supported: bool,
     pub sixel_cell_px: Option<(u16, u16)>,
-    /// Whether an overlay (menu, help, heard, confirm) was painted on the PREVIOUS
-    /// frame. A sixel image is cell-anchored: a popup drawn over the cover prints text
-    /// into cells the terminal was showing image pixels in, and those pixels are gone.
-    /// Closing the popup does not bring them back on its own - the cells revert to the
-    /// blank-and-skipped state the image painter left them in, and the backend never
-    /// draws a skipped cell, so the cover keeps the popup's silhouette punched out of
-    /// it until the track changes. See [`sixel_gen`].
+    /// Whether an overlay (menu, help, heard, card, confirm) is drawn on THIS frame.
+    /// Images under it are held back rather than sent over the popup; see
+    /// [`crate::ui::SixelScreen`].
     pub sixel_covered: Cell<bool>,
-    /// Flips whenever a covered image needs to be re-sent, and is mixed into the payload
-    /// cell's symbol so it DIFFERS from the one already on screen.
+    /// The images this frame placed, in draw order. Filled by the renderer, drained by
+    /// the event loop after the draw. This is the ONE image path: the deck cover, the
+    /// album grid and the info card all record here, and nothing writes a sixel payload
+    /// into the ratatui buffer.
     ///
-    /// This is the whole repair: ratatui re-sends a cell only when it changes, and the
-    /// image painter writes a byte-identical payload every frame, so the diff would
-    /// otherwise conclude there is nothing to do and leave the holes. Flipping the
-    /// symbol makes the diff re-send the image, and a sixel payload paints its ENTIRE
-    /// pixel rect, so one re-send fills every hole at once. A single frame, with no
-    /// blank flash in between, which a clear-then-repaint would cost.
-    pub sixel_gen: Cell<bool>,
-    /// The exact payload symbol the last frame wrote, HELD while an overlay is drawn.
-    ///
-    /// A cover can change while a popup is open - a track advances while the menu waits
-    /// for a decision - and the payload cell is not under the popup, so its symbol would
-    /// change, the diff would re-send the image, and the terminal would paint the new
-    /// cover's pixels straight over the popup. ratatui would not repair that: the popup's
-    /// own cells did not change, so it never redraws them, and the box stays erased until
-    /// some other keypress happens to dirty them.
-    ///
-    /// So while an overlay is up the payload is pinned to whatever was already on screen.
-    /// The image cannot be re-sent under a popup, and the frame the overlay closes flips
-    /// [`sixel_gen`] anyway, which re-sends the now-current cover. The user never sees a
-    /// stale cover: the only window it is stale in is the one where a popup is covering
-    /// it.
-    pub sixel_held: RefCell<Option<SixelHeld>>,
+    /// Why not the buffer: ratatui sizes a cell by the display width of its symbol, and
+    /// a payload is thousands of printable bytes wide, so the diff treats every cell
+    /// after it as invalidated and re-sends it on EVERY frame - measured: 357 of the
+    /// 400 cells of an identical 40x10 frame. A second image anywhere after the first
+    /// was therefore re-sent twenty times a second, which is why only one in-buffer
+    /// image could ever exist.
+    pub sixel_frame: RefCell<Vec<SixelPlacement>>,
     /// Whether the terminal advertises truecolor (else colors quantize to xterm-256).
     pub truecolor: bool,
     /// The cached album sigil, rebuilt only when the album identity changes (static -
@@ -1312,8 +1315,7 @@ impl Default for TuiState {
             sixel_supported: false,
             sixel_cell_px: None,
             sixel_covered: Cell::new(false),
-            sixel_gen: Cell::new(false),
-            sixel_held: RefCell::new(None),
+            sixel_frame: RefCell::new(Vec::new()),
             truecolor: false,
             sigil: None,
         }

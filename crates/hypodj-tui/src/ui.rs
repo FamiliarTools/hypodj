@@ -75,22 +75,15 @@ pub(crate) fn regions(area: Rect, state: &TuiState) -> Regions {
 /// the row menu and the confirm all open in the BODY, so the title, the transport and
 /// the next song stay in sight while the listener digs.
 pub fn render(f: &mut Frame, state: &TuiState) {
-    // Decided BEFORE anything is drawn, because the art is painted early in this
-    // function and the generation has to be right by the time it is: an overlay that
-    // closed since the last frame must re-send the image on THIS frame, not on the one
-    // after it. See `TuiState::sixel_gen`. The overlays now open in the body, away from
-    // the deck's cover, but the pin stays: a resize can still bring them together, and
-    // the cost of keeping it is one image re-send on close.
+    // An overlay holds back every image under it (see `SixelScreen`), so whether one
+    // is drawn is decided once, here, before any image is placed.
     let overlay_drawn = state.menu.is_some()
         || state.help_open
         || state.heard_open
         || state.card.is_some()
         || (state.mode == Mode::Confirm && state.screen != Screen::Dj);
-    if overlay_drawn {
-        state.sixel_covered.set(true);
-    } else if state.sixel_covered.replace(false) {
-        state.sixel_gen.set(!state.sixel_gen.get());
-    }
+    state.sixel_covered.set(overlay_drawn);
+    state.sixel_frame.borrow_mut().clear();
     let r = regions(f.area(), state);
     if r.rail {
         render_rail(f, r.deck, state);
@@ -102,7 +95,7 @@ pub fn render(f: &mut Frame, state: &TuiState) {
     match state.screen {
         Screen::Queue => render_queue(f, body, state),
         Screen::Find => render_find(f, body, state),
-        Screen::Albums if state.albums.is_album_grid() && grid_fits(body) => {
+        Screen::Albums if state.albums.is_album_grid() && grid_fits(body, state) => {
             render_album_grid(f, body, state)
         }
         Screen::Albums => {
@@ -629,7 +622,7 @@ fn render_info_card(f: &mut Frame, region: Rect, state: &TuiState) {
                 width: art_cols as u16,
                 height: vis_rows as u16,
             };
-            let _ = paint_sixel_rows(f, rect, a, state.sixel_cell_px, s as u16, ART_ROWS as u16);
+            let _ = paint_sixel_rows(f, rect, a, state, s as u16, ART_ROWS as u16);
         }
     }
 }
@@ -1022,20 +1015,30 @@ fn deck_lines(state: &TuiState, width: usize, rail: bool, max_rows: Option<usize
         // there instead of wrapping mid-phrase.
         let mut rows: Vec<Line<'static>> = Vec::new();
         if rail {
+            // Distinct roles, one per line, in the order a glance asks them: what
+            // (the title, wrapped, never cut), who, from what record, and - for a
+            // stream - on what source, labelled so the show line no longer reads as
+            // a second title. Every line but the title is cut by cells, not wrapped,
+            // so a long album cannot push the transport off the rail.
             lines.push(Line::from(std::mem::take(&mut head)));
-            for (text, style) in [
-                (station.clone(), dim),
-                (np.artist.clone(), np.artist.as_deref().map_or(dim, |a| if is_placeholder_artist(a) { dim } else { Style::default() })),
-                (np.album.clone(), dim),
-            ] {
-                if let Some(t) = text {
-                    rows.push(Line::from(Span::styled(t, style)));
-                }
+            let cut = |t: &str| ellipsize_words(t, width);
+            if let Some(a) = np.artist.as_deref() {
+                rows.push(Line::from(Span::styled(
+                    cut(a),
+                    if is_placeholder_artist(a) { dim } else { Style::default() },
+                )));
             }
+            if let Some(al) = np.album.as_deref() {
+                rows.push(Line::from(Span::styled(cut(al), dim)));
+            }
+            if let Some(st) = station.as_deref() {
+                rows.push(Line::from(Span::styled(cut(&format!("on {st}")), dim)));
+            }
+            rows.push(Line::from(""));
         }
         let station = if rail { None } else { station };
         if let Some(st) = station {
-            head.push(Span::styled(format!("{sep}{st}"), dim));
+            head.push(Span::styled(format!("{sep}on {st}"), dim));
             sep = " \u{00b7} ";
         }
         if let Some(a) = np.artist.as_deref().filter(|_| !rail) {
@@ -1050,14 +1053,27 @@ fn deck_lines(state: &TuiState, width: usize, rail: bool, max_rows: Option<usize
             lines.push(Line::from(head));
         }
         lines.extend(rows);
-        lines.push(Line::from(Span::styled(
-            status_line(np, state.live_elapsed(std::time::Instant::now()), width),
-            quiet,
-        )));
+        let elapsed = state.live_elapsed(std::time::Instant::now());
+        lines.push(Line::from(Span::styled(status_line(np, elapsed, width), quiet)));
+        // Where in the track, as a picture, on the rail only (the strip has no row to
+        // spare). Only when both ends are known: a stream has no duration, and a bar
+        // with no end would be a fiction.
+        if let (true, Some(e), Some(d)) = (rail, elapsed, np.duration) {
+            if d > 0.0 && width >= 4 {
+                let done = ((e / d).clamp(0.0, 1.0) * width as f64).round() as usize;
+                lines.push(Line::from(vec![
+                    Span::raw("\u{2501}".repeat(done)),
+                    Span::styled("\u{2500}".repeat(width - done), quiet),
+                ]));
+            }
+        }
         error_lines(&mut lines);
     }
-    if let Some(next) = next_line(state) {
-        lines.push(next);
+    if let Some(next) = next_line(state, width, rail) {
+        if rail {
+            lines.push(Line::from(""));
+        }
+        lines.extend(next);
     }
     for a in &holds {
         lines.extend(hypodj_style::ratatui::render(a, state.term_bg, state.truecolor));
@@ -1131,15 +1147,14 @@ fn ellipsize_words(s: &str, width: usize) -> String {
 /// availability in words (decision b) from the daemon's per-row `X-Offline`, so the
 /// glance answers "will the next one play with the server gone". The continuation
 /// station when the queue ends into radio; nothing when nothing follows.
-fn next_line(state: &TuiState) -> Option<Line<'static>> {
+fn next_line(state: &TuiState, width: usize, rail: bool) -> Option<Vec<Line<'static>>> {
     let start = state.now.song.map(|c| c + 1).unwrap_or(0);
-    let lead = Span::styled("next  ", Style::default().quiet());
+    let quiet = Style::default().quiet();
+    // The rail gives "next up" its own section: a label line, then the track as
+    // `title - artist` cut by cells, then its availability. The strip keeps one row.
     if let Some(it) = state.queue.iter().find(|it| it.pos >= start) {
-        let mut spans = vec![lead, Span::raw(it.title.clone())];
+        let who = it.artist.as_deref().filter(|a| Some(*a) != state.now.artist.as_deref() || rail);
         let mut tail = Vec::new();
-        if let Some(a) = it.artist.as_deref().filter(|a| Some(*a) != state.now.artist.as_deref()) {
-            tail.push(a.to_string());
-        }
         if let Some((_, v)) = it.details.iter().find(|(k, _)| k == "X-Offline") {
             tail.push(if v == "1" { "on disk" } else { "stream only" }.to_string());
         }
@@ -1147,13 +1162,38 @@ fn next_line(state: &TuiState) -> Option<Line<'static>> {
         if after > 0 {
             tail.push(format!("+{after} more"));
         }
-        if !tail.is_empty() {
-            spans.push(Span::styled(format!(" \u{00b7} {}", tail.join(" \u{00b7} ")), Style::default().quiet()));
+        if rail {
+            let track = match who {
+                Some(a) => format!("{} - {a}", it.title),
+                None => it.title.clone(),
+            };
+            // Availability rides the track's own line, after it, so "will the next
+            // one play offline" is read with the song it is about; the track yields
+            // cells to it rather than the other way round.
+            let tail = if tail.is_empty() { String::new() } else { format!(" \u{00b7} {}", tail.join(" \u{00b7} ")) };
+            let room = width.saturating_sub(text_cells(&tail)).max(8);
+            return Some(vec![
+                Line::from(Span::styled("next up", quiet)),
+                Line::from(vec![Span::raw(ellipsize_words(&track, room)), Span::styled(tail, quiet)]),
+            ]);
         }
-        return Some(Line::from(spans));
+        let mut spans = vec![Span::styled("next  ", quiet), Span::raw(it.title.clone())];
+        if let Some(a) = who {
+            tail.insert(0, a.to_string());
+        }
+        if !tail.is_empty() {
+            spans.push(Span::styled(format!(" \u{00b7} {}", tail.join(" \u{00b7} ")), quiet));
+        }
+        return Some(vec![Line::from(spans)]);
     }
     if let Some(station) = &state.now.continuation {
-        return Some(Line::from(vec![lead, Span::styled(format!("radio: {station}"), Style::default().quiet())]));
+        if rail {
+            return Some(vec![
+                Line::from(Span::styled("next up", quiet)),
+                Line::from(Span::styled(ellipsize_words(&format!("radio: {station}"), width), quiet)),
+            ]);
+        }
+        return Some(vec![Line::from(vec![Span::styled("next  ", quiet), Span::styled(format!("radio: {station}"), quiet)])]);
     }
     None
 }
@@ -1168,15 +1208,7 @@ fn render_cover(f: &mut Frame, rect: Rect, state: &TuiState) {
     let (cols, rows) = (rect.width as usize, rect.height as usize);
     match state.art_for_now() {
         Some(a)
-            if render_sixel_art(
-                f,
-                rect,
-                a,
-                state.sixel_cell_px,
-                state.sixel_gen.get(),
-                &state.sixel_held,
-                state.sixel_covered.get(),
-            ) => {}
+            if render_sixel_art(f, rect, a, state) => {}
         Some(a) => f.render_widget(Paragraph::new(a.lines(cols, rows)), rect),
         None => match (&state.sigil, state.image_protocol) {
             (Some(sig), crate::album_color::ImageProtocol::None) => {
@@ -1339,9 +1371,10 @@ fn art_placeholder(_np: &NowPlaying) -> Paragraph<'static> {
 /// reconstruct the original lie on exactly the terminals with the least room.
 ///
 /// Shed in reverse order of worth: the fader first (a picture of a number that is
-/// printed beside it), then the volume entirely (a setting he just changed, and can
-/// see change), then the queue position. Transport state and duration are never
-/// dropped - they are what the line is FOR. Each surviving part keeps its label; a
+/// printed beside it), then the queue position. Transport state, duration and the
+/// volume NUMBER are never dropped. Volume used to go second, which made it vanish
+/// from every narrow layout (the rail among them), and a level he cannot see is one he
+/// cannot trust: `vol 56%` costs eight cells and stays. Each surviving part keeps its label; a
 /// half-labelled line is worse than a shorter one.
 fn status_line(np: &NowPlaying, elapsed: Option<f64>, width: usize) -> String {
     let volume = np.volume.filter(|v| *v >= 0).map(|v| v.min(100) as u8);
@@ -1387,8 +1420,7 @@ fn status_line(np: &NowPlaying, elapsed: Option<f64>, width: usize) -> String {
     for (fader, vol, pos) in [
         (true, true, true),
         (false, true, true),
-        (false, false, true),
-        (false, false, false),
+        (false, true, false),
     ] {
         last = compose(fader, vol, pos);
         if text_cells(&last) <= width {
@@ -1830,18 +1862,16 @@ mod tests {
         assert_eq!(narrow, "playing \u{b7} vol 56% \u{b7} track 1 of 5 \u{b7} 7:14 total");
         assert!(narrow.chars().count() <= 50, "and it now fits: {narrow}");
 
-        // NARROWER STILL: the volume goes (he just set it, and can see it change), then
-        // the queue position. Transport state and duration never go, and nothing that
-        // survives loses its label.
+        // NARROWER STILL: the queue position goes. Transport state, duration and the
+        // volume number never go - volume used to, and vanished from every narrow
+        // layout - and nothing that survives loses its label.
         let tight = status_line(&np, None, 38);
-        assert_eq!(tight, "playing \u{b7} track 1 of 5 \u{b7} 7:14 total");
+        assert_eq!(tight, "playing \u{b7} vol 56% \u{b7} 7:14 total");
         assert!(tight.chars().count() <= 38, "fits: {tight}");
-        let tighter = status_line(&np, None, 25);
-        assert_eq!(tighter, "playing \u{b7} 7:14 total");
 
-        // Below even that there is nothing left to drop, so the shortest honest line is
+        // Below that there is nothing left to drop, so the shortest honest line is
         // handed over and the terminal clips it - never a longer one.
-        assert_eq!(status_line(&np, None, 4), "playing \u{b7} 7:14 total");
+        assert_eq!(status_line(&np, None, 4), "playing \u{b7} vol 56% \u{b7} 7:14 total");
     }
 
     #[test]
@@ -3820,7 +3850,10 @@ fn render_browse(
 ) {
     let (head, area) = body_header(area);
     f.render_widget(
-        Paragraph::new(Line::from(Span::styled(browse.title.clone(), Style::default().quiet()))),
+        Paragraph::new(Line::from(Span::styled(
+            ellipsize_words(&browse.crumbs(), head.width as usize),
+            Style::default().quiet(),
+        ))),
         head,
     );
     let query = state.highlight_query();
@@ -3905,7 +3938,7 @@ fn render_album_grid(f: &mut Frame, area: Rect, state: &TuiState) {
     let (head, area) = body_header(area);
     // The header names the album under the cursor IN FULL, because a caption is cut
     // to its cell and the one album he is about to act on must never be a guess.
-    let mut title = browse.title.clone();
+    let mut title = browse.crumbs();
     if let Some(r) = browse.rows.get(browse.selected) {
         title.push_str(" \u{00b7} ");
         title.push_str(&r.label);
@@ -3918,20 +3951,11 @@ fn render_album_grid(f: &mut Frame, area: Rect, state: &TuiState) {
         Paragraph::new(Line::from(Span::styled(title, Style::default().quiet()))),
         head,
     );
-    let avail_rows = u16::from(browse.held_known);
-    let rows = grid_cover_rows(area.height, avail_rows);
-    let cover_w = square_art_cols(rows, state.sixel_cell_px).max(1);
-    // A caption narrower than this names almost nothing, so a small cover sits
-    // centred in a cell at least this wide rather than the name shrinking with it.
-    let cap_w = cover_w.max(GRID_CAPTION_MIN);
-    let cell_w = cap_w + 2;
-    // Cover, caption, availability (when the store answered), one row of air.
-    let cell_h = rows + 2 + avail_rows;
-    let cols = ((area.width + 2) / cell_w).max(1) as usize;
+    let GridGeom { rows, cover_w, cap_w, cell_w, cell_h, cols, fit } =
+        grid_geom(area, browse.held_known, state.sixel_cell_px);
     browse.grid_cols.set(cols);
     let n = browse.rows.len();
     let grid_rows = n.div_ceil(cols);
-    let fit = ((area.height / cell_h) as usize).max(1);
     let sel_row = browse.selected / cols;
     let off = crate::state::scroll_offset(sel_row, grid_rows, fit, browse.offset.get());
     browse.offset.set(off);
@@ -3955,12 +3979,23 @@ fn render_album_grid(f: &mut Frame, area: Rect, state: &TuiState) {
                 width: cover_w.min(cap_w),
                 height: rows.min(bottom - y),
             };
-            let lines = match state.grid_art.get(&r.uri).and_then(|a| a.as_ref()) {
-                Some(a) => a.lines(cover.width as usize, cover.height as usize),
-                None => crate::sigil::Sigil::build(&r.uri, None, state.term_bg, state.truecolor)
-                    .lines(cover.width as usize, cover.height as usize),
-            };
-            f.render_widget(Paragraph::new(lines), cover);
+            // The same image path as the deck: a native-pixel sixel where the terminal
+            // draws one, cell art otherwise (and for a cover cut by the bottom edge,
+            // which the gate refuses rather than squashing).
+            match state.grid_art.get(&r.uri).and_then(|a| a.as_ref()) {
+                Some(a) if cover.height == rows && render_sixel_art(f, cover, a, state) => {}
+                Some(a) => f.render_widget(
+                    Paragraph::new(a.lines(cover.width as usize, cover.height as usize)),
+                    cover,
+                ),
+                None => f.render_widget(
+                    Paragraph::new(
+                        crate::sigil::Sigil::build(&r.uri, None, state.term_bg, state.truecolor)
+                            .lines(cover.width as usize, cover.height as usize),
+                    ),
+                    cover,
+                ),
+            }
             if r.uri.starts_with("album/") {
                 visible.push(r.uri.clone());
             }
@@ -4006,17 +4041,58 @@ fn render_album_grid(f: &mut Frame, area: Rect, state: &TuiState) {
     *state.grid_visible.borrow_mut() = visible;
 }
 
-/// Does the body have room for the cover grid? Below this a grid shows a handful of
-/// albums where the list shows a screenful (the redesign's list-yield bar: at least
-/// 16 album rows at 80x24), so a small terminal keeps the dense list and a real-size
-/// one gets covers.
-fn grid_fits(body: Rect) -> bool {
-    body.width >= GRID_MIN_W && body.height >= GRID_MIN_H
+/// The cover grid's layout for a body `area` (below its header): cover rows, cover and
+/// caption widths, the cell pitch, and how many cells fit across and down. ONE function
+/// so the gate that picks grid-or-list and the renderer cannot disagree.
+struct GridGeom {
+    rows: u16,
+    cover_w: u16,
+    cap_w: u16,
+    cell_w: u16,
+    cell_h: u16,
+    cols: usize,
+    fit: usize,
 }
 
-/// Minimum body size for the cover grid, in cells.
-const GRID_MIN_W: u16 = 90;
+fn grid_geom(area: Rect, held_known: bool, cell_px: Option<(u16, u16)>) -> GridGeom {
+    let avail_rows = u16::from(held_known);
+    let rows = grid_cover_rows(area.height, avail_rows);
+    let cover_w = square_art_cols(rows, cell_px).max(1);
+    // A caption narrower than this names almost nothing, so a small cover sits
+    // centred in a cell at least this wide rather than the name shrinking with it.
+    let cap_w = cover_w.max(GRID_CAPTION_MIN);
+    let cell_w = cap_w + 2;
+    // Cover, caption, availability (when the store answered), one row of air.
+    let cell_h = rows + 2 + avail_rows;
+    let cols = ((area.width + 2) / cell_w).max(1) as usize;
+    let fit = ((area.height / cell_h) as usize).max(1);
+    GridGeom { rows, cover_w, cap_w, cell_w, cell_h, cols, fit }
+}
+
+/// Does the body have room for the cover grid? Width is decided from the grid's OWN
+/// layout: at least [`GRID_MIN_COLS`] covers across and [`GRID_MIN_ROWS`] down, whole,
+/// in a body at least [`GRID_MIN_H`] rows tall.
+///
+/// The width used to be a fixed 90 cells, and that hid every cover from
+/// the person it was built for: a HiDPI laptop at a comfortable font gives the body
+/// about 85 columns, which lays out four covers across with room to spare, but sat
+/// under the bar, so Albums stayed a text list. Shrinking the font crossed it, which is
+/// exactly the reported "the covers only appear after Ctrl -". A cell count is a
+/// stand-in for the question; how many covers fit IS the question.
+fn grid_fits(body: Rect, state: &TuiState) -> bool {
+    let (_, area) = body_header(body);
+    let g = grid_geom(area, state.albums.held_known, state.sixel_cell_px);
+    body.height >= GRID_MIN_H && g.cols >= GRID_MIN_COLS && g.fit >= GRID_MIN_ROWS
+}
+
+/// The height floor stays: a short body (80x24 leaves about 14 rows) shows two rows
+/// of covers where the list shows a screenful, and there the list wins (the
+/// redesign's list-yield bar). Width was the bar that misjudged real layouts.
 const GRID_MIN_H: u16 = 20;
+
+/// Fewest covers across and whole rows down for the grid to beat the list.
+const GRID_MIN_COLS: usize = 3;
+const GRID_MIN_ROWS: usize = 2;
 
 /// The narrowest a grid caption gets, in cells (see [`render_album_grid`]).
 const GRID_CAPTION_MIN: u16 = 14;
@@ -4578,70 +4654,13 @@ fn find_row_line(
     Line::from(spans)
 }
 
-/// Draw `art` into `rect` as a SIXEL image, or return false to let the caller fall back
-/// to the cell renderers.
-///
-/// THE REDRAW POLICY LIVES HERE. The payload is written as the SYMBOL of the rect's
-/// top-left cell and every other cell of the rect is blank and SKIPPED. Two things fall
-/// out of that, and both are the point:
-///
-///   - It is re-sent exactly when that cell's value changes, which means when the cover
-///     changes or the pane geometry changes, and never otherwise. The draw loop runs at
-///     up to 20 fps with an animated wave, so the frame diff is never empty; writing the
-///     payload out of band would push it every frame at a terminal that deliberately
-///     shortens its processing slice after decoding an image.
-///
-///   - Skipped cells emit NOTHING on the wire, so the rest of the frame cannot print
-///     into the image. That is not an optimisation here: images are cell-anchored in
-///     this terminal, so one printed character permanently takes that cell away from
-///     the image and eats a hole in the cover.
-///
-/// Skip has to be re-applied every frame because the buffer is reset between frames.
-fn render_sixel_art(
-    f: &mut Frame,
-    rect: Rect,
-    art: &crate::art::AlbumArt,
-    cell_px: Option<(u16, u16)>,
-    gen: bool,
-    held: &std::cell::RefCell<Option<crate::state::SixelHeld>>,
-    covered: bool,
-) -> bool {
-    let Some(payload) = sixel_payload(f, rect, art, cell_px) else {
+/// Place `art` as a native-pixel sixel in `rect`, or return false (sixel off, the cell
+/// size unknown, or the rect would truncate or scroll) so the caller draws cell art.
+fn render_sixel_art(f: &mut Frame, rect: Rect, art: &crate::art::AlbumArt, state: &TuiState) -> bool {
+    let Some(payload) = sixel_payload(f, rect, art, state.sixel_cell_px) else {
         return false;
     };
-    let cw_ch = cell_px.unwrap_or((0, 0));
-
-    // A trailing SGR reset when the generation is flipped: it renders as nothing at all,
-    // and its only job is to make this frame's symbol differ from the one the diff
-    // already sent, which is what forces a covered image to be re-sent (see
-    // `TuiState::sixel_gen`).
-    // While an overlay is drawn, PIN the symbol to what is already on screen: a cover
-    // that changes under a popup would otherwise re-send the image straight over it (see
-    // `TuiState::sixel_held`). Otherwise take the current payload, with the generation
-    // mixed in as a trailing SGR reset that renders as nothing and exists only to differ
-    // from what the diff already sent.
-    //
-    // The pin is only valid for the geometry it was encoded for. A resize while the
-    // overlay is up moves or rescales the pane, and the pinned payload would then be
-    // emitted at a new anchor with the OLD pixel size - a mis-sized image, and drawn
-    // over the popup to boot. There is no correct sixel to send under a popup, so fall
-    // back to the cell renderer until it closes; the close frame flips the generation
-    // and re-sends a payload encoded for the new geometry.
-    let geometry = (rect, cw_ch);
-    let pinned = match (covered, held.borrow().as_ref()) {
-        (true, Some(h)) if h.geometry == geometry => Some(h.payload.clone()),
-        (true, Some(_)) => return false,
-        _ => None,
-    };
-    let symbol: String = match pinned {
-        Some(p) => p,
-        None if gen => format!("{payload}\x1b[0m"),
-        None => payload.to_string(),
-    };
-    if !covered {
-        *held.borrow_mut() = Some(crate::state::SixelHeld { geometry, payload: symbol.clone() });
-    }
-    write_sixel_cells(f, rect, symbol);
+    place_sixel(f, state, rect, payload, false);
     true
 }
 
@@ -4686,10 +4705,11 @@ fn paint_sixel_rows(
     f: &mut Frame,
     rect: Rect,
     art: &crate::art::AlbumArt,
-    cell_px: Option<(u16, u16)>,
+    state: &TuiState,
     skip_rows: u16,
     full_rows: u16,
 ) -> bool {
+    let cell_px = state.sixel_cell_px;
     let full = Rect { height: full_rows, ..rect };
     // The geometry gate (protocol on, cell size known, the visible rect on screen) is
     // the same as an unscrolled cover's; only the encoded band differs.
@@ -4706,26 +4726,99 @@ fn paint_sixel_rows(
     if payload.is_empty() {
         return false;
     }
-    write_sixel_cells(f, rect, payload.to_string());
+    place_sixel(f, state, rect, payload, true);
     true
 }
 
-/// Put `payload` in `rect`'s top-left cell and blank-and-skip every other cell of it.
-fn write_sixel_cells(f: &mut Frame, rect: Rect, payload: String) {
+/// Record an image for `rect` and blank-and-skip every cell of it.
+///
+/// Skipped cells are never drawn, so nothing ratatui sends can land inside the image
+/// and eat a hole in it (images are cell-anchored in this terminal). And because a
+/// skipped cell differs from a drawn one, the frame that stops placing the image draws
+/// real content over the whole rect, which is what erases it.
+fn place_sixel(f: &mut Frame, state: &TuiState, rect: Rect, payload: std::sync::Arc<str>, on_top: bool) {
     let buf = f.buffer_mut();
     for y in rect.y..rect.y + rect.height {
         for x in rect.x..rect.x + rect.width {
             let cell = &mut buf[(x, y)];
-            if x == rect.x && y == rect.y {
-                // The one cell that carries the payload. Not skipped, so the diff sees
-                // it change when the cover or the geometry does.
-                cell.set_symbol(&payload);
-            } else {
-                cell.reset();
-                cell.set_skip(true);
-            }
+            cell.reset();
+            cell.set_skip(true);
         }
     }
+    state.sixel_frame.borrow_mut().push(crate::state::SixelPlacement { rect, payload, on_top });
+}
+
+/// What the terminal is showing, image-wise, and so what each frame has to send.
+///
+/// The images live OUTSIDE ratatui's diff: after every draw the loop hands this the
+/// frame's placements and writes exactly what [`SixelScreen::plan`] returns. A
+/// placement is sent when it is new (an image that was not at that rect with that
+/// payload last frame: a cover that arrived, a selection that scrolled the grid, a tab
+/// switched to), and everything is re-sent when the screen was cleared or an overlay
+/// just closed, because both leave holes no diff knows about. Driven by state, never by
+/// resize: a cover that lands while nothing else moves is drawn on that frame.
+///
+/// While an overlay is drawn, images UNDER it are held back: sending one would paint
+/// over the popup, and ratatui would never repair those cells. The close re-sends.
+#[derive(Default)]
+pub struct SixelScreen {
+    shown: Vec<crate::state::SixelPlacement>,
+    covered: bool,
+    force: bool,
+}
+
+impl SixelScreen {
+    /// The screen was cleared (resize, geometry change): every image must be re-sent.
+    pub fn invalidate(&mut self) {
+        self.force = true;
+    }
+
+    /// Fold in this frame's placements; return the ones to send, in draw order.
+    pub fn plan(
+        &mut self,
+        frame: Vec<crate::state::SixelPlacement>,
+        covered: bool,
+    ) -> Vec<crate::state::SixelPlacement> {
+        let uncovered_now = self.covered && !covered;
+        self.covered = covered;
+        let force = std::mem::take(&mut self.force) || uncovered_now;
+        let same = |a: &crate::state::SixelPlacement, b: &crate::state::SixelPlacement| {
+            a.rect == b.rect
+                && (std::sync::Arc::ptr_eq(&a.payload, &b.payload) || a.payload == b.payload)
+        };
+        let mut send = Vec::new();
+        let mut next = Vec::new();
+        for p in frame {
+            if covered && !p.on_top {
+                continue;
+            }
+            if force || !self.shown.iter().any(|s| same(s, &p)) {
+                send.push(p.clone());
+            }
+            next.push(p);
+        }
+        if covered {
+            // What sits under the popup is still on screen; keep it, the close
+            // re-sends everything anyway.
+            next.extend(self.shown.drain(..).filter(|s| !s.on_top));
+        }
+        self.shown = next;
+        send
+    }
+}
+
+/// Write planned images to the terminal: move to each rect's top-left cell, send the
+/// payload. The next frame's draw starts with an explicit cursor move, so where the
+/// terminal leaves the cursor after an image does not matter.
+pub fn emit_sixels(out: &mut impl std::io::Write, send: &[crate::state::SixelPlacement]) -> std::io::Result<()> {
+    if send.is_empty() {
+        return Ok(());
+    }
+    for p in send {
+        write!(out, "\x1b[{};{}H", p.rect.y + 1, p.rect.x + 1)?;
+        out.write_all(p.payload.as_bytes())?;
+    }
+    out.flush()
 }
 
 #[cfg(test)]
@@ -4734,15 +4827,9 @@ mod sixel_render_tests {
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
-    fn payloads(t: &Terminal<TestBackend>) -> Vec<(u16, u16, String)> {
-        let buf = t.backend().buffer();
-        let w = buf.area.width;
-        buf.content()
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.symbol().starts_with("\x1bP"))
-            .map(|(i, c)| ((i as u16) % w, (i as u16) / w, c.symbol().to_string()))
-            .collect()
+    /// The images the last frame placed, as (x, y, payload).
+    fn payloads(s: &TuiState) -> Vec<(u16, u16, String)> {
+        s.sixel_frame.borrow().iter().map(|p| (p.rect.x, p.rect.y, p.payload.to_string())).collect()
     }
 
     /// The info card's cover must be drawn at the SAME fidelity as Now Playing.
@@ -4752,7 +4839,7 @@ mod sixel_render_tests {
     /// card always used the sextant cell renderer (20x10 cells, ~40x30 effective
     /// pixels). With sixel available the card now carries its own native-pixel sixel,
     /// encoded from the card's art, placed inside the popup - and the Now Playing
-    /// image stays pinned to the payload already on screen.
+    /// image is held, not re-sent over the card.
     #[test]
     fn the_info_card_cover_is_a_sixel_when_the_terminal_draws_sixel() {
         let mut terminal = Terminal::new(TestBackend::new(129, 40)).unwrap();
@@ -4764,18 +4851,22 @@ mod sixel_render_tests {
         s.now.title = Some("The Peacocks".into());
         s.now.state = Some("play".into());
         terminal.draw(|f| render(f, &s)).unwrap();
-        let np = payloads(&terminal);
+        let np = payloads(&s);
         assert_eq!(np.len(), 1, "only the Now Playing cover before the card opens");
 
         s.card = Some(vec![("title".into(), "Loro".into())]);
         s.card_art = Some(crate::art::AlbumArt::for_test_solid([200, 40, 40]));
         terminal.draw(|f| render(f, &s)).unwrap();
-        let all = payloads(&terminal);
+        let all = payloads(&s);
         assert_eq!(all.len(), 2, "the card adds its own sixel: {:?}", all.iter().map(|p| (p.0, p.1)).collect::<Vec<_>>());
         let card = all.iter().find(|p| (p.0, p.1) != (np[0].0, np[0].1)).expect("a second anchor");
         assert_ne!(card.2, np[0].2, "encoded from the card's art, not the playing cover");
-        let still = all.iter().find(|p| (p.0, p.1) == (np[0].0, np[0].1)).unwrap();
-        assert_eq!(still.2, np[0].2, "Now Playing stays pinned while the card is up");
+        assert!(all.iter().any(|p| (p.0, p.1, &p.2) == (np[0].0, np[0].1, &np[0].2)), "Now Playing unchanged");
+        let mut screen = SixelScreen::default();
+        screen.plan(vec![], false);
+        let sent = screen.plan(s.sixel_frame.borrow().clone(), s.sixel_covered.get());
+        assert_eq!(sent.len(), 1, "under the card only the card's own cover is sent");
+        assert!(sent[0].on_top);
         // Square on real cell pixels: 10 rows of 17px wants 21 columns of 8px, and the
         // payload is encoded at exactly that native size.
         assert!(card.2.contains("\"1;1;168;170"), "a square 168x170 px card cover, even on a one-row card");
@@ -4794,14 +4885,14 @@ mod sixel_render_tests {
         s.card_art = Some(crate::art::AlbumArt::for_test_solid([200, 40, 40]));
         terminal.draw(|f| render(f, &s)).unwrap();
         assert!(s.card_scroll.max.get() > 0, "the card scrolls at this height");
-        let top = payloads(&terminal);
+        let top = payloads(&s);
         assert_eq!(top.len(), 1, "unscrolled: the cover is a sixel");
         // A 129x16 terminal: the 14-row inner box shows all 10 cover rows.
         assert!(top[0].2.contains("\"1;1;168;170"), "the whole cover at native size");
 
         s.card_scroll.scroll = 3;
         terminal.draw(|f| render(f, &s)).unwrap();
-        let p = payloads(&terminal);
+        let p = payloads(&s);
         assert_eq!(p.len(), 1, "scrolled: still one sharp sixel, not cell art");
         assert_eq!((p[0].0, p[0].1), (top[0].0, top[0].1), "anchored at the first inner row");
         // 7 of 10 rows visible: 7 x 17 = 119 px tall, same 168 px width.
@@ -4815,7 +4906,7 @@ mod sixel_render_tests {
         // Scrolled past the cover entirely: nothing to draw.
         s.card_scroll.scroll = 10;
         terminal.draw(|f| render(f, &s)).unwrap();
-        assert!(payloads(&terminal).is_empty(), "no cover rows in view, no sixel");
+        assert!(payloads(&s).is_empty(), "no cover rows in view, no sixel");
     }
 
     /// Without an image protocol (no cell pixel size) the card falls back to cell art.
@@ -4828,112 +4919,24 @@ mod sixel_render_tests {
         s.card_art = Some(crate::art::AlbumArt::for_test_solid([200, 40, 40]));
         s.card_scroll.scroll = 3;
         terminal.draw(|f| render(f, &s)).unwrap();
-        assert!(payloads(&terminal).is_empty(), "no protocol, no sixel");
+        assert!(payloads(&s).is_empty(), "no protocol, no sixel");
     }
 
     fn art() -> crate::art::AlbumArt {
         crate::art::AlbumArt::for_test_solid([200, 60, 60])
     }
 
-    /// An overlay that covers the cover must leave the image REPAINTED, not holed.
-    ///
-    /// A sixel image is cell-anchored: a popup drawn over it prints text into cells the
-    /// terminal is showing pixels in, and those pixels are destroyed. Closing the popup
-    /// restores the buffer to blank-and-skipped, and the backend never draws a skipped
-    /// cell - so unless the PAYLOAD cell changes, ratatui's diff concludes there is
-    /// nothing to send and the cover keeps the popup's silhouette punched out of it
-    /// until the track changes.
-    ///
-    /// This drives three real frames through a real `Terminal`, so it is ratatui's own
-    /// diff answering, not an assertion about our intent. Without the fix the frame-3
-    /// payload is byte-identical to frame 1 and this fails on the last assert.
-    #[test]
-    fn an_overlay_over_the_cover_forces_the_image_to_be_resent_when_it_closes() {
-        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
-        let mut s = TuiState::new();
+    fn playing(s: &mut TuiState) {
         s.sixel_cell_px = Some((8, 17));
         s.art = Some(art());
         s.now.file = Some("song/1".into());
         s.art_album = Some(s.album_identity());
         s.now.title = Some("Future Proof".into());
         s.now.state = Some("play".into());
-
-        let payload_of = |t: &Terminal<TestBackend>| -> Option<String> {
-            let buf = t.backend().buffer();
-            buf.content()
-                .iter()
-                .map(|c| c.symbol().to_string())
-                .find(|sym| sym.starts_with("\x1bP"))
-        };
-
-        // Frame 1: no overlay. The image is on screen.
-        terminal.draw(|f| render(f, &s)).unwrap();
-        let first = payload_of(&terminal).expect("the cover is drawn as a sixel payload");
-
-        // Frame 2: the menu is open over it, which is what destroys the pixels.
-        s.menu = Some(crate::menu::Menu::new(
-            crate::menu::Target {
-                kind: crate::menu::TargetKind::LibrarySong,
-                origin: crate::menu::Origin::Queue { pos: 0 },
-                label: "Future Proof".into(),
-                uri: Some("song/s1".into()),
-                album_uri: Some("album/a1".into()),
-                artist: Some("Massive Attack".into()),
-                artist_uri: None,
-                match_uri: None,
-            },
-            1,
-        ));
-        terminal.draw(|f| render(f, &s)).unwrap();
-        assert!(s.sixel_covered.get(), "the frame recorded that an overlay covered it");
-
-        // Frame 3: the menu closes. The payload must DIFFER from frame 1, because that
-        // difference is the only thing that makes the diff re-send the image.
-        s.menu = None;
-        terminal.draw(|f| render(f, &s)).unwrap();
-        let third = payload_of(&terminal).expect("the cover is still drawn");
-        assert_ne!(
-            first, third,
-            "the payload cell must change on the frame the overlay closes, or the diff \
-             never re-sends the image and the holes stay"
-        );
-        // And the change is invisible: same image, plus an SGR reset that renders as
-        // nothing. Anything else would be a different picture, not a repaint.
-        assert!(third.starts_with(&first) || first.starts_with(&third));
     }
 
-    /// A cover that changes UNDER an open popup must not re-send the image.
-    ///
-    /// The failure this pins is silent and self-healing, which is what makes it easy to
-    /// dismiss: a track advances while the menu is open, the payload cell is not under
-    /// the popup so its symbol changes, the diff re-sends the image, and the terminal
-    /// paints the new cover's pixels straight over the popup. ratatui never repairs it -
-    /// the popup's own cells did not change, so it does not redraw them - and the box
-    /// stays erased until some later keypress happens to dirty those rows.
-    ///
-    /// Measured at the buffer, which is what the diff reads: while an overlay is drawn
-    /// the payload symbol must be IDENTICAL frame to frame, whatever the cover does.
-    #[test]
-    fn a_cover_that_changes_under_an_open_popup_is_not_resent_over_it() {
-        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
-        let mut s = TuiState::new();
-        s.sixel_cell_px = Some((8, 17));
-        s.now.state = Some("play".into());
-        s.now.title = Some("A".into());
-        s.art = Some(art());
-        s.now.file = Some("song/1".into());
-        s.art_album = Some(s.album_identity());
-
-        let payload_of = |t: &Terminal<TestBackend>| -> Option<String> {
-            t.backend().buffer().content().iter()
-                .map(|c| c.symbol().to_string())
-                .find(|sym| sym.starts_with("\x1bP"))
-        };
-
-        terminal.draw(|f| render(f, &s)).unwrap();
-        assert!(payload_of(&terminal).is_some(), "the cover is drawn as a sixel payload");
-
-        s.menu = Some(crate::menu::Menu::new(
+    fn menu() -> crate::menu::Menu {
+        crate::menu::Menu::new(
             crate::menu::Target {
                 kind: crate::menu::TargetKind::LibrarySong,
                 origin: crate::menu::Origin::NowPlaying,
@@ -4945,136 +4948,138 @@ mod sixel_render_tests {
                 match_uri: None,
             },
             0,
-        ));
-        terminal.draw(|f| render(f, &s)).unwrap();
-        let under_popup = payload_of(&terminal);
+        )
+    }
 
-        // The track advances while the menu is still up: a DIFFERENT cover.
+    /// Draw a frame and return what the screen model sends for it.
+    fn frame(t: &mut Terminal<TestBackend>, s: &TuiState, screen: &mut SixelScreen) -> Vec<String> {
+        t.draw(|f| render(f, s)).unwrap();
+        screen
+            .plan(s.sixel_frame.borrow().clone(), s.sixel_covered.get())
+            .into_iter()
+            .map(|p| p.payload.to_string())
+            .collect()
+    }
+
+    /// An image is sent once, not per frame: the loop redraws at up to 20 fps and an
+    /// unchanged cover must cost nothing after the first frame.
+    #[test]
+    fn an_unchanged_cover_is_sent_once() {
+        let mut t = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        let mut s = TuiState::new();
+        playing(&mut s);
+        let mut screen = SixelScreen::default();
+        assert_eq!(frame(&mut t, &s, &mut screen).len(), 1, "the first frame sends the cover");
+        assert!(frame(&mut t, &s, &mut screen).is_empty(), "an identical frame sends nothing");
+        screen.invalidate();
+        assert_eq!(frame(&mut t, &s, &mut screen).len(), 1, "a cleared screen re-sends it");
+    }
+
+    /// An overlay holds images back, and its close re-sends them: the popup printed
+    /// into cells the image occupied, and only a re-send fills those holes.
+    #[test]
+    fn an_overlay_holds_images_and_its_close_resends_them() {
+        let mut t = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        let mut s = TuiState::new();
+        playing(&mut s);
+        let mut screen = SixelScreen::default();
+        assert_eq!(frame(&mut t, &s, &mut screen).len(), 1);
+        s.menu = Some(menu());
+        assert!(frame(&mut t, &s, &mut screen).is_empty(), "nothing is sent while the menu is up");
+        assert!(s.sixel_covered.get());
+        s.menu = None;
+        assert_eq!(frame(&mut t, &s, &mut screen).len(), 1, "the close re-sends the cover");
+    }
+
+    /// A cover that changes UNDER an open popup is not sent over it; the close sends
+    /// the CURRENT cover, at the current geometry (a resize under the popup included).
+    #[test]
+    fn a_cover_that_changes_under_a_popup_waits_for_the_close() {
+        let mut t = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        let mut s = TuiState::new();
+        playing(&mut s);
+        let mut screen = SixelScreen::default();
+        let first = frame(&mut t, &s, &mut screen);
+        s.menu = Some(menu());
+        frame(&mut t, &s, &mut screen);
         s.art = Some(crate::art::AlbumArt::for_test_solid([20, 40, 220]));
-        s.now.file = Some("song/1".into());
         s.art_album = Some(s.album_identity());
-        terminal.draw(|f| render(f, &s)).unwrap();
-        assert_eq!(
-            under_popup,
-            payload_of(&terminal),
-            "the payload must be pinned while a popup is drawn, or the image is re-sent \
-             over it"
-        );
-
-        // Closing the popup re-sends, and now it is the CURRENT cover, not the pinned one.
+        t.backend_mut().resize(129, 40);
+        t.resize(Rect::new(0, 0, 129, 40)).unwrap();
+        assert!(frame(&mut t, &s, &mut screen).is_empty(), "held under the popup");
         s.menu = None;
-        terminal.draw(|f| render(f, &s)).unwrap();
-        let after = payload_of(&terminal);
-        assert_ne!(under_popup, after, "the close frame re-sends the image");
-        assert!(after.is_some(), "and there is still a cover on screen");
+        let after = frame(&mut t, &s, &mut screen);
+        assert_eq!(after.len(), 1);
+        assert_ne!(after, first, "the current cover at the new geometry, not the old one");
     }
 
-    /// m2zhfld: the pin is keyed on GEOMETRY too. Resizing while a popup is open must
-    /// never emit the held payload, which was encoded for the old pixel size; the pane
-    /// falls back to cells under the popup, and the close re-sends at the new size.
+    /// No payload ever enters ratatui's buffer: every cell of the image rect is skipped
+    /// (so nothing is drawn into the image) and the image is recorded beside the frame.
     #[test]
-    fn a_resize_under_an_open_popup_never_emits_the_stale_geometry_payload() {
-        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+    fn an_image_rect_is_all_skipped_cells_and_one_placement() {
+        let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
         let mut s = TuiState::new();
         s.sixel_cell_px = Some((8, 17));
-        s.now.state = Some("play".into());
-        s.now.title = Some("A".into());
-        s.art = Some(art());
-        s.now.file = Some("song/1".into());
-        s.art_album = Some(s.album_identity());
-        let payload_of = |t: &Terminal<TestBackend>| -> Option<String> {
-            t.backend().buffer().content().iter()
-                .map(|c| c.symbol().to_string())
-                .find(|sym| sym.starts_with("\x1bP"))
-        };
-        terminal.draw(|f| render(f, &s)).unwrap();
-        let before = payload_of(&terminal).expect("the cover is drawn as a sixel payload");
-
-        s.menu = Some(crate::menu::Menu::new(
-            crate::menu::Target {
-                kind: crate::menu::TargetKind::LibrarySong,
-                origin: crate::menu::Origin::NowPlaying,
-                label: "A".into(),
-                uri: Some("song/s1".into()),
-                album_uri: None,
-                artist: None,
-                artist_uri: None,
-                match_uri: None,
-            },
-            0,
-        ));
-        terminal.draw(|f| render(f, &s)).unwrap();
-
-        // The terminal is resized with the popup still up, wide enough that the deck
-        // becomes the rail and the cover changes size (a strip-to-strip resize keeps
-        // the strip's cover geometry, so its pin would rightly still hold).
-        terminal.backend_mut().resize(129, 40);
-        terminal.resize(Rect::new(0, 0, 129, 40)).unwrap();
-        terminal.draw(|f| render(f, &s)).unwrap();
-        assert_ne!(
-            payload_of(&terminal).as_deref(),
-            Some(before.as_str()),
-            "the payload encoded for the old geometry must not be emitted at the new one"
-        );
-
-        s.menu = None;
-        terminal.draw(|f| render(f, &s)).unwrap();
-        let after = payload_of(&terminal).expect("the close frame re-sends the cover");
-        assert_ne!(after, before, "re-encoded for the new geometry");
-    }
-
-    /// The payload goes in ONE cell and every other cell of the rect is skipped.
-    ///
-    /// Both halves matter. The payload cell is what the frame diff watches, so it
-    /// must not be skipped; the rest must be, because skipped cells emit nothing and
-    /// images are cell-anchored in this terminal - a single character printed into
-    /// the rect permanently takes that cell away from the image.
-    #[test]
-    fn payload_occupies_one_cell_and_the_rest_are_skipped() {
-        let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
         let a = art();
         let rect = Rect { x: 2, y: 1, width: 8, height: 4 };
-
-        // Assert on RATATUI's buffer, inside the closure. The backend's buffer is
-        // what was actually drawn, and `skip` exists precisely to stop a cell being
-        // drawn, so a skipped cell never appears there at all.
         terminal
             .draw(|f| {
-                assert!(render_sixel_art(f, rect, &a, Some((8, 17)), false, &std::cell::RefCell::new(None), false));
-
+                assert!(render_sixel_art(f, rect, &a, &s));
                 let buf = f.buffer_mut();
-
-                let payload = buf[(rect.x, rect.y)].symbol().to_string();
-                assert!(payload.starts_with("\x1bP"), "top-left cell must carry the DCS");
-                assert!(!buf[(rect.x, rect.y)].skip, "the payload cell must NOT be skipped");
-
                 for y in rect.y..rect.y + rect.height {
                     for x in rect.x..rect.x + rect.width {
-                        if x == rect.x && y == rect.y {
-                            continue;
-                        }
                         assert!(buf[(x, y)].skip, "cell {x},{y} in the art rect must be skipped");
                     }
                 }
+                assert!(buf.content().iter().all(|c| !c.symbol().starts_with("\x1bP")));
             })
             .unwrap();
+        let placed = s.sixel_frame.borrow();
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].rect, rect);
+        assert!(placed[0].payload.contains("\"1;1;64;68"), "native pixels for the rect");
+    }
 
-        // And the consequence that actually matters: the skipped cells emitted
-        // nothing, so the backend never received anything in the art rect beyond
-        // the payload cell.
-        let drawn = terminal.backend().buffer().clone();
-        for y in rect.y..rect.y + rect.height {
-            for x in rect.x..rect.x + rect.width {
-                if x == rect.x && y == rect.y {
-                    continue;
-                }
-                assert_eq!(
-                    drawn[(x, y)].symbol(),
-                    " ",
-                    "cell {x},{y} was drawn into the image and would eat a hole in it"
-                );
-            }
-        }
+    /// The regression this path exists for: a grid cover that ARRIVES while nothing
+    /// else changes (no key, no resize) is sent on that very frame.
+    #[test]
+    fn a_grid_cover_that_arrives_is_sent_without_a_resize() {
+        let mut t = Terminal::new(TestBackend::new(110, 40)).unwrap();
+        let mut s = TuiState::new();
+        s.sixel_cell_px = Some((9, 19));
+        s.screen = Screen::Albums;
+        s.albums.rows = (0..12)
+            .map(|i| crate::state::BrowseRow {
+                label: format!("A{i}"),
+                uri: format!("album/{i}"),
+                is_dir: true,
+                song_count: None,
+                artist: None,
+                album_uri: None,
+                artist_uri: None,
+                on_disk: None,
+            })
+            .collect();
+        let mut screen = SixelScreen::default();
+        assert!(frame(&mut t, &s, &mut screen).is_empty(), "no cover yet: sigils, no images");
+        s.grid_art.insert("album/1".into(), Some(art()));
+        let sent = frame(&mut t, &s, &mut screen);
+        assert_eq!(sent.len(), 1, "the arrived cover is sent on its own frame");
+        assert!(frame(&mut t, &s, &mut screen).is_empty(), "and only once");
+    }
+
+    /// The reported layout: a HiDPI laptop at a comfortable font gives the body about
+    /// 85 columns. That lays out several covers across, so it must be the grid, not the
+    /// text list it used to fall back to under a fixed 90-column bar.
+    #[test]
+    fn an_85_column_body_is_a_cover_grid() {
+        let s = TuiState::new();
+        assert!(grid_fits(Rect::new(0, 0, 85, 31), &s));
+        let mut px = TuiState::new();
+        px.sixel_cell_px = Some((9, 19));
+        assert!(grid_fits(Rect::new(0, 0, 85, 31), &px));
+        assert!(!grid_fits(Rect::new(0, 0, 40, 31), &px), "too narrow for three covers");
+        assert!(!grid_fits(Rect::new(0, 0, 85, 9), &px), "too short for two rows");
     }
 
     /// The redraw policy: an unchanged cover at an unchanged geometry must produce
@@ -5116,12 +5121,13 @@ mod sixel_render_tests {
         let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
         let a = art();
         let rect = Rect { x: 0, y: 0, width: 8, height: 4 };
+        let mut s = TuiState::new();
 
         // The window has not been allocated yet: no geometry, so no image.
         terminal
             .draw(|f| {
                 assert!(
-                    !render_sixel_art(f, rect, &a, None, false, &std::cell::RefCell::new(None), false),
+                    !render_sixel_art(f, rect, &a, &s),
                     "must refuse while the geometry is unknown"
                 );
             })
@@ -5129,13 +5135,13 @@ mod sixel_render_tests {
 
         // The compositor allocates it and a cell size appears. Nothing else
         // changed, and the image must now draw.
+        s.sixel_cell_px = Some((8, 17));
         terminal
             .draw(|f| {
                 assert!(
-                    render_sixel_art(f, rect, &a, Some((8, 17)), false, &std::cell::RefCell::new(None), false),
+                    render_sixel_art(f, rect, &a, &s),
                     "must draw once the geometry arrives"
                 );
-                assert!(f.buffer_mut()[(0, 0)].symbol().starts_with("\x1bP"));
             })
             .unwrap();
     }
@@ -5145,26 +5151,114 @@ mod sixel_render_tests {
     fn refuses_when_it_cannot_draw_safely() {
         let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
         let a = art();
+        let none = TuiState::new();
+        let mut s = TuiState::new();
+        s.sixel_cell_px = Some((8, 17));
 
         terminal
             .draw(|f| {
                 // No cell geometry: the terminal never told us how big a cell is.
-                assert!(!render_sixel_art(f, Rect { x: 0, y: 0, width: 8, height: 4 }, &a, None, false, &std::cell::RefCell::new(None), false));
+                assert!(!render_sixel_art(f, Rect { x: 0, y: 0, width: 8, height: 4 }, &a, &none));
 
                 // One column wide: the backend only emits MoveTo when the next cell
                 // is not (x+1, y), so the cell right of the payload has to exist.
-                assert!(!render_sixel_art(f, Rect { x: 0, y: 0, width: 1, height: 4 }, &a, Some((8, 17)), false, &std::cell::RefCell::new(None), false));
+                assert!(!render_sixel_art(f, Rect { x: 0, y: 0, width: 1, height: 4 }, &a, &s));
 
                 // Past the right edge: this terminal TRUNCATES a too-wide image
                 // rather than scaling it.
                 let w = f.area().width;
-                assert!(!render_sixel_art(f, Rect { x: w - 2, y: 0, width: 8, height: 4 }, &a, Some((8, 17)), false, &std::cell::RefCell::new(None), false));
+                assert!(!render_sixel_art(f, Rect { x: w - 2, y: 0, width: 8, height: 4 }, &a, &s));
 
                 // Last row: an image whose bottom lands on the bottom row scrolls
                 // the whole alternate screen.
                 let h = f.area().height;
-                assert!(!render_sixel_art(f, Rect { x: 0, y: h - 1, width: 8, height: 1 }, &a, Some((8, 17)), false, &std::cell::RefCell::new(None), false));
+                assert!(!render_sixel_art(f, Rect { x: 0, y: h - 1, width: 8, height: 1 }, &a, &s));
             })
             .unwrap();
+    }
+}
+
+
+#[cfg(test)]
+mod deck_layout_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn playing() -> TuiState {
+        let mut s = TuiState::new();
+        s.now.state = Some("play".into());
+        s.now.title = Some("Music for a Large Ensemble".into());
+        s.now.artist = Some("Steve Reich Ensemble".into());
+        s.now.album = Some("Reich: Octet - Music for a Large Ensemble - Violin Phase".into());
+        s.now.name = Some("From The Depths w/ Drakeford - Steve Reich: Writings On Music (1965-2000)".into());
+        s.now.file = Some("https://stream.example/live1".into());
+        s.now.volume = Some(56);
+        s.now.continuation = Some("similar".into());
+        s
+    }
+
+    fn screen(s: &TuiState, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| render(f, s)).unwrap();
+        let buf = t.backend().buffer();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Volume is on screen in EVERY deck shape: the rail (wide), the strip (below
+    /// the rail breakpoint), and the strip at the small and the smallest supported
+    /// sizes. It used to be the second thing the transport line shed, so the rail,
+    /// whose words are 31 cells wide, never showed it.
+    #[test]
+    fn volume_is_visible_at_every_breakpoint() {
+        let s = playing();
+        for (w, h, shape) in [(160, 45, "rail"), (RAIL_MIN_W, 30, "rail at the breakpoint"), (RAIL_MIN_W - 1, 30, "strip"), (80, 24, "strip 80x24"), (60, 20, "strip 60x20"), (40, 12, "strip 40x12")] {
+            let out = screen(&s, w, h);
+            assert!(out.contains("vol"), "{shape} {w}x{h} shows no volume:\n{out}");
+            assert!(out.contains("56%"), "{shape} {w}x{h} shows no level:\n{out}");
+        }
+    }
+
+    /// The rail reads by role: the station is a labelled source line, and "next up" is
+    /// its own section naming the actual next track when the queue has one.
+    #[test]
+    fn the_rail_labels_the_source_and_gives_next_up_its_own_section() {
+        let mut s = playing();
+        let out = screen(&s, 160, 45);
+        assert!(out.contains("on From The Depths"), "station is a labelled source:\n{out}");
+        assert!(out.contains("next up"), "{out}");
+        assert!(out.contains("radio: similar"), "radio intent when nothing is queued:\n{out}");
+
+        s.now.song = Some(0);
+        s.now.duration = Some(434.0);
+        s.now.elapsed = Some(100.0);
+        let item = |pos: usize, title: &str, artist: &str| hypodj_client::model::QueueItem {
+            pos,
+            title: title.into(),
+            artist: Some(artist.into()),
+            uri: Some(format!("song/{pos}")),
+            album_uri: None,
+            artist_uri: None,
+            details: vec![],
+        };
+        s.queue = vec![item(0, "Music for a Large Ensemble", "Steve Reich Ensemble"), item(1, "Octet", "Steve Reich")];
+        let out = screen(&s, 160, 45);
+        assert!(out.contains("Octet - Steve Reich"), "the actual next track:\n{out}");
+        assert!(out.contains('\u{2501}'), "a progress bar when the duration is known:\n{out}");
+    }
+}
+
+#[cfg(test)]
+mod crumb_tests {
+    #[test]
+    fn a_drilled_album_header_is_a_breadcrumb() {
+        let mut b = crate::state::Browse::new("albums/all", "Albums");
+        assert_eq!(b.crumbs(), "Albums");
+        b.stack.push(("albums/all".into(), 3));
+        b.title = "Octet".into();
+        assert_eq!(b.crumbs(), "Albums > Octet");
     }
 }
