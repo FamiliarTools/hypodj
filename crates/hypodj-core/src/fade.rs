@@ -197,6 +197,10 @@ pub enum FadeError {
     /// `from_db` or a `Db(target)` was NaN / infinite.
     #[error("non-finite dB input")]
     NonFinite,
+    /// The caller's install guard refused under the slot lock (a mood-volume ramp
+    /// finding his manual level already given). Nothing was disturbed.
+    #[error("declined: a manual level arrived first")]
+    Declined,
 }
 
 impl FadeSpec {

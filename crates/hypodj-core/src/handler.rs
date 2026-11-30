@@ -265,6 +265,10 @@ struct State {
     /// closure no-ops if `fade_epoch` moved on (a superseded straggler), so late
     /// writes from an aborted fade can never clobber the live gain.
     fade_epoch: u64,
+    /// The epoch of the fade slot's MOOD-VOLUME ramp, when the running fade is one:
+    /// `fading && mood_epoch == Some(fade_epoch)`. A newer mood ramp supersedes it
+    /// at once; any other fade is someone else's.
+    mood_epoch: Option<u64>,
     /// Is a fade envelope currently the source of truth for the reported volume?
     /// `true` from the instant a fade is installed until it completes / is
     /// cancelled. It is the SWITCH in [`State::reported_volume`]: when `false`,
@@ -1420,6 +1424,7 @@ impl Default for State {
             // 100 -> 0 dB; the committed logical target starts in sync too.
             logical_gain_db: 0.0,
             fade_epoch: 0,
+            mood_epoch: None,
             fading: false,
             pending_pause: false,
             // At rest the committed logical target IS the current baseline.
@@ -3335,7 +3340,10 @@ pub struct HypodjHandler {
     mood_volume: Mutex<crate::config::MoodVolumeConfig>,
     /// `Some(level)` when a manual volume change (his setvol / knob / MPRIS) has
     /// SUSPENDED mood-volume; the next explicit mood request lifts it.
-    mood_volume_suspended: Mutex<Option<u8>>,
+    mood_volume_suspended: Arc<Mutex<Option<u8>>>,
+    /// Bumped by every mood request, so a deferred ramp from an older request
+    /// (one waiting out its own play-now dip) knows it was overtaken.
+    mood_gen: AtomicU64,
     /// Station metadata hypodj learns for itself (ICY genre/description, heard
     /// artists/genres), searched by `searchall` (task wxpnbso). In-memory until the
     /// daemon registers a persistent store.
@@ -4308,7 +4316,8 @@ impl HypodjHandler {
             taste_path: Mutex::new(None),
             taste_build: tokio::sync::Mutex::new(()),
             mood_volume: Mutex::new(crate::config::MoodVolumeConfig::default()),
-            mood_volume_suspended: Mutex::new(None),
+            mood_volume_suspended: Arc::new(Mutex::new(None)),
+            mood_gen: AtomicU64::new(0),
             station_meta: Mutex::new(crate::station_meta::StationMetaStore::in_memory()),
             heard_dedupe_window_secs: AtomicU64::new(
                 crate::config::DEFAULT_HEARD_DEDUPE_WINDOW_SECS,
@@ -4586,7 +4595,7 @@ impl HypodjHandler {
                     }
                     Ok(n) => {
                         let title = self.current_song().map(|s| format!("\"{}\"", s.title));
-                        mood_ramp = self.mood_volume_follow(selector).await;
+                        mood_ramp = self.mood_volume_follow_play(selector).await;
                         PlanOutcome::Played { n, title, selector: selector_phrase(selector) }
                     }
                     Err(e) => PlanOutcome::Failed(e),
@@ -6450,44 +6459,68 @@ impl HypodjHandler {
     /// ONE fade slot (`FadeIntent::To`, non-committing until it lands) at the bounded
     /// rate - never a step. Returns the level the ramp drives to, so the caller's
     /// journal entry records that THIS action moved the level and its undo ramps it
-    /// back. Every skip is witnessed: off in config, a selector that names no need,
-    /// nothing playing, already there, his manual level arriving while a transition
-    /// settled, or a fade (a sleep) that is not ours to fight.
+    /// back. Never waits: a running mood ramp is superseded at once (a newer need
+    /// retargets it), any other fade is left alone. Every skip is witnessed.
     async fn mood_volume_follow(&self, selector: &Selector) -> Option<u8> {
+        let (mood, to) = self.mood_volume_begin(selector)?;
+        self.mood_volume_ramp(mood, to).await
+    }
+
+    /// The request half: config, the target, and lifting a suspension (this IS the
+    /// explicit mood request). Bumps the request generation, so a deferred ramp
+    /// from an older request knows it was overtaken.
+    fn mood_volume_begin(&self, selector: &Selector) -> Option<(crate::intelligence::Mood, u8)> {
         let (Selector::Mood(mood) | Selector::MoodInstrumental(mood)) = selector else { return None };
         let cfg = self.mood_volume.lock().unwrap().clone();
         if !cfg.enable {
             witness("mood volume: off in config; the level is yours");
             return None;
         }
-        // This IS the explicit mood request that lifts a suspension.
+        self.mood_gen.fetch_add(1, Ordering::SeqCst);
         if let Some(v) = self.mood_volume_suspended.lock().unwrap().take() {
             witness(format!("mood volume: resumed by this request (your manual level {v} had suspended it)"));
         }
-        // A transition the request itself started (the play-now dip and rise) holds
-        // the slot: let it land rather than supersede it.
-        let deadline = tokio::time::Instant::now() + MOOD_VOLUME_SETTLE;
-        while self.state.lock().unwrap().fading && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        Some((*mood, cfg.target(*mood)))
+    }
+
+    /// Is a fade running that is NOT the mood ramp (a track-change dip, a sleep, his
+    /// glide)?
+    fn other_fade_running(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.fading && st.mood_epoch != Some(st.fade_epoch)
+    }
+
+    /// The level half: start the ramp, or witness why not. The suspension is checked
+    /// again UNDER the slot lock (the install guard), so his setvol can never be
+    /// overridden however the two interleave.
+    async fn mood_volume_ramp(&self, mood: crate::intelligence::Mood, to: u8) -> Option<u8> {
+        if self.other_fade_running() {
+            witness("mood volume: another fade is running; the level is left to it");
+            return None;
         }
         if let Some(v) = *self.mood_volume_suspended.lock().unwrap() {
             witness(format!("mood volume: you set the level to {v} meanwhile; yours wins"));
-            return None;
-        }
-        if self.state.lock().unwrap().fading {
-            witness("mood volume: another fade is running; the level is left to it");
             return None;
         }
         if self.reported_play_state() != PlayState::Playing {
             witness("mood volume: nothing is playing; the level is left as it is");
             return None;
         }
-        let from = self.state.lock().unwrap().target_volume;
-        let to = cfg.target(*mood);
-        if from == to {
+        // Where the level IS: the live envelope when a mood ramp is moving it (its
+        // baseline is not committed until it lands), else the baseline.
+        let from = {
+            let st = self.state.lock().unwrap();
+            if st.fading && st.mood_epoch == Some(st.fade_epoch) {
+                db_to_mpv_volume(st.live_gain_db).round().clamp(0.0, 100.0) as u8
+            } else {
+                st.target_volume
+            }
+        };
+        if from == to && !self.state.lock().unwrap().fading {
             witness(format!("mood volume: already at {to}, the {} level", mood.label()));
             return None;
         }
+        let cfg = self.mood_volume.lock().unwrap().clone();
         let min = Duration::from_millis(self.fade_cfg.min_slew_ms);
         let max = Duration::from_secs(self.fade_cfg.max_dur_secs);
         let dur = cfg.ramp(from.abs_diff(to)).clamp(min, max.max(min));
@@ -6496,7 +6529,7 @@ impl HypodjHandler {
             dur,
             commit_logical: None,
         };
-        match self.start_fade_spec(req).await {
+        match self.start_fade_guarded(req, Some(self.mood_volume_suspended.clone())).await {
             Ok(()) => {
                 witness(format!(
                     "mood volume: ramping {from} -> {to} over {} for {} (a manual setvol wins)",
@@ -6505,11 +6538,41 @@ impl HypodjHandler {
                 ));
                 Some(to)
             }
+            Err(FadeError::Declined) => {
+                witness("mood volume: your manual level arrived first; yours wins");
+                None
+            }
             Err(e) => {
                 witness(format!("mood volume: the ramp was refused ({e}); the level is left as it is"));
                 None
             }
         }
+    }
+
+    /// The play-now follow: the play-now's OWN track-change dip holds the slot, so
+    /// the ramp is deferred until it lands (bounded by [`MOOD_VOLUME_SETTLE`]) on a
+    /// spawned task, never holding the client's reply. The journal still owns the
+    /// level it will drive to; a newer mood request or his manual level overtakes
+    /// the deferred ramp. With no dip in flight it ramps at once.
+    async fn mood_volume_follow_play(&self, selector: &Selector) -> Option<u8> {
+        let (mood, to) = self.mood_volume_begin(selector)?;
+        if !self.other_fade_running() {
+            return self.mood_volume_ramp(mood, to).await;
+        }
+        let me = self.self_ref.get().and_then(|w| w.upgrade())?;
+        let gen = self.mood_gen.load(Ordering::SeqCst);
+        witness(format!("mood volume: will ramp toward {to} for {} once this track change lands", mood.label()));
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + MOOD_VOLUME_SETTLE;
+            while me.other_fade_running() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if me.mood_gen.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            let _ = me.mood_volume_ramp(mood, to).await;
+        });
+        Some(to)
     }
 
     /// The measured songs nearest a need ([`crate::intelligence::nearest_measured`]),
@@ -10459,6 +10522,20 @@ impl HypodjHandler {
     /// [`FadeError`] (the slot is left empty). The terminal action lives in the
     /// spawned wrapper task, keeping [`run_fade`] pure.
     pub async fn start_fade_spec(&self, req: FadeRequest) -> Result<(), FadeError> {
+        self.start_fade_guarded(req, None).await
+    }
+
+    /// [`Self::start_fade_spec`] with an install GUARD for a mood-volume ramp: the
+    /// guard is read INSIDE the slot lock, before anything is aborted, so a manual
+    /// level that took (or is queued to take) the slot can never be overridden; a
+    /// refusal is [`FadeError::Declined`] with nothing disturbed. A guarded install
+    /// is tagged as the mood ramp (`State::mood_epoch`).
+    async fn start_fade_guarded(
+        &self,
+        req: FadeRequest,
+        guard: Option<Arc<Mutex<Option<u8>>>>,
+    ) -> Result<(), FadeError> {
+        let is_mood = guard.is_some();
         // A `stop` still fading out is a stop already given: no later fade (a setvol
         // glide, a pause) may supersede it and leave the deck playing. Land it first.
         let stopping = {
@@ -10510,6 +10587,9 @@ impl HypodjHandler {
             .fade
             .supersede(
                 move || {
+                    if guard.as_ref().is_some_and(|g| g.lock().unwrap().is_some()) {
+                        return Err(FadeError::Declined);
+                    }
                     let from_db = state_read.lock().unwrap().live_gain_db;
                     let (target, sub_jnd, terminal, clamp_dur_up) =
                         intent.resolve(from_db, ceiling, floor_db);
@@ -10535,6 +10615,7 @@ impl HypodjHandler {
                         let mut st = state_task.lock().unwrap();
                         st.fade_epoch += 1;
                         st.fading = true;
+                        st.mood_epoch = is_mood.then_some(st.fade_epoch);
                         if matches!(terminal, Terminal::StopRestore { .. }) {
                             // `fade out` is a STOP that takes its time: hold the head
                             // (the engine must never reload what this is stopping) and
@@ -35240,6 +35321,79 @@ mod tests {
         assert_eq!(r, Some(50));
         assert!(ev.iter().any(|e| e.contains("resumed by this request")), "{ev:?}");
         assert!(h.mood_volume_suspended.lock().unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adv41_a_second_mood_request_supersedes_its_own_ramp() {
+        let Some((h, _e)) = handler_with_null_player() else { return };
+        seed_queue(&h, 2).await;
+        h.play_for_test(0).await;
+        h.state.lock().unwrap().set_manual_volume(70, true);
+        let calm = Selector::Mood(crate::intelligence::Mood::CalmWarm);
+        assert_eq!(h.mood_volume_follow(&calm).await, Some(50));
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let t0 = tokio::time::Instant::now();
+        let motion = Selector::Mood(crate::intelligence::Mood::Motion);
+        let ((r, _), ev) = crate::journal::witnessing(async { (h.mood_volume_follow(&motion).await, ()) }).await;
+        let waited = t0.elapsed();
+        assert_eq!(r, Some(70), "a newer named need must retarget its own ramp; waited {waited:?}; {ev:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adv41_undo_of_mood_after_manual_setvol_keeps_his_level() {
+        let Some((h, _e)) = handler_with_null_player() else { return };
+        seed_queue(&h, 2).await;
+        h.play_for_test(0).await;
+        h.state.lock().unwrap().set_manual_volume(70, true);
+        let action = Action::Enqueue { selector: Selector::Mood(crate::intelligence::Mood::CalmWarm), count: 1 };
+        let (snap, key) = h.capture_world();
+        seed_queue(&h, 1).await;
+        let ramp = h.mood_volume_follow(&Selector::Mood(crate::intelligence::Mood::CalmWarm)).await;
+        assert_eq!(ramp, Some(50));
+        h.journal_record(&action, "nl:rules", snap, key, &PlanOutcome::Added { n: 1, selector: "x".into() }, Why::default(), ramp);
+        tokio::time::advance(Duration::from_secs(5)).await;
+        h.handle(MpdCommand::SetVol(30)).await;
+        h.wait_for_fade().await;
+        let _ = h.handle(MpdCommand::Undo(None)).await;
+        h.wait_for_fade().await;
+        let v = h.state.lock().unwrap().target_volume;
+        assert!(v.abs_diff(30) <= 1, "undo of the mood overrode his manual level: {v}");
+    }
+
+    // THE RACE: his setvol and a mood ramp's install contend for the slot. The
+    // suspension is read under the slot lock, so whichever order the two take, his
+    // level stands - including the window between the request and the install.
+    #[tokio::test(start_paused = true)]
+    async fn adv41_a_setvol_racing_the_mood_install_always_wins() {
+        let motion = Selector::Mood(crate::intelligence::Mood::Motion);
+        for order in 0..3 {
+            let Some((h, _e)) = handler_with_null_player() else { return };
+            seed_queue(&h, 2).await;
+            h.play_for_test(0).await;
+            h.state.lock().unwrap().set_manual_volume(50, true);
+            match order {
+                // His setvol lands between the request and the install.
+                0 => {
+                    let (m, to) = h.mood_volume_begin(&motion).unwrap();
+                    h.handle(MpdCommand::SetVol(30)).await;
+                    assert_eq!(h.mood_volume_ramp(m, to).await, None, "the install must decline");
+                }
+                // Both at once, either polled first.
+                1 => {
+                    let (_, r) = tokio::join!(h.handle(MpdCommand::SetVol(30)), h.mood_volume_follow(&motion));
+                    let _ = r;
+                }
+                _ => {
+                    let (r, _) = tokio::join!(h.mood_volume_follow(&motion), h.handle(MpdCommand::SetVol(30)));
+                    let _ = r;
+                }
+            }
+            h.wait_for_fade().await;
+            tokio::time::advance(Duration::from_secs(120)).await;
+            h.wait_for_fade().await;
+            let v = h.state.lock().unwrap().target_volume;
+            assert!(v.abs_diff(30) <= 1, "order {order}: the mood overrode his setvol ({v})");
+        }
     }
 
     // Off in config, nothing playing, a non-mood selector: the level is left alone
