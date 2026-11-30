@@ -5,6 +5,7 @@
 
 pub mod art;
 pub mod config;
+pub mod feedback;
 pub mod grounding;
 pub mod model;
 pub mod mpd;
@@ -12,6 +13,7 @@ pub mod nl;
 pub mod route;
 pub mod search;
 pub mod spoken;
+pub mod support;
 pub mod viz;
 
 /// The track an `unfav` names, as `(uri, title)`: the current song, or with
