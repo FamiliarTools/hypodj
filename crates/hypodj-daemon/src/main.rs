@@ -30,6 +30,7 @@ ARGS:
 
 ENV:
     HYPODJ_AUDIO    \"null\" (default, headless ao=null) or \"device\" (real output)
+    HYPODJ_SIMILAR_OFF  similar sources to skip: navidrome,embedding,listenbrainz
     RUST_LOG        tracing filter (default: info)
 
 OPTIONS:
@@ -307,6 +308,24 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!(dir = %dir.display(), measured = fs.count(), "audio features");
             handler.set_feature_store(Arc::new(fs));
         }
+    }
+
+    // THE SIMILAR LADDER (hypodj_core::similar): rung 3 is ListenBrainz, cached per
+    // seed under <state_dir>/listenbrainz. HYPODJ_SIMILAR_OFF switches rungs off
+    // (`navidrome`, `embedding`, `listenbrainz`), e.g. to keep seeds off the network.
+    let (off, unknown) =
+        hypodj_core::similar::Off::parse(&std::env::var("HYPODJ_SIMILAR_OFF").unwrap_or_default());
+    if !unknown.is_empty() {
+        tracing::warn!(?unknown, "HYPODJ_SIMILAR_OFF: unknown rung names ignored");
+    }
+    if off != hypodj_core::similar::Off::default() {
+        tracing::info!(?off, "similar rungs switched off");
+    }
+    handler.set_similar_off(off);
+    if !off.listenbrainz {
+        handler.set_listenbrainz(Arc::new(hypodj_core::listenbrainz::ListenBrainz::new(
+            state_dir.as_ref().map(|d| d.join("listenbrainz")),
+        )));
     }
 
     // OFFLINE AUDIO STORE. Root: an explicit [store].dir wins, else

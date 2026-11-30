@@ -20,6 +20,7 @@
 
 use crate::intelligence::{Coverage, FeatureStore, MetadataStore, TrackFeatures};
 use crate::model::Song;
+use crate::similar::EmbeddingIndex;
 use crate::store::{Fingerprint, IndexEntry};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -411,6 +412,11 @@ struct Inner {
     inflight: AtomicBool,
     /// Files opened and parsed so far (the incremental scan's own receipt).
     reads: AtomicUsize,
+    /// Cosine kNN over the snapshot's embeddings, rebuilt with each reload; an
+    /// unchanged file keeps its normalised vector ([`EmbeddingIndex::rebuild`]).
+    index: RwLock<Arc<EmbeddingIndex>>,
+    /// Embedding vectors normalised so far (the incremental index's receipt).
+    normalized: AtomicUsize,
 }
 
 impl Inner {
@@ -465,6 +471,19 @@ impl Inner {
             .values()
             .filter_map(|s| s.ff.as_ref().map(|ff| (ff.song_id.clone(), ff.clone())))
             .collect();
+        // The identity of an entry is the address of its parsed file: an unchanged
+        // file keeps its `Arc` across scans (above), a re-read one gets a new one.
+        // The OLD snapshot still holds every old `Arc` while this runs, so a new
+        // file can never be allocated at an address the previous index knew.
+        let prev = self.index.read().unwrap().clone();
+        let (index, n) = EmbeddingIndex::rebuild(
+            &prev,
+            map.iter().filter_map(|(id, ff)| {
+                ff.embedding.as_deref().map(|e| (id.as_str(), Arc::as_ptr(ff) as usize, e))
+            }),
+        );
+        self.normalized.fetch_add(n, Ordering::Relaxed);
+        *self.index.write().unwrap() = Arc::new(index);
         *self.snap.write().unwrap() = Arc::new(map);
         st.seen = seen;
         let settled = dir_mtime
@@ -499,6 +518,8 @@ impl FileFeatureStore {
                 scan: Mutex::new(ScanState::default()),
                 inflight: AtomicBool::new(false),
                 reads: AtomicUsize::new(0),
+                index: RwLock::new(Arc::new(EmbeddingIndex::default())),
+                normalized: AtomicUsize::new(0),
             }),
         };
         s.reload_now();
@@ -535,6 +556,16 @@ impl FileFeatureStore {
     /// How many files the scans have opened and parsed in total.
     pub fn files_read(&self) -> usize {
         self.inner.reads.load(Ordering::Relaxed)
+    }
+
+    /// How many embedding vectors the index builds have normalised in total.
+    pub fn embeddings_normalized(&self) -> usize {
+        self.inner.normalized.load(Ordering::Relaxed)
+    }
+
+    /// The current embedding index (cheap: an `Arc` clone).
+    pub fn embedding_index(&self) -> Arc<EmbeddingIndex> {
+        self.inner.index.read().unwrap().clone()
     }
 
     fn snapshot(&self) -> Arc<HashMap<String, Arc<FeatureFile>>> {
@@ -596,6 +627,10 @@ impl FeatureStore for FileFeatureStore {
 
     fn refresh_blocking(&self) {
         self.reload_now();
+    }
+
+    fn embedding_index(&self) -> Option<Arc<EmbeddingIndex>> {
+        Some(FileFeatureStore::embedding_index(self))
     }
 
     fn measured_voices(&self) -> Vec<(String, f32)> {
@@ -881,6 +916,34 @@ mod tests {
         std::fs::remove_file(dir.join("t8.json")).unwrap();
         store.reload_now();
         assert_eq!((store.count(), store.files_read()), (49, 51), "a removal reads nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_embedding_index_follows_reloads_incrementally() {
+        let dir = tmp("emb");
+        let emb = |id: &str, v: Vec<f32>| {
+            let mut ff = with_id(id, 5.0);
+            ff.embedding = Some(v);
+            ff
+        };
+        put(&dir, "a.json", &emb("a", vec![1.0, 0.0, 0.0]));
+        put(&dir, "b.json", &emb("b", vec![0.9, 0.1, 0.0]));
+        put(&dir, "c.json", &emb("c", vec![0.0, 0.0, 1.0]));
+        put(&dir, "n.json", &with_id("n", 5.0));
+        let store = FileFeatureStore::open(dir.clone());
+        assert_eq!(store.embeddings_normalized(), 3);
+        let ix = store.embedding_index();
+        assert_eq!(ix.len(), 3, "a file without an embedding is not indexed");
+        assert_eq!(ix.nearest("a", 1).unwrap()[0].0, "b");
+        assert!(ix.nearest("n", 1).is_none());
+        // Rewrite c to sit right on a: only c is renormalised, and it now leads.
+        put(&dir, "c.json", &emb("c", vec![1.0, 0.0, 0.0]));
+        store.reload_now();
+        assert_eq!(store.embeddings_normalized(), 4, "exactly the rewritten vector");
+        assert_eq!(store.embedding_index().nearest("a", 1).unwrap()[0].0, "c");
+        store.reload_now();
+        assert_eq!(store.embeddings_normalized(), 4, "an unchanged store renormalises nothing");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

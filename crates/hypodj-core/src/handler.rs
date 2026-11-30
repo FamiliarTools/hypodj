@@ -3273,6 +3273,11 @@ pub struct HypodjHandler {
     /// a SHORT scope that clones the `Arc` out - the store's own methods are then
     /// called with NO handler lock held.
     audio_store: Mutex<Option<Arc<AudioStore>>>,
+    /// The ListenBrainz similarity client ([`crate::similar`] rung 3), installed by
+    /// the daemon; `None` (tests, a raw handler) skips that rung.
+    listenbrainz: Mutex<Option<Arc<crate::listenbrainz::ListenBrainz>>>,
+    /// Similar rungs switched off for this process (`HYPODJ_SIMILAR_OFF`).
+    similar_off: Mutex<crate::similar::Off>,
     /// The server reachability slot ([`crate::reach`]), fed by the daemon's
     /// heartbeat. `None` until plumbed (tests, probes): `status` then says nothing.
     server_reach: Mutex<Option<Arc<crate::reach::ServerReach>>>,
@@ -3816,6 +3821,207 @@ fn human_age(d: Duration) -> String {
 }
 
 /// A song as a reason names it: title and, when known, artist.
+/// The handler's real [`crate::similar::Rungs`]: the Subsonic client, the measured
+/// feature store, and ListenBrainz mapped into the library.
+struct HandlerRungs<'a> {
+    h: &'a HypodjHandler,
+    /// The seed's metadata, fetched at most once and only if a rung needs it.
+    seed: tokio::sync::OnceCell<Option<Song>>,
+}
+
+/// How many ListenBrainz suggestions are looked up in the library per ask (each is
+/// one `search3`), and how many in flight at once.
+const LB_LOOKUPS: usize = 30;
+const LB_PARALLEL: usize = 6;
+/// Library songs taken per similar ARTIST, so one prolific artist cannot fill the batch.
+const LB_PER_ARTIST: usize = 3;
+
+impl HandlerRungs<'_> {
+    async fn seed_song(&self, id: &SongId) -> Option<&Song> {
+        self.seed
+            .get_or_init(|| async {
+                let mut v = self.h.songs_by_ids(vec![id.0.clone()]).await;
+                v.pop()
+            })
+            .await
+            .as_ref()
+    }
+
+    /// Library songs for each `(artist, title)`, by the recognised-track matcher's
+    /// strict rule ([`crate::library_match::best_library_match`]), in input order.
+    async fn map_recordings(&self, recs: Vec<crate::listenbrainz::LbRecording>) -> Vec<Song> {
+        let mut out = Vec::new();
+        let recs: Vec<_> = recs.into_iter().take(LB_LOOKUPS).collect();
+        for chunk in recs.chunks(LB_PARALLEL) {
+            let mut set = tokio::task::JoinSet::new();
+            for (i, r) in chunk.iter().cloned().enumerate() {
+                let client = self.h.client.clone();
+                set.spawn(async move {
+                    let q = crate::library_match::search_query(&r.title)?;
+                    let hits = client.search3(&q).await.ok()?;
+                    let m = crate::library_match::best_library_match(&hits.songs, &r.artist, &r.title, None)?;
+                    hits.songs.into_iter().find(|s| s.id == m.song_id).map(|s| (i, s))
+                });
+            }
+            let mut got = Vec::new();
+            while let Some(r) = set.join_next().await {
+                if let Ok(Some(x)) = r {
+                    got.push(x);
+                }
+            }
+            got.sort_by_key(|(i, _)| *i);
+            out.extend(got.into_iter().map(|(_, s)| s));
+        }
+        out
+    }
+
+    /// Library songs BY each similar artist (exact normalised credit), up to
+    /// [`LB_PER_ARTIST`] each, interleaved round-robin so the batch spans artists.
+    async fn map_artists(&self, artists: Vec<crate::listenbrainz::LbArtist>, seed_artist: Option<&str>) -> Vec<Song> {
+        let artists: Vec<_> = artists
+            .into_iter()
+            .filter(|a| seed_artist.is_none_or(|s| !crate::library_match::same_artist(s, &a.name)))
+            .take(LB_LOOKUPS)
+            .collect();
+        let mut per: Vec<(usize, Vec<Song>)> = Vec::new();
+        for (c, chunk) in artists.chunks(LB_PARALLEL).enumerate() {
+            let mut set = tokio::task::JoinSet::new();
+            for (i, a) in chunk.iter().cloned().enumerate() {
+                let client = self.h.client.clone();
+                set.spawn(async move {
+                    let hits = client.search3(&a.name).await.ok()?;
+                    let songs: Vec<Song> = hits
+                        .songs
+                        .into_iter()
+                        .filter(|s| s.artist.as_deref().is_some_and(|x| crate::library_match::same_artist(x, &a.name)))
+                        .take(LB_PER_ARTIST)
+                        .collect();
+                    Some((c * LB_PARALLEL + i, songs))
+                });
+            }
+            while let Some(r) = set.join_next().await {
+                if let Ok(Some(x)) = r {
+                    per.push(x);
+                }
+            }
+        }
+        per.sort_by_key(|(i, _)| *i);
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for k in 0..LB_PER_ARTIST {
+            out.extend(per.iter().filter_map(|(_, v)| v.get(k).cloned()).filter(|s| seen.insert(s.id.clone())));
+        }
+        out
+    }
+}
+
+impl crate::similar::Rungs for HandlerRungs<'_> {
+    async fn navidrome(&self, seed: &SongId, want: usize) -> crate::similar::RungResult {
+        self.h.client.similar(seed, Some(want as i32)).await.map(Into::into).map_err(|e| e.to_string())
+    }
+
+    async fn embedding(&self, seed: &SongId, want: usize) -> crate::similar::RungResult {
+        let store = self.h.feature_store();
+        // Pick up anything the batch wrote since the last ask (one stat when
+        // nothing moved); the index is rebuilt by that reload, never here.
+        store.refresh();
+        let Some(index) = store.embedding_index() else {
+            return Err("no measured feature store".into());
+        };
+        let id = seed.0.clone();
+        let n = index.len();
+        let near = tokio::task::spawn_blocking(move || index.nearest(&id, want))
+            .await
+            .map_err(|e| e.to_string())?;
+        let Some(near) = near else {
+            return Err(format!("the seed has no measured embedding ({n} songs measured)"));
+        };
+        let note = match (near.first(), near.last()) {
+            (Some((_, hi)), Some((_, lo))) => {
+                Some(format!("cosine {hi:.2} to {lo:.2} over {n} measured songs"))
+            }
+            _ => None,
+        };
+        let songs = self.h.songs_by_ids(near.into_iter().map(|(id, _)| id).collect()).await;
+        Ok(crate::similar::Found { songs, note })
+    }
+
+    async fn listenbrainz(&self, seed: &SongId, want: usize) -> crate::similar::RungResult {
+        let Some(lb) = self.h.listenbrainz.lock().unwrap().clone() else {
+            return Err("not configured".into());
+        };
+        let Some(song) = self.seed_song(seed).await else {
+            return Err("the seed could not be looked up".into());
+        };
+        let mut notes = Vec::new();
+        if let Some(mbid) = song.musicbrainz_id.as_deref().filter(|m| crate::listenbrainz::is_mbid(m)) {
+            match lb.similar_recordings(mbid).await {
+                Ok((recs, _)) if !recs.is_empty() => {
+                    let n = recs.len();
+                    let v = self.map_recordings(recs).await;
+                    if !v.is_empty() {
+                        let note = format!("similar recordings, {} of {n} found in the library", v.len());
+                        return Ok(crate::similar::Found { songs: v, note: Some(note) });
+                    }
+                    notes.push(format!("{n} similar recordings, none in the library"));
+                }
+                Ok(_) => notes.push("no similar recordings for the seed's recording id".into()),
+                Err(e) => notes.push(format!("similar recordings: {e}")),
+            }
+        } else {
+            notes.push("the seed has no recording id".into());
+        }
+        let artist_mbid = match &song.artist_id {
+            Some(a) => self.h.client.artist_bio(a).await.and_then(|b| b.music_brainz_id),
+            None => None,
+        };
+        match artist_mbid.as_deref().filter(|m| crate::listenbrainz::is_mbid(m)) {
+            Some(mbid) => match lb.similar_artists(mbid).await {
+                Ok((artists, _)) if !artists.is_empty() => {
+                    let n = artists.len();
+                    let mut v = self.map_artists(artists, song.artist.as_deref()).await;
+                    if !v.is_empty() {
+                        let mut found: Vec<&str> = v.iter().filter_map(|s| s.artist.as_deref()).collect();
+                        found.sort_unstable();
+                        found.dedup();
+                        let note = format!(
+                            "similar artists, {} of {n} found in the library: {}",
+                            found.len(),
+                            found.iter().take(5).map(|a| hypodj_dsl::quote_display(a)).collect::<Vec<_>>().join(", ")
+                        );
+                        v.truncate(want.max(1));
+                        return Ok(crate::similar::Found { songs: v, note: Some(note) });
+                    }
+                    notes.push(format!("{n} similar artists, none in the library"));
+                }
+                Ok(_) => notes.push("no similar artists".into()),
+                Err(e) => notes.push(format!("similar artists: {e}")),
+            },
+            None => notes.push("the seed's artist has no MusicBrainz id".into()),
+        }
+        Err(notes.join("; "))
+    }
+
+    async fn genre(&self, genre: &str) -> crate::similar::RungResult {
+        self.h.client.songs_by_genre(genre).await.map(Into::into).map_err(|e| e.to_string())
+    }
+
+    async fn random(&self, want: usize) -> crate::similar::RungResult {
+        self.h.client.random_songs(Some(want as i32)).await.map(Into::into).map_err(|e| e.to_string())
+    }
+}
+
+/// Witness a similar walk for `why`: where the candidates came from, then each rung
+/// it consulted on the way.
+fn witness_walk(w: &crate::similar::Walk, lead: &str) {
+    let from = w.rung.map(|r| r.describe()).unwrap_or("nothing (every source came back empty)");
+    witness(format!("{lead} {from}"));
+    witness(w.source_line());
+    for e in &w.evidence {
+        witness(format!("similar ladder: {e}"));
+    }
+}
+
 fn seed_label(s: &Song) -> String {
     // Server metadata is outside text too: quoted so a title cannot forge structure.
     match &s.artist {
@@ -4039,6 +4245,8 @@ impl HypodjHandler {
             // No store until the daemon plumbs one: a raw handler resolves every
             // play to a stream URL exactly as before.
             audio_store: Mutex::new(None),
+            listenbrainz: Mutex::new(None),
+            similar_off: Mutex::new(crate::similar::Off::default()),
             server_reach: Mutex::new(None),
             // No ledger until the daemon plumbs one: every append is then a no-op and
             // playback is byte-identical to a ledger-less build.
@@ -5501,23 +5709,9 @@ impl HypodjHandler {
                 // backend that lacks the endpoint.
                 let seed = self.client.song(id).await.map_err(|e| e.to_string())?;
                 witness(format!("seed: {}", seed_label(&seed)));
-                let mut songs = self.client.similar(id, Some(want as i32)).await.unwrap_or_default();
-                let mut pool_from = "the server's similar tracks for the seed".to_string();
-                if songs.is_empty() {
-                    if let Some(g) = &seed.genre {
-                        songs = self.client.songs_by_genre(g).await.map_err(|e| e.to_string())?;
-                        pool_from = format!("the seed's genre {} (the server had no similar tracks)", hypodj_dsl::quote_display(g));
-                    }
-                }
-                if songs.is_empty() {
-                    songs = self
-                        .client
-                        .random_songs(Some(want as i32))
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    pool_from = "random songs (no similar tracks and no genre to fall back on)".to_string();
-                }
-                witness(format!("picked from {pool_from}"));
+                let walk = self.similar_walk(id, Some(&seed), want, true).await?;
+                witness_walk(&walk, "picked from");
+                let mut songs = walk.songs;
                 // "More like this" must not re-enqueue the seed itself, nor a track
                 // a held curation filter keeps out.
                 songs.retain(|s| &s.id != id);
@@ -5536,25 +5730,9 @@ impl HypodjHandler {
                         // plain-Subsonic backend that lacks the endpoint.
                         let seed = self.client.song(&id).await.map_err(|e| e.to_string())?;
                         witness(format!("seed: {} (what was playing or first queued)", seed_label(&seed)));
-                        let mut songs =
-                            self.client.similar(&id, Some(want as i32)).await.unwrap_or_default();
-                        let mut pool_from = "the server's similar tracks for the seed".to_string();
-                        if songs.is_empty() {
-                            if let Some(g) = &seed.genre {
-                                songs =
-                                    self.client.songs_by_genre(g).await.map_err(|e| e.to_string())?;
-                                pool_from = format!("the seed's genre {} (the server had no similar tracks)", hypodj_dsl::quote_display(g));
-                            }
-                        }
-                        if songs.is_empty() {
-                            songs = self
-                                .client
-                                .random_songs(Some(want as i32))
-                                .await
-                                .map_err(|e| e.to_string())?;
-                            pool_from = "random songs (no similar tracks and no genre to fall back on)".to_string();
-                        }
-                        witness(format!("picked from {pool_from}"));
+                        let walk = self.similar_walk(&id, Some(&seed), want, true).await?;
+                        witness_walk(&walk, "picked from");
+                        let mut songs = walk.songs;
                         // Never re-enqueue the seed (the track already playing/queued).
                         songs.retain(|s| s.id != id);
                         let mut songs =
@@ -5570,27 +5748,9 @@ impl HypodjHandler {
                 // fill `count`; same graceful genre/random fallback as Similar.
                 let seed = self.client.song(id).await.map_err(|e| e.to_string())?;
                 witness(format!("seed: {} (what was playing when asked)", seed_label(&seed)));
-                let mut pool = self
-                    .client
-                    .similar(id, Some((want * 2) as i32))
-                    .await
-                    .unwrap_or_default();
-                let mut pool_from = "the server's similar tracks for the seed".to_string();
-                if pool.is_empty() {
-                    if let Some(g) = &seed.genre {
-                        pool = self.client.songs_by_genre(g).await.map_err(|e| e.to_string())?;
-                        pool_from = format!("the seed's genre {} (the server had no similar tracks)", hypodj_dsl::quote_display(g));
-                    }
-                }
-                if pool.is_empty() {
-                    pool = self
-                        .client
-                        .random_songs(Some((want * 2) as i32))
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    pool_from = "random songs (no similar tracks and no genre to fall back on)".to_string();
-                }
-                witness(format!("candidates from {pool_from}"));
+                let walk = self.similar_walk(id, Some(&seed), want * 2, true).await?;
+                witness_walk(&walk, "candidates from");
+                let mut pool = walk.songs;
                 // "Something calmer" must not re-enqueue the seed itself.
                 pool.retain(|s| &s.id != id);
                 let pool = drop_excluded(&self.held_excludes(), pool);
@@ -5968,7 +6128,12 @@ impl HypodjHandler {
         let mut first_err: Option<String> = None;
         let seed = self.similar_seed_id();
         if let Some(id) = &seed {
-            pool.extend(self.client.similar(id, Some(fetch)).await.unwrap_or_default());
+            if let Ok(w) = self.similar_walk(id, None, fetch as usize, false).await {
+                if w.rung.is_some() {
+                    witness(w.source_line());
+                }
+                pool.extend(w.songs);
+            }
         }
         match self.client.starred_songs().await {
             Ok(v) => pool.extend(v),
@@ -10712,6 +10877,64 @@ impl HypodjHandler {
         self.store.lock().unwrap().clone()
     }
 
+    /// Install the ListenBrainz client behind the similar walk's third rung.
+    pub fn set_listenbrainz(&self, lb: Arc<crate::listenbrainz::ListenBrainz>) {
+        *self.listenbrainz.lock().unwrap() = Some(lb);
+    }
+
+    /// Switch similar rungs off (`HYPODJ_SIMILAR_OFF`).
+    pub fn set_similar_off(&self, off: crate::similar::Off) {
+        *self.similar_off.lock().unwrap() = off;
+    }
+
+    /// THE similar walk ([`crate::similar::walk`]): every "songs like this" ask goes
+    /// through here, so each one tries the same ladder and records the rung. `seed` is
+    /// the seed's metadata when the caller already has it (it feeds the genre floor and
+    /// the ListenBrainz ids); without it, it is looked up when a rung needs it.
+    pub(crate) async fn similar_walk(
+        &self,
+        seed_id: &SongId,
+        seed: Option<&Song>,
+        want: usize,
+        floor: bool,
+    ) -> Result<crate::similar::Walk, String> {
+        let off = *self.similar_off.lock().unwrap();
+        let rungs = HandlerRungs { h: self, seed: tokio::sync::OnceCell::new_with(seed.cloned().map(Some)) };
+        let genre = seed.and_then(|s| s.genre.clone());
+        let w = crate::similar::walk(&rungs, seed_id, genre.as_deref(), want, floor, off).await?;
+        tracing::info!(seed = %seed_id.0, rung = w.rung.map(|r| r.as_str()).unwrap_or("none"), n = w.songs.len(), "similar walk");
+        Ok(w)
+    }
+
+    /// Resolve song ids to Songs in the given order, the offline store's sidecar
+    /// first (no network, works offline), else `getSong`. Unresolvable ids drop out.
+    async fn songs_by_ids(&self, ids: Vec<String>) -> Vec<Song> {
+        let store = self.audio_store();
+        let mut set = tokio::task::JoinSet::new();
+        for (i, id) in ids.into_iter().enumerate() {
+            let client = self.client.clone();
+            let store = store.clone();
+            set.spawn(async move {
+                let sid = SongId(id);
+                if let Some(st) = store {
+                    let s2 = sid.clone();
+                    if let Ok(Some(song)) = tokio::task::spawn_blocking(move || st.cached_song(&s2)).await {
+                        return (i, Some(song));
+                    }
+                }
+                (i, client.song(&sid).await.ok())
+            });
+        }
+        let mut got: Vec<(usize, Song)> = Vec::new();
+        while let Some(r) = set.join_next().await {
+            if let Ok((i, Some(s))) = r {
+                got.push((i, s));
+            }
+        }
+        got.sort_by_key(|(i, _)| *i);
+        got.into_iter().map(|(_, s)| s).collect()
+    }
+
     pub fn set_audio_store(&self, store: Arc<AudioStore>) {
         *self.audio_store.lock().unwrap() = Some(store);
     }
@@ -14253,10 +14476,11 @@ impl HypodjHandler {
         //    shrinkage still leaves a full batch. ONE call per drain, NO genre/random
         //    degrade chain - autofill promises SIMILAR, not anything. Empty or error is an
         //    honest stop (one info log, no retry, no fallback ladder at the drain edge).
-        let fetched = match self.autofill_fetch(&seed, (n * 2) as i32).await {
+        let walk = self.autofill_fetch(&seed, (n * 2) as i32).await;
+        let fetched = match walk.songs.clone() {
             // The HELD curation exclusions apply to the suggestion layer itself, so a
             // held "no <artist>" also keeps that artist's albums out of album mode.
-            Ok(v) if !v.is_empty() => {
+            v if !v.is_empty() => {
                 let v = drop_excluded(&held, v);
                 if v.is_empty() {
                     tracing::info!(seed = %seed.0, "autofill: every similar song is held out by a curation filter; ending stopped");
@@ -14264,14 +14488,16 @@ impl HypodjHandler {
                 }
                 v
             }
-            Ok(_) => {
-                tracing::info!(seed = %seed.0, "autofill: backend returned no similar songs; ending stopped");
-                return 0;
-            }
-            Err(e) => {
-                tracing::info!(seed = %seed.0, error = %e, "autofill: similar fetch failed; ending stopped");
-                return 0;
-            }
+            _ => match &walk.navidrome_error {
+                Some(e) => {
+                    tracing::info!(seed = %seed.0, error = %e, "autofill: similar fetch failed and no other source had anything; ending stopped");
+                    return 0;
+                }
+                None => {
+                    tracing::info!(seed = %seed.0, ladder = ?walk.evidence, "autofill: backend returned no similar songs; ending stopped");
+                    return 0;
+                }
+            },
         };
         // 2b. THE LEAN (task xs0zurq): nudge the similar order toward the need he
         //     named (held for MOOD_HOLD) or, failing that, toward what he plays at this
@@ -14299,6 +14525,10 @@ impl HypodjHandler {
             seed_song.unwrap_or_else(|| format!("song {} (no longer in the queue to name)", seed.0))
         ));
         why.evidence.push(format!("similar tracks fetched for the seed: {}", fetched.len()));
+        why.evidence.push(walk.source_line());
+        for e in &walk.evidence {
+            why.evidence.push(format!("similar ladder: {e}"));
+        }
         match lean {
             Some(l) => why.evidence.push(l),
             None => why.evidence.push("no lean consulted (one candidate, nothing to order)".to_string()),
@@ -14477,17 +14707,35 @@ impl HypodjHandler {
     /// scripted result from [`Self::autofill_test`] instead (the sandbox has no live
     /// server), falling through to the real client when the script is exhausted. Called
     /// with NO std lock held (the caller released it before this await).
-    async fn autofill_fetch(&self, seed: &SongId, count: i32) -> Result<Vec<Song>, SubsonicError> {
+    async fn autofill_fetch(&self, seed: &SongId, count: i32) -> crate::similar::Walk {
         #[cfg(test)]
         {
             let mut t = self.autofill_test.lock().unwrap();
             t.calls += 1;
             t.last_seed = Some(seed.clone());
             if let Some(scripted) = t.batches.pop_front() {
-                return scripted.map_err(|_| SubsonicError::Request("test autofill fetch error".into()));
+                // The script stands in for the server's rung only.
+                let empty = crate::similar::Walk { songs: vec![], rung: None, evidence: vec![], navidrome_error: None };
+                return match scripted {
+                    Ok(v) if v.is_empty() => empty,
+                    Ok(songs) => crate::similar::Walk { songs, rung: Some(crate::similar::Rung::Navidrome), ..empty },
+                    Err(()) => crate::similar::Walk { navidrome_error: Some("test autofill fetch error".into()), ..empty },
+                };
             }
         }
-        self.client.similar(seed, Some(count)).await
+        // The seed's metadata, when it is still in the queue (no lookup needed).
+        let known = {
+            let st = self.state.lock().unwrap();
+            st.queue.iter().find_map(|q| match &q.entry {
+                QueueEntry::Song(s) if &s.id == seed => Some(s.clone()),
+                _ => None,
+            })
+        };
+        // No floor: autofill promises SIMILAR, never "anything".
+        match self.similar_walk(seed, known.as_ref(), count.max(1) as usize, false).await {
+            Ok(w) => w,
+            Err(e) => crate::similar::Walk { songs: vec![], rung: None, evidence: vec![], navidrome_error: Some(e) },
+        }
     }
 
     /// Expand one album id into its tracks for an ALBUM-shaped refill. The second wire

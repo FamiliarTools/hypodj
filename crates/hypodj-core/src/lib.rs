@@ -31,6 +31,7 @@ pub mod intelligence;
 /// The UNDO JOURNAL behind `journal` / `undo` (internal: the wire is the surface).
 pub(crate) mod journal;
 pub mod library_match;
+pub mod listenbrainz;
 pub mod model;
 pub mod mpd;
 pub mod mpris;
@@ -42,6 +43,7 @@ pub mod reach;
 pub mod recognize;
 pub mod resume;
 pub mod scrobble;
+pub mod similar;
 pub mod beyond;
 pub mod station_identity;
 pub mod station_meta;

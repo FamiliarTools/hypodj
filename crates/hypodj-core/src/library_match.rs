@@ -268,6 +268,14 @@ pub fn search_query(title: &str) -> Option<String> {
     }
 }
 
+/// Do two artist credits name the same artist, by the same normalisation the matcher
+/// uses? For mapping a similar-ARTIST name (ListenBrainz) onto library songs: exact
+/// normalised equality only, so "Air" never admits "Air Supply".
+pub fn same_artist(a: &str, b: &str) -> bool {
+    let (a, b) = (norm(a), norm(b));
+    !a.is_empty() && a == b
+}
+
 /// The cache key for one recognized (artist, title) pair. Normalized so trivial spelling
 /// differences share a cache entry, and tab-joined so the two halves cannot run together.
 pub fn match_key(artist: &str, title: &str) -> String {

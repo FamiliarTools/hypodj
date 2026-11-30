@@ -105,6 +105,13 @@ pub trait FeatureStore: Send + Sync {
     fn measured_voices(&self) -> Vec<(String, f32)> {
         Vec::new()
     }
+
+    /// The cosine kNN index over MEASURED embeddings ([`crate::similar`] rung 2), or
+    /// `None` for a store that holds none. Querying it is CPU work: run it off the
+    /// async workers.
+    fn embedding_index(&self) -> Option<std::sync::Arc<crate::similar::EmbeddingIndex>> {
+        None
+    }
 }
 
 /// The default, in-daemon [`FeatureStore`]: derives features purely from the
