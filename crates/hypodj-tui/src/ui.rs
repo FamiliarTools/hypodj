@@ -1015,20 +1015,30 @@ fn deck_lines(state: &TuiState, width: usize, rail: bool, max_rows: Option<usize
         // there instead of wrapping mid-phrase.
         let mut rows: Vec<Line<'static>> = Vec::new();
         if rail {
+            // Distinct roles, one per line, in the order a glance asks them: what
+            // (the title, wrapped, never cut), who, from what record, and - for a
+            // stream - on what source, labelled so the show line no longer reads as
+            // a second title. Every line but the title is cut by cells, not wrapped,
+            // so a long album cannot push the transport off the rail.
             lines.push(Line::from(std::mem::take(&mut head)));
-            for (text, style) in [
-                (station.clone(), dim),
-                (np.artist.clone(), np.artist.as_deref().map_or(dim, |a| if is_placeholder_artist(a) { dim } else { Style::default() })),
-                (np.album.clone(), dim),
-            ] {
-                if let Some(t) = text {
-                    rows.push(Line::from(Span::styled(t, style)));
-                }
+            let cut = |t: &str| ellipsize_words(t, width);
+            if let Some(a) = np.artist.as_deref() {
+                rows.push(Line::from(Span::styled(
+                    cut(a),
+                    if is_placeholder_artist(a) { dim } else { Style::default() },
+                )));
             }
+            if let Some(al) = np.album.as_deref() {
+                rows.push(Line::from(Span::styled(cut(al), dim)));
+            }
+            if let Some(st) = station.as_deref() {
+                rows.push(Line::from(Span::styled(cut(&format!("on {st}")), dim)));
+            }
+            rows.push(Line::from(""));
         }
         let station = if rail { None } else { station };
         if let Some(st) = station {
-            head.push(Span::styled(format!("{sep}{st}"), dim));
+            head.push(Span::styled(format!("{sep}on {st}"), dim));
             sep = " \u{00b7} ";
         }
         if let Some(a) = np.artist.as_deref().filter(|_| !rail) {
@@ -1043,14 +1053,27 @@ fn deck_lines(state: &TuiState, width: usize, rail: bool, max_rows: Option<usize
             lines.push(Line::from(head));
         }
         lines.extend(rows);
-        lines.push(Line::from(Span::styled(
-            status_line(np, state.live_elapsed(std::time::Instant::now()), width),
-            quiet,
-        )));
+        let elapsed = state.live_elapsed(std::time::Instant::now());
+        lines.push(Line::from(Span::styled(status_line(np, elapsed, width), quiet)));
+        // Where in the track, as a picture, on the rail only (the strip has no row to
+        // spare). Only when both ends are known: a stream has no duration, and a bar
+        // with no end would be a fiction.
+        if let (true, Some(e), Some(d)) = (rail, elapsed, np.duration) {
+            if d > 0.0 && width >= 4 {
+                let done = ((e / d).clamp(0.0, 1.0) * width as f64).round() as usize;
+                lines.push(Line::from(vec![
+                    Span::raw("\u{2501}".repeat(done)),
+                    Span::styled("\u{2500}".repeat(width - done), quiet),
+                ]));
+            }
+        }
         error_lines(&mut lines);
     }
-    if let Some(next) = next_line(state) {
-        lines.push(next);
+    if let Some(next) = next_line(state, width, rail) {
+        if rail {
+            lines.push(Line::from(""));
+        }
+        lines.extend(next);
     }
     for a in &holds {
         lines.extend(hypodj_style::ratatui::render(a, state.term_bg, state.truecolor));
@@ -1124,15 +1147,14 @@ fn ellipsize_words(s: &str, width: usize) -> String {
 /// availability in words (decision b) from the daemon's per-row `X-Offline`, so the
 /// glance answers "will the next one play with the server gone". The continuation
 /// station when the queue ends into radio; nothing when nothing follows.
-fn next_line(state: &TuiState) -> Option<Line<'static>> {
+fn next_line(state: &TuiState, width: usize, rail: bool) -> Option<Vec<Line<'static>>> {
     let start = state.now.song.map(|c| c + 1).unwrap_or(0);
-    let lead = Span::styled("next  ", Style::default().quiet());
+    let quiet = Style::default().quiet();
+    // The rail gives "next up" its own section: a label line, then the track as
+    // `title - artist` cut by cells, then its availability. The strip keeps one row.
     if let Some(it) = state.queue.iter().find(|it| it.pos >= start) {
-        let mut spans = vec![lead, Span::raw(it.title.clone())];
+        let who = it.artist.as_deref().filter(|a| Some(*a) != state.now.artist.as_deref() || rail);
         let mut tail = Vec::new();
-        if let Some(a) = it.artist.as_deref().filter(|a| Some(*a) != state.now.artist.as_deref()) {
-            tail.push(a.to_string());
-        }
         if let Some((_, v)) = it.details.iter().find(|(k, _)| k == "X-Offline") {
             tail.push(if v == "1" { "on disk" } else { "stream only" }.to_string());
         }
@@ -1140,13 +1162,37 @@ fn next_line(state: &TuiState) -> Option<Line<'static>> {
         if after > 0 {
             tail.push(format!("+{after} more"));
         }
-        if !tail.is_empty() {
-            spans.push(Span::styled(format!(" \u{00b7} {}", tail.join(" \u{00b7} ")), Style::default().quiet()));
+        if rail {
+            let track = match who {
+                Some(a) => format!("{} - {a}", it.title),
+                None => it.title.clone(),
+            };
+            let mut out = vec![
+                Line::from(Span::styled("next up", quiet)),
+                Line::from(ellipsize_words(&track, width)),
+            ];
+            if !tail.is_empty() {
+                out.push(Line::from(Span::styled(ellipsize_words(&tail.join(" \u{00b7} "), width), quiet)));
+            }
+            return Some(out);
         }
-        return Some(Line::from(spans));
+        let mut spans = vec![Span::styled("next  ", quiet), Span::raw(it.title.clone())];
+        if let Some(a) = who {
+            tail.insert(0, a.to_string());
+        }
+        if !tail.is_empty() {
+            spans.push(Span::styled(format!(" \u{00b7} {}", tail.join(" \u{00b7} ")), quiet));
+        }
+        return Some(vec![Line::from(spans)]);
     }
     if let Some(station) = &state.now.continuation {
-        return Some(Line::from(vec![lead, Span::styled(format!("radio: {station}"), Style::default().quiet())]));
+        if rail {
+            return Some(vec![
+                Line::from(Span::styled("next up", quiet)),
+                Line::from(Span::styled(ellipsize_words(&format!("radio: {station}"), width), quiet)),
+            ]);
+        }
+        return Some(vec![Line::from(vec![Span::styled("next  ", quiet), Span::styled(format!("radio: {station}"), quiet)])]);
     }
     None
 }
@@ -1324,9 +1370,10 @@ fn art_placeholder(_np: &NowPlaying) -> Paragraph<'static> {
 /// reconstruct the original lie on exactly the terminals with the least room.
 ///
 /// Shed in reverse order of worth: the fader first (a picture of a number that is
-/// printed beside it), then the volume entirely (a setting he just changed, and can
-/// see change), then the queue position. Transport state and duration are never
-/// dropped - they are what the line is FOR. Each surviving part keeps its label; a
+/// printed beside it), then the queue position. Transport state, duration and the
+/// volume NUMBER are never dropped. Volume used to go second, which made it vanish
+/// from every narrow layout (the rail among them), and a level he cannot see is one he
+/// cannot trust: `vol 56%` costs eight cells and stays. Each surviving part keeps its label; a
 /// half-labelled line is worse than a shorter one.
 fn status_line(np: &NowPlaying, elapsed: Option<f64>, width: usize) -> String {
     let volume = np.volume.filter(|v| *v >= 0).map(|v| v.min(100) as u8);
@@ -1372,8 +1419,7 @@ fn status_line(np: &NowPlaying, elapsed: Option<f64>, width: usize) -> String {
     for (fader, vol, pos) in [
         (true, true, true),
         (false, true, true),
-        (false, false, true),
-        (false, false, false),
+        (false, true, false),
     ] {
         last = compose(fader, vol, pos);
         if text_cells(&last) <= width {
@@ -1815,18 +1861,16 @@ mod tests {
         assert_eq!(narrow, "playing \u{b7} vol 56% \u{b7} track 1 of 5 \u{b7} 7:14 total");
         assert!(narrow.chars().count() <= 50, "and it now fits: {narrow}");
 
-        // NARROWER STILL: the volume goes (he just set it, and can see it change), then
-        // the queue position. Transport state and duration never go, and nothing that
-        // survives loses its label.
+        // NARROWER STILL: the queue position goes. Transport state, duration and the
+        // volume number never go - volume used to, and vanished from every narrow
+        // layout - and nothing that survives loses its label.
         let tight = status_line(&np, None, 38);
-        assert_eq!(tight, "playing \u{b7} track 1 of 5 \u{b7} 7:14 total");
+        assert_eq!(tight, "playing \u{b7} vol 56% \u{b7} 7:14 total");
         assert!(tight.chars().count() <= 38, "fits: {tight}");
-        let tighter = status_line(&np, None, 25);
-        assert_eq!(tighter, "playing \u{b7} 7:14 total");
 
-        // Below even that there is nothing left to drop, so the shortest honest line is
+        // Below that there is nothing left to drop, so the shortest honest line is
         // handed over and the terminal clips it - never a longer one.
-        assert_eq!(status_line(&np, None, 4), "playing \u{b7} 7:14 total");
+        assert_eq!(status_line(&np, None, 4), "playing \u{b7} vol 56% \u{b7} 7:14 total");
     }
 
     #[test]
@@ -3805,7 +3849,10 @@ fn render_browse(
 ) {
     let (head, area) = body_header(area);
     f.render_widget(
-        Paragraph::new(Line::from(Span::styled(browse.title.clone(), Style::default().quiet()))),
+        Paragraph::new(Line::from(Span::styled(
+            ellipsize_words(&browse.crumbs(), head.width as usize),
+            Style::default().quiet(),
+        ))),
         head,
     );
     let query = state.highlight_query();
@@ -3890,7 +3937,7 @@ fn render_album_grid(f: &mut Frame, area: Rect, state: &TuiState) {
     let (head, area) = body_header(area);
     // The header names the album under the cursor IN FULL, because a caption is cut
     // to its cell and the one album he is about to act on must never be a guess.
-    let mut title = browse.title.clone();
+    let mut title = browse.crumbs();
     if let Some(r) = browse.rows.get(browse.selected) {
         title.push_str(" \u{00b7} ");
         title.push_str(&r.label);
@@ -5124,3 +5171,87 @@ mod sixel_render_tests {
     }
 }
 
+
+#[cfg(test)]
+mod deck_layout_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn playing() -> TuiState {
+        let mut s = TuiState::new();
+        s.now.state = Some("play".into());
+        s.now.title = Some("Music for a Large Ensemble".into());
+        s.now.artist = Some("Steve Reich Ensemble".into());
+        s.now.album = Some("Reich: Octet - Music for a Large Ensemble - Violin Phase".into());
+        s.now.name = Some("From The Depths w/ Drakeford - Steve Reich: Writings On Music (1965-2000)".into());
+        s.now.file = Some("https://stream.example/live1".into());
+        s.now.volume = Some(56);
+        s.now.continuation = Some("similar".into());
+        s
+    }
+
+    fn screen(s: &TuiState, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| render(f, s)).unwrap();
+        let buf = t.backend().buffer();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Volume is on screen in EVERY deck shape: the rail (wide), the strip (below
+    /// the rail breakpoint), and the strip at the small and the smallest supported
+    /// sizes. It used to be the second thing the transport line shed, so the rail,
+    /// whose words are 31 cells wide, never showed it.
+    #[test]
+    fn volume_is_visible_at_every_breakpoint() {
+        let s = playing();
+        for (w, h, shape) in [(160, 45, "rail"), (RAIL_MIN_W, 30, "rail at the breakpoint"), (RAIL_MIN_W - 1, 30, "strip"), (80, 24, "strip 80x24"), (60, 20, "strip 60x20"), (40, 12, "strip 40x12")] {
+            let out = screen(&s, w, h);
+            assert!(out.contains("vol"), "{shape} {w}x{h} shows no volume:\n{out}");
+            assert!(out.contains("56%"), "{shape} {w}x{h} shows no level:\n{out}");
+        }
+    }
+
+    /// The rail reads by role: the station is a labelled source line, and "next up" is
+    /// its own section naming the actual next track when the queue has one.
+    #[test]
+    fn the_rail_labels_the_source_and_gives_next_up_its_own_section() {
+        let mut s = playing();
+        let out = screen(&s, 160, 45);
+        assert!(out.contains("on From The Depths"), "station is a labelled source:\n{out}");
+        assert!(out.contains("next up"), "{out}");
+        assert!(out.contains("radio: similar"), "radio intent when nothing is queued:\n{out}");
+
+        s.now.song = Some(0);
+        s.now.duration = Some(434.0);
+        s.now.elapsed = Some(100.0);
+        let item = |pos: usize, title: &str, artist: &str| hypodj_client::model::QueueItem {
+            pos,
+            title: title.into(),
+            artist: Some(artist.into()),
+            uri: Some(format!("song/{pos}")),
+            album_uri: None,
+            artist_uri: None,
+            details: vec![],
+        };
+        s.queue = vec![item(0, "Music for a Large Ensemble", "Steve Reich Ensemble"), item(1, "Octet", "Steve Reich")];
+        let out = screen(&s, 160, 45);
+        assert!(out.contains("Octet - Steve Reich"), "the actual next track:\n{out}");
+        assert!(out.contains('\u{2501}'), "a progress bar when the duration is known:\n{out}");
+    }
+}
+
+#[cfg(test)]
+mod crumb_tests {
+    #[test]
+    fn a_drilled_album_header_is_a_breadcrumb() {
+        let mut b = crate::state::Browse::new("albums/all", "Albums");
+        assert_eq!(b.crumbs(), "Albums");
+        b.stack.push(("albums/all".into(), 3));
+        b.title = "Octet".into();
+        assert_eq!(b.crumbs(), "Albums > Octet");
+    }
+}

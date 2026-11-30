@@ -440,6 +440,8 @@ pub struct Browse {
     pub path: String,
     /// Display title for the pane header.
     pub title: String,
+    /// The screen's own name ("Albums"), the first crumb of [`Browse::crumbs`].
+    pub root: String,
     /// (path, cursor) of each ancestor level, for BrowseBack.
     pub stack: Vec<(String, usize)>,
     /// Lazy-fetch guard: false until the first ShowScreen fetch lands.
@@ -472,6 +474,7 @@ impl Browse {
             selected: 0,
             path: path.to_string(),
             title: title.to_string(),
+            root: title.to_string(),
             stack: Vec::new(),
             loaded: false,
             held: std::collections::HashMap::new(),
@@ -479,6 +482,18 @@ impl Browse {
             keep_uri: None,
             offset: Cell::new(0),
             grid_cols: Cell::new(0),
+        }
+    }
+
+    /// The header: the level's title at the root, else `Albums > <level>` so a drill
+    /// always says where it came from and that Back leads there. The ancestors between
+    /// are not named: their titles are not kept, and the root plus the place he is is
+    /// what a glance needs.
+    pub fn crumbs(&self) -> String {
+        if self.stack.is_empty() || self.title == self.root {
+            self.title.clone()
+        } else {
+            format!("{} > {}", self.root, self.title)
         }
     }
 
