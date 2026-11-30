@@ -43,6 +43,7 @@ pub mod reach;
 pub mod recognize;
 pub mod resume;
 pub mod scrobble;
+pub mod shelves;
 pub mod similar;
 pub mod beyond;
 pub mod station_identity;

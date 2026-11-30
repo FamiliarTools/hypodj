@@ -16646,6 +16646,27 @@ fn held_pair(pairs: &mut Vec<(String, String)>, store: Option<&AudioStore>, item
     ));
 }
 
+/// The Albums root's first row: what the Shelves dir holds, in words.
+const SHELVES_ROW_LABEL: &str = "Shelves (on this device, your arcs, your lanes)";
+
+/// Epoch seconds for a snapshot's age. Display only, never timing logic.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// A shelf's honesty marks: its why line, how many candidates it left out as
+/// unknown (only when any), and the snapshot age (only for a snapshot).
+fn shelf_marks(s: &crate::shelves::Shelf) -> Vec<(String, String)> {
+    let mut v = vec![("X-Why".to_string(), s.why.clone())];
+    if s.left_out > 0 {
+        v.push(("X-LeftOut".to_string(), s.left_out.to_string()));
+    }
+    if let crate::shelves::Freshness::Snapshot { age_secs } = s.as_of {
+        v.push(("X-AsOf".to_string(), format!("snapshot, {} old", crate::shelves::human_age(age_secs))));
+    }
+    v
+}
+
 fn offline_albums(store: &crate::store::AudioStore) -> Vec<OfflineAlbum> {
     let songs = store
         .entries()
@@ -18067,7 +18088,7 @@ impl HypodjHandler {
     }
 
     /// Back `lsinfo` / `listallinfo`. The root lists the artist directories PLUS
-    /// the synthetic top-level browse dirs (Genres/Lists/Radio/Starred/Stations).
+    /// the synthetic top-level browse dirs (Genres/Radio/Shelves/Starred/Stations).
     /// Drilling into each dispatches to the feature that backs it.
     async fn lsinfo(&self, path: Option<&str>) -> MpdResponse {
         match path {
@@ -18144,7 +18165,37 @@ impl HypodjHandler {
                 }
             }
 
-            // ── Lists: smart album lists (feature 5) ────────────────────────
+            // ── Shelves (docs/design/smart-lists) ──────────────────────────
+            // Fixed, system-named readings of what hypodj already holds, built from
+            // disk so they answer with no network. A bad token is an empty,
+            // well-formed listing, never an ACK.
+            Some("Shelves") => self.lsinfo_shelves().await,
+            Some(p) if p.starts_with("shelf/") => {
+                self.lsinfo_shelf(p.trim_start_matches("shelf/")).await
+            }
+            // A saved arc as its kept tracks, read from arcs.json alone (no network),
+            // so the `arc/<name>` rows `shelf/arcs` lists open to something.
+            Some(p) if p.starts_with("arc/") => {
+                let name = p.trim_start_matches("arc/").to_string();
+                let Some(dir) = self.heard_dir.lock().unwrap().clone() else { return MpdResponse::ok() };
+                let saved = tokio::task::spawn_blocking(move || crate::arc::load_saved(&dir))
+                    .await
+                    .unwrap_or_default();
+                let Some(arc) = crate::arc::find(&saved, &name) else { return MpdResponse::ok() };
+                let mut pairs = Vec::new();
+                for t in arc.tracks.iter().filter(|t| !t.skipped) {
+                    pairs.push(("file".to_string(), format!("song/{}", t.id)));
+                    if let Some(a) = &t.artist {
+                        pairs.push(("Artist".to_string(), a.clone()));
+                    }
+                    pairs.push(("Title".to_string(), t.title.clone().unwrap_or_else(|| t.id.clone())));
+                }
+                MpdResponse::Pairs(pairs)
+            }
+
+            // ── Lists: the old raw smart album lists (feature 5). No longer
+            // advertised (Shelves replaced them); kept resolving for one release so
+            // a stale ncmpcpp bookmark does not ACK.
             Some("Lists") => {
                 let mut pairs = Vec::new();
                 for t in ["frequent", "newest", "recent", "highest", "random"] {
@@ -18166,12 +18217,10 @@ impl HypodjHandler {
                     return MpdResponse::Pairs(pairs);
                 }
                 let mut pairs = Vec::new();
-                // The smart lists stay ONE keystroke away rather than being replaced:
-                // newest/recent/frequent are genuinely useful, they were just never
-                // the right thing to call "Albums". This row is first so it is where
-                // the cursor already is when the screen opens.
-                pairs.push(("directory".to_string(), "Lists".to_string()));
-                pairs.push(("Album".to_string(), "Smart lists (newest, recent, ...)".to_string()));
+                // The shelves stay ONE keystroke away: this row is first so it is
+                // where the cursor already is when the screen opens.
+                pairs.push(("directory".to_string(), "Shelves".to_string()));
+                pairs.push(("Album".to_string(), SHELVES_ROW_LABEL.to_string()));
                 let mut offset = 0i32;
                 let mut truncated = false;
                 loop {
@@ -18338,11 +18387,99 @@ impl HypodjHandler {
         }
     }
 
+    /// Gather what the shelves read, all of it local: the store's sidecar songs, the
+    /// saved arcs, and the taste lanes as last built (the persisted file, so a
+    /// read waits on the network at most once, ever). One blocking hop for files.
+    async fn shelf_data(&self) -> (Option<Arc<crate::taste::TasteLanes>>, Vec<crate::arc::SavedArc>, Vec<Song>) {
+        let store = self.audio_store();
+        let dir = self.heard_dir.lock().unwrap().clone();
+        let (arcs, stored) = tokio::task::spawn_blocking(move || {
+            let arcs = dir.map(|d| crate::arc::load_saved(&d)).unwrap_or_default();
+            let stored = store
+                .map(|st| {
+                    st.entries().into_iter().filter_map(|e| st.read_sidecar(&e.id).map(|sc| sc.song)).collect()
+                })
+                .unwrap_or_default();
+            (arcs, stored)
+        })
+        .await
+        .unwrap_or_default();
+        // Lanes as last built; only when none were ever built (no persisted file)
+        // does this wait on one build, which persists them for every later read.
+        let lanes = match self.taste_cached() {
+            Some(l) => Some(l),
+            None => self.taste_lanes().await,
+        };
+        (lanes, arcs, stored)
+    }
+
+    /// `lsinfo Shelves`: one `shelf/<token>` dir per shelf with its name, its why
+    /// line, and the honesty marks (left-out count, snapshot age).
+    async fn lsinfo_shelves(&self) -> MpdResponse {
+        let (lanes, arcs, stored) = self.shelf_data().await;
+        let inputs = crate::shelves::ShelfInputs { lanes: lanes.as_deref(), arcs: &arcs, stored: &stored, now_unix: unix_now() };
+        let mut pairs = Vec::new();
+        for s in crate::shelves::build(&inputs) {
+            pairs.push(("directory".to_string(), format!("shelf/{}", s.token())));
+            pairs.push(("Album".to_string(), s.name.clone()));
+            pairs.extend(shelf_marks(&s));
+        }
+        MpdResponse::Pairs(pairs)
+    }
+
+    /// `lsinfo shelf/<token>`: the header marks, then `album/<id>` rows with
+    /// `X-OnDevice`, or for `arcs` one `arc/<name>` row each. A bad token or a
+    /// shelf too thin to show is an empty listing; a lane token whose lane has
+    /// moved refuses with an `X-Refused` line rather than show another lane.
+    async fn lsinfo_shelf(&self, token: &str) -> MpdResponse {
+        use crate::shelves::{Resolved, Row, ShelfRef};
+        let Some(r) = ShelfRef::parse(token) else { return MpdResponse::ok() };
+        let (lanes, arcs, stored) = self.shelf_data().await;
+        let inputs = crate::shelves::ShelfInputs { lanes: lanes.as_deref(), arcs: &arcs, stored: &stored, now_unix: unix_now() };
+        let shelf = match crate::shelves::resolve(&inputs, &r) {
+            Resolved::Found(s) => s,
+            Resolved::Missing => return MpdResponse::ok(),
+            Resolved::Moved { asked, now } => {
+                return MpdResponse::pairs()
+                    .pair("X-Refused", format!("that lane changed since it was listed ({asked} is now {now}); open Shelves again"))
+                    .build();
+            }
+        };
+        let mut pairs = vec![("X-Shelf".to_string(), shelf.name.clone())];
+        pairs.extend(shelf_marks(&shelf));
+        for row in &shelf.rows {
+            match row {
+                Row::Album { album, on_device, why } => {
+                    pairs.push(("directory".to_string(), format!("album/{}", album.id.0)));
+                    pairs.push(("Album".to_string(), album.name.clone()));
+                    if !album.artist.is_empty() {
+                        pairs.push(("Artist".to_string(), album.artist.clone()));
+                    }
+                    pairs.push(("X-SongCount".to_string(), album.song_count.to_string()));
+                    pairs.push(("X-OnDevice".to_string(), if *on_device { "1" } else { "0" }.to_string()));
+                    if let Some(w) = why {
+                        pairs.push(("X-Why".to_string(), w.clone()));
+                    }
+                }
+                Row::Arc { name, tracks, on_disk, summary } => {
+                    pairs.push(("directory".to_string(), format!("arc/{name}")));
+                    pairs.push(("Album".to_string(), name.clone()));
+                    pairs.push(("X-SongCount".to_string(), tracks.to_string()));
+                    pairs.push(("X-OnDisk".to_string(), on_disk.to_string()));
+                    if !summary.is_empty() {
+                        pairs.push(("X-Why".to_string(), summary.clone()));
+                    }
+                }
+            }
+        }
+        MpdResponse::Pairs(pairs)
+    }
+
     /// The root browse view: synthetic top-level dirs + artist dirs (cached).
     async fn lsinfo_root(&self) -> MpdResponse {
         let mut pairs = Vec::new();
         // Synthetic feature dirs first so they sit at the top of ncmpcpp Browse.
-        for d in ["Genres", "Lists", "Radio", "Starred", "Stations"] {
+        for d in ["Genres", "Radio", "Shelves", "Starred", "Stations"] {
             pairs.push(("directory".to_string(), d.to_string()));
         }
         match self.cached_artists().await {
@@ -19752,6 +19889,42 @@ mod tests {
     /// builder aborts. That is environmental, not a wiring failure, so return
     /// `None` there and the caller skips (same guard as `subsonic::tests`). In the
     /// devshell/CI with certs this yields a real client and the test runs.
+    /// Shelves answer from disk alone (the test server is unreachable): `shelf/arcs`
+    /// lists the saved arc as an `arc/<name>` dir, a bad token is an empty listing,
+    /// the root no longer advertises `Lists` but still lists `Shelves`, and the old
+    /// `Lists` path keeps resolving.
+    #[tokio::test]
+    async fn shelves_answer_offline_and_bad_tokens_are_empty() {
+        let Some((h, _rx)) = handler_with_null_player() else { return };
+        let dir = std::env::temp_dir().join(format!("hypodj-shelves-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let arc: crate::arc::SavedArc = serde_json::from_value(serde_json::json!({
+            "name": "Warm Room", "saved_unix": 1, "summary": "evening, warm -> still",
+            "tracks": [{"id": "a", "at_unix": 0}, {"id": "b", "at_unix": 1, "skipped": true}]
+        }))
+        .unwrap();
+        crate::arc::save_arc(&dir, arc).unwrap();
+        *h.heard_dir.lock().unwrap() = Some(dir.clone());
+        let MpdResponse::Pairs(p) = h.lsinfo(Some("shelf/arcs")).await else { panic!("not pairs") };
+        assert!(p.contains(&("directory".to_string(), "arc/Warm Room".to_string())), "{p:?}");
+        assert!(p.contains(&("X-SongCount".to_string(), "1".to_string())), "{p:?}");
+        assert!(p.contains(&("X-OnDisk".to_string(), "0".to_string())), "{p:?}");
+        assert!(p.iter().any(|(k, v)| k == "X-Why" && !v.is_empty()));
+        let MpdResponse::Pairs(p) = h.lsinfo(Some("Shelves")).await else { panic!("not pairs") };
+        assert!(p.contains(&("directory".to_string(), "shelf/arcs".to_string())), "{p:?}");
+        let MpdResponse::Pairs(p) = h.lsinfo(Some("arc/Warm Room")).await else { panic!("not pairs") };
+        assert_eq!(p.iter().filter(|(k, _)| k == "file").count(), 1, "{p:?}");
+        for bad in ["shelf/bogus", "shelf/on-device", "shelf/lane-3", "arc/nope"] {
+            match h.lsinfo(Some(bad)).await {
+                MpdResponse::Ack { .. } => panic!("{bad} ACKed"),
+                MpdResponse::Pairs(p) => assert!(p.is_empty(), "{bad}: {p:?}"),
+                _ => {}
+            }
+        }
+        assert!(!matches!(h.lsinfo(Some("Lists")).await, MpdResponse::Ack { .. }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn handler_with_null_player(
     ) -> Option<(HypodjHandler, tokio::sync::mpsc::Receiver<PlayerEvent>)> {
         let cfg = ServerConfig {
