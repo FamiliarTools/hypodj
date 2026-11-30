@@ -217,14 +217,7 @@ fn event_loop(
             }
         }
 
-        terminal
-            .draw(|f| ui::render(f, state))
-            .map_err(|e| MpdError::Io(e.to_string()))?;
-        // Images go out AFTER the frame, beside ratatui's diff rather than inside it
-        // (see `TuiState::sixel_frame`), and only the ones the screen does not already
-        // show.
-        let send = sixels.plan(state.sixel_frame.take(), state.sixel_covered.get());
-        ui::emit_sixels(terminal.backend_mut(), &send).map_err(|e| MpdError::Io(e.to_string()))?;
+        draw_frame(terminal, state, &mut sixels).map_err(|e| MpdError::Io(e.to_string()))?;
 
         // Drain ALL key events queued this frame, not just one. Holding a key
         // (autorepeat) floods events faster than one-per-frame handling drains
@@ -1124,6 +1117,44 @@ fn setup_terminal() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
 ///
 /// `HYPODJ_ART_CELLS=sixel` forces it, so a terminal that draws sixel but answers DA1
 /// badly is still usable without a rebuild.
+/// Write one whole frame: ratatui's cell diff, then the images the screen does not
+/// already show, as ONE atomic update with the cursor hidden throughout.
+///
+/// Why the cursor is hidden here and not left to ratatui: `Terminal::draw` writes the
+/// diff with the cursor in whatever state the LAST frame left it, and only then hides
+/// it or shows it at the input. On the DJ view the input owns a visible caret, so every
+/// frame the terminal drew that caret hopping across each cell the frame changed (the
+/// level meter, the spinner, the clock) before it settled - and the images written
+/// after the draw left it parked on the art until the next frame. Hiding first,
+/// writing everything, then putting the caret back where the frame asked is the only
+/// order in which a visible caret is ever seen at one place. The synchronized-update
+/// bracket (DEC mode 2026) lets a terminal that supports it paint the frame at once;
+/// one that does not ignores the mode, and the hidden cursor alone still fixes it.
+fn draw_frame<W: io::Write>(
+    terminal: &mut Terminal<CrosstermBackend<W>>,
+    state: &mut TuiState,
+    sixels: &mut ui::SixelScreen,
+) -> io::Result<()> {
+    use std::io::Write as _;
+    write!(terminal.backend_mut(), "\x1b[?2026h\x1b[?25l")?;
+    terminal.draw(|f| ui::render(f, state))?;
+    let caret = state.caret.get();
+    // Images go out AFTER the frame, beside ratatui's diff rather than inside it (see
+    // `TuiState::sixel_frame`), and only the ones the screen does not already show.
+    // ratatui ends its draw by revealing the caret; hide it again so the images below
+    // are never written past a visible cursor.
+    write!(terminal.backend_mut(), "\x1b[?25l")?;
+    let send = sixels.plan(state.sixel_frame.take(), state.sixel_covered.get());
+    ui::emit_sixels(terminal.backend_mut(), &send)?;
+    let out = terminal.backend_mut();
+    if let Some((x, y)) = caret {
+        // Park the caret back at the input, and only then reveal it.
+        write!(out, "\x1b[{};{}H\x1b[?25h", y + 1, x + 1)?;
+    }
+    write!(out, "\x1b[?2026l")?;
+    out.flush()
+}
+
 fn sixel_supported(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> bool {
     crate::art::art_mode() == crate::art::ArtMode::Sixel
         || album_color::probe_sixel(terminal.backend_mut(), Duration::from_millis(150))
@@ -1153,6 +1184,59 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Re
     terminal.backend_mut().execute(LeaveAlternateScreen)?;
     terminal.show_cursor()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// A writer the test can read back while the terminal still owns it.
+    #[derive(Clone, Default)]
+    struct Tape(Rc<RefCell<Vec<u8>>>);
+    impl io::Write for Tape {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The DJ input's caret must never be visible while a frame is being written: the
+    /// bytes of a frame show it exactly once, as the last thing, at the input.
+    /// Reported live: the caret "flashing all over" the DJ view, because ratatui wrote
+    /// each frame's changed cells with the caret still visible from the last frame.
+    #[test]
+    fn the_caret_is_hidden_while_a_frame_is_written_and_shown_once_at_the_end() {
+        let mut state = TuiState::default();
+        state.screen = Screen::Dj;
+        state.now.state = Some("play".into());
+        state.now.title = Some("Song".into());
+        let tape = Tape::default();
+        let mut terminal = Terminal::new(CrosstermBackend::new(tape.clone())).unwrap();
+        let mut sixels = ui::SixelScreen::default();
+        for frame in 0..3 {
+            // Something on screen changes every frame, as the meter and clock do live.
+            state.now.elapsed = Some(frame as f64 * 7.0);
+            tape.0.borrow_mut().clear();
+            draw_frame(&mut terminal, &mut state, &mut sixels).unwrap();
+            let out = String::from_utf8_lossy(&tape.0.borrow()).to_string();
+            let caret = state.caret.get().expect("the DJ input shows a caret");
+            let show = "\x1b[?25h";
+            assert!(out.starts_with("\x1b[?2026h\x1b[?25l"), "frame {frame} hides first: {out:?}");
+            assert_eq!(out.matches(show).count(), 2, "ratatui's reveal and ours, frame {frame}: {out:?}");
+            let tail = format!("\x1b[{};{}H{show}\x1b[?2026l", caret.1 + 1, caret.0 + 1);
+            assert!(out.ends_with(&tail), "frame {frame} reveals only at the input, last: {out:?}");
+            // ratatui's own reveal is immediately hidden again before anything else.
+            let first = out.find(show).unwrap();
+            let after = &out[first + show.len()..];
+            let hide_next = after.find("\x1b[?25l").unwrap();
+            assert!(!after[..hide_next].chars().any(|c| c.is_alphanumeric() && !c.is_ascii_digit() && c != 'H'), "nothing is drawn while ratatui's reveal stands: {:?}", &after[..hide_next]);
+        }
+    }
 }
 
 #[cfg(test)]
