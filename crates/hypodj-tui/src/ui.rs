@@ -1244,7 +1244,14 @@ fn render_rail(f: &mut Frame, area: Rect, state: &TuiState) {
     }
     let mut y = inner.y;
     if !deck_is_empty(&state.now) {
-        let rows = square_art_rows(inner.width, state.sixel_cell_px).min(inner.height / 2);
+        // The words come first: the cover gets only the rows the deck's lines (wrapped
+        // at this width) leave, so a short terminal shrinks the art, never the level.
+        let need: u16 = deck_lines(state, inner.width as usize, true, None)
+            .iter()
+            .map(|l| (l.width() as u16).max(1).div_ceil(inner.width.max(1)))
+            .sum();
+        let spare = inner.height.saturating_sub(need.saturating_add(1));
+        let rows = square_art_rows(inner.width, state.sixel_cell_px).min(inner.height / 2).min(spare);
         let cols = square_art_cols(rows, state.sixel_cell_px).min(inner.width);
         if rows > 0 {
             render_cover(f, Rect { x: inner.x, y, width: cols, height: rows }, state);
@@ -1427,8 +1434,17 @@ fn status_line(np: &NowPlaying, elapsed: Option<f64>, width: usize) -> String {
             return last;
         }
     }
-    // Narrower than `playing · 7:14 total` - nothing left to shed, so the terminal
-    // clips the shortest honest line rather than a needlessly long one.
+    // Narrower than `playing · 7:14 total`: the edge would clip the level first, so the
+    // level moves to the front and the rest yields to it. The bare number is the floor
+    // that still fits a three-column pane.
+    if let Some(v) = volume {
+        for line in [format!("vol {v}%"), format!("{v}%")] {
+            if text_cells(&line) <= width {
+                return line;
+            }
+        }
+        return format!("{v}%");
+    }
     last
 }
 
@@ -1869,9 +1885,10 @@ mod tests {
         assert_eq!(tight, "playing \u{b7} vol 56% \u{b7} 7:14 total");
         assert!(tight.chars().count() <= 38, "fits: {tight}");
 
-        // Below that there is nothing left to drop, so the shortest honest line is
-        // handed over and the terminal clips it - never a longer one.
-        assert_eq!(status_line(&np, None, 4), "playing \u{b7} vol 56% \u{b7} 7:14 total");
+        // Below that the edge would clip the level first, so the level alone is what
+        // a pane that narrow keeps.
+        assert_eq!(status_line(&np, None, 7), "vol 56%");
+        assert_eq!(status_line(&np, None, 4), "56%");
     }
 
     #[test]
@@ -5296,6 +5313,22 @@ mod deck_layout_tests {
             assert!(out.contains("vol"), "{shape} {w}x{h} shows no volume:\n{out}");
             assert!(out.contains("56%"), "{shape} {w}x{h} shows no level:\n{out}");
         }
+    }
+
+    /// The level survives every width a terminal can have, down to one column too
+    /// narrow for the word "vol": the review found it gone below 24 columns.
+    #[test]
+    fn volume_level_is_visible_at_every_width() {
+        let s = playing();
+        let mut missing = Vec::new();
+        for w in 4..=200u16 {
+            for h in [12u16, 20, 24, 45] {
+                if !screen(&s, w, h).contains("56%") {
+                    missing.push(format!("{w}x{h}"));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "no level at {missing:?}");
     }
 
     /// The rail reads by role: the station is a labelled source line, and "next up" is
