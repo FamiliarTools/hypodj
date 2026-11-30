@@ -15,7 +15,7 @@ use hypodj_client::model::{
 
 use crate::keymap;
 use crate::find::{FindRow, Focus, Phase};
-use crate::state::{album_mark, queue_mark_glyph, Browse, Mode, Screen, TuiState};
+use crate::state::{album_mark, Browse, Mode, Screen, TuiState};
 
 /// The stretch of ambient wave the idle bottom bar keeps for itself, whatever else
 /// wants the row. The store badge is drawn only when it fits BESIDE this many cells,
@@ -187,7 +187,7 @@ fn render_menu(f: &mut Frame, region: Rect, menu: &crate::menu::Menu, state: &Tu
         let blocked = matches!(row.avail, Avail::No(_));
         let mut style = if blocked { base.quiet() } else { base };
         if i == menu.selected {
-            style = style.reverse();
+            style = style.patch(sel(state));
         }
         lines.push(Line::from(Span::styled(
             format!(" {}  {} ", row.item.hotkey(), row.label),
@@ -206,6 +206,40 @@ fn render_menu(f: &mut Frame, region: Rect, menu: &crate::menu::Menu, state: &Tu
 /// Display width of `s` in terminal CELLS (not chars): a combining mark is 0, a CJK
 /// or other wide char is 2. Every width the renderer computes goes through this, so a
 /// right column lines up whatever script the title is in.
+/// The cursor row of every list (queue, albums, find, menu, the grid caption): a quiet
+/// lift of the room's own background, bold ink on it. A full-width REVERSED bar was the
+/// loudest thing on screen and pulled the eye off the music; a lift says "here" the way
+/// a finger on a page does, and leaves the ink at the terminal's own contrast.
+///
+/// Only when the room's colour is KNOWN (OSC 11, COLORFGBG, a caller-provided one): a
+/// lift computed from the dark default on a light terminal would be a dark bar under
+/// dark ink. An unknown room keeps the reverse bar, which is legible everywhere.
+pub(crate) fn selection_style(bg: hypodj_style::TermBg, truecolor: bool) -> Style {
+    use hypodj_style::BgSource;
+    if !matches!(bg.source, BgSource::Osc11 | BgSource::ColorFgBg | BgSource::Provided) {
+        return Style::default().reverse();
+    }
+    let mut o = hypodj_style::srgb_to_oklch(bg.rgb);
+    // Enough lift to read as a band at a glance, not so much it becomes a bar.
+    o.l = if bg.is_dark { (o.l + 0.09).min(1.0) } else { (o.l - 0.07).max(0.0) };
+    let lifted = hypodj_style::oklch_to_srgb(o);
+    let mut color = hypodj_style::ratatui::to_color(lifted, truecolor);
+    // The 256 cube can round a small lift back onto the room itself; step the grey
+    // ramp one notch further so the band never vanishes.
+    if !truecolor && color == hypodj_style::ratatui::to_color(bg.rgb, false) {
+        if let ratatui::style::Color::Indexed(i) = color {
+            let j = if bg.is_dark { i.saturating_add(2).min(255) } else { i.saturating_sub(2).max(232) };
+            color = ratatui::style::Color::Indexed(j);
+        }
+    }
+    Style::default().bg(color).bold()
+}
+
+/// [`selection_style`] for this terminal.
+fn sel(state: &TuiState) -> Style {
+    selection_style(state.term_bg, state.truecolor)
+}
+
 fn text_cells(s: &str) -> usize {
     unicode_width::UnicodeWidthStr::width(s)
 }
@@ -1167,15 +1201,17 @@ fn next_line(state: &TuiState, width: usize, rail: bool) -> Option<Vec<Line<'sta
                 Some(a) => format!("{} - {a}", it.title),
                 None => it.title.clone(),
             };
-            // Availability rides the track's own line, after it, so "will the next
-            // one play offline" is read with the song it is about; the track yields
-            // cells to it rather than the other way round.
-            let tail = if tail.is_empty() { String::new() } else { format!(" \u{00b7} {}", tail.join(" \u{00b7} ")) };
-            let room = width.saturating_sub(text_cells(&tail)).max(8);
-            return Some(vec![
+            // The track gets the rail's whole row and its facts a quiet row of their
+            // own beneath it: sharing one row cut a song to "Yasashi..." beside a
+            // rail-wide gap, and wrapped the facts mid-phrase.
+            let mut lines = vec![
                 Line::from(Span::styled("next up", quiet)),
-                Line::from(vec![Span::raw(ellipsize_words(&track, room)), Span::styled(tail, quiet)]),
-            ]);
+                Line::from(Span::raw(ellipsize_words(&track, width.max(8)))),
+            ];
+            if !tail.is_empty() {
+                lines.push(Line::from(Span::styled(ellipsize_words(&tail.join(" \u{00b7} "), width.max(8)), quiet)));
+            }
+            return Some(lines);
         }
         let mut spans = vec![Span::styled("next  ", quiet), Span::raw(it.title.clone())];
         if let Some(a) = who {
@@ -3868,7 +3904,7 @@ fn render_queue(f: &mut Frame, area: ratatui::layout::Rect, state: &TuiState) {
             Style::default().quiet(),
         ))));
     }
-    let list = List::new(items).highlight_style(Style::default().reverse());
+    let list = List::new(items).highlight_style(sel(state));
     let mut ls = ListState::default();
     if !state.queue.is_empty() {
         let h = area.height as usize;
@@ -3952,7 +3988,7 @@ fn render_browse(
     let query = state.highlight_query();
     let width = area.width as usize;
     // Queue-marker lookups (Albums screen only): album/<id> -> distinct queued song
-    // ids for the full/partial gutter, plus the flat queued-uri set for the song
+    // ids for the "queued" / "N queued" words, plus the flat queued-uri set for the song
     // rows of an opened album.
     let album_map = if markers { state.queued_by_album() } else { Default::default() };
     let queued_uris = if markers { state.queued_uris() } else { Default::default() };
@@ -3965,24 +4001,21 @@ fn render_browse(
             // Offline, a row the mirror does not hold is greyed and the cursor skips
             // it (`Browse::active`, the rule djg and djq share).
             let base = if browse.active(i, down) { Style::default() } else { inactive_style() };
-            // Gutter glyph: for an album dir row, full/partial from queued vs total;
-            // for a song row (opened album), `#` when already queued. Two-char gutter
-            // (glyph + space) so it never collides with the REVERSED cursor bar.
-            let glyph = if !markers {
-                ' '
+            // Queue state in words in the quiet column ("queued", "3 queued"), never a
+            // gutter glyph: `#` and `~` meant nothing to anyone who had not read the
+            // source. A song row of an opened album says "queued" when it is.
+            let queued = if !markers {
+                None
             } else if r.is_dir {
-                let queued = album_map.get(&r.uri).map(|s| s.len()).unwrap_or(0);
-                queue_mark_glyph(album_mark(queued, r.song_count))
-            } else if queued_uris.contains(&r.uri) {
-                '#'
+                queue_words(album_map.get(&r.uri).map(|s| s.len()).unwrap_or(0), r.song_count)
             } else {
-                ' '
+                queued_uris.contains(&r.uri).then(|| "queued".to_string())
             };
-            let mut spans = vec![Span::styled(format!("{glyph} "), base)];
+            let mut spans = vec![Span::styled("  ", base)];
             spans.extend(match_spans(&r.label, query, base, hit_style()));
             // An album row says whether it plays offline, as a right-aligned column.
             // No trailing `/` on directories: that was the filesystem speaking.
-            if let Some(words) = availability_words(browse, r) {
+            if let Some(words) = album_facts(availability_words(browse, r), queued, width / 2) {
                 push_column(&mut spans, 2 + text_cells(&r.label), &words, width);
             }
             ListItem::new(Line::from(spans))
@@ -3998,7 +4031,7 @@ fn render_browse(
         f.render_widget(p, area);
         return;
     }
-    let list = List::new(items).highlight_style(Style::default().reverse());
+    let list = List::new(items).highlight_style(sel(state));
     let mut ls = ListState::default();
     if !browse.rows.is_empty() {
         let h = area.height as usize;
@@ -4019,7 +4052,7 @@ fn grid_cover_rows(h: u16, extra: u16) -> u16 {
 }
 
 /// The Albums tab as a COVER GRID: each album a square cover with its name under it,
-/// the cursor a reversed caption, and the grid scrolled by whole rows.
+/// the cursor a selection-band caption, and the grid scrolled by whole rows.
 ///
 /// The cover is the decoded grid thumbnail in cells (sextants, or half-blocks under
 /// `HYPODJ_ART_CELLS=half`), which every terminal draws, so the grid needs no image
@@ -4029,22 +4062,11 @@ fn grid_cover_rows(h: u16, extra: u16) -> u16 {
 fn render_album_grid(f: &mut Frame, area: Rect, state: &TuiState) {
     let browse = &state.albums;
     let (head, area) = body_header(area);
-    // The header names the album under the cursor IN FULL, because a caption is cut
-    // to its cell and the one album he is about to act on must never be a guess.
-    let mut title = browse.crumbs();
-    if let Some(r) = browse.rows.get(browse.selected) {
-        title.push_str(" \u{00b7} ");
-        title.push_str(&r.label);
-    }
-    let hint = "  arrows move \u{00b7} l open \u{00b7} Enter play";
-    if (area.width as usize) > text_cells(&title) + text_cells(&hint) + 4 {
-        title.push_str(hint);
-    }
-    f.render_widget(
-        Paragraph::new(Line::from(Span::styled(title, Style::default().quiet()))),
-        head,
-    );
-    let GridGeom { rows, cover_w, cap_w, cell_w, cell_h, cols, fit } =
+    // The header says WHERE he is (Albums, or Albums > the list he opened); the keys
+    // sit quiet at the right edge, given up first when the row is short. The name
+    // under the cursor is the caption's job now that a caption has two lines.
+    render_location_header(f, head, &browse.crumbs(), "arrows move \u{00b7} l open \u{00b7} Enter play");
+    let GridGeom { rows, cover_w, cap_w, cell_w, cell_h, cols, fit, x0 } =
         grid_geom(area, browse.held_known, state.sixel_cell_px);
     browse.grid_cols.set(cols);
     let n = browse.rows.len();
@@ -4060,7 +4082,7 @@ fn render_album_grid(f: &mut Frame, area: Rect, state: &TuiState) {
         for gc in 0..cols {
             let i = gr * cols + gc;
             let Some(r) = browse.rows.get(i) else { break };
-            let x = area.x + gc as u16 * cell_w;
+            let x = area.x + x0 + gc as u16 * cell_w;
             let y = area.y + (gr - off) as u16 * cell_h;
             if x + cap_w.min(area.width) > area.x + area.width || y >= bottom {
                 continue;
@@ -4072,10 +4094,14 @@ fn render_album_grid(f: &mut Frame, area: Rect, state: &TuiState) {
                 width: cover_w.min(cap_w),
                 height: rows.min(bottom - y),
             };
+            let album = r.uri.starts_with("album/");
             // The same image path as the deck: a native-pixel sixel where the terminal
             // draws one, cell art otherwise (and for a cover cut by the bottom edge,
-            // which the gate refuses rather than squashing).
+            // which the gate refuses rather than squashing). A row that is not an album
+            // (the smart lists) gets its own plain tile: no art of its own, and a
+            // sigil there read as some album's cover.
             match state.grid_art.get(&r.uri).and_then(|a| a.as_ref()) {
+                _ if !album => render_list_tile(f, cover),
                 Some(a) if cover.height == rows && render_sixel_art(f, cover, a, state) => {}
                 Some(a) => f.render_widget(
                     Paragraph::new(a.lines(cover.width as usize, cover.height as usize)),
@@ -4089,54 +4115,147 @@ fn render_album_grid(f: &mut Frame, area: Rect, state: &TuiState) {
                     cover,
                 ),
             }
-            if r.uri.starts_with("album/") {
+            if album {
                 visible.push(r.uri.clone());
             }
-            let cap_y = y + rows;
-            if cap_y >= bottom {
-                continue;
-            }
-            let glyph = if r.uri.starts_with("album/") {
-                let queued = album_map.get(&r.uri).map(|s| s.len()).unwrap_or(0);
-                queue_mark_glyph(album_mark(queued, r.song_count))
-            } else {
-                ' '
-            };
-            let name = if glyph == ' ' { r.label.clone() } else { format!("{glyph} {}", r.label) };
-            let cap = ellipsize_words(&name, cap_w as usize);
-            let (text, style) = if i == browse.selected {
-                let pad = (cap_w as usize).saturating_sub(text_cells(&cap));
-                (format!("{cap}{}", " ".repeat(pad)), Style::default().reverse())
+            // The name on up to two lines, wrapped at words, so a typical title is
+            // read whole instead of guessed from "12 Little...".
+            let style = if i == browse.selected {
+                sel(state)
             } else if !browse.active(i, state.server_down()) {
-                (cap, inactive_style())
+                inactive_style()
             } else {
-                (cap, Style::default())
+                Style::default()
             };
-            f.render_widget(
-                Paragraph::new(Line::from(Span::styled(text, style))),
-                Rect { x, y: cap_y, width: cap_w, height: 1 },
-            );
-            // Whether it plays offline, in the same words the list used: the grid must
-            // not lose what the list said just because it draws covers.
-            if let Some(words) = availability_words(browse, r) {
-                if cap_y + 1 < bottom {
-                    f.render_widget(
-                        Paragraph::new(Line::from(Span::styled(
-                            ellipsize_words(&words, cap_w as usize),
-                            Style::default().quiet(),
-                        ))),
-                        Rect { x, y: cap_y + 1, width: cap_w, height: 1 },
-                    );
+            let mut cap_y = y + rows;
+            for line in wrap_words(&r.label, cap_w as usize, GRID_NAME_LINES) {
+                if cap_y >= bottom {
+                    break;
                 }
+                let text = if i == browse.selected {
+                    let pad = (cap_w as usize).saturating_sub(text_cells(&line));
+                    format!("{line}{}", " ".repeat(pad))
+                } else {
+                    line
+                };
+                f.render_widget(
+                    Paragraph::new(Line::from(Span::styled(text, style))),
+                    Rect { x, y: cap_y, width: cap_w, height: 1 },
+                );
+                cap_y += 1;
+            }
+            // Whether it plays offline, in the same words the list used, and whether it
+            // is already queued, in words rather than a gutter glyph. The availability
+            // is never cut: the queue words give way first.
+            let queued = album_map.get(&r.uri).map(|s| s.len()).unwrap_or(0);
+            let facts = album_facts(availability_words(browse, r), queue_words(queued, r.song_count), cap_w as usize);
+            // Right under the name, so a one-line name leaves its spare row as air
+            // below the cell rather than a hole between a name and its facts.
+            let fact_y = cap_y;
+            if let (Some(words), true) = (facts, fact_y < bottom) {
+                f.render_widget(
+                    Paragraph::new(Line::from(Span::styled(words, Style::default().quiet()))),
+                    Rect { x, y: fact_y, width: cap_w, height: 1 },
+                );
             }
         }
     }
     *state.grid_visible.borrow_mut() = visible;
 }
 
+/// A body header: the location on the left, quiet, and `keys` right-aligned at the far
+/// edge when the row has room for both with air between; the keys go first.
+fn render_location_header(f: &mut Frame, head: Rect, location: &str, keys: &str) {
+    let w = head.width as usize;
+    let loc = ellipsize_words(location, w);
+    let mut spans = vec![Span::styled(loc.clone(), Style::default().quiet())];
+    let used = text_cells(&loc);
+    if w >= used + text_cells(keys) + 4 {
+        let pad = w - used - text_cells(keys);
+        spans.push(Span::styled(format!("{}{keys}", " ".repeat(pad)), Style::default().quiet()));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), head);
+}
+
+/// The smart lists' tile: a quiet frame naming what is inside, so it reads as a
+/// folder of lists and never as an album's cover.
+fn render_list_tile(f: &mut Frame, rect: Rect) {
+    let block = Block::default().borders(Borders::ALL).border_style(Style::default().quiet());
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let words = ["newest", "recent", "frequent", "random"];
+    let n = (inner.height as usize).min(words.len());
+    let top = inner.y + (inner.height - n as u16) / 2;
+    let lines: Vec<Line> = words[..n]
+        .iter()
+        .map(|w| Line::from(Span::styled(*w, Style::default().quiet())))
+        .collect();
+    f.render_widget(
+        Paragraph::new(lines).alignment(Alignment::Center),
+        Rect { y: top, height: n as u16, ..inner },
+    );
+}
+
+/// Words for how much of an album is already in the queue: "queued" for all of it,
+/// "3 queued" for part, nothing for none. Replaces the old `#` / `~` gutter glyphs,
+/// which said the same to anyone who had read the source.
+fn queue_words(queued: usize, song_count: Option<u32>) -> Option<String> {
+    match album_mark(queued, song_count) {
+        crate::state::QueueMark::None => None,
+        crate::state::QueueMark::Full => Some("queued".to_string()),
+        crate::state::QueueMark::Partial => Some(format!("{queued} queued")),
+    }
+}
+
+/// An album's quiet fact line within `width` cells: queue words, then availability.
+/// The availability is the one that must survive, so the queue words drop first.
+fn album_facts(avail: Option<String>, queued: Option<String>, width: usize) -> Option<String> {
+    match (queued, avail) {
+        (Some(q), Some(a)) if text_cells(&q) + 3 + text_cells(&a) <= width => Some(format!("{q} \u{00b7} {a}")),
+        (_, Some(a)) => Some(a),
+        (Some(q), None) => Some(q),
+        (None, None) => None,
+    }
+}
+
+/// Wrap `s` at word boundaries into at most `max` lines of `width` cells; the last
+/// line ends in an ellipsis when words remain. A word longer than a line is cut.
+fn wrap_words(s: &str, width: usize, max: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let words: Vec<&str> = s.split_whitespace().collect();
+    let mut k = 0;
+    while k < words.len() && out.len() < max {
+        let w = words[k];
+        let next = if cur.is_empty() { w.to_string() } else { format!("{cur} {w}") };
+        if text_cells(&next) <= width {
+            cur = next;
+            k += 1;
+            continue;
+        }
+        if cur.is_empty() {
+            // One word wider than the line: cut it here and carry on.
+            cur = w[..byte_at_cols(w, width)].to_string();
+            k += 1;
+        }
+        out.push(std::mem::take(&mut cur));
+    }
+    if !cur.is_empty() && out.len() < max {
+        out.push(cur);
+    }
+    if k < words.len() {
+        if let Some(last) = out.last_mut() {
+            let rest = words[k..].join(" ");
+            *last = ellipsize_words(&format!("{last} {rest}"), width);
+        }
+    }
+    out
+}
+
 /// The cover grid's layout for a body `area` (below its header): cover rows, cover and
-/// caption widths, the cell pitch, and how many cells fit across and down. ONE function
-/// so the gate that picks grid-or-list and the renderer cannot disagree.
+/// caption widths, the cell pitch, how many cells fit across and down, and the left
+/// inset that centres the leftover. ONE function so the gate that picks grid-or-list
+/// and the renderer cannot disagree.
 struct GridGeom {
     rows: u16,
     cover_w: u16,
@@ -4145,21 +4264,27 @@ struct GridGeom {
     cell_h: u16,
     cols: usize,
     fit: usize,
+    x0: u16,
 }
 
 fn grid_geom(area: Rect, held_known: bool, cell_px: Option<(u16, u16)>) -> GridGeom {
     let avail_rows = u16::from(held_known);
-    let rows = grid_cover_rows(area.height, avail_rows);
+    let rows = grid_cover_rows(area.height, avail_rows + GRID_NAME_LINES as u16 - 1);
     let cover_w = square_art_cols(rows, cell_px).max(1);
     // A caption narrower than this names almost nothing, so a small cover sits
     // centred in a cell at least this wide rather than the name shrinking with it.
-    let cap_w = cover_w.max(GRID_CAPTION_MIN);
-    let cell_w = cap_w + 2;
-    // Cover, caption, availability (when the store answered), one row of air.
-    let cell_h = rows + 2 + avail_rows;
-    let cols = ((area.width + 2) / cell_w).max(1) as usize;
+    let min_cap = cover_w.max(GRID_CAPTION_MIN);
+    let cols = ((area.width + GRID_GAP) / (min_cap + GRID_GAP)).max(1);
+    // Every spare cell goes to the captions: the columns spread across the whole
+    // body instead of leaving a band on the right, and the odd remainder (under one
+    // cell per column) is split either side.
+    let cap_w = ((area.width.saturating_sub(GRID_GAP * (cols - 1))) / cols).max(min_cap.min(area.width));
+    let cell_w = cap_w + GRID_GAP;
+    let x0 = area.width.saturating_sub(cols * cap_w + GRID_GAP * (cols - 1)) / 2;
+    // Cover, name lines, availability (when the store answered), one row of air.
+    let cell_h = rows + GRID_NAME_LINES as u16 + 1 + avail_rows;
     let fit = ((area.height / cell_h) as usize).max(1);
-    GridGeom { rows, cover_w, cap_w, cell_w, cell_h, cols, fit }
+    GridGeom { rows, cover_w, cap_w, cell_w, cell_h, cols: cols as usize, fit, x0 }
 }
 
 /// Does the body have room for the cover grid? Width is decided from the grid's OWN
@@ -4187,8 +4312,14 @@ const GRID_MIN_H: u16 = 20;
 const GRID_MIN_COLS: usize = 3;
 const GRID_MIN_ROWS: usize = 2;
 
-/// The narrowest a grid caption gets, in cells (see [`render_album_grid`]).
-const GRID_CAPTION_MIN: u16 = 14;
+/// The narrowest a grid caption gets, in cells: "12 of 13 on disk" whole.
+const GRID_CAPTION_MIN: u16 = 16;
+
+/// Lines a grid caption may wrap a name onto.
+const GRID_NAME_LINES: usize = 2;
+
+/// Cells of air between grid columns.
+const GRID_GAP: u16 = 2;
 
 /// An album dir row's availability in words (decision b): "on disk", "2 of 5 on
 /// disk" or "stream only". `None` for anything that is not an album row, or when
@@ -4709,7 +4840,7 @@ fn render_find(f: &mut Frame, area: Rect, state: &TuiState) {
         .skip(start)
         .take(height)
         .map(|(i, row)| {
-            find_row_line(row, i == find.selected, stale, inner.width, state.highlight_query())
+            find_row_line(row, (i == find.selected).then(|| sel(state)), stale, inner.width, state.highlight_query())
         })
         .collect();
     f.render_widget(Paragraph::new(lines), inner);
@@ -4720,7 +4851,7 @@ fn render_find(f: &mut Frame, area: Rect, state: &TuiState) {
 /// too narrow, so the trailer never eats the name the user is reading.
 fn find_row_line(
     row: &FindRow,
-    selected: bool,
+    selected: Option<Style>,
     stale: bool,
     width: u16,
     query: &str,
@@ -4731,10 +4862,7 @@ fn find_row_line(
     let room = width.saturating_sub(text_cells(&gutter) + text_cells(&trailer) + 1);
     let label: String = row.label[..byte_at_cols(&row.label, room)].to_string();
     let pad = room.saturating_sub(text_cells(&label)) + 1;
-    let mut style = Style::default();
-    if selected {
-        style = style.reverse();
-    }
+    let mut style = selected.unwrap_or_default();
     if stale {
         style = style.quiet();
     }
@@ -5369,5 +5497,208 @@ mod crumb_tests {
         b.stack.push(("albums/all".into(), 3));
         b.title = "Octet".into();
         assert_eq!(b.crumbs(), "Albums > Octet");
+    }
+}
+
+#[cfg(test)]
+mod album_grid_feel_tests {
+    use super::*;
+    use crate::state::BrowseRow;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn row(label: &str, uri: &str, n: Option<u32>) -> BrowseRow {
+        BrowseRow {
+            label: label.into(),
+            uri: uri.into(),
+            is_dir: true,
+            song_count: n,
+            artist: None,
+            album_uri: None,
+            artist_uri: None,
+            on_disk: None,
+        }
+    }
+
+    /// The Albums root as the daemon sends it: the smart-lists row first, then albums.
+    fn albums() -> TuiState {
+        let mut s = TuiState::new();
+        s.screen = Screen::Albums;
+        s.sixel_cell_px = Some((9, 19));
+        let mut rows = vec![row("Smart lists (newest, recent, ...)", "Lists", None)];
+        rows.push(row("12 Little Spells", "album/1", Some(13)));
+        rows.push(row("100th Window", "album/2", Some(9)));
+        rows.push(row("The Air Outside Feels Crazy Right Now", "album/3", Some(10)));
+        for i in 4..30 {
+            rows.push(row(&format!("Album {i}"), &format!("album/{i}"), Some(10)));
+        }
+        s.albums.rows = rows;
+        s.albums.loaded = true;
+        s.albums.held_known = true;
+        s.albums.held.insert("album/1".into(), 1);
+        s.albums.held.insert("album/2".into(), 2);
+        s.albums.selected = 1;
+        s
+    }
+
+    fn draw(s: &TuiState, w: u16, h: u16) -> Terminal<TestBackend> {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| super::render(f, s)).unwrap();
+        t
+    }
+
+    fn text(t: &Terminal<TestBackend>) -> Vec<String> {
+        let b = t.backend().buffer();
+        (0..b.area.height)
+            .map(|y| (0..b.area.width).map(|x| b[(x, y)].symbol().to_string()).collect::<String>())
+            .collect()
+    }
+
+    /// Item 2: a typical title wraps to a second line instead of "12 Little...", and the
+    /// availability line is whole.
+    #[test]
+    fn grid_names_wrap_and_the_availability_is_never_cut() {
+        for (w, h) in [(150u16, 30u16), (180, 45), (110, 40)] {
+            let out = text(&draw(&albums(), w, h)).join("\n");
+            assert!(out.contains("12 Little Spells") || (out.contains("12 Little") && out.contains("Spells")), "{w}x{h}:\n{out}");
+            assert!(out.contains("1 of 13 on disk"), "{w}x{h} availability whole:\n{out}");
+            assert!(out.contains("2 of 9 on disk"), "{w}x{h}:\n{out}");
+            assert!(!out.contains("on\u{2026}") && !out.contains("1 of 13\u{2026}"), "{w}x{h}:\n{out}");
+        }
+        assert_eq!(wrap_words("The Air Outside Feels Crazy Right Now", 16, 2), vec!["The Air Outside", "Feels Crazy\u{2026}"]);
+        assert_eq!(wrap_words("12 Little Spells", 16, 2), vec!["12 Little Spells"]);
+        let cut = wrap_words("Supercalifragilisticexpialidocious", 8, 2);
+        assert!(cut.len() == 1 && text_cells(&cut[0]) <= 8, "{cut:?}");
+    }
+
+    /// Item 3: the columns spread over the whole body at every width: the leftover on
+    /// either side is under one cell per column, never a band.
+    #[test]
+    fn grid_columns_use_the_whole_width() {
+        for w in [60u16, 85, 100, 127, 150, 180, 233] {
+            for px in [None, Some((9, 19)), Some((16, 34))] {
+                let a = Rect::new(0, 0, w, 40);
+                let g = grid_geom(a, true, px);
+                let used = g.cols as u16 * g.cap_w + GRID_GAP * (g.cols as u16 - 1);
+                assert!(used <= w, "{w} {px:?}: overflows");
+                let spare = w - used;
+                assert!(spare < g.cols as u16 + 1 || g.cols == 1, "{w} {px:?}: {spare} spare cells with {} cols", g.cols);
+                assert!(g.x0 <= spare / 2 + 1, "centred");
+                assert!(g.cap_w >= GRID_CAPTION_MIN.min(w), "caption never narrower than its minimum");
+            }
+        }
+    }
+
+    /// Item 4: no unexplained glyph before a name; queue state is in words.
+    #[test]
+    fn queue_state_is_words_not_glyphs() {
+        let mut s = albums();
+        s.queue = (0..3)
+            .map(|pos| hypodj_client::model::QueueItem {
+                pos,
+                title: format!("t{pos}"),
+                artist: None,
+                uri: Some(format!("song/2-{pos}")),
+                album_uri: Some("album/2".into()),
+                artist_uri: None,
+                details: vec![],
+            })
+            .collect();
+        for (w, h) in [(180u16, 45u16), (100, 24)] {
+            let out = text(&draw(&s, w, h));
+            let joined = out.join("\n");
+            assert!(!joined.contains("~ 100th") && !joined.contains("# 100th"), "{w}x{h}:\n{joined}");
+            // The list has the room to say it; a grid caption says it only when it fits
+            // beside the availability, which always wins.
+            if w == 100 {
+                assert!(joined.contains("3 queued"), "{w}x{h}: partial queue in words:\n{joined}");
+            }
+            assert!(joined.contains("2 of 9 on disk"), "{w}x{h}:\n{joined}");
+        }
+        assert_eq!(queue_words(9, Some(9)).as_deref(), Some("queued"));
+        assert_eq!(queue_words(0, Some(9)), None);
+        assert_eq!(album_facts(Some("12 of 13 on disk".into()), Some("3 queued".into()), 16).as_deref(), Some("12 of 13 on disk"));
+    }
+
+    /// Item 5: the smart-lists tile is its own plain frame, never a sigil or a cover,
+    /// even when some art is (wrongly) cached under its uri.
+    #[test]
+    fn the_smart_lists_tile_borrows_no_cover() {
+        let mut s = albums();
+        s.grid_art.insert("Lists".into(), Some(crate::art::AlbumArt::for_test_solid([200, 40, 40])));
+        let out = text(&draw(&s, 180, 45)).join("\n");
+        assert!(out.contains("newest") && out.contains("recent"), "{out}");
+        assert!(out.contains('\u{250c}'), "a framed tile:\n{out}");
+    }
+
+    /// Item 6: the header says where he is, not the album under the cursor; the keys
+    /// sit at the right edge.
+    #[test]
+    fn the_grid_header_is_a_location_with_keys_at_the_right() {
+        let out = text(&draw(&albums(), 180, 45));
+        let head = out.iter().find(|l| l.contains("Enter play")).expect("hint row");
+        // The rail shares the row on the left; the body header starts at "Albums".
+        let body = &head[head.find("Albums ").expect("location")..];
+        assert!(!body.contains("12 Little"), "no selected name in the location: {body}");
+        assert!(body.trim_end().ends_with("Enter play"), "{body}");
+        let gap = body.find("arrows").unwrap();
+        assert!(gap > 40, "keys right-aligned, away from the location: {head}");
+    }
+
+    /// Item 7: in the rail the next song gets its own row and its facts the row under it.
+    #[test]
+    fn the_rail_next_up_gives_the_title_its_own_row() {
+        let mut s = TuiState::new();
+        s.now.song = Some(0);
+        s.now.title = Some("Shakoo".into());
+        let item = |pos: usize, title: &str, off: &str| hypodj_client::model::QueueItem {
+            pos,
+            title: title.into(),
+            artist: Some("CxBxT".into()),
+            uri: Some(format!("song/{pos}")),
+            album_uri: None,
+            artist_uri: None,
+            details: vec![("X-Offline".into(), off.into())],
+        };
+        s.queue = vec![item(0, "Shakoo", "1"), item(1, "Yasashii Sayanora (YPY remix)", "0"), item(2, "x", "0")];
+        let out = text(&draw(&s, 180, 45));
+        let i = out.iter().position(|l| l.contains("next up")).expect("next up");
+        assert!(out[i + 1].contains("Yasashii Sayanora"), "{}", out[i + 1]);
+        assert!(out[i + 2].contains("stream only \u{b7} +1 more"), "{}", out[i + 2]);
+    }
+
+    /// Item 8: in a room whose colour is known the cursor row is a lifted band with
+    /// bold ink, not a reversed bar; in an unknown room it stays reversed.
+    #[test]
+    fn the_selection_is_a_quiet_band_in_a_known_room() {
+        let bg = hypodj_style::TermBg::from_rgb([0x1c, 0x1b, 0x1f], hypodj_style::BgSource::Osc11);
+        for tc in [true, false] {
+            let st = selection_style(bg, tc);
+            assert!(!st.add_modifier.contains(ratatui::style::Modifier::REVERSED));
+            assert!(st.add_modifier.contains(ratatui::style::Modifier::BOLD));
+            let room = hypodj_style::ratatui::to_color(bg.rgb, tc);
+            assert!(st.bg.is_some() && st.bg != Some(room), "tc={tc}: a visible band {st:?}");
+            if let Some(ratatui::style::Color::Rgb(r, g, b)) = st.bg {
+                let c = hypodj_style::contrast_ratio([r, g, b], bg.rgb);
+                assert!(c < 1.6, "a lift, not a bar: {c}");
+            }
+        }
+        assert!(selection_style(hypodj_style::TermBg::dark_default(), true)
+            .add_modifier
+            .contains(ratatui::style::Modifier::REVERSED));
+
+        let mut s = albums();
+        s.term_bg = bg;
+        s.truecolor = true;
+        for (w, h) in [(180u16, 45u16), (100, 24)] {
+            let t = draw(&s, w, h);
+            let b = t.backend().buffer();
+            let lines = text(&t);
+            let y = lines.iter().position(|l| l.contains("12 Little")).expect("selected row") as u16;
+            let x = lines[y as usize].find("12 Little").unwrap();
+            let x = lines[y as usize][..x].chars().count() as u16;
+            assert_eq!(b[(x, y)].bg, selection_style(bg, true).bg.unwrap(), "{w}x{h}");
+            assert!(!b[(x, y)].modifier.contains(ratatui::style::Modifier::REVERSED), "{w}x{h}");
+        }
     }
 }

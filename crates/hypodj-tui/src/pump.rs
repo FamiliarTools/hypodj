@@ -210,13 +210,16 @@ fn frame_text(state: &TuiState, w: u16, h: u16) -> String {
 
 /// The frame as plain text, plus the same lines each led by a two-character STYLE
 /// mark, so a journey can check what plain text cannot carry: `>` when the row holds
-/// the cursor (a run of reversed cells), `~` when most of its ink is dimmed (a greyed,
+/// the cursor (a run of selection-band or reversed cells), `~` when most of its ink is dimmed (a greyed,
 /// inactive row), else a space; then a space and the text.
 fn frame_dump(state: &TuiState, w: u16, h: u16) -> (String, String) {
     use ratatui::style::Modifier;
     let mut term = Terminal::new(TestBackend::new(w, h)).expect("test backend");
     let _ = term.draw(|f| super::ui::render(f, state));
     let buf = term.backend().buffer();
+    // The cursor row is the selection band (a lifted background) or, in a room whose
+    // colour is unknown, the reverse bar; either marks the row.
+    let band = super::ui::selection_style(state.term_bg, state.truecolor).bg;
     let mut out = String::with_capacity((w as usize + 1) * h as usize);
     let mut marked = String::with_capacity((w as usize + 3) * h as usize);
     for y in 0..h {
@@ -225,7 +228,7 @@ fn frame_dump(state: &TuiState, w: u16, h: u16) -> (String, String) {
         for x in 0..w {
             let c = &buf[(x, y)];
             line.push_str(c.symbol());
-            if c.modifier.contains(Modifier::REVERSED) {
+            if c.modifier.contains(Modifier::REVERSED) || (band.is_some() && Some(c.bg) == band) {
                 rev += 1;
             }
             if !c.symbol().trim().is_empty() {
