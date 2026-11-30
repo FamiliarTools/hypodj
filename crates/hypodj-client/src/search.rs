@@ -17,8 +17,16 @@ pub enum HitKind {
 pub struct Hit {
     pub kind: HitKind,
     pub title: String,
+    /// The display line the apps render: `detail`, prefixed "Did you mean?" when
+    /// `approx`, or "radio station - <host>" for a station. Derived, never parsed back.
     pub subtitle: Option<String>,
+    /// The daemon's uri, verbatim (activation sends exactly this).
     pub uri: String,
+    /// The secondary fact as data: the artist of a song/album, the stream host of a
+    /// station, none for an artist. Readers needing structure use this, not `subtitle`.
+    pub detail: Option<String>,
+    /// A fuzzy "did you mean" hit (`X-Approximate: 1`).
+    pub approx: bool,
 }
 
 fn find<'a>(b: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -40,48 +48,51 @@ pub fn hits(pairs: &[(String, String)]) -> Vec<Hit> {
     let mut out: Vec<Hit> = Vec::new();
     for b in &blocks {
         let (k, uri) = (&b[0].0, &b[0].1);
-        let mut hit = if uri.starts_with("station/") {
-            Hit {
-                kind: HitKind::Station,
-                title: find(b, "Title").unwrap_or(&uri["station/".len()..]).to_string(),
-                subtitle: Some(match find(b, "X-StreamHost") {
-                    Some(h) => format!("radio station - {h}"),
-                    None => "radio station".into(),
-                }),
-                uri: uri.clone(),
-            }
-        } else if k == "file" {
-            Hit {
-                kind: HitKind::Song,
-                title: find(b, "Title").unwrap_or(uri).to_string(),
-                subtitle: find(b, "Artist").map(str::to_string),
-                uri: uri.clone(),
-            }
-        } else if uri.starts_with("artist/") {
-            Hit {
-                kind: HitKind::Artist,
-                title: find(b, "Artist").unwrap_or(uri).to_string(),
-                subtitle: Some("artist".into()),
-                uri: uri.clone(),
-            }
-        } else if uri.starts_with("album/") {
-            Hit {
-                kind: HitKind::Album,
-                title: find(b, "Album").unwrap_or(uri).to_string(),
-                subtitle: find(b, "AlbumArtist").or(find(b, "Artist")).map(str::to_string),
-                uri: uri.clone(),
-            }
+        // A present-but-empty tag is no name at all.
+        let tag = |key: &str| find(b, key).filter(|v| !v.is_empty());
+        // Only the kinds the daemon's `searchall` emits; anything else (a `file`
+        // row with some other uri) has no activation the readers know, so it is dropped.
+        let (kind, title, detail) = if let Some(name) = uri.strip_prefix("station/") {
+            let title = tag("Title").or((!name.is_empty()).then_some(name));
+            (HitKind::Station, title, tag("X-StreamHost"))
+        } else if k == "file" && uri.starts_with("song/") {
+            (HitKind::Song, Some(tag("Title").unwrap_or(uri)), tag("Artist"))
+        } else if k == "directory" && uri.starts_with("artist/") {
+            // A nameless artist/album row would show its raw uri; the old provider
+            // dropped those, and so does the one reader now.
+            (HitKind::Artist, tag("Artist"), None)
+        } else if k == "directory" && uri.starts_with("album/") {
+            (HitKind::Album, tag("Album"), tag("AlbumArtist").or(tag("Artist")))
         } else {
             continue;
         };
-        // A fuzzy "did you mean" hit (`X-Approximate: 1`) says so in its subtitle.
-        if find(b, "X-Approximate") == Some("1") {
-            hit.subtitle = Some(match hit.subtitle.take() {
+        let Some(title) = title else { continue };
+        let approx = find(b, "X-Approximate") == Some("1");
+        let base = match kind {
+            HitKind::Artist => Some("artist".to_string()),
+            HitKind::Station => Some(match detail {
+                Some(h) => format!("radio station - {h}"),
+                None => "radio station".into(),
+            }),
+            _ => detail.map(str::to_string),
+        };
+        // A fuzzy "did you mean" hit says so in its subtitle.
+        let subtitle = if approx {
+            Some(match base {
                 Some(s) => format!("Did you mean? {s}"),
                 None => "Did you mean?".into(),
-            });
-        }
-        out.push(hit);
+            })
+        } else {
+            base
+        };
+        out.push(Hit {
+            kind,
+            title: title.to_string(),
+            subtitle,
+            uri: uri.clone(),
+            detail: detail.map(str::to_string),
+            approx,
+        });
     }
     out.sort_by_key(|h| match h.kind {
         HitKind::Artist => 0,
@@ -147,5 +158,36 @@ mod tests {
         let got = hits(&pairs);
         assert_eq!(got[0].subtitle.as_deref(), Some("Did you mean? artist"));
         assert_eq!(got[1].subtitle.as_deref(), Some("artist"));
+    }
+
+    // Regression (w40 review): every structured fact survives an approximate
+    // station, nameless artist/album rows and foreign `file` kinds are dropped, and a
+    // station with an empty Title is named from its uri.
+    #[test]
+    fn structured_fields_and_dropped_rows() {
+        let pairs = p(&[
+            ("file", "station/Late\tNight"),
+            ("Title", ""),
+            ("X-StreamHost", "h.example"),
+            ("X-Approximate", "1"),
+            ("directory", "artist/9"),
+            ("directory", "album/9"),
+            ("Album", ""),
+            ("file", "playlist/x"),
+            ("Title", "Not a song"),
+            ("file", "song/1"),
+            ("Title", "Everest"),
+        ]);
+        let got = hits(&pairs);
+        assert_eq!(got.len(), 2, "{got:?}");
+        let st = &got[0];
+        assert_eq!(st.kind, HitKind::Station);
+        assert_eq!(st.title, "Late\tNight");
+        assert_eq!(st.uri, "station/Late\tNight");
+        assert_eq!(st.detail.as_deref(), Some("h.example"));
+        assert!(st.approx);
+        assert_eq!(st.subtitle.as_deref(), Some("Did you mean? radio station - h.example"));
+        assert_eq!(got[1].kind, HitKind::Song);
+        assert!(!got[1].approx);
     }
 }

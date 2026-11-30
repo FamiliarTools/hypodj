@@ -11,7 +11,6 @@
 //! echoed and confirmed before anything is armed.
 
 use hypodj_client::route::{route, Action};
-use hypodj_client::search::HitKind;
 
 /// Words that address hypodj itself. A query starting with one is explicitly for
 /// us, which is what licenses the open-ended "Ask the DJ" row - without it every
@@ -32,8 +31,9 @@ pub enum Hit {
     Command(String),
     /// A relative volume nudge, resolved against the live level on activation.
     Volume(i32),
-    /// A library item (artist/album/song uri): enqueued and played on activation.
-    Library { uri: String, name: String, detail: String },
+    /// A library item (artist/album/song/station uri): enqueued and played on
+    /// activation. `uri` is the daemon's, verbatim; `approx` marks a "did you mean" hit.
+    Library { uri: String, name: String, detail: String, approx: bool },
     /// An open-ended phrase: opens `dj <phrase>` for echo + confirm, never armed here.
     Ask(String),
 }
@@ -135,33 +135,64 @@ pub fn parse(terms: &[String]) -> Parsed {
     Parsed { hits, library_query }
 }
 
-/// The result id on the bus. A tab cannot appear in a GNOME search term (terms are
-/// whitespace-split), so it is a safe field separator.
+/// Escape one id field so a tab (the separator) or backslash inside it survives:
+/// a station name is the user's and may contain either.
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\t', "\\t")
+}
+
+/// Inverse of [`esc`].
+fn unesc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('t') => out.push('\t'),
+                Some(o) => out.push(o),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The result id on the bus: tab-separated, every free-text field escaped, so the
+/// encoding is lossless and the uri activation sends is exactly the daemon's.
 pub fn id_of(hit: &Hit) -> String {
     match hit {
-        Hit::Command(c) => format!("cmd\t{c}"),
+        Hit::Command(c) => format!("cmd\t{}", esc(c)),
         Hit::Volume(d) => format!("vol\t{d}"),
-        Hit::Library { uri, name, detail } => format!("uri\t{uri}\t{name}\t{detail}"),
-        Hit::Ask(p) => format!("ask\t{p}"),
+        Hit::Library { uri, name, detail, approx } => format!(
+            "uri\t{}\t{}\t{}\t{}",
+            esc(uri),
+            esc(name),
+            esc(detail),
+            u8::from(*approx)
+        ),
+        Hit::Ask(p) => format!("ask\t{}", esc(p)),
     }
 }
 
 /// Inverse of [`id_of`]. An id is self-describing so GetResultMetas and
 /// ActivateResult need no cache that a second Shell search could race.
 pub fn hit_of(id: &str) -> Option<Hit> {
-    let mut parts = id.split('\t');
+    let mut parts = id.split('\t').map(unesc);
     let kind = parts.next()?;
-    match kind {
-        "cmd" => parts.next().filter(|c| is_reversible(c)).map(|c| Hit::Command(c.to_string())),
+    match kind.as_str() {
+        "cmd" => parts.next().filter(|c| is_reversible(c)).map(Hit::Command),
         // Only the two nudges this provider emits; a forged id carries nothing else.
         "vol" => parts.next()?.parse::<i32>().ok().filter(|d| d.unsigned_abs() == VOLUME_STEP.unsigned_abs()).map(Hit::Volume),
         "uri" => {
-            let uri = parts.next()?.to_string();
-            let name = parts.next().unwrap_or_default().to_string();
-            let detail = parts.next().unwrap_or_default().to_string();
-            Some(Hit::Library { uri, name, detail })
+            let uri = parts.next()?;
+            let name = parts.next().unwrap_or_default();
+            let detail = parts.next().unwrap_or_default();
+            let approx = parts.next().as_deref() == Some("1");
+            Some(Hit::Library { uri, name, detail, approx })
         }
-        "ask" => parts.next().map(|p| Hit::Ask(p.to_string())),
+        "ask" => parts.next().map(Hit::Ask),
         _ => None,
     }
 }
@@ -189,7 +220,7 @@ pub fn meta_of(hit: &Hit) -> (String, String, &'static str) {
             (format!("Louder (+{d})"), "hypodj".into(), "audio-volume-high-symbolic")
         }
         Hit::Volume(d) => (format!("Quieter ({d})"), "hypodj".into(), "audio-volume-low-symbolic"),
-        Hit::Library { uri, name, detail } => {
+        Hit::Library { uri, name, detail, approx } => {
             let icon = if uri.starts_with("artist/") {
                 "avatar-default-symbolic"
             } else if uri.starts_with("album/") {
@@ -200,10 +231,11 @@ pub fn meta_of(hit: &Hit) -> (String, String, &'static str) {
                 "audio-x-generic-symbolic"
             };
             let kind = uri.split('/').next().unwrap_or_default();
+            let mean = if *approx { "did you mean? " } else { "" };
             let desc = if detail.is_empty() {
-                format!("hypodj - play {kind}")
+                format!("hypodj - {mean}play {kind}")
             } else {
-                format!("hypodj - play {kind} - {detail}")
+                format!("hypodj - {mean}play {kind} - {detail}")
             };
             (name.clone(), desc, icon)
         }
@@ -218,24 +250,18 @@ pub fn meta_of(hit: &Hit) -> (String, String, &'static str) {
 /// Library rows from a `searchall` answer, read by the SAME
 /// `hypodj_client::search::hits` djg and djq render, so the overview offers exactly
 /// what the in-app search shows (artists, albums, songs and saved stations), capped so
-/// one provider never floods the Shell. Tabs are stripped from the display text
-/// because they are the id separator.
+/// one provider never floods the Shell. Built from the reader's structured fields,
+/// never by parsing its display subtitle, and the uri is carried verbatim.
 pub fn library_hits(pairs: &[(String, String)], cap: usize) -> Vec<Hit> {
-    let clean = |s: &str| s.replace('\t', " ");
     hypodj_client::search::hits(pairs)
         .into_iter()
         .take(cap)
-        .map(|h| {
-            let detail = match h.kind {
-                // "artist" is the app's row label; the meta line already says "play artist".
-                HitKind::Artist => String::new(),
-                // "play station" already says what it is; keep only the stream host.
-                HitKind::Station => {
-                    h.subtitle.as_deref().and_then(|s| s.strip_prefix("radio station - ")).map(clean).unwrap_or_default()
-                }
-                _ => h.subtitle.as_deref().map(clean).unwrap_or_default(),
-            };
-            Hit::Library { uri: clean(&h.uri), name: clean(&h.title), detail }
+        .map(|h| Hit::Library {
+            uri: h.uri,
+            name: h.title,
+            // "play station"/"play artist" already say the kind; this is the artist or host.
+            detail: h.detail.unwrap_or_default(),
+            approx: h.approx,
         })
         .collect()
 }
@@ -313,7 +339,7 @@ mod tests {
             Hit::Command("next".into()),
             Hit::Command("setvol 40".into()),
             Hit::Volume(-10),
-            Hit::Library { uri: "album/7".into(), name: "Seed".into(), detail: "Klangstof".into() },
+            Hit::Library { uri: "album/7".into(), name: "Seed".into(), detail: "Klangstof".into(), approx: false },
             Hit::Ask("play something calmer".into()),
         ] {
             assert_eq!(hit_of(&id_of(&h)), Some(h));
@@ -347,9 +373,50 @@ mod tests {
         assert_eq!(uris, ["artist/3", "album/7", "song/1"]);
         assert_eq!(
             got[1],
-            Hit::Library { uri: "album/7".into(), name: "Seed".into(), detail: "Klangstof".into() }
+            Hit::Library { uri: "album/7".into(), name: "Seed".into(), detail: "Klangstof".into(), approx: false }
         );
         assert_eq!(library_hits(&pairs, 1).len(), 1, "capped");
+    }
+
+    // Regression (w40 review): a tab in a station name was cleaned to a space in the
+    // uri, so activation sent a uri the daemon does not know; an approximate station
+    // lost its host and an approximate artist its marker; nameless and foreign rows
+    // leaked through.
+    #[test]
+    fn library_ids_are_lossless_and_structured() {
+        let pairs: Vec<(String, String)> = [
+            ("file", "station/Late\tNight \\ Radio"),
+            ("Title", "Late\tNight \\ Radio"),
+            ("X-StreamHost", "h.example"),
+            ("X-Approximate", "1"),
+            ("directory", "artist/4"),
+            ("Artist", "Massive Attack"),
+            ("X-Approximate", "1"),
+            ("directory", "artist/5"),
+            ("file", "playlist/x"),
+            ("Title", "x"),
+            ("file", "station/Bare"),
+            ("Title", ""),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let got = library_hits(&pairs, 10);
+        assert_eq!(got.len(), 3, "{got:?}");
+        let back: Vec<Hit> = got.iter().map(|h| hit_of(&id_of(h)).unwrap()).collect();
+        assert_eq!(back, got);
+        assert_eq!(
+            back[1],
+            Hit::Library {
+                uri: "station/Late\tNight \\ Radio".into(),
+                name: "Late\tNight \\ Radio".into(),
+                detail: "h.example".into(),
+                approx: true,
+            }
+        );
+        assert_eq!(meta_of(&back[0]).1, "hypodj - did you mean? play artist");
+        assert_eq!(meta_of(&back[1]).1, "hypodj - did you mean? play station - h.example");
+        assert_eq!(meta_of(&back[2]).0, "Bare");
     }
 
     // Regression: "nts radio" found two stations in djg and nothing in the overview,
