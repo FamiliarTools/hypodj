@@ -1167,14 +1167,15 @@ fn next_line(state: &TuiState, width: usize, rail: bool) -> Option<Vec<Line<'sta
                 Some(a) => format!("{} - {a}", it.title),
                 None => it.title.clone(),
             };
-            let mut out = vec![
+            // Availability rides the track's own line, after it, so "will the next
+            // one play offline" is read with the song it is about; the track yields
+            // cells to it rather than the other way round.
+            let tail = if tail.is_empty() { String::new() } else { format!(" \u{00b7} {}", tail.join(" \u{00b7} ")) };
+            let room = width.saturating_sub(text_cells(&tail)).max(8);
+            return Some(vec![
                 Line::from(Span::styled("next up", quiet)),
-                Line::from(ellipsize_words(&track, width)),
-            ];
-            if !tail.is_empty() {
-                out.push(Line::from(Span::styled(ellipsize_words(&tail.join(" \u{00b7} "), width), quiet)));
-            }
-            return Some(out);
+                Line::from(vec![Span::raw(ellipsize_words(&track, room)), Span::styled(tail, quiet)]),
+            ]);
         }
         let mut spans = vec![Span::styled("next  ", quiet), Span::raw(it.title.clone())];
         if let Some(a) = who {
@@ -4068,10 +4069,11 @@ fn grid_geom(area: Rect, held_known: bool, cell_px: Option<(u16, u16)>) -> GridG
     GridGeom { rows, cover_w, cap_w, cell_w, cell_h, cols, fit }
 }
 
-/// Does the body have room for the cover grid? Decided from the grid's OWN layout: at
-/// least [`GRID_MIN_COLS`] covers across and [`GRID_MIN_ROWS`] down, whole.
+/// Does the body have room for the cover grid? Width is decided from the grid's OWN
+/// layout: at least [`GRID_MIN_COLS`] covers across and [`GRID_MIN_ROWS`] down, whole,
+/// in a body at least [`GRID_MIN_H`] rows tall.
 ///
-/// This used to be a fixed body size (90 x 20 cells), and that hid every cover from
+/// The width used to be a fixed 90 cells, and that hid every cover from
 /// the person it was built for: a HiDPI laptop at a comfortable font gives the body
 /// about 85 columns, which lays out four covers across with room to spare, but sat
 /// under the bar, so Albums stayed a text list. Shrinking the font crossed it, which is
@@ -4080,8 +4082,13 @@ fn grid_geom(area: Rect, held_known: bool, cell_px: Option<(u16, u16)>) -> GridG
 fn grid_fits(body: Rect, state: &TuiState) -> bool {
     let (_, area) = body_header(body);
     let g = grid_geom(area, state.albums.held_known, state.sixel_cell_px);
-    g.cols >= GRID_MIN_COLS && g.fit >= GRID_MIN_ROWS && area.height >= g.cell_h * GRID_MIN_ROWS as u16
+    body.height >= GRID_MIN_H && g.cols >= GRID_MIN_COLS && g.fit >= GRID_MIN_ROWS
 }
+
+/// The height floor stays: a short body (80x24 leaves about 14 rows) shows two rows
+/// of covers where the list shows a screenful, and there the list wins (the
+/// redesign's list-yield bar). Width was the bar that misjudged real layouts.
+const GRID_MIN_H: u16 = 20;
 
 /// Fewest covers across and whole rows down for the grid to beat the list.
 const GRID_MIN_COLS: usize = 3;
