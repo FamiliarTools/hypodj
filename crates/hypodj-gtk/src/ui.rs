@@ -17,9 +17,14 @@ use crate::worker::{self, Msg, Req};
 /// Cover edge on the instrument, in logical pixels.
 const COVER: i32 = 220;
 
-struct App {
+pub struct App {
     tx: Sender<Req>,
-    window: adw::ApplicationWindow,
+    pub window: adw::ApplicationWindow,
+    /// The one unasked mention (support.rs) and what decides it.
+    pub mention: crate::support::Mention,
+    pub asker: RefCell<hypodj_app::support::Asker>,
+    /// When this window opened: the mention waits a minute at least.
+    pub opened: std::time::Instant,
     /// HypoDJ's last reply, above the ask entry. Answers run to several lines
     /// ("2 albums play offline" and the list), which a one-line toast would cut.
     reply: gtk::Revealer,
@@ -96,6 +101,7 @@ pub fn activate(app: &adw::Application) {
         });
     }
     wire_search(&ui);
+    crate::support::install(&ui, app);
     ui.window.present();
     screenshot_hook(&ui);
 }
@@ -308,6 +314,11 @@ fn build(app: &adw::Application, tx: Sender<Req>) -> App {
     header.pack_start(&back);
     let primary = gio::Menu::new();
     let standard = gio::Menu::new();
+    // Support and feedback sit above About (docs/design/support-and-feedback.md).
+    let asking = gio::Menu::new();
+    asking.append(Some(hypodj_client::support::copy::gui::MENU_SUPPORT), Some("app.support"));
+    asking.append(Some(hypodj_client::support::copy::gui::MENU_FEEDBACK), Some("app.feedback"));
+    primary.append_section(None, &asking);
     standard.append(Some("_Keyboard Shortcuts"), Some("win.show-help-overlay"));
     standard.append(Some("_About HypoDJ"), Some("app.about"));
     primary.append_section(None, &standard);
@@ -344,6 +355,7 @@ fn build(app: &adw::Application, tx: Sender<Req>) -> App {
         .build();
     server_button.add_css_class("flat");
 
+    let mention = crate::support::mention_bar();
     let banner = adw::Banner::new("");
     banner.set_revealed(false);
 
@@ -402,6 +414,7 @@ fn build(app: &adw::Application, tx: Sender<Req>) -> App {
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
     toolbar.add_top_bar(&banner);
+    toolbar.add_top_bar(&mention.revealer);
     toolbar.set_content(Some(&stack));
     toolbar.add_bottom_bar(&bottom);
 
@@ -504,6 +517,9 @@ fn build(app: &adw::Application, tx: Sender<Req>) -> App {
     App {
         tx,
         window,
+        mention,
+        asker: RefCell::new(hypodj_app::support::Asker::open_default(hypodj_app::support::today())),
+        opened: std::time::Instant::now(),
         reply,
         reply_text,
         stack,
@@ -583,7 +599,8 @@ fn install_actions(
 }
 
 fn about_dialog() -> adw::AboutDialog {
-    adw::AboutDialog::builder()
+    use hypodj_client::support::copy::gui;
+    let d = adw::AboutDialog::builder()
         .application_name("HypoDJ")
         .application_icon("hypodj")
         .developer_name("Guilherme Fontes")
@@ -593,7 +610,11 @@ fn about_dialog() -> adw::AboutDialog {
         .license_type(gtk::License::Custom)
         .license("Functional Source License, Version 1.1, MIT Future License (FSL-1.1-MIT)")
         .comments("A listening companion: your Subsonic library, played by a daemon you can talk to.")
-        .build()
+        .build();
+    // GNOME's own About carries the support links too.
+    d.add_link(gui::PAY_ONCE, gui::PAY_ONCE_URL);
+    d.add_link(gui::MONTHLY, gui::MONTHLY_URL);
+    d
 }
 
 /// The Ctrl+? window. GtkShortcutsWindow is the GTK 4.16 way (AdwShortcutsDialog
@@ -649,11 +670,11 @@ fn join(a: Option<&str>, b: Option<&str>) -> Option<String> {
 }
 
 impl App {
-    fn send(&self, r: Req) {
+    pub fn send(&self, r: Req) {
         let _ = self.tx.send(r);
     }
 
-    fn say(&self, text: &str) {
+    pub fn say(&self, text: &str) {
         self.reply_text.set_text(text);
         self.reply.set_reveal_child(true);
     }
@@ -691,7 +712,10 @@ impl App {
 
     fn apply(self: &Rc<Self>, msg: Msg) {
         match msg {
-            Msg::Snapshot { now, queue } => self.now_playing(&now, &queue),
+            Msg::Snapshot { now, queue } => {
+                self.now_playing(&now, &queue);
+                self.support_snapshot(&now, queue.len());
+            }
             Msg::Down(why) => {
                 eprintln!("djg: down - {why}");
                 self.banner.set_title(&glib::markup_escape_text(&why));
@@ -753,6 +777,7 @@ impl App {
                 d.present(Some(&self.window));
             }
             Msg::ShowPlaying => self.stack.set_visible_child_name("playing"),
+            Msg::Feedback { daemon, journal } => crate::support::open_feedback(self, daemon, journal),
         }
     }
 

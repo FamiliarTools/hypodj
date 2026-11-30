@@ -13,7 +13,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
 
-use hypodj_client::model::{now_playing, parse_queue, NowPlaying, QueueItem};
+use hypodj_client::model::{now_playing, parse_journal, parse_queue, NowPlaying, QueueItem};
 use hypodj_client::mpd::{MpdConn, MpdError};
 use hypodj_client::nl::{answer_from_pairs, echo_from_pairs, nl_request, quote_arg, split_echo, token_from_pairs};
 use hypodj_client::route::{route, Action};
@@ -37,6 +37,10 @@ pub enum Req {
     Album { uri: String, title: String },
     Search(String),
     Art(String),
+    /// The feedback draft's two daemon facts: its greeting version and the
+    /// journal's sentences (newest first). The UI attaches the journal only when
+    /// the person ticks the box.
+    Feedback,
 }
 
 /// What the UI receives.
@@ -56,6 +60,8 @@ pub enum Msg {
     ConfirmCommand { command: String, question: String },
     /// Show the Playing page (the router's `now` / `queue`).
     ShowPlaying,
+    /// The answer to [`Req::Feedback`]; `daemon` is `None` when unreachable.
+    Feedback { daemon: Option<String>, journal: Vec<String> },
 }
 
 pub struct Handles {
@@ -143,6 +149,23 @@ fn command_thread(host: &str, port: u16, rx: Receiver<Req>, out: async_channel::
                             Err(_) => Err("search timed out - try a narrower query".into()),
                         });
                     let _ = out.send_blocking(Msg::Search { query, result });
+                });
+                continue;
+            }
+            Req::Feedback => {
+                let (h, out) = (host.to_string(), out.clone());
+                thread::spawn(move || {
+                    let msg = match MpdConn::connect(&h, port) {
+                        Ok(mut c) => Msg::Feedback {
+                            daemon: Some(c.protocol_version().to_string()),
+                            journal: c
+                                .command("journal")
+                                .map(|p| parse_journal(&p).into_iter().map(|e| e.did).collect())
+                                .unwrap_or_default(),
+                        },
+                        Err(_) => Msg::Feedback { daemon: None, journal: Vec::new() },
+                    };
+                    let _ = out.send_blocking(msg);
                 });
                 continue;
             }
@@ -267,7 +290,7 @@ fn handle(c: &mut MpdConn, req: Req, msgs: &mut Vec<Msg>) -> Result<(), MpdError
             msgs.push(Msg::Album { uri, title, rows });
             Ok(())
         }
-        Req::Art(_) | Req::Search(_) | Req::Albums => Ok(()),
+        Req::Art(_) | Req::Search(_) | Req::Albums | Req::Feedback => Ok(()),
     }
 }
 

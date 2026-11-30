@@ -4,5 +4,6 @@
 //! app (djg) and the Qt app (djq) both fold those messages into their own widgets,
 //! so the two shells show the same words for the same daemon state by construction.
 
+pub mod support;
 pub mod view;
 pub mod worker;
