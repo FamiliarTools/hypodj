@@ -83,6 +83,7 @@ pub fn render(f: &mut Frame, state: &TuiState) {
         || state.card.is_some()
         || (state.mode == Mode::Confirm && state.screen != Screen::Dj);
     state.sixel_covered.set(overlay_drawn);
+    state.caret.set(None);
     state.sixel_frame.borrow_mut().clear();
     let r = regions(f.area(), state);
     if r.rail {
@@ -4303,7 +4304,9 @@ fn render_dj(f: &mut Frame, area: Rect, state: &TuiState) {
     // Mode::Confirm the pane must not read as dead while it waits for the keypress.
     if state.screen == Screen::Dj && matches!(state.mode, Mode::Normal | Mode::Confirm) {
         let caret_x = input_row.x + 5 + text_cells(&state.dj_input) as u16;
-        f.set_cursor_position((caret_x.min(input_row.x + input_row.width.saturating_sub(1)), input_row.y));
+        let at = (caret_x.min(input_row.x + input_row.width.saturating_sub(1)), input_row.y);
+        state.caret.set(Some(at));
+        f.set_cursor_position(at);
     }
 }
 
@@ -4427,7 +4430,9 @@ fn render_command(f: &mut Frame, area: ratatui::layout::Rect, state: &TuiState) 
         _ => None,
     };
     if let Some((prompt_len, input_chars)) = caret {
-        f.set_cursor_position((area.x + prompt_len + input_chars as u16, area.y));
+        let at = (area.x + prompt_len + input_chars as u16, area.y);
+        state.caret.set(Some(at));
+        f.set_cursor_position(at);
     }
     let line: Line = match state.mode {
         Mode::Command => Line::from(format!("> {}", state.input)),

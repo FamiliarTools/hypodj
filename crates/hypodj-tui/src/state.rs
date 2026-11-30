@@ -1208,6 +1208,10 @@ pub struct TuiState {
     /// Images under it are held back rather than sent over the popup; see
     /// [`crate::ui::SixelScreen`].
     pub sixel_covered: Cell<bool>,
+    /// Where THIS frame put the text caret, if it shows one (the DJ input, the command
+    /// line). Set by the renderer; read by the frame writer so the caret is revealed
+    /// once, at its place, after every cell and image is written.
+    pub caret: Cell<Option<(u16, u16)>>,
     /// The images this frame placed, in draw order. Filled by the renderer, drained by
     /// the event loop after the draw. This is the ONE image path: the deck cover, the
     /// album grid and the info card all record here, and nothing writes a sixel payload
@@ -1315,6 +1319,7 @@ impl Default for TuiState {
             sixel_supported: false,
             sixel_cell_px: None,
             sixel_covered: Cell::new(false),
+            caret: Cell::new(None),
             sixel_frame: RefCell::new(Vec::new()),
             truecolor: false,
             sigil: None,
