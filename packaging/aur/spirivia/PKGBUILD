@@ -6,7 +6,6 @@ pkgdesc='Local-first dictation daemon (hotkey, Whisper.cpp on Vulkan, Silero VAD
 arch=('x86_64')
 # TODO: the origin is a private gitea (git@gitea.gui.wf); AUR needs a public URL.
 url='https://github.com/FamiliarTools/spirivia'
-# The ADR (docs/decisions/0001) says AGPL-3.0; workspace Cargo.toml still says MIT.
 license=('AGPL-3.0-or-later')
 depends=('gtk4' 'libadwaita' 'vulkan-icd-loader' 'alsa-lib' 'libxkbcommon'
          'onnxruntime' 'openssl' 'ffmpeg' 'gcc-libs' 'glibc')
@@ -102,6 +101,5 @@ DESKTOP
 
   install -Dm644 config/default.toml "$pkgdir/usr/share/doc/$pkgname/default.toml"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
-  # TODO: the repo has no LICENSE file yet; add the AGPL-3.0 text upstream, then:
-  # install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

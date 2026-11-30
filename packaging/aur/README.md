@@ -17,7 +17,7 @@ Ship `hypodj-git` as one lean package (daemon plus the terminal clients). Add `h
 
 1. Maintainer name and email in both PKGBUILD headers (placeholder `FILL-IN-EMAIL`).
 2. Spirivia has no public repo. Its origin is the private `git@gitea.gui.wf:familiartools/spirivia.git`, and the `url` and `source` in the PKGBUILD point at a guessed `github.com/FamiliarTools/spirivia`. AUR cannot build from a private source.
-3. Spirivia license: the workspace `Cargo.toml` says `MIT`, `docs/decisions/0001-agpl-3.0-licensing.md` says AGPL-3.0, and the repo has no `LICENSE` file. The PKGBUILD follows the ADR (`AGPL-3.0-or-later`), and its LICENSE install line is commented out until the text exists. Fix `Cargo.toml` and add the file first.
+3. Spirivia license: resolved. Spirivia origin/master (9e017a0) has the AGPL-3.0 `LICENSE` and `Cargo.toml` says `AGPL-3.0-or-later`; the PKGBUILD builds from origin/master and installs the LICENSE.
 4. Spirivia has no git tag, so `pkgver()` falls back to commit count and hash. The placeholder `0.1.0.r0.g0000000` is replaced on first build.
 5. Model weights: nothing is bundled. Whisper models download at first run into `~/.local/share/spirivia/models/`, and the optional embedding and GPU models are fetched by Nix derivations or packed on first use. That is fine for the AUR (no weights in the package), but the README of the package should say so. The GPU worker (`spirivia-gpud`) and job service (`spirivia-jobs`) are left out because they need the separate lab checkout; say if you want them added.
 6. Does `spirivia-gtk` run without the `spirivia-jobs` D-Bus service? Not checked. Also, whisper.cpp and ort build details (`ORT_DYLIB_PATH=/usr/lib/libonnxruntime.so`, `LIBCLANG_PATH=/usr/lib`) are copied from the Nix env, not tried on Arch.
@@ -50,3 +50,11 @@ Omarchy menu entries:
 3. Open a PR against `quattro`. Only after the AUR packages exist, and after checking for an existing PR doing the same. Read back the PR (`gh pr view <n> --json reviewRequests,baseRefName`) to see who got pinged.
 
 Alternative: ask DHH to carry both packages in `omacom/omarchy-pkgs` instead of the AUR, which would make them first-class Omarchy packages and avoid the AUR helper path.
+
+## spirivia-gpud (shared local inference engine), not packaged yet
+
+- Build needs: `glslangValidator` (override path with the `GLSLANG` env var), `spirv-val` (SPIRV-Tools), git, Rust. Rust deps: ash, blake3, tokenizers (fancy-regex), safetensors, memmap2, flate2, half, libm. No ORT, no libclang.
+- Run needs: Vulkan 1.3 loader (`vulkan-icd-loader`) plus a mesa or vendor ICD with a compute queue. Never ROCm.
+- Weights come from packed blobs and the HF checkpoints named in its config. `models.vad_checkpoint` defaults to a lab-dir whisperx file, a lab dependency today.
+- Units: socket-activated user units `spirivia-gpud.service` and `spirivia-gpud.socket` (`Nice=19`, `CPUWeight=idle`), as in `nix/module.nix`.
+- Kernels are tuned for the Radeon 860M on RADV until branch `agents/kernels-xp` (portable kernels, lavapipe reference) merges. Other GPUs are unverified, which matters for an Omarchy listing.
