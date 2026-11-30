@@ -293,6 +293,17 @@ fn ask(c: &mut MpdConn, text: &str, msgs: &mut Vec<Msg>) -> Result<(), MpdError>
             msgs.push(Msg::Say(hypodj_client::nl::not_understood_hint()));
             Ok(())
         }
+        Action::Unfavorite { previous } => {
+            let line = hypodj_client::unfavorite_target(c, previous)?
+                .and_then(|(u, _)| hypodj_client::route::unfavorite_line(&u));
+            match line {
+                Some(line) => handle(c, Req::Command(line), msgs),
+                None => {
+                    msgs.push(Msg::Say("Nothing to unfavourite - no library song there.".into()));
+                    Ok(())
+                }
+            }
+        }
         Action::FavoriteCurrent => {
             let cur = c.command("currentsong")?;
             let uri = hypodj_client::model::find(&cur, "X-MatchUri")

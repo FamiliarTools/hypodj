@@ -23,6 +23,10 @@ pub enum Action {
     /// the CLI must resolve the current song's uri at runtime and issue
     /// `playlistadd Starred <uri>`, so it carries no argument here.
     FavoriteCurrent,
+    /// Unfavorite (unstar) the current track, or with `previous` the queue entry
+    /// just before it. Resolved by the client like [`Action::FavoriteCurrent`], then
+    /// sent as `playlistdelete Starred song/<id>` (see [`unfavorite_line`]).
+    Unfavorite { previous: bool },
     /// Flip one playback mode. A bare `random` carries no target value, so the client
     /// resolves it against the mode's CURRENT state (`PlaybackModes::toggle_command`).
     /// `random on|off` is explicit and routes straight to a `Command` instead.
@@ -34,6 +38,37 @@ pub enum Action {
 /// Is `w` one of the favorite/star bare verbs.
 fn is_favorite_verb(w: &str) -> bool {
     matches!(w, "fav" | "favorite" | "favourite" | "star")
+}
+
+/// Is `w` one of the unfavorite/unstar bare verbs.
+fn is_unfavorite_verb(w: &str) -> bool {
+    matches!(w, "unfav" | "unfavorite" | "unfavourite" | "unstar")
+}
+
+/// A bare unfavorite: an unfavorite verb followed only by filler words ("unstar
+/// this", "unfavorite the current song") or naming the previous entry ("unfav
+/// previous", "unstar the last track"). Any other word is a real target and the
+/// phrase is not ours.
+fn bare_unfavorite(args: &[String]) -> Option<Action> {
+    let (verb, rest) = args.split_first()?;
+    if !is_unfavorite_verb(verb) {
+        return None;
+    }
+    let mut previous = false;
+    for w in rest {
+        if matches!(w.as_str(), "previous" | "prev" | "last") {
+            previous = true;
+        } else if !is_filler_word(w) {
+            return None;
+        }
+    }
+    Some(Action::Unfavorite { previous })
+}
+
+/// The one daemon line that unstars `uri`, or `None` when it is not a library song
+/// (a stream has no star of its own to take back).
+pub fn unfavorite_line(uri: &str) -> Option<String> {
+    uri.starts_with("song/").then(|| format!("playlistdelete Starred {}", crate::nl::quote_arg(uri)))
 }
 
 /// Filler words allowed in the tail of a bare-favorite phrase ("favorite THIS
@@ -165,6 +200,9 @@ pub const ROUTED_VERBS: &[VerbSpec] = &[
     VerbSpec { word: "favorite", args: &[], help: "favorite the current track" },
     VerbSpec { word: "favourite", args: &[], help: "favorite the current track" },
     VerbSpec { word: "star", args: &[], help: "favorite the current track" },
+    VerbSpec { word: "unfav", args: &["previous"], help: "unfavorite the current (or previous) track" },
+    VerbSpec { word: "unfavorite", args: &["previous"], help: "unfavorite the current (or previous) track" },
+    VerbSpec { word: "unstar", args: &["previous"], help: "unfavorite the current (or previous) track" },
     VerbSpec { word: "radio", args: &["on", "off", "random", "status", "this", "beyond"], help: "endless radio from what is playing" },
     VerbSpec { word: "mark", args: &["this", "current", "previous", "prev", "last"], help: "mark what is playing" },
     VerbSpec { word: "heard", args: &["all", "marks", "report", "keep", "drop"], help: "what played tonight" },
@@ -193,6 +231,9 @@ pub fn route(args: &[String]) -> Action {
     }
     if is_bare_favorite(args) {
         return Action::FavoriteCurrent;
+    }
+    if let Some(a) = bare_unfavorite(args) {
+        return a;
     }
     if is_bare_resume(args) {
         return Action::Command("pause 0".into());
@@ -546,6 +587,14 @@ mod tests {
     #[test]
     fn route_favorite() {
         assert_eq!(r("fav"), Action::FavoriteCurrent);
+        assert_eq!(r("unfav"), Action::Unfavorite { previous: false });
+        assert_eq!(r("unfavorite this"), Action::Unfavorite { previous: false });
+        assert_eq!(r("unstar this song"), Action::Unfavorite { previous: false });
+        assert_eq!(r("unfav previous"), Action::Unfavorite { previous: true });
+        assert_eq!(r("unstar the last track"), Action::Unfavorite { previous: true });
+        assert!(matches!(r("unstar miles davis"), Action::Nl(_)));
+        assert_eq!(unfavorite_line("song/a b").as_deref(), Some("playlistdelete Starred \"song/a b\""));
+        assert_eq!(unfavorite_line("https://x/live"), None);
         assert_eq!(r("favorite"), Action::FavoriteCurrent);
         assert_eq!(r("favourite"), Action::FavoriteCurrent);
         assert_eq!(r("star"), Action::FavoriteCurrent);

@@ -379,6 +379,7 @@ fn run(raw: Vec<String>) -> Result<(), MpdError> {
             }
         }
         Action::FavoriteCurrent => favorite_current(&mut conn)?,
+        Action::Unfavorite { previous } => unfavorite(&mut conn, previous)?,
         Action::ToggleMode(m) => {
             // Resolve the flip against the daemon's CURRENT flag on this same socket.
             let status = conn.command("status")?;
@@ -430,6 +431,35 @@ fn favorite_current(conn: &mut MpdConn) -> Result<(), MpdError> {
                 "{}",
                 render::render_refusal(&format!("could not favorite: {msg}"), stdout_ansi())
             );
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+/// Unstar the current track, or the queue entry before it. The daemon refuses a song
+/// that is not starred, and a stream has no star of its own to take back.
+fn unfavorite(conn: &mut MpdConn, previous: bool) -> Result<(), MpdError> {
+    let which = if previous { "previous" } else { "playing" };
+    let Some((uri, title)) = hypodj_client::unfavorite_target(conn, previous)? else {
+        println!("nothing {which} to unfavorite");
+        return Ok(());
+    };
+    let Some(line) = route::unfavorite_line(&uri) else {
+        println!("{}", render::render_refusal("a stream has no favorite to take back", stdout_ansi()));
+        return Ok(());
+    };
+    match conn.command(&line) {
+        Ok(_) => {
+            let label = title.as_deref().unwrap_or(&uri);
+            println!(
+                "{}",
+                stdout_ansi().render(&hypodj_client::spoken::live_text(format!("unfavorited: {label}")))
+            );
+            print_card(conn)?;
+        }
+        Err(MpdError::Ack(msg)) => {
+            println!("{}", render::render_refusal(&format!("could not unfavorite: {msg}"), stdout_ansi()));
         }
         Err(e) => return Err(e),
     }

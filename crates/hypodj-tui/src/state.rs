@@ -3001,6 +3001,7 @@ impl TuiState {
                 None
             }
             Action::FavoriteCurrent => self.favorite_current(),
+            Action::Unfavorite { previous } => self.unfavorite(previous),
             Action::ToggleMode(m) => self.toggle_mode(m),
             // Colon Auto stays on daemon `nl` (today's split). Pin overrides below.
             Action::Nl(phrase) => Some(self.nl_intent_for_colon(phrase)),
@@ -3051,6 +3052,31 @@ impl TuiState {
             Some(_) => Some(Intent::Command("mark".into())),
             None => {
                 self.set_status("nothing is playing to favorite");
+                None
+            }
+        }
+    }
+
+    /// `unfav` / `unfav previous`: unstar the current track, or the queue entry just
+    /// before it, from the snapshot this view already holds.
+    fn unfavorite(&mut self, previous: bool) -> Option<Intent> {
+        let uri = if previous {
+            self.now
+                .song
+                .and_then(|p| p.checked_sub(1))
+                .and_then(|p| self.queue.iter().find(|q| q.pos == p))
+                .and_then(|q| q.uri.clone())
+        } else {
+            self.now.file.clone()
+        };
+        match uri.as_deref().map(hypodj_client::route::unfavorite_line) {
+            Some(Some(line)) => Some(Intent::Command(line)),
+            Some(None) => {
+                self.set_status("a stream has no favorite to take back");
+                None
+            }
+            None => {
+                self.set_status("nothing there to unfavorite");
                 None
             }
         }
@@ -3246,6 +3272,7 @@ impl TuiState {
                 // express favorite/clear and would degrade them to a no-op enqueue).
                 match route(&words) {
                     Action::FavoriteCurrent => self.favorite_current(),
+            Action::Unfavorite { previous } => self.unfavorite(previous),
                     Action::ToggleMode(m) => self.toggle_mode(m),
                     Action::Command(line) => {
                         self.push_dj_log(format!("ok: {line}"));
