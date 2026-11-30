@@ -1155,8 +1155,8 @@ fn next_line(state: &TuiState, width: usize, rail: bool) -> Option<Vec<Line<'sta
     if let Some(it) = state.queue.iter().find(|it| it.pos >= start) {
         let who = it.artist.as_deref().filter(|a| Some(*a) != state.now.artist.as_deref() || rail);
         let mut tail = Vec::new();
-        if let Some((_, v)) = it.details.iter().find(|(k, _)| k == "X-Offline") {
-            tail.push(if v == "1" { "on disk" } else { "stream only" }.to_string());
+        if let Some(w) = row_availability(it) {
+            tail.push(w.to_string());
         }
         let after = state.queue.iter().filter(|q| q.pos > it.pos).count();
         if after > 0 {
@@ -2078,6 +2078,48 @@ mod tests {
             }
             assert_eq!(xs.len(), titles.len(), "{w}x{h}: one column per queue row");
             assert!(xs.windows(2).all(|p| p[0] == p[1]), "{w}x{h}: column cells {xs:?}");
+        }
+    }
+
+    /// A title longer than the row is cut with an ellipsis so the availability column
+    /// keeps its own cells at the right edge, and an internet stream says what it is.
+    #[test]
+    fn long_rows_keep_their_column_and_streams_are_named() {
+        let long = "A Very Long Title That Goes On And On Well Past Any Reasonable Width (Extended Club Mix)";
+        let mut s = TuiState::new();
+        let row = |pos: usize, title: &str, uri: &str, details: Vec<(String, String)>| {
+            hypodj_client::model::QueueItem {
+                pos,
+                title: title.into(),
+                artist: Some("Someone".into()),
+                uri: Some(uri.into()),
+                album_uri: None,
+                artist_uri: None,
+                details,
+            }
+        };
+        s.queue = vec![
+            row(0, long, "song/0", vec![("X-Offline".into(), "1".into())]),
+            row(1, long, "song/1", vec![("X-Offline".into(), "0".into())]),
+            row(2, "NTS Radio Live 1 - London", "http://stream-relay-geo.ntslive.net/stream", vec![]),
+        ];
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        for (w, h) in [(80u16, 24u16), (129, 40), (200, 45)] {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| super::render(f, &s)).unwrap();
+            let buf = t.backend().buffer().clone();
+            let rows: Vec<String> = (0..buf.area.height)
+                .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect())
+                .collect();
+            for (needle, word) in [("1. ", "on disk"), ("2. ", "stream only"), ("3. ", "live stream")] {
+                let r = rows.iter().find(|r| r.contains(needle) && r.contains(word));
+                let r = r.unwrap_or_else(|| panic!("{w}x{h}: row {needle} lacks {word:?}:\n{}", rows.join("\n")));
+                let trimmed = r.trim_end();
+                assert!(trimmed.ends_with(word), "{w}x{h}: {word:?} is not at the row's end: {trimmed:?}");
+                let before = &trimmed[..trimmed.len() - word.len()];
+                assert!(before.ends_with("  "), "{w}x{h}: the title runs into {word:?}: {trimmed:?}");
+            }
         }
     }
 
@@ -3782,9 +3824,16 @@ fn render_queue(f: &mut Frame, area: ratatui::layout::Rect, state: &TuiState) {
             let lead = format!("{marker}{}. ", it.pos + 1);
             // Availability in words (decision b) as a right-aligned column, from the
             // daemon's per-row `X-Offline`; absent when the daemon did not say.
-            let avail = it.details.iter().find(|(k, _)| k == "X-Offline").map(|(_, v)| {
-                if v == "1" { "on disk" } else { "stream only" }
-            });
+            let avail = row_availability(it);
+            // A long row is cut by cells to leave the column its own two cells of air,
+            // so the words never run into it or push it off the edge.
+            let label = match avail {
+                Some(w) => ellipsize_cells(
+                    &label,
+                    width.saturating_sub(text_cells(&lead) + text_cells(w) + 3),
+                ),
+                None => label,
+            };
             let mut spans = vec![Span::styled(lead.clone(), base)];
             spans.extend(match_spans(&label, query, base, hit_style()));
             if let Some(w) = avail {
@@ -3814,6 +3863,33 @@ fn render_queue(f: &mut Frame, area: ratatui::layout::Rect, state: &TuiState) {
         ls.select(Some(state.selected));
     }
     f.render_stateful_widget(list, area, &mut ls);
+}
+
+/// What a queue row IS for playback, in words: a library song the mirror holds is
+/// "on disk", one it does not is "stream only" (both from the daemon's per-row
+/// `X-Offline`), and an internet radio or raw stream URL is a "live stream" - it
+/// has no file to hold and no end, so it is named for what it is rather than left
+/// blank. `None` only when the daemon did not say and the uri does not tell.
+fn row_availability(it: &hypodj_client::model::QueueItem) -> Option<&'static str> {
+    if let Some((_, v)) = it.details.iter().find(|(k, _)| k == "X-Offline") {
+        return Some(if v == "1" { "on disk" } else { "stream only" });
+    }
+    let uri = it.uri.as_deref().unwrap_or("");
+    if uri.starts_with("http://") || uri.starts_with("https://") || uri.starts_with("station/") {
+        return Some("live stream");
+    }
+    None
+}
+
+/// Cut `s` to `width` display cells, ending in an ellipsis when it was longer.
+fn ellipsize_cells(s: &str, width: usize) -> String {
+    if text_cells(s) <= width {
+        return s.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    format!("{}\u{2026}", s[..byte_at_cols(s, width - 1)].trim_end())
 }
 
 /// A row that cannot play right now (offline and not on disk): quiet ink, dimmed.
