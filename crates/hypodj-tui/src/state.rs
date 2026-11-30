@@ -987,7 +987,7 @@ pub struct TuiState {
     pub selected: usize,
     /// The active main view.
     pub screen: Screen,
-    /// The Albums browse screen (the flat A-Z index; the smart lists are a row in it).
+    /// The Albums browse screen (the flat A-Z index; the shelves are a row in it).
     pub albums: Browse,
     /// The Playlists browse screen (server currently exposes only `Starred`).
     pub playlists: Browse,
@@ -2223,8 +2223,8 @@ impl TuiState {
         }
         self.set_status(if uri.starts_with("artist/") {
             "can't star an artist - open it and star an album".to_string()
-        } else if uri.starts_with("list/") {
-            "can't star a smart list".to_string()
+        } else if uri.starts_with("list/") || uri.starts_with("shelf/") || uri == "Shelves" {
+            "can't star a shelf - open it and star an album".to_string()
         } else if uri.starts_with("station/") {
             // Subsonic has no star endpoint for internet radio at all, but the thing
             // PLAYING on it is markable - so the refusal points at the verb that works
@@ -2312,8 +2312,8 @@ impl TuiState {
             self.set_status(format!("radio from {label}"));
             return Some(Intent::Command(format!("radio {uri}")));
         }
-        self.set_status(if uri.starts_with("list/") {
-            "can't start a radio from a list".to_string()
+        self.set_status(if uri.starts_with("list/") || uri.starts_with("shelf/") || uri == "Shelves" {
+            "can't start a radio from a shelf".to_string()
         } else if uri.starts_with("station/") {
             // A saved station is a STREAM, not a library object, so there is no id for
             // the continuation walk to seed from - and `radio` here would be confused
@@ -3928,7 +3928,7 @@ mod tests {
         s.screen = Screen::Albums;
         s.albums.rows = vec![brow("newest", "list/newest", true)];
         assert_eq!(s.handle_key(ch('r')), None);
-        assert_eq!(s.status_msg.as_deref(), Some("can't start a radio from a list"));
+        assert_eq!(s.status_msg.as_deref(), Some("can't start a radio from a shelf"));
         // Queue: a stream row.
         let mut s = TuiState::new();
         s.apply_snapshot(NowPlaying::default(), vec![item(0)]);
@@ -4950,7 +4950,7 @@ mod tests {
         });
         s.albums.selected = 2;
         assert_eq!(s.handle_key(ch('s')), None);
-        assert_eq!(s.status_msg.as_deref(), Some("can't star a smart list"));
+        assert_eq!(s.status_msg.as_deref(), Some("can't star a shelf - open it and star an album"));
     }
 
     #[test]

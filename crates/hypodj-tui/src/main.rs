@@ -546,7 +546,7 @@ fn show_screen(tx: &Sender<Req>, state: &mut TuiState, screen: Screen) {
             if !state.albums.loaded {
                 // The flat A-Z index, not the newest-100 smart list: an artist whose
                 // albums never entered that window was otherwise unreachable by
-                // browsing. The smart lists are the first row of it.
+                // browsing. The shelves are the first row of it.
                 let _ = tx.send(Req::Browse {
                     target: Screen::Albums,
                     command: "lsinfo albums/all".into(),

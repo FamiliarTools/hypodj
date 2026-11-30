@@ -416,8 +416,8 @@ pub fn rows_for(t: &Target) -> Vec<MenuRow> {
             I::Radio,
             "a saved station is a stream, not a library seed - play it instead",
         ),
-        Some(u) if u.starts_with("list/") => {
-            MenuRow::blocked(I::Radio, "can't start a radio from a list")
+        Some(u) if u.starts_with("list/") || u.starts_with("shelf/") || u == "Shelves" => {
+            MenuRow::blocked(I::Radio, "can't start a radio from a shelf")
         }
         _ if t.kind == TargetKind::Playlist => {
             MenuRow::blocked(I::Radio, "can't start a radio from a playlist")
@@ -644,7 +644,7 @@ mod tests {
                 (MenuItem::Radio, true),
             ]
         );
-        assert_eq!(rows_for(&t)[3].avail, Avail::No("can't start a radio from a list"));
+        assert_eq!(rows_for(&t)[3].avail, Avail::No("can't start a radio from a shelf"));
     }
 
     #[test]
