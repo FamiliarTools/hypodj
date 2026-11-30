@@ -946,13 +946,14 @@ impl App {
                         HitKind::Artist => "avatar-default-symbolic",
                         HitKind::Album => "media-optical-cd-audio-symbolic",
                         HitKind::Song => "audio-x-generic-symbolic",
+                        HitKind::Station => "network-wireless-symbolic",
                     }));
                     r.set_activatable(true);
                     let (tx, uri) = (self.tx.clone(), h.uri.clone());
                     let kind = h.kind;
                     r.connect_activated(move |_| {
                         let _ = tx.send(match kind {
-                            HitKind::Song | HitKind::Album | HitKind::Artist => Req::PlayUri(uri.clone()),
+                            HitKind::Song | HitKind::Album | HitKind::Artist | HitKind::Station => Req::PlayUri(uri.clone()),
                         });
                     });
                     // A hit carries no on-disk answer, so offline it is inactive.

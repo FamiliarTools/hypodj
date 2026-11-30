@@ -70,21 +70,9 @@ pub fn queue_on_disk(item: &QueueItem) -> Option<bool> {
     find(&item.details, "X-Offline").map(|v| v == "1")
 }
 
-/// What a search hit is, which decides what activating it does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HitKind {
-    Artist,
-    Album,
-    Song,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Hit {
-    pub kind: HitKind,
-    pub title: String,
-    pub subtitle: Option<String>,
-    pub uri: String,
-}
+/// Search hits come from the one shared reader, so djg, djq and the Shell provider
+/// cannot disagree on what a query found.
+pub use hypodj_client::search::{hits as search_hits, Hit, HitKind};
 
 /// `X-Offline` as words. The daemon emits `1` (held) or `0`; absent means unknown.
 pub fn offline_words(pairs: &[(String, String)]) -> Option<&'static str> {
@@ -178,62 +166,6 @@ pub fn songs(pairs: &[(String, String)]) -> Vec<SongRow> {
             })
         })
         .collect()
-}
-
-/// `searchall` hits: artists, then albums, then songs, so a long song list never
-/// buries what is above it. Station rows are left to the TUI for now.
-pub fn search_hits(pairs: &[(String, String)]) -> Vec<Hit> {
-    let mut blocks: Vec<Vec<(String, String)>> = Vec::new();
-    for (k, v) in pairs {
-        if k == "directory" || k == "file" {
-            blocks.push(Vec::new());
-        }
-        if let Some(b) = blocks.last_mut() {
-            b.push((k.clone(), v.clone()));
-        }
-    }
-    let mut out: Vec<Hit> = Vec::new();
-    for b in &blocks {
-        let (k, uri) = (&b[0].0, &b[0].1);
-        let mut hit = if k == "file" {
-            Hit {
-                kind: HitKind::Song,
-                title: find(b, "Title").unwrap_or(uri).to_string(),
-                subtitle: find(b, "Artist").map(str::to_string),
-                uri: uri.clone(),
-            }
-        } else if uri.starts_with("artist/") {
-            Hit {
-                kind: HitKind::Artist,
-                title: find(b, "Artist").unwrap_or(uri).to_string(),
-                subtitle: Some("artist".into()),
-                uri: uri.clone(),
-            }
-        } else if uri.starts_with("album/") {
-            Hit {
-                kind: HitKind::Album,
-                title: find(b, "Album").unwrap_or(uri).to_string(),
-                subtitle: find(b, "AlbumArtist").or(find(b, "Artist")).map(str::to_string),
-                uri: uri.clone(),
-            }
-        } else {
-            continue;
-        };
-        // A fuzzy "did you mean" hit (`X-Approximate: 1`) says so in its subtitle.
-        if find(b, "X-Approximate") == Some("1") {
-            hit.subtitle = Some(match hit.subtitle.take() {
-                Some(s) => format!("Did you mean? {s}"),
-                None => "Did you mean?".into(),
-            });
-        }
-        out.push(hit);
-    }
-    out.sort_by_key(|h| match h.kind {
-        HitKind::Artist => 0,
-        HitKind::Album => 1,
-        HitKind::Song => 2,
-    });
-    out
 }
 
 /// The status control in the bottom bar: a short label, a symbolic icon, and the
@@ -434,36 +366,6 @@ mod tests {
         ]));
         let on: Vec<_> = tracks.iter().map(|t| t.on_disk()).collect();
         assert_eq!(on, vec![Some(true), Some(false), None]);
-    }
-
-    #[test]
-    fn search_puts_artists_and_albums_above_songs() {
-        let pairs = p(&[
-            ("X-Hits", "song 1 20"),
-            ("file", "song/9"),
-            ("Title", "Idioteque"),
-            ("Artist", "Radiohead"),
-            ("directory", "album/1"),
-            ("Album", "Kid A"),
-            ("directory", "artist/4"),
-            ("Artist", "Radiohead"),
-        ]);
-        let kinds: Vec<_> = search_hits(&pairs).iter().map(|h| h.kind).collect();
-        assert_eq!(kinds, vec![HitKind::Artist, HitKind::Album, HitKind::Song]);
-    }
-
-    #[test]
-    fn an_approximate_hit_says_did_you_mean() {
-        let pairs = p(&[
-            ("directory", "artist/4"),
-            ("Artist", "Massive Attack"),
-            ("X-Approximate", "1"),
-            ("directory", "artist/5"),
-            ("Artist", "Massive"),
-        ]);
-        let hits = search_hits(&pairs);
-        assert_eq!(hits[0].subtitle.as_deref(), Some("Did you mean? artist"));
-        assert_eq!(hits[1].subtitle.as_deref(), Some("artist"));
     }
 
     #[test]
