@@ -40,6 +40,8 @@ pub struct MpdConn {
     reader: BufReader<TcpStream>,
     #[allow(dead_code)]
     endpoint: String,
+    /// The version from the daemon's `OK MPD <v>` greeting.
+    protocol: String,
 }
 
 impl MpdConn {
@@ -61,12 +63,18 @@ impl MpdConn {
         stream.set_read_timeout(Some(IO_TIMEOUT)).map_err(|e| MpdError::Io(e.to_string()))?;
         stream.set_write_timeout(Some(IO_TIMEOUT)).map_err(|e| MpdError::Io(e.to_string()))?;
         let reader = BufReader::new(stream.try_clone().map_err(|e| MpdError::Io(e.to_string()))?);
-        let mut conn = MpdConn { stream, reader, endpoint: endpoint.clone() };
+        let mut conn = MpdConn { stream, reader, endpoint: endpoint.clone(), protocol: String::new() };
         let greeting = conn.read_line()?;
         if !greeting.starts_with("OK MPD") {
             return Err(MpdError::BadGreeting(endpoint));
         }
+        conn.protocol = greeting.trim_start_matches("OK MPD").trim().to_string();
         Ok(conn)
+    }
+
+    /// The protocol version the daemon advertised in its greeting.
+    pub fn protocol_version(&self) -> &str {
+        &self.protocol
     }
 
     fn read_line(&mut self) -> Result<String, MpdError> {

@@ -57,6 +57,16 @@ pub const CLI_VERBS: &[VerbSpec] = &[
         args: &[],
         help: "why the daemon did the newest thing: cause, your words, evidence",
     },
+    VerbSpec {
+        word: "support",
+        args: &["done", "undo"],
+        help: "support HypoDJ: the links, or say you already do",
+    },
+    VerbSpec {
+        word: "feedback",
+        args: &[],
+        help: "write feedback in your editor, sent by your own mail or browser",
+    },
 ];
 
 /// The merged first-word set, in table order, each word once with its arg union.

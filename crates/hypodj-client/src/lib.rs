@@ -5,6 +5,7 @@
 
 pub mod art;
 pub mod config;
+pub mod feedback;
 pub mod grounding;
 pub mod model;
 pub mod mpd;
@@ -12,6 +13,7 @@ pub mod nl;
 pub mod route;
 pub mod search;
 pub mod spoken;
+pub mod support;
 pub mod viz;
 
 /// Make the process exit QUIETLY when its stdout reader goes away, as `cat`, `ls`

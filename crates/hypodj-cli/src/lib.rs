@@ -11,6 +11,7 @@ mod pls;
 mod render;
 mod stations;
 mod store;
+mod support;
 
 use std::io::{BufRead, Write};
 
@@ -70,6 +71,10 @@ USAGE:
                            (it expires the moment anything else touches the world)
   djc why [<id>]          why the daemon did the newest thing (or entry <id>): the
                            cause, your words and who read them, the evidence used
+  djc support [done|undo] what supporting HypoDJ pays for; \"done\" if you already
+                           do (it stops asking), \"undo\" forgets that
+  djc feedback            write feedback in $EDITOR; your own mail client or
+                           browser sends it, nothing leaves until you choose
   djc <anything else>     natural language: e.g. \"fade out\", \"stop after this
                            album\", \"wake me at 7 with jazz\" - echoed + confirmed
 
@@ -298,6 +303,27 @@ fn run(raw: Vec<String>) -> Result<(), MpdError> {
         let (host, port) = config::resolve(parsed.host, parsed.port, &env);
         let mut conn = MpdConn::connect(&host, port)?;
         if !store::run(&mut conn, &parsed.words[1..])? {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    // `support` / `feedback` are intercepted BEFORE route(): route knows neither,
+    // and a request for money or a message must never reach the NL translator.
+    // `support` needs no daemon; `feedback` works with it unreachable.
+    if parsed.words.first().is_some_and(|w| w == "support") {
+        if !support::run(&parsed.words[1..]) {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if parsed.words.first().is_some_and(|w| w == "feedback") {
+        let env = Env {
+            get: &|k| std::env::var(k).ok(),
+        };
+        let (host, port) = config::resolve(parsed.host, parsed.port, &env);
+        let conn = MpdConn::connect(&host, port).ok();
+        if !support::feedback(conn, &parsed.words[1..]) {
             std::process::exit(1);
         }
         return Ok(());
