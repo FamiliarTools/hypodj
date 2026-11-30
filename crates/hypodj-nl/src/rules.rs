@@ -12,7 +12,7 @@ use hypodj_core::config::{DEFAULT_SLEEP_FADE_SECS, DEFAULT_WINDDOWN_FADE_SECS};
 use hypodj_core::intelligence::Mood;
 use hypodj_core::nl::{NlContext, NlError, NlHit, NlQuery, NlSession, NlSource, Translator};
 use hypodj_core::plan::{
-    Action, CurateFilter, DaySet, FadeIntentIr, PlayMode, PosBase, QueueSelector, RawPlan,
+    Action, CurateFilter, DaySet, FadeIntentIr, MoveDest, PlayMode, PosBase, QueueSelector, RawPlan,
     RawTrigger, Selector, TrackSel,
 };
 
@@ -315,10 +315,14 @@ fn rules_body(
     }
 
     // 1c'. subtractive curation over the UPCOMING queue ("no remixes", "no Daft
-    // Punk as lead", "drop the rest of this album"), and the honest not-yet for
-    // refinements that need audio-content metadata ("no voices", "more motion").
+    // Punk as lead", "drop the rest of this album"), queue intents ("dedupe", "jump
+    // to X", "play X next"), and the honest not-yet for refinements the measured
+    // features do not cover yet ("faster", "more vocals").
     // Its inverse first: "allow remixes again" / "clear filters" lifts a HELD
     // exclusion, and must not be read as a curation by the "no X" rule.
+    if let Some(res) = queue_intent(text, &|name| queued_in(ctx, name)) {
+        return res;
+    }
     if let Some(plans) = allow_again(text) {
         return Ok(plans);
     }
@@ -348,7 +352,10 @@ fn rules_body(
     if low.contains("calmer") {
         return one(calmer_similar(&tv, true, ctx)?);
     }
-    if low.contains("more like this") || low.contains("something like this") {
+    if ["more like this", "something like this", "more like these", "like these last", "like the last ones", "like these ones"]
+        .iter()
+        .any(|p| low.contains(p))
+    {
         return one(calmer_similar(&tv, false, ctx)?);
     }
 
@@ -447,7 +454,7 @@ const DARK_WORDS: &[&str] = &[
 const MOOD_FRAME: &[&str] = &[
     "play", "put", "on", "queue", "add", "enqueue", "append", "start", "give", "me", "some",
     "something", "music", "tracks", "track", "songs", "song", "stuff", "please", "a", "few",
-    "couple", "of", "for", "to", "i", "i'd", "want", "like", "need", "just",
+    "couple", "of", "for", "to", "i", "i'd", "want", "like", "need", "just", "with", "beats",
 ];
 
 /// The need phrases, as word sequences, longest first within each need so the
@@ -478,6 +485,7 @@ const MOOD_PHRASES: &[(&[&str], Mood)] = &[
     (&["focus", "music"], Mood::Focus),
     (&["to", "focus"], Mood::Focus),
     (&["coding", "music"], Mood::Focus),
+    (&["coding", "beats"], Mood::Focus),
     (&["for", "coding"], Mood::Focus),
     (&["to", "code", "to"], Mood::Focus),
     (&["to", "concentrate"], Mood::Focus),
@@ -490,6 +498,12 @@ const MOOD_PHRASES: &[(&[&str], Mood)] = &[
     (&["pick-me-up"], Mood::Lift),
     (&["cheer", "me", "up"], Mood::Lift),
     (&["upbeat"], Mood::Lift),
+    (&["more", "motion"], Mood::Motion),
+    (&["more", "movement"], Mood::Motion),
+    (&["more", "energy"], Mood::Motion),
+    (&["more", "groove"], Mood::Motion),
+    (&["more", "energetic"], Mood::Motion),
+    (&["more", "danceable"], Mood::Motion),
 ];
 
 /// Words that negate (rather than qualify) when they are not the "not <dark>"
@@ -552,6 +566,31 @@ fn mood(text: &str) -> Option<Result<Vec<RawPlan>, NlError>> {
     let wd = words(text);
     let wv: Vec<&str> = wd.iter().map(String::as_str).collect();
     let (need, rest) = mood_need(&wv)?;
+    // "coding beats no voices" / "instrumental focus music": a voice ruled out (or
+    // "instrumental" named) narrows the need to songs MEASURED instrumental. Read
+    // before the frame so the negation is not mistaken for one of the need.
+    let mut voiceless = false;
+    let mut kept = Vec::with_capacity(rest.len());
+    let mut i = 0;
+    while i < rest.len() {
+        let w = rest[i];
+        if matches!(w, "no" | "without") && rest.get(i + 1).is_some_and(|n| VOICE_WORDS.contains(n)) {
+            voiceless = true;
+            i += 2;
+            continue;
+        }
+        if matches!(w, "instrumental" | "instrumentals") {
+            voiceless = true;
+        } else {
+            kept.push(w);
+        }
+        i += 1;
+    }
+    // A voice word left over is not negated ("focus music with vocals"): not ours.
+    if kept.iter().any(|w| VOICE_WORDS.contains(w)) {
+        return None;
+    }
+    let rest = kept;
     let framed = |w: &&str| MOOD_FRAME.contains(w) || w.parse::<u32>().is_ok();
     if !rest.iter().all(|w| framed(w) || MOOD_NEGATORS.contains(w)) {
         return None;
@@ -562,7 +601,7 @@ fn mood(text: &str) -> Option<Result<Vec<RawPlan>, NlError>> {
         ))));
     }
     let count = leading_count(&wv).unwrap_or(DEFAULT_ENQUEUE_COUNT);
-    let selector = Selector::Mood(need);
+    let selector = if voiceless { Selector::MoodInstrumental(need) } else { Selector::Mood(need) };
     let action = match wv.first().copied() {
         Some("queue" | "add" | "enqueue" | "append") => Action::Enqueue { selector, count },
         _ => Action::PlayNow { selector, count },
@@ -638,6 +677,115 @@ fn modes(wv: &[&str]) -> Result<Option<Vec<RawPlan>>, NlError> {
         return Ok(Some(vec![set(PlayMode::Repeat), set(PlayMode::Single)]));
     }
     Ok(Some(vec![set(mode)]))
+}
+
+// ── queue intents ───────────────────────────────────────────────────────────
+
+/// Whole utterances that ask to drop repeated rows.
+const DEDUPE_ASKS: &[&str] = &[
+    "dedupe", "dedup", "dedupe the queue", "dedupe queue", "remove duplicates", "remove the duplicates",
+    "drop duplicates", "drop the duplicates", "no duplicates", "remove dupes", "remove the dupes",
+    "no dupes", "remove repeats", "remove the repeats", "get rid of the duplicates",
+];
+
+/// Whole utterances that ask for a station rather than library songs.
+const STATION_ASKS: &[&str] = &[
+    "play a station", "play a radio station", "put on a station", "put on a radio station",
+    "tune in a station", "tune into a station", "tune in to a station", "play some radio",
+    "find me a station", "play a station like this", "a station like this",
+];
+
+/// Queue edits and named destinations as intents. `None` when the utterance is not
+/// one. "dedupe" removes repeated rows (the first copy and the playing row stay);
+/// "jump to X" plays the queued row matching X; "play X next" / "put X next" moves
+/// it right after the current track; "play a station" tunes a station for the lane
+/// he is in. A named row must be IN the queue, checked against the same text the
+/// edit will match, so a title that is not queued is an honest refusal rather than
+/// a silent no-op. "save this as X" is answered with the verb that does it.
+fn queue_intent(text: &str, queued: &dyn Fn(&str) -> bool) -> Option<Result<Vec<RawPlan>, NlError>> {
+    let t = text.trim().trim_end_matches(['.', '!', '?']).trim();
+    let low = t.to_lowercase();
+    let low = low.strip_suffix(" please").unwrap_or(&low).trim();
+    if DEDUPE_ASKS.contains(&low) {
+        return Some(one(plan(RawTrigger::Immediate, Action::Remove { sel: QueueSelector::Duplicates }, true)));
+    }
+    if STATION_ASKS.contains(&low) {
+        return Some(one(plan(
+            RawTrigger::Immediate,
+            Action::PlayNow { selector: Selector::Station(None), count: 1 },
+            true,
+        )));
+    }
+    for p in ["save this as ", "save this session as ", "save the session as ", "save these as ", "save it as ", "name this "] {
+        if strip_prefix_ci(t, p).is_some() {
+            return Some(Err(NlError::Unresolvable(
+                "a session is named with `arc` (list) then `arc save <n> <name>`, kept locally; saving it as a server playlist is not supported".into(),
+            )));
+        }
+    }
+    let not_queued = |name: &str| {
+        Some(Err(NlError::Ambiguous(format!("nothing in the queue matches \"{name}\"; queue it first"))))
+    };
+    for p in ["jump to ", "skip to ", "play from "] {
+        if let Some(name) = strip_prefix_ci(t, p) {
+            let name = name.trim();
+            let nl = name.to_lowercase();
+            // A position ("track 4", "the 3rd song", "5") is the positional grammar's,
+            // not a title.
+            let positional = nl.split_whitespace().any(|w| {
+                w.parse::<u32>().is_ok() || parse_ordinal(w).is_some() || matches!(w, "next" | "end" | "last" | "start")
+            });
+            if positional {
+                return None;
+            }
+            if !queued(name) {
+                return not_queued(name);
+            }
+            return Some(one(plan(
+                RawTrigger::Immediate,
+                Action::Play { sel: QueueSelector::QueryMatch(name.to_string()) },
+                true,
+            )));
+        }
+    }
+    for p in ["play ", "put ", "move ", "queue "] {
+        let Some(rest) = strip_prefix_ci(t, p) else { continue };
+        let Some(name) = [" next", " after this", " up next"].iter().find_map(|s| strip_suffix_ci(rest, s)) else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() || ["the", "it", "this", "song", "track", "the song", "the track"].contains(&name.to_lowercase().as_str()) {
+            return None;
+        }
+        if !queued(name) {
+            return not_queued(name);
+        }
+        return Some(one(plan(
+            RawTrigger::Immediate,
+            Action::Move { sel: QueueSelector::QueryMatch(name.to_string()), dest: MoveDest::Relative(1) },
+            true,
+        )));
+    }
+    None
+}
+
+/// Does a queued row carry `name` in its text, title or artist credit?
+fn queued_in(ctx: &NlContext, name: &str) -> bool {
+    let n = name.trim().to_lowercase();
+    !n.is_empty()
+        && ctx.queue_rows.iter().any(|r| {
+            [Some(r.text.as_str()), Some(r.title.as_str()), r.artist.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|f| f.to_lowercase().contains(&n))
+        })
+}
+
+/// Does the queue-intent rule own this utterance's SHAPE? For
+/// [`crate::daemon_first`], so "dedupe" or "jump to X" reaches the rules before
+/// any model. Shape only: whether X is queued is the daemon's to answer.
+pub fn is_queue_intent(utterance: &str) -> bool {
+    queue_intent(utterance, &|_| true).is_some()
 }
 
 // ── curation ────────────────────────────────────────────────────────────────
@@ -768,7 +916,7 @@ fn curate(text: &str, ctx: &NlContext) -> Result<Option<Vec<RawPlan>>, NlError> 
         .any(|p| low.starts_with(p));
     if content && refining {
         return Err(NlError::Unresolvable(
-            "hypodj can select on vocals alone (say \"no vocals\"), not yet on energy, motion or more vocals - see task iwwy04x".into(),
+            "hypodj selects on measured audio for \"no vocals\" and \"more motion\" (energy), not yet on tempo, brightness or more vocals".into(),
         ));
     }
     let mut body = None;

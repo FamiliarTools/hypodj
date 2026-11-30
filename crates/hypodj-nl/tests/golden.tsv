@@ -108,4 +108,4 @@ no vocals	trigger immediate action playnow instrumental 5 once
 only instrumentals	trigger immediate action playnow instrumental 5 once
 queue some instrumental music	trigger immediate action enqueue instrumental 5 once
 play the instrumental version of so what	ERR NotUnderstood
-no vocals and more energy	ERR Unresolvable("hypodj can select on vocals alone (say \"no vocals\"), not yet on energy, motion or more vocals - see task iwwy04x")
+no vocals and more energy	ERR Unresolvable("hypodj selects on measured audio for \"no vocals\" and \"more motion\" (energy), not yet on tempo, brightness or more vocals")

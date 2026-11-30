@@ -483,12 +483,18 @@ pub enum QueueSelector {
     /// [`resolve_selector`] has only text and so resolves it to the empty set - a
     /// clean no-op, never a guess.
     Upcoming(CurateFilter),
+    /// "Dedupe the queue": every row whose searchable text (title, artist, album)
+    /// repeats an EARLIER row's, so the first copy stays. Never the playing row: a
+    /// repeat that is playing keeps playing. Text identity, not song id, so the same
+    /// recording on a different album is not called a duplicate.
+    Duplicates,
 }
 
 /// A subtractive curation predicate over queue metadata hypodj actually HAS
 /// (title, the artist credit string, album id). Anything needing audio content
-/// ("no voices", "more motion") is deliberately NOT representable here - that is
-/// task iwwy04x, and the NL layer answers it as not-yet-supported.
+/// ("no voices", "more motion") is deliberately NOT representable here: those are
+/// SELECTORS over the measured feature store ([`Selector::Instrumental`],
+/// [`Selector::MoodInstrumental`], [`Selector::Mood`]), never a title guess.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "filter", content = "v", rename_all = "snake_case")]
@@ -728,6 +734,15 @@ pub fn resolve_selector(
         // no-op) rather than approximate. Callers that hold rows use
         // [`resolve_selector_rows`].
         QueueSelector::Upcoming(_) => Vec::new(),
+        QueueSelector::Duplicates => {
+            let mut seen = std::collections::HashSet::new();
+            (0..n)
+                .filter(|&i| {
+                    let fresh = seen.insert(texts[i].trim().to_lowercase());
+                    !fresh && Some(i) != current
+                })
+                .collect()
+        }
     }
 }
 
@@ -805,6 +820,11 @@ pub enum Selector {
     /// HOLDS the need for the autofill walk for a while, so the continuation keeps
     /// leaning the same way. Carries no id, so it is model-safe.
     Mood(crate::intelligence::Mood),
+    /// A named need with no voices ("coding beats no voices"): [`Selector::Mood`]
+    /// ranking over ONLY the songs MEASURED instrumental, like
+    /// [`Selector::Instrumental`]. An unanalysed song is never a candidate. Carries
+    /// no id, so it is model-safe.
+    MoodInstrumental(crate::intelligence::Mood),
 }
 
 /// The numeric clamps, sourced from the SAME [`FadeConfig`] knobs the fade
@@ -1732,6 +1752,16 @@ mod tests {
     // resolve_selector: every selector variant resolves to the intended 0-based
     // index set, and a no-match (bad position, empty/absent query, empty queue)
     // is a clean EMPTY set - the caller's clean no-op, never a wrong-target edit.
+    #[test]
+    fn duplicates_keep_the_first_copy_and_never_the_playing_row() {
+        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let texts = t(&["A - x", "B - y", "a - X ", "C - z", "B - y", "A - x"]);
+        assert_eq!(resolve_selector(&QueueSelector::Duplicates, &texts, &[], None), vec![2, 4, 5]);
+        // The playing repeat stays.
+        assert_eq!(resolve_selector(&QueueSelector::Duplicates, &texts, &[], Some(4)), vec![2, 5]);
+        assert!(resolve_selector(&QueueSelector::Duplicates, &t(&["A", "B"]), &[], None).is_empty());
+    }
+
     #[test]
     fn resolve_selector_variants_and_no_match() {
         let texts: Vec<String> = vec![

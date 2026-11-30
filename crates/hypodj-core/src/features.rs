@@ -640,6 +640,20 @@ impl FeatureStore for FileFeatureStore {
             .collect()
     }
 
+    fn measured_points(&self) -> Vec<crate::intelligence::MeasuredPoint> {
+        self.snapshot()
+            .iter()
+            .filter_map(|(id, ff)| {
+                Some(crate::intelligence::MeasuredPoint {
+                    id: id.clone(),
+                    energy: ff.energy()?,
+                    valence: ff.valence01(),
+                    voice: ff.scalars.voice,
+                })
+            })
+            .collect()
+    }
+
     fn measured_coverage(&self, mirror: Option<&[IndexEntry]>) -> Option<Coverage> {
         let snap = self.snapshot();
         let Some(entries) = mirror else {

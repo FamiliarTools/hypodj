@@ -91,9 +91,14 @@ pub fn is_question(utterance: &str) -> bool {
 /// Must this utterance skip any client-side translator and go to the daemon `nl`?
 /// A question (see [`is_question`]), or an ask only the daemon's measured features
 /// can answer ("no vocals"): a client translator has no selector for it and would
-/// guess a free-text "instrumental" query instead of reading P(voice).
+/// guess a free-text "instrumental" query instead of reading P(voice). A queue
+/// intent ("dedupe", "jump to X") too: it is one deterministic edit of the live
+/// queue, which the daemon resolves against the rows it actually holds.
 pub fn daemon_first(utterance: &str) -> bool {
-    is_question(utterance) || rules::is_instrumental_ask(utterance) || rules::is_mood_ask(utterance)
+    is_question(utterance)
+        || rules::is_instrumental_ask(utterance)
+        || rules::is_mood_ask(utterance)
+        || rules::is_queue_intent(utterance)
 }
 
 /// Is this plan "do nothing"? A translator's way of saying it did not understand,
@@ -108,16 +113,19 @@ mod question_tests {
 
     #[test]
     fn mood_asks_go_to_the_daemon_first_and_harder_asks_do_not_match() {
-        for u in ["waking up music", "end of day", "calm not eerie", "music for working"] {
+        for u in [
+            "waking up music", "end of day", "calm not eerie", "music for working", "coding music no vocals",
+            "remove duplicates", "jump to Windowlicker", "play Happy next",
+        ] {
             assert!(daemon_first(u), "{u}");
         }
-        // A negation that is not the "not <dark>" qualifier, a timer, a fade, a vocal
-        // filter: none is a named need, so none is swallowed as one.
+        // A negation that is not the "not <dark>" qualifier, a timer, a fade: none is
+        // a named need, so none is swallowed as one. (A vocal filter on a need is one:
+        // "coding music no vocals" narrows it to measured-instrumental songs.)
         for u in [
             "calm, not my favorites",
             "end of day music in 10 minutes",
             "fade out at the end of the day",
-            "coding music no vocals",
             "calm not loud",
             "play some jazz",
         ] {
@@ -841,6 +849,47 @@ mod tests {
         assert!(matches!(&got[0].action, Action::Remove { sel: QueueSelector::Upcoming(F::Remixes) }));
     }
 
+    /// Parity (t:1rnkj3h): "more motion" ranks by measured energy, a need with its
+    /// voices ruled out narrows to measured-instrumental songs, and the queue intents
+    /// (dedupe, jump to, play next, a station) read as one journaled action each. A
+    /// title that is not queued is refused, never a silent no-op.
+    #[test]
+    fn parity_motion_voiceless_needs_and_queue_intents() {
+        use hypodj_core::plan::{MoveDest, QueueSelector};
+        let c = ctx(Some("s1"), 4);
+        let imm = |a: Action| raw(RawTrigger::Immediate, a);
+        let pn = |s: Selector| vec![imm(Action::PlayNow { selector: s, count: 5 })];
+        let cases: Vec<(&str, Vec<RawPlan>)> = vec![
+            ("more motion", pn(Selector::Mood(Mood::Motion))),
+            ("give me more energy", pn(Selector::Mood(Mood::Motion))),
+            ("coding beats no voices", pn(Selector::MoodInstrumental(Mood::Focus))),
+            ("music for working without vocals", pn(Selector::MoodInstrumental(Mood::Focus))),
+            ("instrumental focus music", pn(Selector::MoodInstrumental(Mood::Focus))),
+            ("calm not eerie, no vocals", pn(Selector::MoodInstrumental(Mood::CalmWarm))),
+            ("remove duplicates", vec![imm(Action::Remove { sel: QueueSelector::Duplicates })]),
+            ("dedupe the queue", vec![imm(Action::Remove { sel: QueueSelector::Duplicates })]),
+            ("jump to windowlicker", vec![imm(Action::Play { sel: QueueSelector::QueryMatch("windowlicker".into()) })]),
+            (
+                "play Happy next",
+                vec![imm(Action::Move { sel: QueueSelector::QueryMatch("Happy".into()), dest: MoveDest::Relative(1) })],
+            ),
+            ("play a station", vec![imm(Action::PlayNow { selector: Selector::Station(None), count: 1 })]),
+        ];
+        for (u, want) in cases {
+            let got = tr(u, &c).unwrap_or_else(|e| panic!("{u}: {e:?}"));
+            assert_eq!(got.iter().map(j).collect::<Vec<_>>(), want.iter().map(j).collect::<Vec<_>>(), "{u}");
+        }
+        assert!(matches!(tr("jump to Some Unqueued Song", &c), Err(NlError::Ambiguous(_))));
+        assert!(matches!(tr("put Some Unqueued Song next", &c), Err(NlError::Ambiguous(_))));
+        assert!(matches!(tr("save this as Warm Room", &c), Err(NlError::Unresolvable(m)) if m.contains("arc save")));
+        // A voice word that is not ruled out is not a voiceless need.
+        assert!(!matches!(tr("focus music with vocals", &c), Ok(ref p)
+            if p.iter().any(|p| matches!(p.action, Action::PlayNow { selector: Selector::MoodInstrumental(_), .. }))));
+        // "like these last ones" is the similar walk from what is playing.
+        assert!(matches!(&tr("like these last ones", &c).unwrap()[0].action,
+            Action::Enqueue { selector: Selector::Similar(_), .. }));
+    }
+
     /// GOLDEN corpus (5znoe5i): one table of utterance -> exact plan batch (or the
     /// exact error), spanning every rules intent. A grammar change that shifts any
     /// row is a visible diff here.
@@ -867,9 +916,9 @@ mod tests {
             assert_eq!(got.len(), 1, "{u}");
             assert_eq!(j(&got[0]), j(want), "{u}");
         }
-        for u in ["more motion", "less energy", "more vocals", "no vocals and more energy"] {
+        for u in ["less energy", "more vocals", "no vocals and more energy"] {
             match tr(u, &c) {
-                Err(NlError::Unresolvable(m)) => assert!(m.contains("iwwy04x"), "{u}: {m}"),
+                Err(NlError::Unresolvable(m)) => assert!(m.contains("not yet"), "{u}: {m}"),
                 other => panic!("{u}: must answer not-yet, got {other:?}"),
             }
         }

@@ -1098,6 +1098,9 @@ fn parse_plan_action(toks: &[String]) -> Option<Action> {
                 "starred" => (Selector::Starred, 2),
                 "instrumental" => (Selector::Instrumental, 2),
                 "mood" => (Selector::Mood(crate::intelligence::Mood::parse(toks.get(2)?)?), 3),
+                "mood_instrumental" => {
+                    (Selector::MoodInstrumental(crate::intelligence::Mood::parse(toks.get(2)?)?), 3)
+                }
                 _ => return None,
             };
             let count = toks.get(sel.1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
@@ -1113,6 +1116,9 @@ fn parse_plan_action(toks: &[String]) -> Option<Action> {
                 "starred" => (Selector::Starred, 2),
                 "instrumental" => (Selector::Instrumental, 2),
                 "mood" => (Selector::Mood(crate::intelligence::Mood::parse(toks.get(2)?)?), 3),
+                "mood_instrumental" => {
+                    (Selector::MoodInstrumental(crate::intelligence::Mood::parse(toks.get(2)?)?), 3)
+                }
                 "arc" => (Selector::Arc(toks.get(2)?.clone()), 3),
                 // `playnow station <lane|current>`: tune in to a suggested station.
                 // PlayNow only - a stream is tuned, never queued behind music.
@@ -1189,6 +1195,7 @@ fn parse_qselector(toks: &[String]) -> Option<QueueSelector> {
             end: toks.get(2)?.parse().ok()?,
         }),
         "match" => Some(QueueSelector::QueryMatch(toks.get(1)?.clone())),
+        "duplicates" => Some(QueueSelector::Duplicates),
         "upcoming" => {
             use crate::plan::CurateFilter;
             Some(QueueSelector::Upcoming(match toks.get(1)?.to_lowercase().as_str() {

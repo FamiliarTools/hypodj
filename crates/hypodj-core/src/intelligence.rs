@@ -106,12 +106,53 @@ pub trait FeatureStore: Send + Sync {
         Vec::new()
     }
 
+    /// Every song this store holds a MEASURED energy for, with its measured
+    /// valence and P(voice) when those models ran. The pool a named need ranks from
+    /// its own data first, without a network call per song. Ids only, like
+    /// [`FeatureStore::measured_voices`]: a caller re-checks the fetched song.
+    fn measured_points(&self) -> Vec<MeasuredPoint> {
+        Vec::new()
+    }
+
     /// The cosine kNN index over MEASURED embeddings ([`crate::similar`] rung 2), or
     /// `None` for a store that holds none. Querying it is CPU work: run it off the
     /// async workers.
     fn embedding_index(&self) -> Option<std::sync::Arc<crate::similar::EmbeddingIndex>> {
         None
     }
+}
+
+/// One song's measured axes, as [`FeatureStore::measured_points`] reports them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeasuredPoint {
+    pub id: String,
+    pub energy: f32,
+    pub valence: Option<f32>,
+    pub voice: Option<f32>,
+}
+
+/// The ids of the `k` measured songs nearest `target` (`[energy, valence]`),
+/// nearest first. A point without a measured valence is judged on energy alone
+/// (doubled, so it is not favoured for missing an axis). With `voiceless`, only
+/// points MEASURED below [`crate::features::VOICE_INSTRUMENTAL_BELOW`] qualify: an
+/// unmeasured voice is never assumed instrumental. Ties break by id so the order is
+/// total. PURE.
+pub fn nearest_measured(points: &[MeasuredPoint], target: [f32; 2], voiceless: bool, k: usize) -> Vec<String> {
+    let mut scored: Vec<(f32, &str)> = points
+        .iter()
+        .filter(|p| p.energy.is_finite())
+        .filter(|p| !voiceless || p.voice.is_some_and(|v| v < crate::features::VOICE_INSTRUMENTAL_BELOW))
+        .map(|p| {
+            let de = p.energy - target[0];
+            let d = match p.valence.filter(|v| v.is_finite()) {
+                Some(v) => de * de + (v - target[1]) * (v - target[1]),
+                None => 2.0 * de * de,
+            };
+            (d, p.id.as_str())
+        })
+        .collect();
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    scored.into_iter().take(k).map(|(_, id)| id.to_string()).collect()
 }
 
 /// The default, in-daemon [`FeatureStore`]: derives features purely from the
@@ -835,11 +876,13 @@ pub enum Mood {
     Night,
     /// A lift: energetic and bright.
     Lift,
+    /// "More motion": driving, danceable energy without asking for brighter colour.
+    Motion,
 }
 
 impl Mood {
-    pub const ALL: [Mood; 6] =
-        [Mood::Wake, Mood::Focus, Mood::Unwind, Mood::CalmWarm, Mood::Night, Mood::Lift];
+    pub const ALL: [Mood; 7] =
+        [Mood::Wake, Mood::Focus, Mood::Unwind, Mood::CalmWarm, Mood::Night, Mood::Lift, Mood::Motion];
 
     /// The DSL token (`enqueue mood <token> N`). Round-trips through [`Mood::parse`].
     pub fn name(self) -> &'static str {
@@ -850,6 +893,7 @@ impl Mood {
             Mood::CalmWarm => "calm_warm",
             Mood::Night => "night",
             Mood::Lift => "lift",
+            Mood::Motion => "motion",
         }
     }
 
@@ -866,6 +910,7 @@ impl Mood {
             Mood::CalmWarm => "calm, warm (not eerie)",
             Mood::Night => "late-night",
             Mood::Lift => "upbeat",
+            Mood::Motion => "more motion",
         }
     }
 
@@ -880,6 +925,7 @@ impl Mood {
             Mood::CalmWarm => [0.20, 0.70],
             Mood::Night => [0.15, 0.50],
             Mood::Lift => [0.80, 0.70],
+            Mood::Motion => [0.80, 0.50],
         }
     }
 }
@@ -1087,6 +1133,29 @@ mod habit_tests {
         assert_eq!(TimeBand::from_hour(23), TimeBand::Night);
         assert_eq!(TimeBand::from_hour(0), TimeBand::Night);
         assert_eq!(TimeBand::from_hour(29), TimeBand::Morning);
+    }
+
+    #[test]
+    fn nearest_measured_ranks_by_the_target_and_never_assumes_instrumental() {
+        let p = |id: &str, e: f32, v: Option<f32>, voice: Option<f32>| MeasuredPoint {
+            id: id.into(),
+            energy: e,
+            valence: v,
+            voice,
+        };
+        let pts = vec![
+            p("loud", 0.9, Some(0.5), Some(0.1)),
+            p("calm_warm", 0.2, Some(0.7), Some(0.8)),
+            p("calm_dark", 0.2, Some(0.2), Some(0.1)),
+            p("calm_novalence", 0.25, None, None),
+            p("nan", f32::NAN, None, None),
+        ];
+        let got = nearest_measured(&pts, Mood::CalmWarm.target(), false, 3);
+        assert_eq!(got, vec!["calm_warm", "calm_novalence", "calm_dark"]);
+        // Voiceless: only MEASURED voice below the bar; an unmeasured voice is out.
+        let got = nearest_measured(&pts, Mood::CalmWarm.target(), true, 10);
+        assert_eq!(got, vec!["calm_dark", "loud"]);
+        assert_eq!(nearest_measured(&pts, Mood::Motion.target(), false, 1), vec!["loud"]);
     }
 
     #[test]

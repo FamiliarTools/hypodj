@@ -76,6 +76,7 @@ fn action_dsl(a: &Action) -> Option<String> {
             Selector::Starred => format!("action enqueue starred {count}"),
             Selector::Instrumental => format!("action enqueue instrumental {count}"),
             Selector::Mood(m) => format!("action enqueue mood {} {count}", m.name()),
+            Selector::MoodInstrumental(m) => format!("action enqueue mood_instrumental {} {count}", m.name()),
             // Exact/Similar/Calmer are not expressible in the keyword DSL.
             _ => return None,
         },
@@ -89,6 +90,7 @@ fn action_dsl(a: &Action) -> Option<String> {
             Selector::Starred => format!("action playnow starred {count}"),
             Selector::Instrumental => format!("action playnow instrumental {count}"),
             Selector::Mood(m) => format!("action playnow mood {} {count}", m.name()),
+            Selector::MoodInstrumental(m) => format!("action playnow mood_instrumental {} {count}", m.name()),
             Selector::Arc(n) => format!("action playnow arc {} {count}", dsl_value(n)?),
             Selector::Station(None) => format!("action playnow station current {count}"),
             Selector::Station(Some(l)) => format!("action playnow station {} {count}", dsl_value(l)?),
@@ -132,6 +134,7 @@ fn qselector_dsl(sel: &QueueSelector) -> Option<String> {
         QueueSelector::Range { start, end } => format!("range {start} {end}"),
         QueueSelector::QueryMatch(q) => format!("match {}", dsl_value(q)?),
         QueueSelector::Qid(id) => format!("id {id}"),
+        QueueSelector::Duplicates => "duplicates".into(),
         QueueSelector::Upcoming(f) => match f {
             CurateFilter::Remixes => "upcoming remixes".into(),
             CurateFilter::Live => "upcoming live".into(),
@@ -222,6 +225,7 @@ pub fn describe_action(raw: &RawPlan) -> String {
                 Selector::Instrumental => "measured-instrumental tracks".to_string(),
                 Selector::Arc(n) => format!("the saved arc {}", hypodj_dsl::quote_display(n)),
                 Selector::Mood(m) => format!("{} tracks", m.label()),
+                Selector::MoodInstrumental(m) => format!("measured-instrumental {} tracks", m.label()),
                 Selector::Station(_) => "stations".to_string(),
             };
             format!("add {count} {sel} to the END of the queue (append-only)")
@@ -257,6 +261,7 @@ pub fn describe_action(raw: &RawPlan) -> String {
                 Selector::Instrumental => "measured-instrumental tracks".to_string(),
                 Selector::Arc(n) => format!("the saved arc {}", hypodj_dsl::quote_display(n)),
                 Selector::Mood(m) => format!("{} tracks", m.label()),
+                Selector::MoodInstrumental(m) => format!("measured-instrumental {} tracks", m.label()),
                 Selector::Station(lane) => {
                     return format!(
                         "tune in NOW to a station you have not saved, for {} (probed first; nothing is saved)",
@@ -331,6 +336,7 @@ fn describe_qselector(sel: &QueueSelector) -> String {
         QueueSelector::Range { start, end } => format!("tracks {start} through {end}"),
         QueueSelector::QueryMatch(q) => format!("tracks matching \"{q}\""),
         QueueSelector::Qid(id) => format!("the track with id {id}"),
+        QueueSelector::Duplicates => "the repeated tracks (the first copy stays)".to_string(),
         QueueSelector::Upcoming(f) => {
             let what = match f {
                 CurateFilter::Remixes => "remixes".to_string(),
@@ -545,6 +551,12 @@ mod tests {
             assert_round_trip(&imm(Action::SetMode { mode, on: true }));
             assert_round_trip(&imm(Action::SetMode { mode, on: false }));
         }
+        // A voiceless need and the dedupe selector round-trip.
+        for m in crate::intelligence::Mood::ALL {
+            assert_round_trip(&imm(Action::Enqueue { selector: Selector::MoodInstrumental(m), count: 5 }));
+            assert_round_trip(&imm(Action::PlayNow { selector: Selector::MoodInstrumental(m), count: 5 }));
+        }
+        assert_round_trip(&imm(Action::Remove { sel: QueueSelector::Duplicates }));
         // The starred (favorites) selector round-trips for enqueue and playnow.
         assert_round_trip(&imm(Action::Enqueue { selector: Selector::Starred, count: 20 }));
         assert_round_trip(&imm(Action::PlayNow { selector: Selector::Starred, count: 20 }));

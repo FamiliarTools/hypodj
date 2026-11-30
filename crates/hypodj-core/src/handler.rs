@@ -2578,6 +2578,7 @@ fn selector_phrase(sel: &Selector) -> String {
         Selector::Starred => "your favorites".to_string(),
         Selector::Instrumental => "instrumental tracks".to_string(),
         Selector::Mood(m) => format!("{} music", m.label()),
+        Selector::MoodInstrumental(m) => format!("instrumental {} music", m.label()),
         Selector::Station(Some(l)) => format!("a station for {l}"),
         Selector::Station(None) => "a station for the lane you are in".to_string(),
     }
@@ -2607,6 +2608,25 @@ fn no_instrumental_reason(measured: usize) -> String {
             "none of the {measured} {} analysed for vocals is instrumental (voice below {VOICE_INSTRUMENTAL_BELOW})",
             if measured == 1 { "song" } else { "songs" }
         )
+    }
+}
+
+/// One picked song's evidence line for the why journal: the axes the pick was
+/// judged on and whether each was HEARD (measured) or read off the genre lexicon.
+fn pick_evidence(store: &dyn FeatureStore, song: &Song) -> String {
+    let label = seed_label(song);
+    match store.features(song) {
+        Some(f) if f.measured => {
+            let valence = if f.valence_measured {
+                format!(", valence {:.2}", f.valence)
+            } else {
+                String::new()
+            };
+            let voice = f.voice.map(|v| format!(", voice {v:.2}")).unwrap_or_default();
+            format!("pick: {label} - measured energy {:.2}{valence}{voice}", f.energy)
+        }
+        Some(f) => format!("pick: {label} - not analysed; genre lexicon energy {:.2}", f.energy),
+        None => format!("pick: {label} - no features"),
     }
 }
 
@@ -5761,11 +5781,27 @@ impl HypodjHandler {
                 store.refresh();
                 calmer_rerank(store.as_ref(), &seed, pool, want)
             }
-            Selector::Mood(mood) => {
+            Selector::Mood(mood) | Selector::MoodInstrumental(mood) => {
+                let voiceless = matches!(selector, Selector::MoodInstrumental(_));
                 witness(format!("the need you named: {}", mood.label()));
-                let pool = self.mood_pool(want).await?;
                 let store = self.feature_store();
                 store.refresh();
+                // MEASURED FIRST: the analysed songs nearest the need, read from the
+                // store's own data. Without a voice constraint the wider pool (around
+                // what is playing, favorites, a random spread) joins them, ranked by
+                // the same target; with one, only songs MEASURED instrumental count.
+                let measured = self.measured_mood_pool(store.as_ref(), mood.target(), voiceless, want).await;
+                let pool = if voiceless {
+                    if measured.is_empty() {
+                        return Err(no_instrumental_reason(store.measured_voices().len()));
+                    }
+                    measured
+                } else {
+                    let mut pool = measured;
+                    let mut seen: std::collections::HashSet<SongId> = pool.iter().map(|s| s.id.clone()).collect();
+                    pool.extend(self.mood_pool(want).await?.into_iter().filter(|s| seen.insert(s.id.clone())));
+                    pool
+                };
                 // Shuffle, then let behavior order the ties, then rank by closeness to
                 // the need: in a metadata-only library many songs share a lexicon
                 // bucket, and without the shuffle a repeated ask would replay them.
@@ -5773,6 +5809,9 @@ impl HypodjHandler {
                 let mut songs =
                     self.tod_rank(pool, mood.target(), MOOD_SELECT_WEIGHT, None, 0);
                 songs.truncate(want);
+                for s in &songs {
+                    witness(pick_evidence(store.as_ref(), s));
+                }
                 if !songs.is_empty() {
                     self.state.lock().unwrap().held_mood = Some((*mood, Instant::now()));
                     witness(format!(
@@ -5816,6 +5855,14 @@ impl HypodjHandler {
                 }
                 if out.is_empty() {
                     return Err(no_instrumental_reason(voices.len()));
+                }
+                witness(format!(
+                    "{} of {} songs analysed for vocals measure instrumental (voice below {VOICE_INSTRUMENTAL_BELOW})",
+                    ids.len(),
+                    voices.len()
+                ));
+                for s in &out {
+                    witness(pick_evidence(store.as_ref(), s));
                 }
                 self.behavior_rerank(out)
             }
@@ -5870,7 +5917,7 @@ impl HypodjHandler {
             }
             // Already ranked toward its own target; a lingering pull would argue with
             // the need he just named. Walked so the batch is smooth as a sequence.
-            Selector::Mood(_) => (songs, true),
+            Selector::Mood(_) | Selector::MoodInstrumental(_) => (songs, true),
             Selector::Exact(_)
             | Selector::Arc(_)
             | Selector::Genre(_)
@@ -6154,6 +6201,36 @@ impl HypodjHandler {
             }
         }
         Ok(pool)
+    }
+
+    /// The measured songs nearest a need ([`crate::intelligence::nearest_measured`]),
+    /// fetched in a fresh random order among the nearest and re-checked against the
+    /// store (a file describing other bytes than the song now on the server is not a
+    /// measurement of it). Bounded so one ask never becomes a library crawl; an
+    /// unreachable song is skipped. Empty when nothing is measured.
+    async fn measured_mood_pool(
+        &self,
+        store: &dyn FeatureStore,
+        target: [f32; 2],
+        voiceless: bool,
+        want: usize,
+    ) -> Vec<Song> {
+        let k = want.saturating_mul(4).saturating_add(8);
+        let near = crate::intelligence::nearest_measured(&store.measured_points(), target, voiceless, k);
+        let rs = RandomState::new();
+        let mut near = near;
+        near.sort_by_key(|id| rs.hash_one(id));
+        let mut out = Vec::new();
+        for id in near.iter().take(want.saturating_mul(2).saturating_add(4)) {
+            let Ok(song) = self.client.song(&SongId(id.clone())).await else { continue };
+            let ok = store.features(&song).is_some_and(|f| {
+                f.measured && (!voiceless || f.voice.is_some_and(|v| v < VOICE_INSTRUMENTAL_BELOW))
+            });
+            if ok {
+                out.push(song);
+            }
+        }
+        drop_excluded(&self.held_excludes(), out)
     }
 
     /// Rank `songs` toward `target` via [`crate::intelligence::tod_rerank`]. A song
