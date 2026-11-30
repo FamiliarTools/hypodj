@@ -215,11 +215,12 @@ pub fn normalize(v: &[f32]) -> Option<Arc<[f32]>> {
     if v.is_empty() || !v.iter().all(|x| x.is_finite()) {
         return None;
     }
-    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if !n.is_finite() || n <= f32::EPSILON {
+    // f64: a finite f32 vector's squared norm can overflow f32 (1e20^2), never f64.
+    let n = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().sqrt();
+    if !n.is_finite() || n <= f64::from(f32::EPSILON) {
         return None;
     }
-    Some(v.iter().map(|x| x / n).collect())
+    Some(v.iter().map(|&x| (f64::from(x) / n) as f32).collect())
 }
 
 /// Cosine nearest neighbours over unit-normalised embeddings. Brute force on
@@ -496,5 +497,11 @@ mod tests {
         assert_eq!(w.rung, Some(Rung::Embedding));
         assert_eq!(*f.asked.borrow(), ["embedding"]);
         assert_eq!(w.evidence[0], "navidrome: switched off");
+    }
+
+    // ADVERSARIAL: a finite, non-zero vector whose squared norm overflows f32.
+    #[test]
+    fn adv_large_finite_vector_is_indexed() {
+        assert!(normalize(&[1e20, 1e20]).is_some(), "finite vector with a direction dropped");
     }
 }

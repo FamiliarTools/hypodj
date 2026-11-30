@@ -116,6 +116,16 @@ pub fn is_mbid(s: &str) -> bool {
         })
 }
 
+/// The one spelling of an MBID: validated, then lowercased, so `ABC..` and `abc..`
+/// are one seed (one URL, one cache file).
+fn canonical_mbid(s: &str) -> Result<String, LbError> {
+    if is_mbid(s) {
+        Ok(s.to_ascii_lowercase())
+    } else {
+        Err(LbError::BadId)
+    }
+}
+
 /// Why an ask produced nothing.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LbError {
@@ -215,6 +225,7 @@ impl<F: Fetch> ListenBrainz<F> {
     }
 
     pub async fn similar_recordings(&self, mbid: &str) -> Result<(Vec<LbRecording>, Origin), LbError> {
+        let mbid = &canonical_mbid(mbid)?;
         let url = format!(
             "{}/similar-recordings/json?recording_mbids={mbid}&algorithm={RECORDING_ALGORITHM}",
             self.base
@@ -224,6 +235,7 @@ impl<F: Fetch> ListenBrainz<F> {
     }
 
     pub async fn similar_artists(&self, mbid: &str) -> Result<(Vec<LbArtist>, Origin), LbError> {
+        let mbid = &canonical_mbid(mbid)?;
         let url = format!(
             "{}/similar-artists/json?artist_mbids={mbid}&algorithm={ARTIST_ALGORITHM}",
             self.base
@@ -274,6 +286,11 @@ impl<F: Fetch> ListenBrainz<F> {
         // The gate is held across the request on purpose: it serialises requests,
         // which is what the rate rule means. A tokio mutex, never a std one.
         let mut g = self.gate.lock().await;
+        // A concurrent ask for the same seed may have filled the cache while this
+        // one waited for the gate: answer from it rather than ask twice.
+        if let Some((body, true)) = self.read_cache(kind, mbid).await {
+            return Ok((body, Origin::Cache));
+        }
         let now = Instant::now();
         if g.closed_until.is_some_and(|t| now < t) {
             return fallback(LbError::Offline);
@@ -296,8 +313,10 @@ impl<F: Fetch> ListenBrainz<F> {
                     return fallback(LbError::Parse);
                 }
                 g.closed_until = None;
-                drop(g);
+                // Written while still holding the gate, so a waiter re-checking the
+                // cache above always sees it.
                 self.write_cache(kind, mbid, &body).await;
+                drop(g);
                 Ok((body, Origin::Network))
             }
             Ok((s, _)) => fallback(LbError::Status(s)),
@@ -453,5 +472,28 @@ mod tests {
         tokio::time::advance(THROTTLE_BACKOFF).await;
         assert_eq!(lb.similar_artists(SEED).await, Err(LbError::Parse));
         assert_eq!(lb.similar_artists(SEED).await, Err(LbError::Status(500)));
+    }
+
+    // ADVERSARIAL: two concurrent asks for the same uncached seed.
+    #[tokio::test(start_paused = true)]
+    async fn adv_concurrent_same_seed_fetches_once() {
+        let dir = tmpdir("adv-stampede");
+        let lb = ListenBrainz::with_fetch(Script::new(vec![ok(RECS), ok(RECS)]), "x".into(), Some(dir.clone()));
+        let (a, b) = tokio::join!(lb.similar_recordings(SEED), lb.similar_recordings(SEED));
+        assert!(a.is_ok() && b.is_ok());
+        let calls = lb.fetch.calls();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(calls, 1, "the same seed went to ListenBrainz {calls} times in one instant");
+    }
+
+    // ADVERSARIAL: the cache file name depends on hex case, so one MBID is two seeds.
+    #[tokio::test(start_paused = true)]
+    async fn adv_mbid_case_is_one_cache_entry() {
+        let dir = tmpdir("adv-case");
+        let lb = ListenBrainz::with_fetch(Script::new(vec![ok(RECS), ok(RECS)]), "x".into(), Some(dir.clone()));
+        lb.similar_recordings(SEED).await.unwrap();
+        let (_, o) = lb.similar_recordings(&SEED.to_ascii_uppercase()).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(o, Origin::Cache, "uppercase spelling of the same MBID refetched");
     }
 }
