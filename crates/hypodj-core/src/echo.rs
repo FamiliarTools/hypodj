@@ -75,6 +75,7 @@ fn action_dsl(a: &Action) -> Option<String> {
             Selector::SimilarToCurrent => format!("action enqueue similar_current {count}"),
             Selector::Starred => format!("action enqueue starred {count}"),
             Selector::Instrumental => format!("action enqueue instrumental {count}"),
+            Selector::Taste => format!("action enqueue taste {count}"),
             Selector::Mood(m) => format!("action enqueue mood {} {count}", m.name()),
             Selector::MoodInstrumental(m) => format!("action enqueue mood_instrumental {} {count}", m.name()),
             // Exact/Similar/Calmer are not expressible in the keyword DSL.
@@ -89,6 +90,7 @@ fn action_dsl(a: &Action) -> Option<String> {
             Selector::SimilarToCurrent => format!("action playnow similar_current {count}"),
             Selector::Starred => format!("action playnow starred {count}"),
             Selector::Instrumental => format!("action playnow instrumental {count}"),
+            Selector::Taste => format!("action playnow taste {count}"),
             Selector::Mood(m) => format!("action playnow mood {} {count}", m.name()),
             Selector::MoodInstrumental(m) => format!("action playnow mood_instrumental {} {count}", m.name()),
             Selector::Arc(n) => format!("action playnow arc {} {count}", dsl_value(n)?),
@@ -223,6 +225,7 @@ pub fn describe_action(raw: &RawPlan) -> String {
                 Selector::Exact(_) => "tracks".to_string(),
                 Selector::Starred => "favorite (starred) tracks".to_string(),
                 Selector::Instrumental => "measured-instrumental tracks".to_string(),
+                Selector::Taste => "tracks from your usual lanes".to_string(),
                 Selector::Arc(n) => format!("the saved arc {}", hypodj_dsl::quote_display(n)),
                 Selector::Mood(m) => format!("{} tracks", m.label()),
                 Selector::MoodInstrumental(m) => format!("measured-instrumental {} tracks", m.label()),
@@ -259,6 +262,7 @@ pub fn describe_action(raw: &RawPlan) -> String {
                 Selector::Exact(_) => "tracks".to_string(),
                 Selector::Starred => "favorite (starred) tracks".to_string(),
                 Selector::Instrumental => "measured-instrumental tracks".to_string(),
+                Selector::Taste => "tracks from your usual lanes".to_string(),
                 Selector::Arc(n) => format!("the saved arc {}", hypodj_dsl::quote_display(n)),
                 Selector::Mood(m) => format!("{} tracks", m.label()),
                 Selector::MoodInstrumental(m) => format!("measured-instrumental {} tracks", m.label()),
@@ -562,6 +566,8 @@ mod tests {
         assert_round_trip(&imm(Action::PlayNow { selector: Selector::Starred, count: 20 }));
         assert_round_trip(&imm(Action::Enqueue { selector: Selector::Instrumental, count: 5 }));
         assert_round_trip(&imm(Action::PlayNow { selector: Selector::Instrumental, count: 5 }));
+        assert_round_trip(&imm(Action::Enqueue { selector: Selector::Taste, count: 5 }));
+        assert_round_trip(&imm(Action::PlayNow { selector: Selector::Taste, count: 5 }));
         // A saved arc replays by its name, quoted when it has a space.
         assert_round_trip(&imm(Action::PlayNow { selector: Selector::Arc("Warm Room".into()), count: 100 }));
         // A suggested station tunes in by lane, or by the lane he is in.

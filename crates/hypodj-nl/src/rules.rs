@@ -272,6 +272,10 @@ fn rules_body(
     if let Some(res) = mood(text) {
         return res;
     }
+    // 0a'. his USUAL ("something I like", "my usual"): the daemon's taste lanes.
+    if let Some(plans) = taste(text) {
+        return Ok(plans);
+    }
 
     // 0. the negation / contrast guard: only the mode grammar parses its own
     // negation ("don't shuffle"); every other rule would read the inverse.
@@ -614,6 +618,45 @@ fn mood(text: &str) -> Option<Result<Vec<RawPlan>, NlError>> {
         _ => Action::PlayNow { selector, count },
     };
     Some(Ok(vec![plan(RawTrigger::Immediate, action, true)]))
+}
+
+/// Every word a taste ask may carry besides its marker. Closed, like
+/// [`MOOD_FRAME`]: "play something I like by Tosca" is not ours.
+const TASTE_FRAME: &[&str] = &[
+    "play", "put", "on", "queue", "add", "enqueue", "append", "start", "give", "me", "some",
+    "something", "music", "songs", "song", "tracks", "track", "stuff", "please", "a", "few",
+    "couple", "of", "up", "the", "my", "usual", "i", "i'd", "id", "d", "would", "like", "love",
+    "kind", "sort", "just", "that", "what",
+];
+
+/// Does the taste rule own this utterance? For [`crate::daemon_first`].
+pub fn is_taste_ask(utterance: &str) -> bool {
+    taste(utterance).is_some()
+}
+
+/// "something I like" / "my usual" / "queue 3 songs I love" -> one immediate
+/// [`Selector::Taste`] selection, which the daemon fills from his implicit taste
+/// lanes. The marker is "usual", or "like"/"love" said by "I"; every other word
+/// must sit in [`TASTE_FRAME`]. A queue verb appends; anything else plays now.
+fn taste(text: &str) -> Option<Vec<RawPlan>> {
+    let wd = words(text);
+    let wv: Vec<&str> = wd.iter().map(String::as_str).collect();
+    let usual = wv.contains(&"usual");
+    let liked = wv.windows(2).any(|p| matches!(p[0], "i" | "i'd" | "id") && matches!(p[1], "like" | "love"))
+        || wv.windows(3).any(|p| p[0] == "i" && matches!(p[1], "d" | "would") && matches!(p[2], "like" | "love"));
+    if !(usual || liked) {
+        return None;
+    }
+    if !wv.iter().all(|w| TASTE_FRAME.contains(w) || w.parse::<u32>().is_ok()) {
+        return None;
+    }
+    let count = leading_count(&wv).unwrap_or(DEFAULT_ENQUEUE_COUNT);
+    let selector = Selector::Taste;
+    let action = match wv.first().copied() {
+        Some("queue" | "add" | "enqueue" | "append") => Action::Enqueue { selector, count },
+        _ => Action::PlayNow { selector, count },
+    };
+    Some(vec![plan(RawTrigger::Immediate, action, true)])
 }
 
 /// "play my favorites" -> PlayNow{Starred}; "queue|add my favorites" ->

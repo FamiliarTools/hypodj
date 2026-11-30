@@ -132,6 +132,7 @@ async fn main() -> anyhow::Result<()> {
     handler.set_recognize_config(cfg.recognize.auto, cfg.recognize.interval_secs);
     handler.set_stream_configs(cfg.streams.clone());
     handler.set_discovery(&cfg.discovery);
+    handler.set_mood_volume(cfg.mood_volume.clone());
     // The handler's own Arc, WEAKLY: the `mark` gesture's no-ICY branch spawns a
     // one-shot recognition, and `tokio::spawn` needs an owned 'static handle the &self
     // MPD dispatch does not have. Weak so it can never keep the handler alive (the same
@@ -450,6 +451,12 @@ async fn main() -> anyhow::Result<()> {
     // genre/description, heard artists/genres), persisted beside resume state so
     // `searchall` keeps finding a station by what it plays across restarts. With no
     // state dir it stays in memory (learned for this run only).
+    // TASTE LANES (hypodj_core::taste): persisted beside the other state so they
+    // serve from the first ask after a restart, and offline.
+    if let Some(dir) = state_dir.as_ref() {
+        handler.set_taste_path(dir.join("taste_lanes.json"));
+    }
+
     if let Some(dir) = state_dir.as_ref() {
         let path = dir.join("station_meta.json");
         handler.set_station_meta(hypodj_core::station_meta::StationMetaStore::open(path.clone()));

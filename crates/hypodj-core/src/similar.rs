@@ -274,6 +274,27 @@ impl EmbeddingIndex {
         self.entries.is_empty()
     }
 
+    /// The unit vector held for `id`, if any.
+    pub fn vector(&self, id: &str) -> Option<Arc<[f32]>> {
+        self.entries.iter().find(|(i, _, _)| i == id).map(|(_, _, v)| v.clone())
+    }
+
+    /// The `k` songs closest to an arbitrary unit `query` by cosine, best first.
+    /// Vectors of another length are skipped, never compared. This is what a taste
+    /// lane centre (a point no single song sits on) uses to find its neighbours.
+    pub fn nearest_to(&self, query: &[f32], k: usize) -> Vec<(String, f32)> {
+        let mut scored: Vec<(String, f32)> = self
+            .entries
+            .iter()
+            .filter(|(_, _, v)| v.len() == query.len())
+            .map(|(id, _, v)| (id.clone(), v.iter().zip(query.iter()).map(|(a, b)| a * b).sum::<f32>()))
+            .filter(|(_, c)| c.is_finite())
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        scored.truncate(k);
+        scored
+    }
+
     /// Does the index hold a vector for `id`?
     pub fn contains(&self, id: &str) -> bool {
         self.entries.iter().any(|(i, _, _)| i == id)

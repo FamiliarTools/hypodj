@@ -2579,6 +2579,7 @@ fn selector_phrase(sel: &Selector) -> String {
         Selector::Instrumental => "instrumental tracks".to_string(),
         Selector::Mood(m) => format!("{} music", m.label()),
         Selector::MoodInstrumental(m) => format!("instrumental {} music", m.label()),
+        Selector::Taste => "something from your usual lanes".to_string(),
         Selector::Station(Some(l)) => format!("a station for {l}"),
         Selector::Station(None) => "a station for the lane you are in".to_string(),
     }
@@ -3322,6 +3323,19 @@ pub struct HypodjHandler {
     /// newest one. Separate from the handle because reading is a different capability
     /// from writing (and the read runs in `spawn_blocking`, never on any hot path).
     heard_dir: Mutex<Option<PathBuf>>,
+    /// His implicit TASTE LANES ([`crate::taste`]) and when they were last checked
+    /// against their inputs. Read by mood / taste asks and the autofill lean.
+    taste: Mutex<Option<(Arc<crate::taste::TasteLanes>, Instant)>>,
+    /// Where the lanes persist (`.../taste_lanes.json`), so they survive a restart
+    /// and serve offline. `None` = in memory only.
+    taste_path: Mutex<Option<PathBuf>>,
+    /// Serialises lane rebuilds (a tokio mutex: held across the network fetches).
+    taste_build: tokio::sync::Mutex<()>,
+    /// `[mood_volume]`: the level follows a named need.
+    mood_volume: Mutex<crate::config::MoodVolumeConfig>,
+    /// `Some(level)` when a manual volume change (his setvol / knob / MPRIS) has
+    /// SUSPENDED mood-volume; the next explicit mood request lifts it.
+    mood_volume_suspended: Mutex<Option<u8>>,
     /// Station metadata hypodj learns for itself (ICY genre/description, heard
     /// artists/genres), searched by `searchall` (task wxpnbso). In-memory until the
     /// daemon registers a persistent store.
@@ -3582,6 +3596,17 @@ const AUTOFILL_ALBUM_CANDIDATES: usize = 4;
 /// time-of-day habit takes the lean back. Long enough for an evening, short enough
 /// that tomorrow morning is not "end of day".
 const MOOD_HOLD: Duration = Duration::from_secs(2 * 3600);
+/// How long the taste lanes are trusted before their inputs are re-read.
+const TASTE_REFRESH: Duration = Duration::from_secs(10 * 60);
+/// How hard the taste lanes bend a MOOD ask's order (the need still leads).
+const TASTE_MOOD_WEIGHT: f32 = 0.5;
+/// How hard they bend the autofill continuation (similarity still leads).
+const TASTE_AUTOFILL_WEIGHT: f32 = 0.3;
+/// Albums read per list (frequent, recent) when gathering play-count seeds.
+const TASTE_ALBUMS: i32 = 12;
+/// Longest a mood-volume ramp waits for a transition already in the fade slot to
+/// land before giving up (a long fade there - a sleep - is not ours to fight).
+const MOOD_VOLUME_SETTLE: Duration = Duration::from_secs(8);
 
 const AUTOFILL_MIN_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -4279,6 +4304,11 @@ impl HypodjHandler {
             tape_seq: AtomicU64::new(0),
             self_ref: OnceLock::new(),
             heard_dir: Mutex::new(None),
+            taste: Mutex::new(None),
+            taste_path: Mutex::new(None),
+            taste_build: tokio::sync::Mutex::new(()),
+            mood_volume: Mutex::new(crate::config::MoodVolumeConfig::default()),
+            mood_volume_suspended: Mutex::new(None),
             station_meta: Mutex::new(crate::station_meta::StationMetaStore::in_memory()),
             heard_dedupe_window_secs: AtomicU64::new(
                 crate::config::DEFAULT_HEARD_DEDUPE_WINDOW_SECS,
@@ -4458,24 +4488,33 @@ impl HypodjHandler {
         mut why: Why,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PlanOutcome> + Send + 'a>> {
         Box::pin(async move {
-        let ((outcome, pre), evidence) = crate::journal::witnessing(self.run_action_inner(action)).await;
+        let ((outcome, pre, mood_ramp), evidence) =
+            crate::journal::witnessing(self.run_action_inner(action)).await;
         why.evidence = evidence;
         if let Some((snap, pre_key)) = pre {
-            self.journal_record(action, origin, snap, pre_key, &outcome, why);
+            self.journal_record(action, origin, snap, pre_key, &outcome, why, mood_ramp);
         }
         outcome
         })
     }
 
-    /// The action dispatch itself: the pre-world capture and the real outcome. Only
+    /// The action dispatch itself: the pre-world capture, the real outcome, and the
+    /// level a mood-volume ramp this action started is driving to (so the journal
+    /// knows the action moved the level and its undo may ramp it back). Only
     /// [`Self::run_action_why`] calls it, which is what keeps the journal UNCONDITIONAL.
+    #[allow(clippy::type_complexity)]
     fn run_action_inner<'a>(
         &'a self,
         action: &'a Action,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = (PlanOutcome, Option<(Snapshot, WorldKey)>)> + Send + 'a>,
+        Box<
+            dyn std::future::Future<Output = (PlanOutcome, Option<(Snapshot, WorldKey)>, Option<u8>)>
+                + Send
+                + 'a,
+        >,
     > {
         Box::pin(async move {
+        let mut mood_ramp: Option<u8> = None;
         // THE GATE (see [`crate::journal`]). Capture the world BEFORE, record the
         // REAL outcome AFTER. UNCONDITIONAL on `origin` - the origin is written into
         // the entry and never tested here, so a spoofed or missing one can never
@@ -4510,6 +4549,9 @@ impl HypodjHandler {
                 let first = self.state.lock().unwrap().next_id;
                 match self.plan_enqueue(selector, *count).await {
                     Ok(n) => {
+                        if n > 0 {
+                            mood_ramp = self.mood_volume_follow(selector).await;
+                        }
                         // This append-only ask is a NEWER gesture than any prior finish:
                         // while the deck is idle (no autoplay here) anchor the just-queued
                         // music so the hint/seed names it, skipping a track that finished
@@ -4544,6 +4586,7 @@ impl HypodjHandler {
                     }
                     Ok(n) => {
                         let title = self.current_song().map(|s| format!("\"{}\"", s.title));
+                        mood_ramp = self.mood_volume_follow(selector).await;
                         PlanOutcome::Played { n, title, selector: selector_phrase(selector) }
                     }
                     Err(e) => PlanOutcome::Failed(e),
@@ -4609,7 +4652,7 @@ impl HypodjHandler {
                 PlanOutcome::Effect(effect_mode(mode.word(), *on))
             }
         };
-        (outcome, pre)
+        (outcome, pre, mood_ramp)
         })
     }
 
@@ -4744,13 +4787,15 @@ impl HypodjHandler {
         pre_key: WorldKey,
         outcome: &PlanOutcome,
         why: Why,
+        mood_ramp: Option<u8>,
     ) {
         let pre_ids: Vec<u64> = snap.queue.iter().map(|it| it.id).collect();
         let (post_ids, raw_post_key) = self.world_rows();
         let moved = post_ids != pre_ids || raw_post_key != pre_key;
-        // The only effect a world key cannot see: an envelope in flight.
-        let in_flight = matches!(action, Action::Fade(_) | Action::Wake { .. })
-            && changed_anything(outcome);
+        // The only effect a world key cannot see: an envelope in flight (a fade, a
+        // wake, or the mood-volume ramp a need started).
+        let in_flight = (matches!(action, Action::Fade(_) | Action::Wake { .. }) && changed_anything(outcome))
+            || mood_ramp.is_some();
         if !moved && !in_flight {
             return;
         }
@@ -4785,14 +4830,16 @@ impl HypodjHandler {
                 }
                 _ => raw_post_key.excludes_gen == pre_key.excludes_gen,
             };
-        snap.restores_volume = restores_volume(action);
+        // A mood-volume ramp is this action moving the level, so its undo may (and
+        // must) ramp the level back - as a ramp, through `install_snapshot`.
+        snap.restores_volume = restores_volume(action) || mood_ramp.is_some();
         let mut post_key = raw_post_key;
         // A plan fade is NON-committing: `target_volume` stays at the pre level for
         // the whole ramp and is committed only by `Terminal::SetBaseline`. Record the
         // level the envelope is DRIVING to, so the entry does not go stale the
         // instant its own fade lands (`is_live` accepts the pre level too, which
         // covers the ramp itself).
-        if let Some(v) = fade_lands_at(action) {
+        if let Some(v) = fade_lands_at(action).or(mood_ramp) {
             post_key.target_volume = v;
         }
         self.journal.push(
@@ -5806,11 +5853,33 @@ impl HypodjHandler {
                 // the need: in a metadata-only library many songs share a lexicon
                 // bucket, and without the shuffle a repeated ask would replay them.
                 let pool = self.behavior_rerank(shuffled(pool));
-                let mut songs =
-                    self.tod_rank(pool, mood.target(), MOOD_SELECT_WEIGHT, None, 0);
+                let songs = self.tod_rank(pool, mood.target(), MOOD_SELECT_WEIGHT, None, 0);
+                // HIS LANES bend the order within the need: of the songs that fit it,
+                // the ones that sound like what he usually plays lead.
+                let lanes = self.taste_lanes().await;
+                let index = store.embedding_index();
+                let (mut songs, mut ties) = match &lanes {
+                    Some(l) if !l.is_empty() => {
+                        witness(l.summary());
+                        crate::taste::rerank(
+                            l,
+                            songs,
+                            |id| index.as_ref().and_then(|ix| ix.vector(id)),
+                            TASTE_MOOD_WEIGHT,
+                        )
+                    }
+                    _ => {
+                        let n = songs.len();
+                        (songs, vec![None; n])
+                    }
+                };
                 songs.truncate(want);
-                for s in &songs {
+                ties.truncate(want);
+                for (s, t) in songs.iter().zip(&ties) {
                     witness(pick_evidence(store.as_ref(), s));
+                    if let (Some(l), Some((lane, tie))) = (&lanes, t) {
+                        witness(format!("  {}", l.describe(*lane, *tie)));
+                    }
                 }
                 if !songs.is_empty() {
                     self.state.lock().unwrap().held_mood = Some((*mood, Instant::now()));
@@ -5822,6 +5891,7 @@ impl HypodjHandler {
                 }
                 songs
             }
+            Selector::Taste => self.taste_pick(want).await?,
             // A station is TUNED (PlayNow), never queued behind music: the stream would
             // sit unplayed after the songs, which is not what anyone asked for.
             Selector::Station(_) => {
@@ -5917,7 +5987,7 @@ impl HypodjHandler {
             }
             // Already ranked toward its own target; a lingering pull would argue with
             // the need he just named. Walked so the batch is smooth as a sequence.
-            Selector::Mood(_) | Selector::MoodInstrumental(_) => (songs, true),
+            Selector::Mood(_) | Selector::MoodInstrumental(_) | Selector::Taste => (songs, true),
             Selector::Exact(_)
             | Selector::Arc(_)
             | Selector::Genre(_)
@@ -6201,6 +6271,245 @@ impl HypodjHandler {
             }
         }
         Ok(pool)
+    }
+
+    /// His taste lanes, rebuilt from their inputs at most every [`TASTE_REFRESH`]
+    /// ([`crate::taste`]). The inputs are his favorites (getStarred) and the songs on
+    /// his most-played and most-recent albums that carry a play count (which is
+    /// where hypodj's own scrobbles land), clustered over the measured embeddings.
+    /// Incremental: the previous lanes warm-start the clustering and an unchanged
+    /// input key keeps them as they are. Offline (every source failing) the last
+    /// lanes serve as they were, from memory or the persisted file. `None` only when
+    /// no lanes were ever built and none can be now.
+    async fn taste_lanes(&self) -> Option<Arc<crate::taste::TasteLanes>> {
+        let fresh = |c: &Option<(Arc<crate::taste::TasteLanes>, Instant)>| {
+            c.as_ref().filter(|(_, at)| at.elapsed() < TASTE_REFRESH).map(|(l, _)| l.clone())
+        };
+        if let Some(l) = fresh(&self.taste.lock().unwrap()) {
+            return Some(l);
+        }
+        let _build = self.taste_build.lock().await;
+        if let Some(l) = fresh(&self.taste.lock().unwrap()) {
+            return Some(l);
+        }
+        let prev = self.taste.lock().unwrap().as_ref().map(|(l, _)| l.clone());
+        let mut seeds: Vec<crate::taste::Seed> = Vec::new();
+        let mut reached = false;
+        if let Ok(v) = self.client.starred_songs().await {
+            reached = true;
+            seeds.extend(v.into_iter().map(|s| crate::taste::Seed {
+                weight: crate::taste::seed_weight(true, s.play_count),
+                song: s,
+            }));
+        }
+        for list in [AlbumListType::Frequent, AlbumListType::Recent] {
+            let Ok(albums) = self.client.album_list(list, Some(TASTE_ALBUMS), None).await else { continue };
+            reached = true;
+            for a in albums {
+                let Ok(songs) = self.client.album_songs(&a.id).await else { continue };
+                seeds.extend(songs.into_iter().filter(|s| s.play_count.is_some()).map(|s| {
+                    crate::taste::Seed { weight: crate::taste::seed_weight(s.starred, s.play_count), song: s }
+                }));
+            }
+        }
+        if !reached {
+            // Offline: keep serving what was built, and try again next window.
+            if let Some(l) = &prev {
+                witness("taste lanes: the server is unreachable; using the lanes last built");
+                *self.taste.lock().unwrap() = Some((l.clone(), Instant::now()));
+            }
+            return prev;
+        }
+        let store = self.feature_store();
+        store.refresh();
+        let index = store.embedding_index();
+        let vec_of = |id: &str| index.as_ref().and_then(|ix| ix.vector(id));
+        let key = crate::taste::input_key(&seeds, |id| vec_of(id).is_some());
+        let lanes = match &prev {
+            Some(p) if p.key == key => p.clone(),
+            _ => {
+                let at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let built = Arc::new(crate::taste::build(&seeds, vec_of, prev.as_deref(), at));
+                tracing::info!(lanes = built.lanes.len(), seeds = built.seeds, embedded = built.embedded, "taste lanes rebuilt");
+                self.persist_taste(&built).await;
+                built
+            }
+        };
+        *self.taste.lock().unwrap() = Some((lanes.clone(), Instant::now()));
+        Some(lanes)
+    }
+
+    /// The lanes as last built, without touching the network (the autofill lean).
+    fn taste_cached(&self) -> Option<Arc<crate::taste::TasteLanes>> {
+        self.taste.lock().unwrap().as_ref().map(|(l, _)| l.clone())
+    }
+
+    /// Write the lanes beside the other state (tmp then rename), off the runtime.
+    async fn persist_taste(&self, lanes: &crate::taste::TasteLanes) {
+        let Some(path) = self.taste_path.lock().unwrap().clone() else { return };
+        let Ok(bytes) = serde_json::to_vec(lanes) else { return };
+        let _ = tokio::task::spawn_blocking(move || {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        })
+        .await;
+    }
+
+    /// "Something I like" / "my usual": picks spread over his lanes in proportion
+    /// to each lane's weight, drawn from the lane's own members (kept whole in the
+    /// lanes, so this works offline) and from the measured songs nearest the lane's
+    /// centre (songs that sound like the lane he has not starred yet). Not-queued,
+    /// held filters applied; every pick witnesses its lane.
+    async fn taste_pick(&self, want: usize) -> Result<Vec<Song>, String> {
+        let lanes = self.taste_lanes().await.filter(|l| !l.is_empty()).ok_or_else(|| {
+            "no taste lanes yet: they are built from your favorites and play counts, and the server gave neither"
+                .to_string()
+        })?;
+        witness(lanes.summary());
+        for (i, l) in lanes.lanes.iter().enumerate() {
+            witness(format!("lane {}: \"{}\" ({} favorites, {} plays)", i + 1, l.name(), l.favorites, l.plays));
+        }
+        let store = self.feature_store();
+        store.refresh();
+        let index = store.embedding_index();
+        let queued: std::collections::HashSet<SongId> = {
+            let st = self.state.lock().unwrap();
+            st.queue
+                .iter()
+                .filter_map(|q| match &q.entry {
+                    QueueEntry::Song(s) => Some(s.id.clone()),
+                    QueueEntry::Stream { .. } => None,
+                })
+                .collect()
+        };
+        let excludes = self.held_excludes();
+        let total: f32 = lanes.lanes.iter().map(|l| l.weight).sum::<f32>().max(f32::EPSILON);
+        let rs = RandomState::new();
+        let mut seen: std::collections::HashSet<SongId> = queued.clone();
+        let mut picks: Vec<(Song, usize)> = Vec::new();
+        for (li, lane) in lanes.lanes.iter().enumerate() {
+            let quota = ((want as f32 * lane.weight / total).round() as usize).max(usize::from(li == 0));
+            if quota == 0 {
+                continue;
+            }
+            // Half from the lane's own members, half from its unstarred neighbours.
+            let mut members: Vec<Song> = lane.members.clone();
+            members.sort_by_key(|s| rs.hash_one(&s.id));
+            let mut cands: Vec<Song> = Vec::new();
+            if let (Some(c), Some(ix)) = (&lane.centroid, index.as_ref()) {
+                let mut near = ix.nearest_to(c, quota.saturating_mul(6).saturating_add(8));
+                near.sort_by_key(|(id, _)| rs.hash_one(id));
+                let mut fetched = 0usize;
+                for (id, _) in near {
+                    if fetched >= quota.div_ceil(2) {
+                        break;
+                    }
+                    let sid = SongId(id);
+                    if seen.contains(&sid) || lane.members.iter().any(|m| m.id == sid) {
+                        continue;
+                    }
+                    let Ok(song) = self.client.song(&sid).await else { continue };
+                    fetched += 1;
+                    cands.push(song);
+                }
+            }
+            let from_members = quota.saturating_sub(cands.len());
+            cands.splice(0..0, members.into_iter().filter(|s| !seen.contains(&s.id)).take(from_members));
+            for s in drop_excluded(&excludes, cands) {
+                if picks.len() >= want || !seen.insert(s.id.clone()) {
+                    continue;
+                }
+                picks.push((s, li));
+            }
+        }
+        picks.truncate(want);
+        for (s, li) in &picks {
+            let tie = lanes
+                .affinity(s, index.as_ref().and_then(|ix| ix.vector(&s.id.0)).as_deref())
+                .filter(|(l, _)| l == li)
+                .map(|(_, t)| t)
+                .unwrap_or(crate::taste::Tie::Artist);
+            let member = lanes.lanes[*li].members.iter().any(|m| m.id == s.id);
+            witness(format!(
+                "pick: {} - {}{}",
+                seed_label(s),
+                lanes.describe(*li, tie),
+                if member { ", one of its own songs" } else { ", a neighbour you have not starred" }
+            ));
+        }
+        Ok(picks.into_iter().map(|(s, _)| s).collect())
+    }
+
+    /// VOLUME FOLLOWS MOOD ([`crate::config::MoodVolumeConfig`]). After a named need
+    /// was queued or started, ramp the level toward the need's target through the
+    /// ONE fade slot (`FadeIntent::To`, non-committing until it lands) at the bounded
+    /// rate - never a step. Returns the level the ramp drives to, so the caller's
+    /// journal entry records that THIS action moved the level and its undo ramps it
+    /// back. Every skip is witnessed: off in config, a selector that names no need,
+    /// nothing playing, already there, his manual level arriving while a transition
+    /// settled, or a fade (a sleep) that is not ours to fight.
+    async fn mood_volume_follow(&self, selector: &Selector) -> Option<u8> {
+        let (Selector::Mood(mood) | Selector::MoodInstrumental(mood)) = selector else { return None };
+        let cfg = self.mood_volume.lock().unwrap().clone();
+        if !cfg.enable {
+            witness("mood volume: off in config; the level is yours");
+            return None;
+        }
+        // This IS the explicit mood request that lifts a suspension.
+        if let Some(v) = self.mood_volume_suspended.lock().unwrap().take() {
+            witness(format!("mood volume: resumed by this request (your manual level {v} had suspended it)"));
+        }
+        // A transition the request itself started (the play-now dip and rise) holds
+        // the slot: let it land rather than supersede it.
+        let deadline = tokio::time::Instant::now() + MOOD_VOLUME_SETTLE;
+        while self.state.lock().unwrap().fading && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if let Some(v) = *self.mood_volume_suspended.lock().unwrap() {
+            witness(format!("mood volume: you set the level to {v} meanwhile; yours wins"));
+            return None;
+        }
+        if self.state.lock().unwrap().fading {
+            witness("mood volume: another fade is running; the level is left to it");
+            return None;
+        }
+        if self.reported_play_state() != PlayState::Playing {
+            witness("mood volume: nothing is playing; the level is left as it is");
+            return None;
+        }
+        let from = self.state.lock().unwrap().target_volume;
+        let to = cfg.target(*mood);
+        if from == to {
+            witness(format!("mood volume: already at {to}, the {} level", mood.label()));
+            return None;
+        }
+        let min = Duration::from_millis(self.fade_cfg.min_slew_ms);
+        let max = Duration::from_secs(self.fade_cfg.max_dur_secs);
+        let dur = cfg.ramp(from.abs_diff(to)).clamp(min, max.max(min));
+        let req = FadeRequest {
+            intent: FadeIntent::To { target_db: mpv_volume_to_db(f64::from(to)), vol: to },
+            dur,
+            commit_logical: None,
+        };
+        match self.start_fade_spec(req).await {
+            Ok(()) => {
+                witness(format!(
+                    "mood volume: ramping {from} -> {to} over {} for {} (a manual setvol wins)",
+                    human_age(dur),
+                    mood.label()
+                ));
+                Some(to)
+            }
+            Err(e) => {
+                witness(format!("mood volume: the ramp was refused ({e}); the level is left as it is"));
+                None
+            }
+        }
     }
 
     /// The measured songs nearest a need ([`crate::intelligence::nearest_measured`]),
@@ -10493,6 +10802,9 @@ impl HypodjHandler {
     /// `target_volume` already sits at the bottom detent when you off-click, so the
     /// resume ramp climbs back from the bottom - faithful to a real pot.
     async fn knob(&self, dir: KnobDir) -> Result<(), PlayerError> {
+        // A knob turn is a manual level: it suspends mood-volume like `setvol`.
+        let level = self.state.lock().unwrap().target_volume;
+        *self.mood_volume_suspended.lock().unwrap() = Some(level);
         let floor = self.fade_cfg.floor_level_db;
         // Use the EFFECTIVE play state, not the bare `pending_pause` flag: once a
         // pause fade settles the deck is `player`-Paused with pending_pause already
@@ -11195,6 +11507,26 @@ impl HypodjHandler {
         *self.heard_dir.lock().unwrap() = Some(dir);
         self.heard_dedupe_window_secs
             .store(dedupe_window_secs, Ordering::Relaxed);
+    }
+
+    /// Install the `[mood_volume]` config (already normalized).
+    pub fn set_mood_volume(&self, cfg: crate::config::MoodVolumeConfig) {
+        *self.mood_volume.lock().unwrap() = cfg;
+    }
+
+    /// Where the taste lanes persist. Loads the last file written, so lanes serve
+    /// from the first ask after a restart and keep serving offline.
+    pub fn set_taste_path(&self, path: PathBuf) {
+        let loaded = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<crate::taste::TasteLanes>(&b).ok());
+        if let Some(l) = loaded {
+            tracing::info!(lanes = l.lanes.len(), seeds = l.seeds, "taste lanes loaded");
+            // Stamped as checked long ago, so the first ask still refreshes them.
+            let stale = Instant::now().checked_sub(TASTE_REFRESH).unwrap_or_else(Instant::now);
+            *self.taste.lock().unwrap() = Some((Arc::new(l), stale));
+        }
+        *self.taste_path.lock().unwrap() = Some(path);
     }
 
     /// Register the persistent station-metadata store, plumbed once at daemon startup.
@@ -14597,6 +14929,23 @@ impl HypodjHandler {
         //     identity when no candidate carries a usable signal. Applies to both the
         //     album candidates and the track walk below.
         let (fetched, lean) = self.continuation_rerank(fetched);
+        // HIS LANES, as last built (no network on the drain edge): a light lean
+        // toward what he usually plays, under similarity and the need.
+        let (fetched, taste_lean) = match self.taste_cached().filter(|l| !l.is_empty()) {
+            Some(l) => {
+                let index = self.feature_store().embedding_index();
+                let (v, ties) = crate::taste::rerank(
+                    &l,
+                    fetched,
+                    |id| index.as_ref().and_then(|ix| ix.vector(id)),
+                    TASTE_AUTOFILL_WEIGHT,
+                );
+                let tied = ties.iter().filter(|t| t.is_some()).count();
+                let lead = ties.first().copied().flatten().map(|(lane, tie)| l.describe(lane, tie));
+                (v, Some((tied, ties.len(), lead)))
+            }
+            None => (fetched, None),
+        };
         // THE REASON this refill will carry in the journal: only what this walk
         // consulted - its trigger, the seed it walked from, the lean it took.
         let mut why = Why::cause(match (explicit_seed, start) {
@@ -14624,6 +14973,12 @@ impl HypodjHandler {
         match lean {
             Some(l) => why.evidence.push(l),
             None => why.evidence.push("no lean consulted (one candidate, nothing to order)".to_string()),
+        }
+        if let Some((tied, n, lead)) = taste_lean {
+            why.evidence.push(format!("taste lanes leaned the order: {tied} of {n} candidates tie to one of your lanes"));
+            if let Some(d) = lead {
+                why.evidence.push(format!("first candidate: {d}"));
+            }
         }
         // 3a. ALBUM MODE: the user is playing records, so append a RECORD - a whole
         //     album, in disc/track order - instead of compiling a mixtape out of other
@@ -17540,6 +17895,9 @@ impl HypodjHandler {
     /// final u8 until the glide completes.
     async fn glide_to_volume(&self, v: u8) {
         let v = v.min(100);
+        // A manual level always wins over mood-volume, and holds until he names a
+        // need again.
+        *self.mood_volume_suspended.lock().unwrap() = Some(v);
         // Draw the dither + compute the landing under ONE State lock, dropped
         // BEFORE any await (never hold State across .await).
         let (target_db, landing_vol) = {
@@ -34257,8 +34615,7 @@ mod tests {
             snap,
             key,
             &PlanOutcome::Added { n: 3, selector: "\"calm\"".into() },
-            Why::default(),
-        );
+            Why::default(), None);
 
         // Recorded - it happened, it is attributable, and it says so in the daemon's
         // own words ...
@@ -34289,7 +34646,7 @@ mod tests {
         assert_eq!(n, 1);
         // His hand on the knob, inside the same window.
         h.state.lock().unwrap().set_manual_volume(25, true);
-        h.journal_record(&Action::Remove { sel }, "mcp:s", snap, key, &PlanOutcome::Removed(1), Why::default());
+        h.journal_record(&Action::Remove { sel }, "mcp:s", snap, key, &PlanOutcome::Removed(1), Why::default(), None);
 
         let j = pairs_of(h.handle(MpdCommand::Journal).await);
         assert_eq!(newest(&j, "jdid").as_deref(), Some("removed 1 track"));
@@ -34600,8 +34957,7 @@ mod tests {
             snap.clone(),
             key,
             &PlanOutcome::Added { n: 0, selector: "\"calm\"".into() },
-            Why::default(),
-        );
+            Why::default(), None);
         assert!(pairs_of(h.handle(MpdCommand::Journal).await).is_empty(), "added 0 takes no slot");
         // The three rows the enqueue really appended. They have to BE there: an
         // `Added { n: 3 }` over an untouched queue is not a world this action
@@ -34613,8 +34969,7 @@ mod tests {
             snap,
             key,
             &PlanOutcome::Added { n: 3, selector: "\"calm\"".into() },
-            Why::default(),
-        );
+            Why::default(), None);
         let j = pairs_of(h.handle(MpdCommand::Journal).await);
         assert_eq!(newest(&j, "jact").as_deref(), Some("enqueue"));
         assert_eq!(newest(&j, "jdid").as_deref(), Some("added 3 tracks"));
@@ -34794,6 +35149,140 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(wire.contains("Line1 OK Line2"), "{wire}");
         assert!(!wire.lines().any(|l| l == "OK" || l == "Line2"), "{wire}");
+    }
+
+    // ── MOOD VOLUME + TASTE LANES ───────────────────────────────────────────────
+
+    fn lanes_file(tag: &str, members: Vec<Song>) -> PathBuf {
+        let dir = store_tmpdir(tag);
+        let seeds: Vec<crate::taste::Seed> =
+            members.into_iter().map(|song| crate::taste::Seed { song, weight: 3.0 }).collect();
+        let lanes = crate::taste::build(&seeds, |_| None, None, 0);
+        let path = dir.join("taste_lanes.json");
+        std::fs::write(&path, serde_json::to_vec(&lanes).unwrap()).unwrap();
+        path
+    }
+
+    fn lane_song(id: &str, artist: &str, genre: &str) -> Song {
+        let mut s = playlist_test_song(id);
+        s.artist = Some(artist.to_string());
+        s.genre = Some(genre.to_string());
+        s.starred = true;
+        s
+    }
+
+    // A named need ramps the level toward its target through the fade slot at the
+    // bounded rate (never a step), the journal entry owns that level, and its undo
+    // ramps the level back rather than stepping it.
+    #[tokio::test(start_paused = true)]
+    async fn a_mood_ramps_the_level_and_its_undo_ramps_it_back() {
+        let Some((h, _e)) = handler_with_null_player() else { return };
+        seed_queue(&h, 2).await;
+        h.play_for_test(0).await;
+        h.state.lock().unwrap().set_manual_volume(50, true);
+        let action = Action::Enqueue { selector: Selector::Mood(crate::intelligence::Mood::Motion), count: 1 };
+        let (snap, key) = h.capture_world();
+        // The action's own append, then the follow it runs after a real append.
+        seed_queue(&h, 1).await;
+        let ramp = h.mood_volume_follow(&Selector::Mood(crate::intelligence::Mood::Motion)).await;
+        assert_eq!(ramp, Some(70));
+        // Non-committing: the baseline stays put while the envelope rises.
+        assert_eq!(h.state.lock().unwrap().target_volume, 50);
+        tokio::time::advance(Duration::from_secs(4)).await;
+        tokio::task::yield_now().await;
+        let live = h.state.lock().unwrap().live_gain_db;
+        assert!(
+            live > mpv_volume_to_db(50.0) - 0.01 && live < mpv_volume_to_db(56.0),
+            "4 s into a 40 s ramp the level must be just above 50, not stepped to 70 ({live} dB)"
+        );
+        h.journal_record(
+            &action,
+            "nl:rules",
+            snap,
+            key,
+            &PlanOutcome::Added { n: 1, selector: "x".into() },
+            Why::default(),
+            ramp,
+        );
+        let j = pairs_of(h.handle(MpdCommand::Journal).await);
+        assert_eq!(newest(&j, "jundoable").as_deref(), Some("1"), "{j:?}");
+        assert!(matches!(h.handle(MpdCommand::Undo(None)).await, MpdResponse::Pairs(_)));
+        assert_eq!(h.state.lock().unwrap().target_volume, 50, "the pre level is the baseline again");
+        let live = h.state.lock().unwrap().live_gain_db;
+        assert!(live < mpv_volume_to_db(57.0), "the retraction stepped instead of ramping ({live} dB)");
+        h.wait_for_fade().await;
+        let landed = h.state.lock().unwrap().live_gain_db;
+        assert!((landed - mpv_volume_to_db(50.0)).abs() < 0.5, "settled at {landed} dB");
+        assert_eq!(h.state.lock().unwrap().queue.len(), 2, "the appended row went too");
+    }
+
+    // His setvol wins over a ramp in flight and suspends mood-volume; the next
+    // explicit mood request lifts it.
+    #[tokio::test(start_paused = true)]
+    async fn a_manual_setvol_wins_and_suspends_until_the_next_mood_request() {
+        let Some((h, _e)) = handler_with_null_player() else { return };
+        seed_queue(&h, 2).await;
+        h.play_for_test(0).await;
+        h.state.lock().unwrap().set_manual_volume(70, true);
+        let calm = Selector::Mood(crate::intelligence::Mood::CalmWarm);
+        assert_eq!(h.mood_volume_follow(&calm).await, Some(50));
+        tokio::time::advance(Duration::from_secs(5)).await;
+        h.handle(MpdCommand::SetVol(64)).await;
+        h.wait_for_fade().await;
+        let v = h.state.lock().unwrap().target_volume;
+        assert!(v.abs_diff(64) <= 1, "his level stands, not the mood's ({v})");
+        assert_eq!(*h.mood_volume_suspended.lock().unwrap(), Some(64));
+        // The next mood ask is explicit: it lifts the suspension and ramps.
+        let ((r, _), ev) = crate::journal::witnessing(async {
+            (h.mood_volume_follow(&calm).await, ())
+        })
+        .await;
+        assert_eq!(r, Some(50));
+        assert!(ev.iter().any(|e| e.contains("resumed by this request")), "{ev:?}");
+        assert!(h.mood_volume_suspended.lock().unwrap().is_none());
+    }
+
+    // Off in config, nothing playing, a non-mood selector: the level is left alone
+    // and the reason is witnessed.
+    #[tokio::test(start_paused = true)]
+    async fn mood_volume_leaves_the_level_alone_when_it_should() {
+        let Some((h, _e)) = handler_with_null_player() else { return };
+        seed_queue(&h, 1).await;
+        let calm = Selector::Mood(crate::intelligence::Mood::CalmWarm);
+        let ((r, _), ev) = crate::journal::witnessing(async { (h.mood_volume_follow(&calm).await, ()) }).await;
+        assert_eq!(r, None);
+        assert!(ev.iter().any(|e| e.contains("nothing is playing")), "{ev:?}");
+        h.play_for_test(0).await;
+        assert_eq!(h.mood_volume_follow(&Selector::Radio).await, None);
+        h.set_mood_volume(crate::config::MoodVolumeConfig { enable: false, ..Default::default() });
+        assert_eq!(h.mood_volume_follow(&calm).await, None);
+        assert!(!h.state.lock().unwrap().fading);
+    }
+
+    // "Something I like" from the lanes on disk, with the server unreachable: picks
+    // come from the lanes' own members and every pick names its lane in `why`.
+    #[tokio::test(start_paused = true)]
+    async fn something_i_like_picks_from_the_lanes_offline_and_says_which() {
+        let Some((h, _e)) = handler_with_null_player() else { return };
+        let path = lanes_file(
+            "taste",
+            vec![
+                lane_song("t1", "Tosca", "downtempo"),
+                lane_song("t2", "Tosca", "downtempo"),
+                lane_song("t3", "Kruder", "downtempo"),
+                lane_song("p1", "Perila", "ambient"),
+                lane_song("p2", "Perila", "ambient"),
+            ],
+        );
+        h.set_taste_path(path.clone());
+        let out = h.run_action_outcome(&Action::Enqueue { selector: Selector::Taste, count: 3 }, "nl:rules").await;
+        assert!(matches!(out, PlanOutcome::Added { n: 3, .. }), "{out:?}");
+        let w = pairs_of(h.handle(MpdCommand::Why(None)).await);
+        let line = newest(&w, "jwhy").unwrap();
+        assert!(line.contains("taste lane 1 \"downtempo: Tosca, Kruder\""), "{line}");
+        assert!(line.contains("taste lane 2 \"ambient: Perila\""), "{line}");
+        assert!(line.contains("using the lanes last built"), "offline is said: {line}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
 

@@ -98,6 +98,7 @@ pub fn daemon_first(utterance: &str) -> bool {
     is_question(utterance)
         || rules::is_instrumental_ask(utterance)
         || rules::is_mood_ask(utterance)
+        || rules::is_taste_ask(utterance)
         || rules::is_queue_intent(utterance)
 }
 
@@ -1088,6 +1089,10 @@ mod tests {
             ("something calm but not creepy", ok(vec![imm(Action::PlayNow { selector: Selector::Mood(Mood::CalmWarm), count: 5 })])),
             ("queue 3 tracks for working", ok(vec![imm(Action::Enqueue { selector: Selector::Mood(Mood::Focus), count: 3 })])),
             ("music for working", ok(vec![imm(Action::PlayNow { selector: Selector::Mood(Mood::Focus), count: 5 })])),
+            ("something I like", ok(vec![imm(Action::PlayNow { selector: Selector::Taste, count: 5 })])),
+            ("play my usual", ok(vec![imm(Action::PlayNow { selector: Selector::Taste, count: 5 })])),
+            ("queue 3 songs I love", ok(vec![imm(Action::Enqueue { selector: Selector::Taste, count: 3 })])),
+            ("play something I'd like", ok(vec![imm(Action::PlayNow { selector: Selector::Taste, count: 5 })])),
             ("instrumental only", ok(vec![imm(Action::PlayNow { selector: Selector::Instrumental, count: 5 })])),
             ("play something instrumental", ok(vec![imm(Action::PlayNow { selector: Selector::Instrumental, count: 5 })])),
             ("queue 3 instrumental tracks", ok(vec![imm(Action::Enqueue { selector: Selector::Instrumental, count: 3 })])),

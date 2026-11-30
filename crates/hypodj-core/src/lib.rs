@@ -50,5 +50,6 @@ pub mod station_meta;
 pub mod store;
 pub mod subsonic;
 pub mod tape;
+pub mod taste;
 pub mod timer;
 pub mod viz;

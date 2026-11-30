@@ -1097,6 +1097,7 @@ fn parse_plan_action(toks: &[String]) -> Option<Action> {
                 "similar_current" => (Selector::SimilarToCurrent, 2),
                 "starred" => (Selector::Starred, 2),
                 "instrumental" => (Selector::Instrumental, 2),
+                "taste" => (Selector::Taste, 2),
                 "mood" => (Selector::Mood(crate::intelligence::Mood::parse(toks.get(2)?)?), 3),
                 "mood_instrumental" => {
                     (Selector::MoodInstrumental(crate::intelligence::Mood::parse(toks.get(2)?)?), 3)
@@ -1115,6 +1116,7 @@ fn parse_plan_action(toks: &[String]) -> Option<Action> {
                 "similar_current" => (Selector::SimilarToCurrent, 2),
                 "starred" => (Selector::Starred, 2),
                 "instrumental" => (Selector::Instrumental, 2),
+                "taste" => (Selector::Taste, 2),
                 "mood" => (Selector::Mood(crate::intelligence::Mood::parse(toks.get(2)?)?), 3),
                 "mood_instrumental" => {
                     (Selector::MoodInstrumental(crate::intelligence::Mood::parse(toks.get(2)?)?), 3)
