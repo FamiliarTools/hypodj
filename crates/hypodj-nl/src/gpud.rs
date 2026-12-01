@@ -18,10 +18,18 @@
 //! Anything else - prose, a fenced block that does not parse, an invented number -
 //! is refused.
 //!
-//! Every socket operation is bounded by the timeout ([`TIMEOUT`]), the
-//! handshake included. Absent socket, `busy`, `paused`, a lost device or a
-//! timeout are all an `Err`: the hybrid answers what the rules answered
-//! (NotUnderstood) and the reason is logged, never a hang and never a guess.
+//! The WHOLE ask, handshake included, is bounded by one deadline ([`DEADLINE`]):
+//! every socket read and write waits only for what is left of it. The deadline
+//! is what the client's `nl` wait is sized against (hypodj-client's
+//! `NL_TIMEOUT`), so it must stay well under that. Absent socket, `busy`,
+//! `paused`, a lost device or a timeout on a loaded model are all
+//! [`GenError::Failed`]: the hybrid answers what the rules answered
+//! (NotUnderstood). Before the generate the ask reads gpud's `status`; when the
+//! model was not loaded and the ask times out, the load is what it waited on
+//! (an idle reload, or the first-ever pack of about a minute), so the answer is
+//! [`GenError::Warming`] - "ask again" - rather than a misleading "not
+//! understood". gpud keeps loading after the ask hangs up, so the next ask is
+//! warm. Never a hang and never a guess.
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -30,7 +38,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::llm::{ChatTurn, LlmBackend};
+use crate::llm::{ChatTurn, GenError, LlmBackend};
 
 /// The text model gpud serves.
 pub const MODEL: &str = "granite-4.2-3b";
@@ -41,10 +49,13 @@ const PROTOCOL: u64 = 1;
 const MAX_PART: usize = 1 << 30;
 /// Max tokens one plan may take; the longest plan object is well under this.
 const MAX_TOKENS: u32 = 96;
-/// Ceiling for each socket read and write. A warm call is about 6 s of wall
-/// time; a reload after idle eviction adds a few seconds. Past this the ask
-/// falls back to the rules answer.
-pub const TIMEOUT: Duration = Duration::from_secs(25);
+/// Ceiling for the whole ask. Measured on bubble-gum (2026-12-01): a warm
+/// generate is 3.5 to 8 s, a reload of the packed blob after idle eviction
+/// about 9.5 s more, the first-ever pack 57 s more. So a warm or reloading
+/// model answers inside it, and only the first pack runs past it, which is
+/// answered with ask-again. The client waits longer than this plus the
+/// daemon's grounding budget for any `nl` reply.
+pub const DEADLINE: Duration = Duration::from_secs(25);
 /// The seed is irrelevant to a greedy decode but fixed so the request is fully
 /// determined.
 const SEED: u64 = 0;
@@ -112,12 +123,12 @@ pub fn default_socket() -> PathBuf {
 /// next connection.
 pub struct GpudBackend {
     socket: PathBuf,
-    timeout: Duration,
+    deadline: Duration,
 }
 
 impl GpudBackend {
     pub fn new(socket: PathBuf) -> Self {
-        Self { socket, timeout: TIMEOUT }
+        Self { socket, deadline: DEADLINE }
     }
 
     pub fn from_env() -> Self {
@@ -131,9 +142,9 @@ impl GpudBackend {
         b.socket.exists().then_some(b)
     }
 
-    /// Shorten or lengthen the per-operation bound (tests use a short one).
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+    /// Shorten or lengthen the whole-ask bound (tests use a short one).
+    pub fn with_deadline(mut self, deadline: Duration) -> Self {
+        self.deadline = deadline;
         self
     }
 
@@ -155,42 +166,79 @@ impl GpudBackend {
         })
     }
 
-    /// One bounded `generate` round trip: hello, request, the final frame.
-    pub fn ask(&self, chat: &[ChatTurn]) -> Result<Answer, String> {
+    /// One bounded `generate` round trip: hello, status, request, the final
+    /// frame, all inside [`DEADLINE`].
+    pub fn ask(&self, chat: &[ChatTurn]) -> Result<Answer, GenError> {
         let started = Instant::now();
         let mut s = UnixStream::connect(&self.socket).map_err(|e| format!("gpud {}: {e}", self.socket.display()))?;
-        s.set_read_timeout(Some(self.timeout)).map_err(|e| e.to_string())?;
-        s.set_write_timeout(Some(self.timeout)).map_err(|e| e.to_string())?;
-        let io = |e: std::io::Error| format!("gpud socket after {:?}: {e}", started.elapsed());
+        // Whether the model was resident before this ask; `None` until status
+        // answers. Decides what a timeout means.
+        let mut cold: Option<bool> = None;
+        let r = self.exchange(&mut s, chat, started, &mut cold);
+        r.map_err(|(e, timed_out)| match (timed_out, cold) {
+            (true, Some(true)) => GenError::Warming(e),
+            _ => GenError::Failed(e),
+        })
+    }
 
-        write_frame(&mut s, &json!({"op": "hello", "version": PROTOCOL})).map_err(io)?;
-        let h = read_frame(&mut s).map_err(io)?;
+    /// The frames of one ask. An error carries whether it was the deadline.
+    fn exchange(
+        &self,
+        s: &mut UnixStream,
+        chat: &[ChatTurn],
+        started: Instant,
+        cold: &mut Option<bool>,
+    ) -> Result<Answer, (String, bool)> {
+        let left = |what: &str| -> Result<Duration, (String, bool)> {
+            match self.deadline.checked_sub(started.elapsed()) {
+                Some(d) if !d.is_zero() => Ok(d),
+                _ => Err((format!("gpud {what}: deadline {:?} passed", self.deadline), true)),
+            }
+        };
+        let io = |e: std::io::Error| {
+            let timed_out = matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut);
+            (format!("gpud socket after {:?}: {e}", started.elapsed()), timed_out)
+        };
+        let send = |s: &mut UnixStream, j: &Value| -> Result<(), (String, bool)> {
+            s.set_write_timeout(Some(left("write")?)).map_err(|e| (e.to_string(), false))?;
+            write_frame(s, j).map_err(io)
+        };
+        let recv = |s: &mut UnixStream| -> Result<Value, (String, bool)> {
+            s.set_read_timeout(Some(left("read")?)).map_err(|e| (e.to_string(), false))?;
+            read_frame(s).map_err(io)
+        };
+
+        send(s, &json!({"op": "hello", "version": PROTOCOL}))?;
+        let h = recv(s)?;
         if h["type"] != "hello" {
-            return Err(fail(&h));
+            return Err((fail(&h), false));
         }
         if h["version"].as_u64() != Some(PROTOCOL) {
-            return Err(format!("gpud speaks protocol {}, not {PROTOCOL}", h["version"]));
+            return Err((format!("gpud speaks protocol {}, not {PROTOCOL}", h["version"]), false));
         }
 
-        write_frame(&mut s, &Self::request(chat)).map_err(io)?;
+        send(s, &json!({"op": "status"}))?;
+        let st = recv(s)?;
+        if st["type"] == "status" {
+            let loaded = st["loaded"].as_array().is_some_and(|l| l.iter().any(|m| m == MODEL));
+            *cold = Some(!loaded);
+        }
+
+        send(s, &Self::request(chat))?;
         loop {
-            // Each read is bounded by the timeout; the whole ask by twice that.
-            if started.elapsed() > self.timeout * 2 {
-                return Err(format!("gpud generate exceeded {:?}", self.timeout * 2));
-            }
-            let r = read_frame(&mut s).map_err(io)?;
+            let r = recv(s)?;
             match r["type"].as_str() {
                 Some("part") => continue,
-                Some("error") => return Err(fail(&r)),
+                Some("error") => return Err((fail(&r), false)),
                 Some("done") => {
-                    let text = r["text"].as_str().ok_or("gpud done frame without text")?.to_string();
+                    let text = r["text"].as_str().ok_or(("gpud done frame without text".to_string(), false))?.to_string();
                     return Ok(Answer {
                         text,
                         cpu_s: r["cost"]["cpu_s"].as_f64().unwrap_or(0.0),
                         gpu_s: r["cost"]["gpu_s"].as_f64().unwrap_or(0.0),
                     });
                 }
-                other => return Err(format!("gpud unexpected frame type {other:?}")),
+                other => return Err((format!("gpud unexpected frame type {other:?}"), false)),
             }
         }
     }
@@ -209,17 +257,11 @@ pub fn plan_text(text: &str) -> &str {
 impl LlmBackend for GpudBackend {
     /// `gbnf` is ignored: gpud has no grammar sampler, and the translator
     /// refuses whatever does not parse and ground.
-    fn generate(&self, chat: &[ChatTurn], _gbnf: &str) -> Result<String, String> {
-        match self.ask(chat) {
-            Ok(a) => {
-                tracing::debug!(cpu_s = a.cpu_s, gpu_s = a.gpu_s, "NL asked spirivia-gpud");
-                Ok(plan_text(&a.text).to_string())
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "spirivia-gpud did not answer; NL falls back to the rules answer");
-                Err(e)
-            }
-        }
+    /// The outcome is logged once by the translator; this adds only the cost.
+    fn generate(&self, chat: &[ChatTurn], _gbnf: &str) -> Result<String, GenError> {
+        let a = self.ask(chat)?;
+        tracing::debug!(cpu_s = a.cpu_s, gpu_s = a.gpu_s, "NL asked spirivia-gpud");
+        Ok(plan_text(&a.text).to_string())
     }
 }
 
@@ -241,16 +283,24 @@ mod tests {
         (dir, p)
     }
 
-    /// A fake worker that speaks the spec: answers the hello, checks the
-    /// generate request, then replies with `reply` (after one `part`).
+    /// The hello and the status, as a worker with `loaded` resident answers
+    /// them; returns the generate request that follows.
+    fn handshake(s: &mut UnixStream, loaded: &[&str]) -> Value {
+        let h = read_frame(s).unwrap();
+        assert_eq!(h, json!({"op": "hello", "version": 1}));
+        write_frame(s, &json!({"type": "hello", "version": 1, "pid": 7})).unwrap();
+        assert_eq!(read_frame(s).unwrap(), json!({"op": "status"}));
+        write_frame(s, &json!({"type": "status", "loaded": loaded, "queued": 0, "resident_mb": 4})).unwrap();
+        read_frame(s).unwrap()
+    }
+
+    /// A fake worker that speaks the spec: answers the hello and the status,
+    /// checks the generate request, then replies with `reply` (after one `part`).
     fn fake_worker(p: &Path, reply: Value) -> std::thread::JoinHandle<Value> {
         let l = UnixListener::bind(p).unwrap();
         std::thread::spawn(move || {
             let (mut s, _) = l.accept().unwrap();
-            let h = read_frame(&mut s).unwrap();
-            assert_eq!(h, json!({"op": "hello", "version": 1}));
-            write_frame(&mut s, &json!({"type": "hello", "version": 1, "pid": 7})).unwrap();
-            let req = read_frame(&mut s).unwrap();
+            let req = handshake(&mut s, &[MODEL]);
             // A part frame with a binary payload the client must skip.
             let body = serde_json::to_vec(&json!({"type": "part"})).unwrap();
             let mut f = (body.len() as u32).to_le_bytes().to_vec();
@@ -272,7 +322,7 @@ mod tests {
                    "tokens": [1, 2], "prompt_tokens": 40, "backend": "fake", "model": MODEL,
                    "cost": {"cpu_s": 0.15, "gpu_s": 5.0}}),
         );
-        let b = GpudBackend::new(p).with_timeout(Duration::from_secs(5));
+        let b = GpudBackend::new(p).with_deadline(Duration::from_secs(5));
         let a = b.ask(&chat()).unwrap();
         assert_eq!(a.cpu_s, 0.15);
         assert_eq!(a.gpu_s, 5.0);
@@ -295,8 +345,8 @@ mod tests {
         ] {
             let (dir, p) = private_socket(tag);
             let w = fake_worker(&p, reply);
-            let e = GpudBackend::new(p).with_timeout(Duration::from_secs(5)).generate(&chat(), "").unwrap_err();
-            assert!(e.contains(want), "{e}");
+            let e = GpudBackend::new(p).with_deadline(Duration::from_secs(5)).generate(&chat(), "").unwrap_err();
+            assert!(matches!(&e, GenError::Failed(m) if m.contains(want)), "{e:?}");
             w.join().unwrap();
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -325,11 +375,81 @@ mod tests {
         let (dir, p) = private_socket("silent");
         let l = UnixListener::bind(&p).unwrap();
         let held = std::thread::spawn(move || l.accept().map(|(s, _)| s));
-        let b = GpudBackend::new(p).with_timeout(Duration::from_millis(200));
+        let b = GpudBackend::new(p).with_deadline(Duration::from_millis(200));
         let t = Instant::now();
         let e = b.ask(&chat()).unwrap_err();
-        assert!(t.elapsed() < Duration::from_secs(2), "{e}");
+        assert!(t.elapsed() < Duration::from_secs(2), "{e:?}");
+        // Status never answered: nothing says a load is what it waited on.
+        assert!(matches!(e, GenError::Failed(_)), "{e:?}");
         drop(held.join());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A worker that takes the generate and then works past the deadline
+    /// (here: never answers), with the model resident or not per `loaded`.
+    /// Returns the ask's error and how long it took.
+    fn slow_generate(tag: &str, loaded: &'static [&'static str]) -> (GenError, Duration) {
+        let (dir, p) = private_socket(tag);
+        let l = UnixListener::bind(&p).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let w = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let req = handshake(&mut s, loaded);
+            assert_eq!(req["op"], "generate");
+            // Hold the socket open, silent, until the ask has given up.
+            let _ = rx.recv();
+            drop(s);
+        });
+        let t = Instant::now();
+        let e = GpudBackend::new(p).with_deadline(Duration::from_millis(300)).ask(&chat()).unwrap_err();
+        let took = t.elapsed();
+        tx.send(()).unwrap();
+        w.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        (e, took)
+    }
+
+    /// The live 05:41 case: the model was not resident (first-ever pack), the
+    /// generate outlasted the ask. The answer is ask-again, inside the deadline.
+    #[test]
+    fn cold_model_past_the_deadline_is_warming() {
+        let (e, took) = slow_generate("cold", &[]);
+        assert!(matches!(e, GenError::Warming(_)), "{e:?}");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    /// A model that was resident and still timed out is a plain failure: the
+    /// rules answer stands and nothing promises that asking again helps.
+    #[test]
+    fn warm_model_past_the_deadline_is_failed() {
+        let (e, took) = slow_generate("warm", &["granite-4.2-3b"]);
+        assert!(matches!(e, GenError::Failed(_)), "{e:?}");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    /// The deadline bounds the WHOLE ask, not each read: a worker that trickles
+    /// `part` frames forever still ends inside it.
+    #[test]
+    fn trickling_worker_is_bounded_by_the_whole_deadline() {
+        let (dir, p) = private_socket("trickle");
+        let l = UnixListener::bind(&p).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let w = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            handshake(&mut s, &[MODEL]);
+            while !stop2.load(std::sync::atomic::Ordering::SeqCst) {
+                if write_frame(&mut s, &json!({"type": "part"})).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let t = Instant::now();
+        let e = GpudBackend::new(p).with_deadline(Duration::from_millis(400)).ask(&chat()).unwrap_err();
+        assert!(t.elapsed() < Duration::from_secs(2), "{e:?} after {:?}", t.elapsed());
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        w.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

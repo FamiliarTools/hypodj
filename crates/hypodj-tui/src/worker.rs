@@ -32,7 +32,7 @@ use hypodj_client::model::{
     journal_lines, now_playing, parse_journal, parse_queue, undo_badge, why_lines, NowPlaying, QueueItem,
 };
 use hypodj_client::nl::{
-    answer_from_pairs, echo_from_pairs, map_ack_reason, nl_request, quote_arg, split_echo,
+    answer_from_pairs, echo_from_pairs, map_ack_reason, quote_arg, split_echo,
     token_from_pairs,
 };
 
@@ -521,7 +521,7 @@ fn nl_ask(
             // NOTE: the latent-field pull is set DAEMON-SIDE at the confirmed enqueue
             // (`plan_enqueue`), never primed here before the user confirms - a rejected
             // or non-enqueue ask must never leave a lingering bias behind.
-            match conn.command(&nl_request(&phrase)) {
+            match hypodj_client::nl::ask(conn, &phrase) {
             Ok(pairs) => {
                 // A READ-side question: show the answer, nothing to confirm.
                 if let Some(answer) = answer_from_pairs(&pairs) {

@@ -95,6 +95,13 @@ pub enum NlError {
     /// No translator injected / model file missing.
     #[error("nl translator not available")]
     NotAvailable,
+    /// The rules missed and the model that would answer is still loading (an
+    /// idle eviction or a first-ever pack takes longer than one ask may wait).
+    /// The load carries on after the ask gives up, so asking again shortly is
+    /// answered by the model. Not a miss: the honest answer is "later", and
+    /// folding it into NotUnderstood would tell him his words were the problem.
+    #[error("the language model is waking up; ask again in a minute")]
+    Warming,
 }
 
 /// A READ-side request: a question that returns information NOW instead of a

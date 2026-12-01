@@ -569,8 +569,7 @@ fn nl_handshake(
             return Ok(());
         }
     }
-    let req = nl::nl_request(phrase);
-    let pairs = match conn.command(&req) {
+    let pairs = match nl::ask(conn, phrase) {
         Ok(p) => p,
         // RULES FIRST (Auto): the daemon read the words, so whatever it arms carries
         // them as WITNESSED. Only a rules MISS goes on to Claude Code - a specific

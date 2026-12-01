@@ -456,11 +456,39 @@ mod backend {
         pub content: String,
     }
 
+    /// Why a backend produced no text. The two cases answer the human
+    /// differently: a failure falls back to the rules answer, a model that is
+    /// still loading says "ask again".
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum GenError {
+        /// No answer (absent worker, busy, lost device, a decode error, a
+        /// timeout on a model that was already loaded).
+        Failed(String),
+        /// The model was not loaded when the ask arrived and its load outlasted
+        /// what one ask may wait. The load continues without the ask.
+        Warming(String),
+    }
+
+    impl From<String> for GenError {
+        fn from(e: String) -> Self {
+            GenError::Failed(e)
+        }
+    }
+
+    impl std::fmt::Display for GenError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                GenError::Failed(e) => write!(f, "{e}"),
+                GenError::Warming(e) => write!(f, "model still loading: {e}"),
+            }
+        }
+    }
+
     /// A local constrained-decode backend. Constrains generation against a GBNF
     /// and returns the raw JSON string the grammar produced for the assistant
     /// turn that follows `chat`.
     pub trait LlmBackend: Send + Sync {
-        fn generate(&self, chat: &[ChatTurn], gbnf: &str) -> Result<String, String>;
+        fn generate(&self, chat: &[ChatTurn], gbnf: &str) -> Result<String, GenError>;
 
         /// Evaluate `chat` ahead of any ask so a caching backend can reuse the
         /// state for every later ask sharing its prefix; others ignore it.
@@ -472,7 +500,7 @@ mod backend {
     /// A shared backend is a backend, so one model can be warmed on a side
     /// thread while the translator that owns it serves asks.
     impl<B: LlmBackend> LlmBackend for std::sync::Arc<B> {
-        fn generate(&self, chat: &[ChatTurn], gbnf: &str) -> Result<String, String> {
+        fn generate(&self, chat: &[ChatTurn], gbnf: &str) -> Result<String, GenError> {
             (**self).generate(chat, gbnf)
         }
         fn prefill(&self, chat: &[ChatTurn]) -> Result<(), String> {
@@ -494,7 +522,7 @@ mod backend {
 
         /// The raw constrained-decode text for one ask, before parsing; the
         /// backend's reason on failure (the translator folds it to NotUnderstood).
-        pub fn decode(&self, utterance: &str, _ctx: &NlContext) -> Result<String, String> {
+        pub fn decode(&self, utterance: &str, _ctx: &NlContext) -> Result<String, GenError> {
             self.backend.generate(&Self::prompt(utterance), self.gbnf)
         }
 
@@ -578,14 +606,34 @@ Copy a number and its unit exactly as the request says it; never invent a \
 
     impl<B: LlmBackend> Translator for LlmTranslator<B> {
         fn translate(&self, utterance: &str, ctx: &NlContext) -> Result<NlHit, NlError> {
-            let out = self.decode(utterance, ctx).map_err(|_| NlError::NotUnderstood)?;
-            self.translate_decoded(utterance, &out)
+            // Every model ask logs its outcome once, here, so the daemon journal
+            // says what happened to an ask the rules missed.
+            let out = match self.decode(utterance, ctx) {
+                Ok(out) => out,
+                Err(GenError::Warming(e)) => {
+                    tracing::warn!(error = %e, "NL model is still loading; the ask is answered with ask-again");
+                    return Err(NlError::Warming);
+                }
+                Err(GenError::Failed(e)) => {
+                    tracing::warn!(error = %e, "NL model did not answer; the rules answer (not understood) stands");
+                    return Err(NlError::NotUnderstood);
+                }
+            };
+            let hit = self.translate_decoded(utterance, &out);
+            match &hit {
+                Ok(h) if h.plans.iter().all(|p| matches!(p.action, hypodj_core::plan::Action::Noop)) => {
+                    tracing::info!(reply = %out, "NL model answered noop; refused as not understood")
+                }
+                Ok(_) => tracing::info!(reply = %out, "NL model answered a plan"),
+                Err(_) => tracing::info!(reply = %out, "NL model reply did not parse or ground; refused as not understood"),
+            }
+            hit
         }
     }
 }
 
 #[cfg(feature = "llm")]
-pub use backend::{ChatTurn, LlmBackend, LlmTranslator};
+pub use backend::{ChatTurn, GenError, LlmBackend, LlmTranslator};
 #[cfg(all(feature = "llm", test))]
 use backend::SHOTS;
 

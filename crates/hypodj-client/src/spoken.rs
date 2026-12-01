@@ -623,6 +623,11 @@ pub fn reply_shapes() -> Vec<ReplyShape> {
         ),
         ("not understood", "not understood", ""),
         (
+            "model waking",
+            "the language model is waking up; ask again in a minute",
+            "the language model is waking up; ask again in a minute",
+        ),
+        (
             "wake duration",
             "duration out of range",
             "duration out of range",

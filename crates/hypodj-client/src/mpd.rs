@@ -123,6 +123,26 @@ impl MpdConn {
         Ok(parse_pairs(&body))
     }
 
+    /// [`Self::command`] for a reply the daemon legitimately takes longer than
+    /// the 5s [`IO_TIMEOUT`] to give - an `nl` translate that asks the local
+    /// model. The read timeout is raised to `wait` for this one frame and put
+    /// back afterwards, so every other command keeps the short bound that keeps
+    /// a wedged daemon from freezing the UI. A timeout here leaves the frame
+    /// undrained exactly as in `command`; `wait` must therefore cover the
+    /// daemon's own bound for the reply, never merely its typical latency.
+    pub fn command_waiting(
+        &mut self,
+        line: &str,
+        wait: Duration,
+    ) -> Result<Vec<(String, String)>, MpdError> {
+        self.stream.set_read_timeout(Some(wait)).map_err(|e| MpdError::Io(e.to_string()))?;
+        let r = self.command(line);
+        let restored = self.stream.set_read_timeout(Some(IO_TIMEOUT));
+        let pairs = r?;
+        restored.map_err(|e| MpdError::Io(e.to_string()))?;
+        Ok(pairs)
+    }
+
     /// Clear the read timeout on this socket (blocking reads park indefinitely).
     ///
     /// The dedicated idle socket MUST call this right after connect: `idle`
