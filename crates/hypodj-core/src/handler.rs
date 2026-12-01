@@ -16647,7 +16647,17 @@ fn held_pair(pairs: &mut Vec<(String, String)>, store: Option<&AudioStore>, item
 }
 
 /// The Albums root's first row: what the Shelves dir holds, in words.
-const SHELVES_ROW_LABEL: &str = "Shelves (on this device, your arcs, your lanes)";
+const SHELVES_ROW_LABEL: &str = "Shelves (on this device, your arcs, your lanes, newest, recent, most played)";
+
+/// The server's own album orders, shown as shelves after the made ones so the
+/// Shelves tile still reaches newest, recent and the rest: (list name, label, why).
+const ORDER_SHELVES: [(&str, &str, &str); 5] = [
+    ("newest", "Newest", "albums most recently added to the server"),
+    ("recent", "Recently played", "albums you played last"),
+    ("frequent", "Most played", "albums you play most"),
+    ("highest", "Highest rated", "albums you rated highest"),
+    ("random", "Random", "a fresh random pick of albums"),
+];
 
 /// Epoch seconds for a snapshot's age. Display only, never timing logic.
 fn unix_now() -> u64 {
@@ -18424,6 +18434,11 @@ impl HypodjHandler {
             pairs.push(("Album".to_string(), s.name.clone()));
             pairs.extend(shelf_marks(&s));
         }
+        for (list, label, why) in ORDER_SHELVES {
+            pairs.push(("directory".to_string(), format!("list/{list}")));
+            pairs.push(("Album".to_string(), label.to_string()));
+            pairs.push(("X-Why".to_string(), why.to_string()));
+        }
         MpdResponse::Pairs(pairs)
     }
 
@@ -19912,6 +19927,16 @@ mod tests {
         assert!(p.iter().any(|(k, v)| k == "X-Why" && !v.is_empty()));
         let MpdResponse::Pairs(p) = h.lsinfo(Some("Shelves")).await else { panic!("not pairs") };
         assert!(p.contains(&("directory".to_string(), "shelf/arcs".to_string())), "{p:?}");
+        // The server's own orders stay reachable from Shelves, after the made ones,
+        // under the words the Shelves tile shows.
+        for (list, label) in [("newest", "Newest"), ("recent", "Recently played"), ("frequent", "Most played"), ("random", "Random")] {
+            let at = p.iter().position(|(k, v)| k == "directory" && v == &format!("list/{list}"));
+            let at = at.unwrap_or_else(|| panic!("list/{list} missing from Shelves: {p:?}"));
+            assert_eq!(p[at + 1], ("Album".to_string(), label.to_string()), "{p:?}");
+        }
+        let arcs_at = p.iter().position(|(_, v)| v == "shelf/arcs").unwrap();
+        let newest_at = p.iter().position(|(_, v)| v == "list/newest").unwrap();
+        assert!(arcs_at < newest_at, "made shelves first: {p:?}");
         let MpdResponse::Pairs(p) = h.lsinfo(Some("arc/Warm Room")).await else { panic!("not pairs") };
         assert_eq!(p.iter().filter(|(k, _)| k == "file").count(), 1, "{p:?}");
         for bad in ["shelf/bogus", "shelf/on-device", "shelf/lane-3", "arc/nope"] {
