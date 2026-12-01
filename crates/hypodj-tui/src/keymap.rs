@@ -90,6 +90,8 @@ pub enum Act {
     BrowseIn,
     BrowseBack,
     HelpToggle,
+    /// Open the Support page (what paying is for, the two links, feedback).
+    Support,
     Quit,
 }
 
@@ -125,6 +127,7 @@ pub enum Group {
     Browse,
     Favorites,
     General,
+    About,
 }
 
 impl Group {
@@ -139,6 +142,7 @@ impl Group {
             Group::Browse => "Browse",
             Group::Favorites => "Favorites",
             Group::General => "General",
+            Group::About => "About",
         }
     }
 }
@@ -163,7 +167,7 @@ pub struct Binding {
 }
 
 /// The stable group order for the overlay.
-pub const GROUP_ORDER: [Group; 9] = [
+pub const GROUP_ORDER: [Group; 10] = [
     Group::View,
     Group::Navigation,
     Group::Playback,
@@ -173,6 +177,7 @@ pub const GROUP_ORDER: [Group; 9] = [
     Group::Browse,
     Group::Favorites,
     Group::General,
+    Group::About,
 ];
 
 use Act::*;
@@ -248,6 +253,8 @@ pub const KEYMAP: &[Binding] = &[
     // General.
     Binding { matchers: &[Char('?')], keys: "?", group: General, scope: Scope::Global, act: HelpToggle, help: "toggle this help" },
     Binding { matchers: &[Char('q')], keys: "q", group: General, scope: Scope::Global, act: Quit, help: "quit" },
+    // About. `S` also works from inside this help (`?` then `S`), and `:support` too.
+    Binding { matchers: &[Char('S')], keys: "S", group: About, scope: Scope::Global, act: Support, help: "Support HypoDJ: pay, or send feedback" },
 ];
 
 /// What the `?` help is ABOUT: the view (or the info card) it was opened from. The
