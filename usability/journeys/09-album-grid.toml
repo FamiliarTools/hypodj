@@ -54,7 +54,9 @@ name = "right, right, down lands on the album one row below Stream Summit, named
 at = 7
 severity = "S0"
 sizes = ["129x40"]
-screen_require_re = ["Albums · Tidewater 05"]
+# The header is the location now; the name is the cursor's own caption, wrapped
+# to two lines rather than cut, so the full name is read where the cursor is.
+rows_require_re = ["^> .*Tidewater 05"]
 
 [[check]]
 name = "moving the grid never touched the queue"

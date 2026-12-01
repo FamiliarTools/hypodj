@@ -246,16 +246,6 @@ pub fn album_mark(queued_count: usize, song_count: Option<u32>) -> QueueMark {
     }
 }
 
-/// The single ASCII gutter glyph for a browse row's queue state (`#` full, `~`
-/// partial, ` ` none). ASCII so terminals without good unicode still render it.
-pub fn queue_mark_glyph(mark: QueueMark) -> char {
-    match mark {
-        QueueMark::Full => '#',
-        QueueMark::Partial => '~',
-        QueueMark::None => ' ',
-    }
-}
-
 /// Drop a present-but-BLANK credit. An empty `Artist:` pair is on the wire as often
 /// as a missing one, and "go to artist" turns its value into a real library query - so
 /// a blank has to read as ABSENT ("this listing carries no artist") rather than build a

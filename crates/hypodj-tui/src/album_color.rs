@@ -9,7 +9,7 @@
 //! Everything here is a PURE function except [`probe_bg`] and [`probe_sixel`], which
 //! do the one-shot stdin reads (bounded so a non-answering terminal never hangs).
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::time::Duration;
 
 use ratatui::style::Color;
@@ -88,9 +88,15 @@ fn read_osc_reply(timeout: Duration) -> Option<String> {
             // reply still parses, else None.
             break;
         }
-        match stdin.lock().read(&mut byte) {
-            Ok(0) => break, // EOF
-            Ok(_) => {
+        // A RAW one-byte read, never `Stdin::read`: std's stdin is buffered, so its
+        // first read pulls the WHOLE reply (one write from the terminal) into a
+        // userspace buffer, the next poll(2) sees an empty fd and times out, and the
+        // probe saw one ESC and fell back to the dark default on every terminal that
+        // answers - so the room was never known and nothing fitted to it was drawn.
+        let n = unsafe { libc::read(fd, byte.as_mut_ptr() as *mut libc::c_void, 1) };
+        match n {
+            0 => break, // EOF
+            1 => {
                 let b = byte[0];
                 buf.push(b);
                 // Terminators: BEL, or ST (the byte after an ESC is a backslash). Cap
@@ -100,7 +106,7 @@ fn read_osc_reply(timeout: Duration) -> Option<String> {
                 }
                 prev = b;
             }
-            Err(_) => break,
+            _ => break,
         }
     }
     if buf.is_empty() {
