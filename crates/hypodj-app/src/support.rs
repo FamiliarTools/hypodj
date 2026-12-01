@@ -23,11 +23,36 @@ pub fn today() -> Day {
     Day::from_unix_secs(secs)
 }
 
-/// The player is stopped and nothing is left to play: the queue is empty, or the
-/// last row has played. Paused is not a resting moment; it waits for the person.
+/// The player is stopped and nothing is left to play: the queue is empty. Paused is not a resting moment; it waits for the person.
 pub fn stopped_and_done(now: &NowPlaying, queue_len: usize) -> bool {
-    let stopped = matches!(now.state.as_deref(), Some("stop") | None);
-    stopped && (queue_len == 0 || now.song.is_none_or(|s| s + 1 >= queue_len))
+    // An unknown state (no status yet) is not a resting moment, and rows still
+    // queued are not "nothing left", whatever the current song says.
+    now.state.as_deref() == Some("stop") && queue_len == 0
+}
+
+enum Disk {
+    Missing,
+    Ok(SupportState),
+    Unreadable,
+}
+
+/// Read the file, telling a missing file (a first run) from one that exists
+/// but is corrupt or partial: no `first_seen`, or a `mention` that is absent or
+/// not one of the three values the writers emit. `support::load` would read
+/// the latter as `not-yet`, which can later turn due; here it is doubt.
+fn read(p: &std::path::Path) -> Disk {
+    let Ok(text) = std::fs::read_to_string(p) else {
+        return if p.exists() { Disk::Unreadable } else { Disk::Missing };
+    };
+    let mention_ok = text.lines().any(|l| {
+        l.trim().split_once('=').is_some_and(|(k, v)| {
+            k.trim() == "mention" && matches!(v.trim().trim_matches('"'), "not-yet" | "due" | "retired")
+        })
+    });
+    match support::SupportState::from_toml(&text) {
+        Some(st) if mention_ok => Disk::Ok(st),
+        _ => Disk::Unreadable,
+    }
 }
 
 /// One window app's view of the person: it records the run and the listening
@@ -45,12 +70,9 @@ pub struct Asker {
 impl Asker {
     /// Record the client run (creates the file with `first_seen` on a first run).
     pub fn open(path: Option<PathBuf>, today: Day) -> Asker {
-        let state = match &path {
-            Some(p) => support::update(p, today, |s| s.advance(today))
-                .unwrap_or_else(|_| support::load(p).unwrap_or_else(|| SupportState::new(today))),
-            None => SupportState::new(today),
-        };
-        Asker { path, state, counted: None, resting: false }
+        let mut a = Asker { path, state: SupportState::new(today), counted: None, resting: false };
+        a.write(today, |s| s.advance(today));
+        a
     }
 
     /// The real per-user file (`$XDG_STATE_HOME/hypodj/support.toml`).
@@ -59,16 +81,43 @@ impl Asker {
         Asker::open(path, today)
     }
 
-    fn write(&mut self, today: Day, f: impl FnOnce(&mut SupportState)) {
+    /// The file is the truth: apply the operation itself to the freshly loaded
+    /// state (never write back this app's possibly stale copy), then refresh
+    /// the copy from what was written. A file that exists but cannot be read
+    /// is rewritten retired: on doubt, never nag.
+    fn write(&mut self, today: Day, f: impl Fn(&mut SupportState)) {
         match &self.path {
             Some(p) => {
-                let mut mine = self.state.clone();
-                f(&mut mine);
-                // A failed write keeps the in-memory answer: the person still
-                // sees their choice honoured for this run.
-                self.state = support::update(p, today, |s| *s = mine.clone()).unwrap_or(mine);
+                let doubt = matches!(read(p), Disk::Unreadable);
+                let op = |s: &mut SupportState| {
+                    f(s);
+                    if doubt {
+                        s.retire();
+                    }
+                };
+                match support::update(p, today, &op) {
+                    Ok(st) => self.state = st,
+                    // A failed write keeps the in-memory answer: the person
+                    // still sees their choice honoured for this run.
+                    Err(_) => op(&mut self.state),
+                }
             }
             None => f(&mut self.state),
+        }
+    }
+
+    /// The state as it stands now: the file merged (monotone) with this app's
+    /// copy, so a mention retired by another app is seen at once.
+    fn current(&self) -> SupportState {
+        let Some(p) = &self.path else { return self.state.clone() };
+        match read(p) {
+            Disk::Ok(disk) => disk.merge(&self.state),
+            Disk::Missing => self.state.clone(),
+            Disk::Unreadable => {
+                let mut s = self.state.clone();
+                s.retire();
+                s
+            }
         }
     }
 
@@ -82,10 +131,10 @@ impl Asker {
         self.resting = stopped_and_done(now, queue_len);
     }
 
-    /// Show the one mention now? Pure over what the app told us.
+    /// Show the one mention now? Re-reads the file (small) before deciding.
     pub fn should_mention(&self, open_secs: u64, input_focused: bool) -> bool {
         support::should_mention(
-            &self.state,
+            &self.current(),
             Moment { stopped_and_done: self.resting, resuming: false, open_secs, input_focused },
         )
     }
@@ -129,14 +178,41 @@ pub fn context(front_end: &str, daemon: Option<String>, layout: Option<String>) 
 }
 
 /// The text that would be handed over: the context line, what the person wrote,
-/// and the journal only when they ticked the box. `None` when they wrote nothing.
+/// and the journal only when they ticked the box, scrubbed by [`scrub`]. `None`
+/// when they wrote nothing.
 pub fn draft_text(ctx: &Context, body: &str, attach_journal: bool, journal: &[String]) -> Option<String> {
     let body = body.trim();
     if body.is_empty() {
         return None;
     }
+    let journal: Vec<String> = journal.iter().map(|l| scrub(l)).collect();
     let edited = Edited { text: format!("{}\n\n{body}", ctx.line()), attach_journal };
-    Some(feedback::final_text(&edited, journal))
+    Some(feedback::final_text(&edited, &journal))
+}
+
+/// Replace every word of a journal line that could name the server or the
+/// library on disk: anything with a scheme (`http://`, `https://`, any `://`),
+/// an absolute or home path, or a `host:port`. Generic on purpose, so it holds
+/// without knowing the configured server.
+pub fn scrub(line: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for w in line.split(' ') {
+        let t = w.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '<' | '>' | '[' | ']' | ',' | ';'));
+        if t.starts_with('/') || t.starts_with("~/") {
+            // A path may hold spaces: everything after its start is dropped.
+            out.push("[redacted]");
+            break;
+        }
+        let host_port = t.rsplit_once(':').is_some_and(|(h, port)| {
+            !h.is_empty()
+                && !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+                && h.bytes().any(|b| b.is_ascii_alphabetic() || b == b'.')
+        });
+        out.push(if t.contains("://") || host_port { "[redacted]" } else { w });
+    }
+    out.join(" ")
 }
 
 /// Hand a URL to the person's own mail client or browser, as `djc` does. True
@@ -174,7 +250,7 @@ mod tests {
         let stop_mid = now_playing(&p(&[("state", "stop"), ("song", "0")]), &[]);
         assert!(!stopped_and_done(&stop_mid, 3), "stopped with rows still to play");
         let stop_end = now_playing(&p(&[("state", "stop"), ("song", "2")]), &[]);
-        assert!(stopped_and_done(&stop_end, 3));
+        assert!(!stopped_and_done(&stop_end, 3), "rows still queued");
         let paused = now_playing(&p(&[("state", "pause")]), &[]);
         assert!(!stopped_and_done(&paused, 0));
         let playing = now_playing(&p(&[("state", "play")]), &[]);
@@ -255,5 +331,124 @@ mod tests {
         for u in [feedback::mailto_url(&t), feedback::issue_url(&t)] {
             assert!(!u.contains("navidrome") && !u.contains("4533") && !u.contains("6600"), "{u}");
         }
+    }
+    fn due_file(tag: &str) -> (PathBuf, PathBuf, Day) {
+        let dir = tmp(tag);
+        let path = dir.join("hypodj/support.toml");
+        let d0 = Day(20_000);
+        let mut st = SupportState::new(d0);
+        for d in 0..14 { st.observe_listening(Day(d0.0 + d)); }
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, st.to_toml()).unwrap();
+        (dir, path, Day(d0.0 + THRESHOLD_SPAN_DAYS))
+    }
+    #[test]
+    fn brk_two_open_apps_show_mention_twice() {
+        let (dir, path, today) = due_file("brk-twice");
+        let mut a = Asker::open(Some(path.clone()), today);
+        let mut b = Asker::open(Some(path.clone()), today);
+        let stopped = now_playing(&p(&[("state", "stop")]), &[]);
+        a.snapshot(&stopped, 0, today);
+        b.snapshot(&stopped, 0, today);
+        assert!(a.should_mention(120, false));
+        a.retire(today);
+        assert_eq!(support::load(&path).unwrap().mention, Mention::Retired);
+        let shows = b.should_mention(120, false);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!shows, "second open app shows the retired mention again");
+    }
+    #[test]
+    fn brk_stale_app_erases_supporter() {
+        let (dir, path, today) = due_file("brk-sup");
+        let mut a = Asker::open(Some(path.clone()), today);
+        let mut b = Asker::open(Some(path.clone()), today);
+        a.mark_supporter(today);
+        assert!(support::load(&path).unwrap().supporter.is_some());
+        let playing = now_playing(&p(&[("state", "play")]), &[]);
+        b.snapshot(&playing, 1, today);
+        let sup = support::load(&path).unwrap().supporter;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(sup.is_some(), "a writer that never saw the supporter erased it");
+    }
+    #[test]
+    fn brk_unknown_state_counts_as_resting() {
+        let unknown = now_playing(&p(&[]), &[]);
+        assert!(!stopped_and_done(&unknown, 0), "no status is treated as stopped-and-done");
+    }
+    #[test]
+    fn brk_stopped_with_queued_rows_counts_as_done() {
+        let stop = now_playing(&p(&[("state", "stop")]), &[]);
+        assert!(!stopped_and_done(&stop, 5), "5 rows queued yet treated as nothing queued");
+    }
+    #[test]
+    fn rev_stopped_with_unplayed_rows_is_not_done() {
+        let stop_fresh = now_playing(&p(&[("state", "stop")]), &[]);
+        assert!(!stopped_and_done(&stop_fresh, 3), "stopped, 3 rows queued, none ever played");
+    }
+
+    /// A corrupt or partial file never nags: unreadable counts as retired, and
+    /// the next write does not turn it into a fresh (later due) record.
+    #[test]
+    fn corrupt_file_never_shows_the_mention() {
+        let stopped = now_playing(&p(&[("state", "stop")]), &[]);
+        let playing = now_playing(&p(&[("state", "play")]), &[]);
+        for (i, junk) in ["\u{0}\u{1}garbage", "first_seen = \"2024-01-01\"\nmention = \"du", "listened_days = 99\n", ""]
+            .iter()
+            .enumerate()
+        {
+            let (dir, path, today) = due_file(&format!("corrupt{i}"));
+            std::fs::write(&path, junk).unwrap();
+            let mut a = Asker::open(Some(path.clone()), today);
+            for d in 0..40 {
+                a.snapshot(&playing, 1, Day(today.0 + d));
+            }
+            a.snapshot(&stopped, 0, Day(today.0 + 40));
+            let shows = a.should_mention(120, false);
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(!shows, "corrupt file {i:?} brought the mention");
+        }
+    }
+
+    /// Retired stays retired when the clock goes backwards, in this app and in a
+    /// fresh one.
+    #[test]
+    fn clock_going_backwards_never_resurrects() {
+        let (dir, path, today) = due_file("backwards");
+        let stopped = now_playing(&p(&[("state", "stop")]), &[]);
+        let playing = now_playing(&p(&[("state", "play")]), &[]);
+        let mut a = Asker::open(Some(path.clone()), today);
+        a.retire(today);
+        for back in [Day(today.0 - 1), Day(today.0 - 30), Day(0)] {
+            a.snapshot(&playing, 1, back);
+            a.snapshot(&stopped, 0, back);
+            let mut b = Asker::open(Some(path.clone()), back);
+            b.snapshot(&stopped, 0, back);
+            assert!(!a.should_mention(120, false) && !b.should_mention(120, false), "{back:?}");
+        }
+        assert_eq!(support::load(&path).unwrap().mention, Mention::Retired);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An attached journal line cannot carry the server URL, a host:port or an
+    /// absolute library path.
+    #[test]
+    fn attached_journal_is_scrubbed_of_server_and_paths() {
+        let ctx = Context {
+            version: "0.31.0".into(),
+            front_end: "djq".into(),
+            daemon: None,
+            os: "NixOS".into(),
+            layout: None,
+        };
+        let journal = vec![
+            "fetch failed https://navidrome.example.org:4533/rest/stream?id=1 (timeout) at 12:30".to_string(),
+            "played /srv/music/Artist/Album/01 Secret.flac from navidrome.lan:4533".to_string(),
+            "queued \"~/Music/x.flac\"".to_string(),
+        ];
+        let t = draft_text(&ctx, "x", true, &journal).unwrap();
+        for leak in ["https", "navidrome", "4533", "/srv/music", "Secret.flac", "~/Music"] {
+            assert!(!t.contains(leak), "{leak} leaked: {t}");
+        }
+        assert!(t.contains("fetch failed [redacted] (timeout) at 12:30"), "{t}");
     }
 }
