@@ -1691,7 +1691,6 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "spirivia-infer-client",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
@@ -3270,15 +3269,6 @@ checksum = "52d1cfed4120b4d927bf7c0f86d2087a4a7d6027c906d9f9d525a80573b9be51"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "spirivia-infer-client"
-version = "0.1.0"
-source = "git+ssh://git@gitea.gui.wf/familiartools/spirivia.git?rev=23dfbfbe#23dfbfbe6892ec6b15d7af753bc1082cb5544e7a"
-dependencies = [
- "serde",
- "serde_json",
 ]
 
 [[package]]
