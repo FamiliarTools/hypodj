@@ -32,7 +32,7 @@ use llama_cpp_2::model::{AddBos, LlamaChatMessage, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 
-use crate::llm::{ChatTurn, LlmBackend};
+use crate::llm::{ChatTurn, GenError, LlmBackend};
 
 /// Max tokens one plan may take. The longest grammar sentence (a move with a
 /// range selector) is well under this; the cap only stops a pathological decode.
@@ -195,7 +195,7 @@ impl LlmBackend for LlamaBackend {
         })
     }
 
-    fn generate(&self, chat: &[ChatTurn], gbnf: &str) -> Result<String, String> {
+    fn generate(&self, chat: &[ChatTurn], gbnf: &str) -> Result<String, GenError> {
         let started = Instant::now();
         self.with_warm(|model, warm| {
             let tokens = Self::tokens(model, chat)?;
@@ -229,5 +229,6 @@ impl LlmBackend for LlamaBackend {
             }
             Err(format!("no complete plan within {MAX_TOKENS} tokens"))
         })
+        .map_err(GenError::Failed)
     }
 }

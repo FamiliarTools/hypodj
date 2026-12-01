@@ -31,7 +31,7 @@ pub use llm::{parse_llm_output, LlmActionKind, LlmRawPlan, LlmWhen};
 pub use rules::RulesTranslator;
 
 #[cfg(feature = "llm")]
-pub use llm::{ChatTurn, LlmBackend, LlmTranslator};
+pub use llm::{ChatTurn, GenError, LlmBackend, LlmTranslator};
 
 use hypodj_core::nl::{NlContext, NlError, NlHit, Translator};
 
@@ -1270,7 +1270,7 @@ mod tests {
     struct Tally(gpud::GpudBackend, std::sync::Mutex<Vec<(f64, f64)>>);
     #[cfg(feature = "llm-gpud")]
     impl LlmBackend for Tally {
-        fn generate(&self, chat: &[ChatTurn], _gbnf: &str) -> Result<String, String> {
+        fn generate(&self, chat: &[ChatTurn], _gbnf: &str) -> Result<String, GenError> {
             let a = self.0.ask(chat)?;
             self.1.lock().unwrap().push((a.cpu_s, a.gpu_s));
             Ok(gpud::plan_text(&a.text).to_string())
@@ -1289,7 +1289,7 @@ mod tests {
         // paid and shown here rather than as timeouts in the measured rows.
         let t0 = std::time::Instant::now();
         let w = gpud::GpudBackend::from_env()
-            .with_timeout(std::time::Duration::from_secs(900))
+            .with_deadline(std::time::Duration::from_secs(900))
             .ask(&[ChatTurn { role: "user", content: "say ok".into() }])
             .expect("warm-up generate");
         println!("gpud warm-up {} ms, cpu_s {:.2}, gpu_s {:.2}", t0.elapsed().as_millis(), w.cpu_s, w.gpu_s);

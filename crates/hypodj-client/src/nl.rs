@@ -2,6 +2,27 @@
 //! extraction, ACK-reason mapping, and plan_id -> "armed" rendering. All tested
 //! with canned strings; no network.
 
+use std::time::Duration;
+
+/// How long a client waits for the reply to an `nl` translate. The daemon
+/// bounds it: up to 1.5 s grounding (`NL_GROUNDING_BUDGET`) plus at most 25 s
+/// for the local model (`hypodj_nl::gpud::DEADLINE`), after which it answers
+/// itself - a plan, a refusal, or "the language model is waking up". A warm
+/// model takes 3.5 to 8 s, past the 5 s every other command waits, so with the
+/// default bound a client gave up on an ask the daemon was still answering and
+/// printed `io error: Resource temporarily unavailable`. This covers the
+/// daemon's bound with slack; raise it in lockstep if that bound grows.
+pub const NL_TIMEOUT: Duration = Duration::from_secs(40);
+
+/// Send one `nl "<phrase>"` translate on `conn` and wait up to [`NL_TIMEOUT`]
+/// for its reply. Every client sends a translate through here.
+pub fn ask(
+    conn: &mut crate::mpd::MpdConn,
+    phrase: &str,
+) -> Result<Vec<(String, String)>, crate::mpd::MpdError> {
+    conn.command_waiting(&nl_request(phrase), NL_TIMEOUT)
+}
+
 /// Escape a phrase to mirror the daemon tokenizer: FIRST every '\' -> '\\', THEN
 /// every '"' -> '\"'. The result is wrapped as a SINGLE quoted argument so the
 /// 1-arg `nl "<phrase>"` translate can never be mistaken for the 2-arg

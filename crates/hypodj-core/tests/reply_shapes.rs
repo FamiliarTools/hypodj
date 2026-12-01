@@ -147,6 +147,7 @@ fn the_catalog_speaks_the_handlers_sentences() {
         format!("{ACK_NL_INVALID}: {}", PlanError::Unresolvable),
         ACK_TRANSLATOR_TASK.to_string(),
         NlError::NotUnderstood.to_string(),
+        NlError::Warming.to_string(),
         ACK_WAKE_DURATION.to_string(),
         ACK_WAKE_TIME.to_string(),
         PlanError::PastDeadline.to_string(),

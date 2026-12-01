@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use hypodj_client::model::{now_playing, parse_journal, parse_queue, NowPlaying, QueueItem};
 use hypodj_client::mpd::{MpdConn, MpdError};
-use hypodj_client::nl::{answer_from_pairs, echo_from_pairs, nl_request, quote_arg, split_echo, token_from_pairs};
+use hypodj_client::nl::{answer_from_pairs, echo_from_pairs, quote_arg, split_echo, token_from_pairs};
 use hypodj_client::route::{route, Action};
 use hypodj_client::spoken;
 
@@ -348,7 +348,7 @@ fn ask(c: &mut MpdConn, text: &str, msgs: &mut Vec<Msg>) -> Result<(), MpdError>
             handle(c, Req::Command(line), msgs)
         }
         Action::Nl(phrase) => {
-            let pairs = c.command(&nl_request(&phrase))?;
+            let pairs = hypodj_client::nl::ask(c, &phrase)?;
             if let Some(answer) = answer_from_pairs(&pairs) {
                 let words = spoken::command_spoken("nl", &pairs)
                     .unwrap_or_else(|| spoken::live_text(answer));

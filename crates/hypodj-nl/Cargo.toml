@@ -16,7 +16,7 @@ default = []
 # The model SEAM + JSON-Schema/GBNF derive + drift-guard + canned-output parse.
 # Pulls schemars only (NOT a model runtime), so it builds + tests with no model
 # and no C++ toolchain - the "seam/schema/parse are real and tested" bar.
-llm = ["dep:schemars", "hypodj-core/schema"]
+llm = ["dep:schemars", "hypodj-core/schema", "dep:tracing"]
 # The actual LOCAL constrained-decode runtime (llama.cpp GBNF). Deeper opt-in
 # because llama-cpp-sys compiles llama.cpp via bindgen (needs libclang + a C++
 # toolchain) and a model file - a deployment/ops artifact, not a default/CI build.
