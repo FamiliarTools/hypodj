@@ -4159,6 +4159,8 @@ fn render_album_grid(f: &mut Frame, area: Rect, state: &TuiState) {
             match state.grid_art.get(&r.uri).and_then(|a| a.as_ref()) {
                 _ if !album => render_list_tile(f, cover),
                 Some(a) if cover.height == rows && render_sixel_art(f, cover, a, state) => {}
+                // The peek row: the real cover's top band, never text art beside sixels.
+                Some(a) if cover.height < rows && paint_sixel_rows(f, cover, a, state, 0, rows) => {}
                 Some(a) => f.render_widget(
                     Paragraph::new(a.lines(cover.width as usize, cover.height as usize)),
                     cover,
@@ -4321,15 +4323,31 @@ struct GridGeom {
     cols: usize,
     fit: usize,
     /// Rows drawn: `fit` whole rows plus a cut-off next row when the leftover
-    /// height shows at least half of its cover, so the grid fills the body and the
-    /// cut edge says there is more below instead of leaving a blank band.
+    /// height is half a cell or more, so the cut edge says there is more below
+    /// instead of leaving a blank band.
     drawn: usize,
     x0: u16,
 }
 
 fn grid_geom(area: Rect, held_known: bool, cell_px: Option<(u16, u16)>) -> GridGeom {
     let avail_rows = u16::from(held_known);
-    let rows = grid_cover_rows(area.height, avail_rows + GRID_NAME_LINES as u16 - 1);
+    let largest = grid_cover_rows(area.height, avail_rows + GRID_NAME_LINES as u16 - 1);
+    // The covers are sized to FILL the body: of the cover heights up to two rows
+    // under the largest, the one whose whole rows leave the least height unused
+    // (ties to the larger cover). Two rows of big covers over a blank band read as
+    // a grid that stopped short; three slightly smaller rows read as the shelf.
+    let floor = largest.saturating_sub(GRID_SHRINK_MAX).max(3);
+    (floor..=largest)
+        .rev()
+        .map(|rows| grid_geom_at(area, rows, avail_rows, cell_px))
+        .min_by_key(|g| area.height.saturating_sub(g.fit as u16 * g.cell_h))
+        .unwrap_or_else(|| grid_geom_at(area, largest, avail_rows, cell_px))
+}
+
+/// How many cover rows the grid may give up to fill the height with whole rows.
+const GRID_SHRINK_MAX: u16 = 2;
+
+fn grid_geom_at(area: Rect, rows: u16, avail_rows: u16, cell_px: Option<(u16, u16)>) -> GridGeom {
     let cover_w = square_art_cols(rows, cell_px).max(1);
     // A caption narrower than this names almost nothing, so a small cover sits
     // centred in a cell at least this wide rather than the name shrinking with it.
@@ -4344,8 +4362,10 @@ fn grid_geom(area: Rect, held_known: bool, cell_px: Option<(u16, u16)>) -> GridG
     // Cover, name lines, availability (when the store answered), one row of air.
     let cell_h = rows + GRID_NAME_LINES as u16 + 1 + avail_rows;
     let fit = ((area.height / cell_h) as usize).max(1);
+    // A remainder of half a cell or more still left after sizing shows the next row
+    // cut at the bottom edge: its real cover cropped to what is in view.
     let left = area.height.saturating_sub(fit as u16 * cell_h);
-    let drawn = fit + usize::from(left * 2 >= rows);
+    let drawn = fit + usize::from(left * 2 >= cell_h);
     GridGeom { rows, cover_w, cap_w, cell_w, cell_h, cols: cols as usize, fit, drawn, x0 }
 }
 
@@ -5750,9 +5770,31 @@ mod album_grid_feel_tests {
         for h in 20u16..80 {
             let g = grid_geom(Rect::new(0, 0, 120, h), true, None);
             let left = h - (g.fit as u16 * g.cell_h).min(h);
-            assert_eq!(g.drawn > g.fit, left * 2 >= g.rows, "h {h}: left {left} rows {}", g.rows);
+            assert_eq!(g.drawn > g.fit, left * 2 >= g.cell_h, "h {h}: left {left} cell {}", g.cell_h);
             assert!(g.drawn <= g.fit + 1);
         }
+    }
+
+    #[test]
+    fn grid_covers_size_to_fill_the_height() {
+        // Image 11: a ~34-row grid body gave two rows of 8-row covers over a blank
+        // band; sizing picks the cover height that leaves the least unused.
+        for h in 20u16..80 {
+            for px in [None, Some((9, 19)), Some((16, 34))] {
+                let a = Rect::new(0, 0, 118, h);
+                let g = grid_geom(a, true, px);
+                let largest = grid_cover_rows(h, 2);
+                let left = |r: u16| {
+                    let gg = grid_geom_at(a, r, 1, px);
+                    h.saturating_sub(gg.fit as u16 * gg.cell_h)
+                };
+                assert!(g.rows <= largest && g.rows + GRID_SHRINK_MAX >= largest.min(g.rows + GRID_SHRINK_MAX));
+                assert!(left(g.rows) <= left(largest), "h {h}: chose {} over {largest}", g.rows);
+                assert!(g.cap_w >= GRID_CAPTION_MIN.min(118));
+            }
+        }
+        let g = grid_geom(Rect::new(0, 0, 118, 34), true, Some((9, 19)));
+        assert!(g.fit >= 3, "34 rows fit three rows of covers, got {} of {}", g.fit, g.rows);
     }
 
     #[test]
