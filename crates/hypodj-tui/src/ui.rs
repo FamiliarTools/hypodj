@@ -4122,7 +4122,7 @@ fn render_album_grid(f: &mut Frame, area: Rect, state: &TuiState) {
     // sit quiet at the right edge, given up first when the row is short. The name
     // under the cursor is the caption's job now that a caption has two lines.
     render_location_header(f, head, &browse.crumbs(), "arrows move \u{00b7} l open \u{00b7} Enter play");
-    let GridGeom { rows, cover_w, cap_w, cell_w, cell_h, cols, fit, x0 } =
+    let GridGeom { rows, cover_w, cap_w, cell_w, cell_h, cols, fit, drawn, x0 } =
         grid_geom(area, browse.held_known, state.sixel_cell_px);
     browse.grid_cols.set(cols);
     let n = browse.rows.len();
@@ -4134,7 +4134,7 @@ fn render_album_grid(f: &mut Frame, area: Rect, state: &TuiState) {
     let bottom = area.y + area.height;
     let album_map = state.queued_by_album();
     let mut visible = Vec::new();
-    for gr in off..(off + fit).min(grid_rows) {
+    for gr in off..(off + drawn).min(grid_rows) {
         for gc in 0..cols {
             let i = gr * cols + gc;
             let Some(r) = browse.rows.get(i) else { break };
@@ -4320,6 +4320,10 @@ struct GridGeom {
     cell_h: u16,
     cols: usize,
     fit: usize,
+    /// Rows drawn: `fit` whole rows plus a cut-off next row when the leftover
+    /// height shows at least half of its cover, so the grid fills the body and the
+    /// cut edge says there is more below instead of leaving a blank band.
+    drawn: usize,
     x0: u16,
 }
 
@@ -4340,7 +4344,9 @@ fn grid_geom(area: Rect, held_known: bool, cell_px: Option<(u16, u16)>) -> GridG
     // Cover, name lines, availability (when the store answered), one row of air.
     let cell_h = rows + GRID_NAME_LINES as u16 + 1 + avail_rows;
     let fit = ((area.height / cell_h) as usize).max(1);
-    GridGeom { rows, cover_w, cap_w, cell_w, cell_h, cols: cols as usize, fit, x0 }
+    let left = area.height.saturating_sub(fit as u16 * cell_h);
+    let drawn = fit + usize::from(left * 2 >= rows);
+    GridGeom { rows, cover_w, cap_w, cell_w, cell_h, cols: cols as usize, fit, drawn, x0 }
 }
 
 /// Does the body have room for the cover grid? Width is decided from the grid's OWN
@@ -5737,6 +5743,18 @@ mod album_grid_feel_tests {
 
     /// Item 3: the columns spread over the whole body at every width: the leftover on
     /// either side is under one cell per column, never a band.
+    #[test]
+    fn grid_peeks_the_next_row_instead_of_a_blank_band() {
+        // A body whose leftover below the whole rows holds half a cover or more shows
+        // that cut-off row; less than that stays air. Scrolling still moves by whole rows.
+        for h in 20u16..80 {
+            let g = grid_geom(Rect::new(0, 0, 120, h), true, None);
+            let left = h - (g.fit as u16 * g.cell_h).min(h);
+            assert_eq!(g.drawn > g.fit, left * 2 >= g.rows, "h {h}: left {left} rows {}", g.rows);
+            assert!(g.drawn <= g.fit + 1);
+        }
+    }
+
     #[test]
     fn grid_columns_use_the_whole_width() {
         for w in [60u16, 85, 100, 127, 150, 180, 233] {
