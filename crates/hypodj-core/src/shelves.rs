@@ -78,8 +78,24 @@ impl ShelfRef {
 }
 
 /// The name slug a lane token carries: lowercase ASCII alphanumerics, every other
-/// run folded to one hyphen. Total; an all-symbol name slugs to "lane".
+/// run folded to one hyphen. Total; an all-symbol name slugs to "lane". A name
+/// with any non-ASCII character also carries `-h` plus an FNV-1a hash of the full
+/// name, so names the ASCII fold would merge ("J-Pop: 宇多田ヒカル" and "J-Pop:
+/// 椎名林檎") keep distinct tokens. Still only `[a-z0-9-]`, so MPD-safe.
 pub fn slug(name: &str) -> String {
+    let base = ascii_slug(name);
+    if name.is_ascii() {
+        return base;
+    }
+    let mut h: u32 = 0x811c_9dc5;
+    for b in name.bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    format!("{base}-h{h:08x}")
+}
+
+fn ascii_slug(name: &str) -> String {
     let mut out = String::new();
     let mut gap = false;
     for c in name.chars().flat_map(|c| c.to_lowercase()) {
@@ -465,3 +481,14 @@ mod tests {
         assert!(matches!(resolve(&i, &ShelfRef::parse("lane-7").unwrap()), Resolved::Missing));
     }
 }
+
+#[cfg(test)]
+mod rev51 { use super::*; use crate::taste::Lane;
+ fn s(id:&str,album:&str)->Song{ let mut s:Song=serde_json::from_value(serde_json::json!({"id":id,"title":id})).unwrap(); s.album_id=Some(AlbumId(album.to_string())); s }
+ fn lane(artist:&str,album:&str)->Lane{ Lane{centroid:None,artists:vec![artist.into()],genre:Some("J-Pop".into()),favorites:1,plays:1,weight:1.0,members:vec![s(album,album)]} }
+ #[test] fn rev51_drifted_lane_with_non_ascii_name_is_not_refused(){
+  let before=TasteLanes{lanes:vec![lane("宇多田ヒカル","a1")],..Default::default()};
+  let i=ShelfInputs{lanes:Some(&before),arcs:&[],stored:&[],now_unix:0}; let token=build(&i)[0].token();
+  let after=TasteLanes{lanes:vec![lane("椎名林檎","a2")],..Default::default()};
+  let i=ShelfInputs{lanes:Some(&after),arcs:&[],stored:&[],now_unix:0};
+  let r=resolve(&i,&ShelfRef::parse(&token).unwrap()); assert!(matches!(r,Resolved::Moved{..}),"token {token} resolved to {r:?}"); } }

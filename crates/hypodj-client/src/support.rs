@@ -372,6 +372,12 @@ pub fn update(
     today: Day,
     f: impl FnOnce(&mut SupportState),
 ) -> std::io::Result<SupportState> {
+    let dir = path.parent().ok_or_else(|| std::io::Error::other("no parent dir"))?;
+    std::fs::create_dir_all(dir)?;
+    // One writer at a time across threads and processes: an exclusive advisory
+    // lock on the state directory spans the whole read-merge-write, released when
+    // `_lock` drops (closing the fd). Locking the directory leaves no file behind.
+    let _lock = lock(dir)?;
     let mut st = load(path).unwrap_or_else(|| SupportState::new(today));
     let had_supporter = st.supporter.is_some();
     f(&mut st);
@@ -380,12 +386,30 @@ pub fn update(
         Some(disk) => merge_after(&st, &disk, forgot),
         None => st,
     };
-    let dir = path.parent().ok_or_else(|| std::io::Error::other("no parent dir"))?;
-    std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(".support.toml.{}", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tid = format!("{:?}", std::thread::current().id());
+    let tid: String = tid.chars().filter(char::is_ascii_digit).collect();
+    let tmp = dir.join(format!(".support.toml.{}.{tid}.{seq}", std::process::id()));
     std::fs::write(&tmp, merged.to_toml())?;
     std::fs::rename(&tmp, path)?;
     Ok(merged)
+}
+
+/// Open `path` (a directory) and take an exclusive `flock` on it, blocking.
+fn lock(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let f = std::fs::File::open(path)?;
+    loop {
+        // SAFETY: a valid open fd owned by `f` for the duration of the call.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(f);
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
 }
 
 /// Merge for a write: monotone, EXCEPT that this writer's own `forget_supporter`
@@ -617,3 +641,14 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+#[cfg(test)]
+mod rev51 { use super::*;
+ #[test] fn rev51_retired_mention_survives_a_concurrent_writer(){
+  let dir=std::env::temp_dir().join(format!("rev51-support-{}",std::process::id())); let _=std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+  let mut lost=0; let mut errors=0;
+  for trial in 0..200 { let p=dir.join(format!("support-{trial}.toml")); update(&p,Day(20_000),|_|{}).unwrap();
+   let pa=p.clone(); let a=std::thread::spawn(move||{ let mut e=0; for d in 0..50 { if update(&pa,Day(20_000+d),|s|s.observe_listening(Day(20_000+d))).is_err(){e+=1;} } e });
+   std::thread::yield_now(); let b=update(&p,Day(20_000),|s|s.retire());
+   errors+=a.join().unwrap()+usize::from(b.is_err()); if load(&p).map(|s|s.mention)!=Some(Mention::Retired){lost+=1;} }
+  let _=std::fs::remove_dir_all(&dir); assert_eq!((lost,errors),(0,0),"retire lost in {lost}/200 trials, {errors} write errors"); } }

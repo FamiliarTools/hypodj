@@ -16,6 +16,9 @@ pub const URL_CAP: usize = 6_000;
 /// How many journal entries the opt-in attaches.
 pub const JOURNAL_LINES: usize = 5;
 
+/// The text of the template's opt-in header line, after its `# [ ] ` box.
+const ATTACH_LABEL: &str = "attach the DJ's last 5 actions";
+
 /// The context lines the app fills in. Every field is public knowledge about the
 /// software, never about the person's server or listening.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,9 +89,13 @@ impl Edited {
 }
 
 pub fn parse_edited(saved: &str) -> Edited {
+    // Only the header line itself ticks the box; a `[x]` in the body is text.
     let attach_journal = saved.lines().any(|l| {
-        let l = l.trim_start_matches('#').trim_start();
-        l.starts_with("[x]") || l.starts_with("[X]")
+        let l = l.trim();
+        l.strip_prefix('#')
+            .map(str::trim_start)
+            .and_then(|r| r.strip_prefix("[x]").or_else(|| r.strip_prefix("[X]")))
+            .is_some_and(|r| r.trim_start().starts_with(ATTACH_LABEL))
     });
     let text = saved
         .lines()
@@ -254,3 +261,9 @@ mod tests {
         assert!(!mailto_url("short").contains(&encode(copy::CUT)));
     }
 }
+
+#[cfg(test)]
+mod rev51 { use super::*;
+ #[test] fn rev51_a_body_checkbox_does_not_attach_the_journal(){
+  let saved="# [ ] attach the DJ's last 5 actions\nWhat happened:\n[x] skip worked\n[ ] fade was abrupt\n";
+  let e=parse_edited(saved); assert!(!e.attach_journal,"journal attached without ticking the box"); } }
