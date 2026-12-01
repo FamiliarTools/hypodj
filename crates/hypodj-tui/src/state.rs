@@ -1630,6 +1630,15 @@ impl TuiState {
     /// streams never share a cover. Nothing playing is `(None, None)`, which never
     /// matches.
     pub fn album_identity(&self) -> (Option<String>, Option<String>) {
+        // A raw stream's cover is fetched per (uri, cover) - `art_want` - not per
+        // album, so it must be OWNED by that same key. Keying it by the recognized
+        // album instead dropped the cover on every identified track whose stream
+        // cover url did not change (NTS serves the show image for the whole show):
+        // no refetch fires, the held art's album no longer matches, the pane fell
+        // back to the sigil.
+        if let Some(f) = self.now.file.as_ref().filter(|f| !f.starts_with("song/")) {
+            return (None, Some(format!("fetch:{f}\u{1f}{}", self.now.cover.as_deref().unwrap_or(""))));
+        }
         if let Some(u) = &self.now.album_uri {
             return (Some(u.clone()), None);
         }
@@ -3698,6 +3707,22 @@ mod tests {
             crate::keymap::grid_step(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL)),
             None
         );
+    }
+
+    #[test]
+    fn a_recognized_track_on_the_same_stream_cover_keeps_the_cover() {
+        // NTS: the stream cover url is the show image for the whole show while
+        // songrec names each track in turn (Artist/Album change, cover does not).
+        let mut s = TuiState::new();
+        s.now.file = Some("http://stream-relay-geo.ntslive.net/stream".into());
+        s.now.cover = Some("https://media.ntslive.co.uk/show.jpeg".into());
+        s.now.artist = Some("The Blue Nile".into());
+        s.now.album = Some("High".into());
+        s.art = Some(crate::art::AlbumArt::for_test_solid([1, 2, 3]));
+        s.art_album = Some(s.album_identity());
+        s.now.artist = Some("Tara Clerkin Trio".into());
+        s.now.album = Some("Somewhere Good".into());
+        assert!(s.art_for_now().is_some(), "the next identified track keeps the stream's cover");
     }
 
     #[test]
