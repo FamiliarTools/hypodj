@@ -21,6 +21,11 @@ llm = ["dep:schemars", "hypodj-core/schema"]
 # because llama-cpp-sys compiles llama.cpp via bindgen (needs libclang + a C++
 # toolchain) and a model file - a deployment/ops artifact, not a default/CI build.
 llm-llama = ["llm", "dep:llama-cpp-2"]
+# The SHARED local engine: asks spirivia-gpud (granite-4.2-3b) over its Unix
+# socket. No model runtime and no weights in this process, and no spirivia code:
+# the small wire client in src/gpud.rs is written from spirivia's published
+# protocol spec, so this builds anywhere the default build does.
+llm-gpud = ["llm", "dep:tracing"]
 # The CLIENT-SIDE Claude Code CLI backend (feature = "cc"): shells out to the
 # `claude` CLI headlessly, gets a JSON plan matching the LlmRawPlan JSON-Schema,
 # and parses it through the always-compiled parse_llm_output. Pulls `llm` for the
@@ -44,6 +49,7 @@ serde_json = "1"
 # deriver. NON-default, so the trusted default build stays model-free.
 llama-cpp-2 = { version = "0.1", optional = true }
 schemars = { version = "0.8", optional = true }
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 hypodj-core = { path = "../hypodj-core" }

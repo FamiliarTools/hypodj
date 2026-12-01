@@ -17,6 +17,8 @@
 pub mod cc;
 #[cfg(feature = "llm")]
 pub mod gbnf;
+#[cfg(feature = "llm-gpud")]
+pub mod gpud;
 #[cfg(feature = "llm-llama")]
 pub mod llama;
 pub mod llm;
@@ -1233,7 +1235,7 @@ mod tests {
     /// One plan rendered for comparison: rules' `Similar(current)` and the model's
     /// id-free `SimilarToCurrent` are the same ask (the daemon fills the seed), and
     /// a query's case is irrelevant to the library search.
-    #[cfg(feature = "llm-llama")]
+    #[cfg(any(feature = "llm-llama", feature = "llm-gpud"))]
     fn eval_render(p: &RawPlan, c: &NlContext) -> String {
         let mut p = p.clone();
         if let Action::Enqueue { selector, .. } | Action::PlayNow { selector, .. } = &mut p.action {
@@ -1260,7 +1262,59 @@ mod tests {
     #[ignore = "needs a local GGUF model (HYPODJ_NL_MODEL) and the llama.cpp build"]
     fn llm_eval() {
         let model = std::env::var_os("HYPODJ_NL_MODEL").expect("set HYPODJ_NL_MODEL to a GGUF path");
-        let t = LlmTranslator::new(llama::LlamaBackend::open(&model).expect("model file exists"));
+        run_eval(LlmTranslator::new(llama::LlamaBackend::open(&model).expect("model file exists")));
+    }
+
+    /// The gpud backend wrapped to tally what each ask cost the worker.
+    #[cfg(feature = "llm-gpud")]
+    struct Tally(gpud::GpudBackend, std::sync::Mutex<Vec<(f64, f64)>>);
+    #[cfg(feature = "llm-gpud")]
+    impl LlmBackend for Tally {
+        fn generate(&self, chat: &[ChatTurn], _gbnf: &str) -> Result<String, String> {
+            let a = self.0.ask(chat)?;
+            self.1.lock().unwrap().push((a.cpu_s, a.gpu_s));
+            Ok(gpud::plan_text(&a.text).to_string())
+        }
+    }
+
+    /// The same eval against the shared engine: every ask is one greedy
+    /// `generate` on the real spirivia-gpud (granite-4.2-3b). Ignored (needs the
+    /// worker's socket); run with `cargo test -p hypodj-nl --features llm-gpud
+    /// -- --ignored --nocapture gpud_eval`.
+    #[cfg(feature = "llm-gpud")]
+    #[test]
+    #[ignore = "needs the spirivia-gpud socket"]
+    fn gpud_eval() {
+        // One untimed ask first, so a model load (or the first-ever pack) is
+        // paid and shown here rather than as timeouts in the measured rows.
+        let t0 = std::time::Instant::now();
+        let w = gpud::GpudBackend::from_env()
+            .with_timeout(std::time::Duration::from_secs(900))
+            .ask(&[ChatTurn { role: "user", content: "say ok".into() }])
+            .expect("warm-up generate");
+        println!("gpud warm-up {} ms, cpu_s {:.2}, gpu_s {:.2}", t0.elapsed().as_millis(), w.cpu_s, w.gpu_s);
+        let b = std::sync::Arc::new(Tally(
+            gpud::GpudBackend::open().expect("spirivia-gpud socket exists"),
+            std::sync::Mutex::new(Vec::new()),
+        ));
+        run_eval(LlmTranslator::new(b.clone()));
+        let costs = b.1.lock().unwrap();
+        let n = costs.len().max(1) as f64;
+        let (cpu, gpu) = costs.iter().fold((0.0, 0.0), |(a, b), (c, g)| (a + c, b + g));
+        let mut cpus: Vec<f64> = costs.iter().map(|c| c.0).collect();
+        cpus.sort_by(f64::total_cmp);
+        println!(
+            "gpud cost over {} asks: mean cpu_s {:.3} (median {:.3}, max {:.3}), mean gpu_s {:.2}",
+            costs.len(),
+            cpu / n,
+            cpus.get(cpus.len() / 2).copied().unwrap_or(0.0),
+            cpus.last().copied().unwrap_or(0.0),
+            gpu / n
+        );
+    }
+
+    #[cfg(any(feature = "llm-llama", feature = "llm-gpud"))]
+    fn run_eval<B: LlmBackend>(t: LlmTranslator<B>) {
         let c = ctx(Some("song-42"), 5);
         let t0 = std::time::Instant::now();
         t.warm().expect("warm the prompt prefix");
