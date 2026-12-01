@@ -1216,7 +1216,13 @@ mod frame_tests {
         state.now.state = Some("play".into());
         state.now.title = Some("Song".into());
         let tape = Tape::default();
-        let mut terminal = Terminal::new(CrosstermBackend::new(tape.clone())).unwrap();
+        // A FIXED viewport: a fullscreen one asks the host terminal its size, and the
+        // Nix build sandbox has none, so the frame came out empty there and no caret.
+        let mut terminal = Terminal::with_options(
+            CrosstermBackend::new(tape.clone()),
+            ratatui::TerminalOptions { viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 80, 24)) },
+        )
+        .unwrap();
         let mut sixels = ui::SixelScreen::default();
         for frame in 0..3 {
             // Something on screen changes every frame, as the meter and clock do live.
