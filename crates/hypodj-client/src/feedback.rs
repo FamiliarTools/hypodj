@@ -108,16 +108,41 @@ pub fn parse_edited(saved: &str) -> Edited {
 }
 
 /// The final text: the person's text, then the journal lines only if they chose
-/// them. `journal` is the daemon's own sentences, newest first.
+/// them, each scrubbed of paths and server addresses here so no front end can skip it. `journal` is the daemon's own sentences, newest first.
 pub fn final_text(edited: &Edited, journal: &[String]) -> String {
     let mut s = edited.text.clone();
     if edited.attach_journal && !journal.is_empty() {
         s.push_str("\n\nThe DJ's last actions (newest first):\n");
         for l in journal.iter().take(JOURNAL_LINES) {
-            s.push_str(&format!("- {l}\n"));
+            s.push_str(&format!("- {}\n", scrub(l)));
         }
     }
     s
+}
+
+/// Replace every word of a journal line that could name the server or the
+/// library on disk: anything with a scheme (`http://`, `https://`, any `://`),
+/// an absolute or home path, or a `host:port`. Generic on purpose, so it holds
+/// without knowing the configured server.
+pub fn scrub(line: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for w in line.split(' ') {
+        let t = w.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '<' | '>' | '[' | ']' | ',' | ';'));
+        if t.starts_with('/') || t.starts_with("~/") {
+            // A path may hold spaces: everything after its start is dropped.
+            out.push("[redacted]");
+            break;
+        }
+        let host_port = t.rsplit_once(':').is_some_and(|(h, port)| {
+            !h.is_empty()
+                && !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+                && h.bytes().any(|b| b.is_ascii_alphabetic() || b == b'.')
+        });
+        out.push(if t.contains("://") || host_port { "[redacted]" } else { w });
+    }
+    out.join(" ")
 }
 
 /// RFC 3986 percent-encoding of everything but the unreserved set.
@@ -175,6 +200,18 @@ pub fn issue_url(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn final_text_scrubs_every_attached_journal_line() {
+        // djc once passed raw journal lines here; the scrub now lives in the
+        // one function every front end must call.
+        let e = Edited { text: "hi".into(), attach_journal: true };
+        let line = "queued 3 songs from /home/u/Music/private and https://nd.example.net:4533/rest".to_string();
+        let out = final_text(&e, &[line, "played nd.example.net:4533 radio".into()]);
+        assert!(!out.contains("/home/"), "{out}");
+        assert!(!out.contains("example.net"), "{out}");
+        assert!(out.contains("- queued 3 songs from [redacted]"), "{out}");
+    }
     use super::*;
 
     const SERVER: &str = "https://navidrome.example.net:4533";

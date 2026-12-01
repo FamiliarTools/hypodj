@@ -190,30 +190,8 @@ pub fn draft_text(ctx: &Context, body: &str, attach_journal: bool, journal: &[St
     Some(feedback::final_text(&edited, &journal))
 }
 
-/// Replace every word of a journal line that could name the server or the
-/// library on disk: anything with a scheme (`http://`, `https://`, any `://`),
-/// an absolute or home path, or a `host:port`. Generic on purpose, so it holds
-/// without knowing the configured server.
-pub fn scrub(line: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    for w in line.split(' ') {
-        let t = w.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '<' | '>' | '[' | ']' | ',' | ';'));
-        if t.starts_with('/') || t.starts_with("~/") {
-            // A path may hold spaces: everything after its start is dropped.
-            out.push("[redacted]");
-            break;
-        }
-        let host_port = t.rsplit_once(':').is_some_and(|(h, port)| {
-            !h.is_empty()
-                && !port.is_empty()
-                && port.bytes().all(|b| b.is_ascii_digit())
-                && h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-                && h.bytes().any(|b| b.is_ascii_alphabetic() || b == b'.')
-        });
-        out.push(if t.contains("://") || host_port { "[redacted]" } else { w });
-    }
-    out.join(" ")
-}
+/// One shared scrub for every front end: see `hypodj_client::feedback::scrub`.
+pub use hypodj_client::feedback::scrub;
 
 /// Hand a URL to the person's own mail client or browser, as `djc` does. True
 /// when a handler took it; the caller then shows the URL itself on false.
