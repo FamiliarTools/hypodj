@@ -15,7 +15,7 @@ script = [
   "wait 2",
   "key Right",
   "key Right",
-  "key Enter",
+  "key M-Enter",
   "wait 5",
   "net {state}",
   "wait 10",

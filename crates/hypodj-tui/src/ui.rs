@@ -4121,7 +4121,7 @@ fn render_album_grid(f: &mut Frame, area: Rect, state: &TuiState) {
     // The header says WHERE he is (Albums, or Albums > the list he opened); the keys
     // sit quiet at the right edge, given up first when the row is short. The name
     // under the cursor is the caption's job now that a caption has two lines.
-    render_location_header(f, head, &browse.crumbs(), "arrows move \u{00b7} l open \u{00b7} Enter play");
+    render_location_header(f, head, &browse.crumbs(), "hjkl move \u{00b7} Enter open \u{00b7} Alt+Enter play");
     let GridGeom { rows, cover_w, cap_w, cell_w, cell_h, cols, fit, drawn, x0 } =
         grid_geom(area, browse.held_known, state.sixel_cell_px);
     browse.grid_cols.set(cols);
@@ -5860,12 +5860,12 @@ mod album_grid_feel_tests {
     #[test]
     fn the_grid_header_is_a_location_with_keys_at_the_right() {
         let out = text(&draw(&albums(), 180, 45));
-        let head = out.iter().find(|l| l.contains("Enter play")).expect("hint row");
+        let head = out.iter().find(|l| l.contains("Alt+Enter play")).expect("hint row");
         // The rail shares the row on the left; the body header starts at "Albums".
         let body = &head[head.find("Albums ").expect("location")..];
         assert!(!body.contains("12 Little"), "no selected name in the location: {body}");
         assert!(body.trim_end().ends_with("Enter play"), "{body}");
-        let gap = body.find("arrows").unwrap();
+        let gap = body.find("hjkl").unwrap();
         assert!(gap > 40, "keys right-aligned, away from the location: {head}");
     }
 

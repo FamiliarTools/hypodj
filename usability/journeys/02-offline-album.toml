@@ -9,7 +9,7 @@ script = [
   "key F2",
   "wait 6",
   "key Right",
-  "key Enter",
+  "key M-Enter",
   "wait 4",
   "snap playing",
 ]
