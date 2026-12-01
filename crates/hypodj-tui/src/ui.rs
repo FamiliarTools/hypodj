@@ -1004,6 +1004,31 @@ fn deck_lines(state: &TuiState, width: usize, rail: bool, max_rows: Option<usize
                 Style::default().fg(hypodj_style::ratatui::ember_color(state.term_bg, state.truecolor)),
             ));
         }
+        // THE DECK IS LAID OUT BY PRIORITY, not by order: the title and the status
+        // line (state, volume, time) are kept first, then who / from what / on what
+        // fill the rows that remain. `budget` is the rows the title may take: when the
+        // whole title and the status line do not both fit, the title is cut to one row
+        // and, with a single row left, gives it up to the status line.
+        let heart_cells = if np.starred { 2 } else { 0 };
+        let title_rows = |t: &str| {
+            if rail {
+                let room = width.saturating_sub(heart_cells).max(1);
+                status_lines(t, room, usize::MAX).len().max(text_cells(t).div_ceil(room)).max(1)
+            } else {
+                1
+            }
+        };
+        let (headline, shown_title_rows) = match max_rows {
+            Some(m) if m <= 1 => (String::new(), 0),
+            Some(m) if title_rows(&headline) + 1 > m => {
+                (ellipsize_words(&headline, width.saturating_sub(heart_cells)), 1)
+            }
+            _ => {
+                let r = title_rows(&headline);
+                (headline, r)
+            }
+        };
+        let optional_budget = max_rows.map_or(usize::MAX, |m| m.saturating_sub(shown_title_rows + 1));
         head.push(Span::styled(headline, Style::default().bold()));
         // Who and from where, after the title: the title is what the edge must never
         // take, so it goes first and the rest yields. The artist keeps full weight;
@@ -1021,7 +1046,9 @@ fn deck_lines(state: &TuiState, width: usize, rail: bool, max_rows: Option<usize
             // stream - on what source, labelled so the show line no longer reads as
             // a second title. Every line but the title is cut by cells, not wrapped,
             // so a long album cannot push the transport off the rail.
-            lines.push(Line::from(std::mem::take(&mut head)));
+            if shown_title_rows > 0 {
+                lines.push(Line::from(std::mem::take(&mut head)));
+            }
             let cut = |t: &str| ellipsize_words(t, width);
             if let Some(a) = np.artist.as_deref() {
                 rows.push(Line::from(Span::styled(
@@ -1036,6 +1063,7 @@ fn deck_lines(state: &TuiState, width: usize, rail: bool, max_rows: Option<usize
                 rows.push(Line::from(Span::styled(cut(&format!("on {st}")), dim)));
             }
             rows.push(Line::from(""));
+            rows.truncate(optional_budget);
         }
         let station = if rail { None } else { station };
         if let Some(st) = station {
@@ -1050,7 +1078,7 @@ fn deck_lines(state: &TuiState, width: usize, rail: bool, max_rows: Option<usize
         if let Some(al) = np.album.as_deref().filter(|_| !rail) {
             head.push(Span::styled(format!("{sep}{al}"), dim));
         }
-        if !rail {
+        if !rail && shown_title_rows > 0 {
             lines.push(Line::from(head));
         }
         lines.extend(rows);
@@ -1260,7 +1288,7 @@ fn render_rail(f: &mut Frame, area: Rect, state: &TuiState) {
         }
     }
     let text = Rect { y, height: (inner.y + inner.height).saturating_sub(y), ..inner };
-    let lines = deck_lines(state, text.width as usize, true, None);
+    let lines = deck_lines(state, text.width as usize, true, Some(text.height as usize));
     f.render_widget(Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }), text);
 }
 
@@ -1387,7 +1415,7 @@ fn art_placeholder(_np: &NowPlaying) -> Paragraph<'static> {
 fn status_line(np: &NowPlaying, elapsed: Option<f64>, width: usize) -> String {
     let volume = np.volume.filter(|v| *v >= 0).map(|v| v.min(100) as u8);
     let modes = np.modes.label();
-    let compose = |fader: bool, show_volume: bool, show_position: bool| {
+    let compose = |fader: bool, show_volume: bool, show_position: bool, show_time: bool| {
         let mut bits = Vec::new();
         match np.state.as_deref() {
             Some("play") => bits.push("playing".to_string()),
@@ -1411,6 +1439,7 @@ fn status_line(np: &NowPlaying, elapsed: Option<f64>, width: usize) -> String {
             format!("{}:{:02}", t / 60, t % 60)
         };
         match (elapsed, np.duration) {
+            _ if !show_time => {}
             (Some(e), Some(d)) => bits.push(format!("{} / {}", mmss(e), mmss(d))),
             (None, Some(d)) => bits.push(format!("{} total", mmss(d))),
             (Some(e), None) => bits.push(format!("{} in", mmss(e))),
@@ -1425,12 +1454,15 @@ fn status_line(np: &NowPlaying, elapsed: Option<f64>, width: usize) -> String {
         bits.join(" \u{00b7} ")
     };
     let mut last = String::new();
-    for (fader, vol, pos) in [
-        (true, true, true),
-        (false, true, true),
-        (false, true, false),
+    // Then the time goes before the state word does: "playing" is the answer to the
+    // first question a glance asks, and the rail's own bar still pictures the time.
+    for (fader, vol, pos, time) in [
+        (true, true, true, true),
+        (false, true, true, true),
+        (false, true, false, true),
+        (false, true, false, false),
     ] {
-        last = compose(fader, vol, pos);
+        last = compose(fader, vol, pos, time);
         if text_cells(&last) <= width {
             return last;
         }
@@ -3842,7 +3874,11 @@ fn render_queue(f: &mut Frame, area: ratatui::layout::Rect, state: &TuiState) {
             let lead = format!("{marker}{}. ", it.pos + 1);
             // Availability in words (decision b) as a right-aligned column, from the
             // daemon's per-row `X-Offline`; absent when the daemon did not say.
-            let avail = row_availability(it);
+            // The title outranks the column: when the row cannot hold a few title
+            // cells AND the whole word, the word goes (whole or absent, never clipped).
+            const TITLE_KEEP: usize = 4;
+            let avail = row_availability(it)
+                .filter(|w| width.saturating_sub(text_cells(&lead) + text_cells(w) + 3) >= TITLE_KEEP);
             // A long row is cut by cells to leave the column its own two cells of air,
             // so the words never run into it or push it off the edge.
             let label = match avail {
@@ -3889,14 +3925,14 @@ fn render_queue(f: &mut Frame, area: ratatui::layout::Rect, state: &TuiState) {
 /// has no file to hold and no end, so it is named for what it is rather than left
 /// blank. `None` only when the daemon did not say and the uri does not tell.
 fn row_availability(it: &hypodj_client::model::QueueItem) -> Option<&'static str> {
-    if let Some((_, v)) = it.details.iter().find(|(k, _)| k == "X-Offline") {
-        return Some(if v == "1" { "on disk" } else { "stream only" });
-    }
+    // The uri's KIND first: a stream has no file to hold, so an `X-Offline: 0` the
+    // daemon sends for it says nothing and must not turn it into "stream only".
     let uri = it.uri.as_deref().unwrap_or("");
     if uri.starts_with("http://") || uri.starts_with("https://") || uri.starts_with("station/") {
         return Some("live stream");
     }
-    None
+    let (_, v) = it.details.iter().find(|(k, _)| k == "X-Offline")?;
+    Some(if v == "1" { "on disk" } else { "stream only" })
 }
 
 /// Cut `s` to `width` display cells, ending in an ellipsis when it was longer.
@@ -5294,6 +5330,101 @@ mod deck_layout_tests {
         s.now.volume = Some(56);
         s.now.continuation = Some("similar".into());
         s
+    }
+
+    /// The level survives every short terminal: the deck keeps the title and the
+    /// status line first and lets artist, album and source fill what remains, so a
+    /// rail whose cover already yielded never runs out of rows before the level.
+    #[test]
+    fn volume_survives_every_short_terminal() {
+        let mut s = TuiState::new();
+        s.now.state = Some("play".into());
+        s.now.title = Some("Music for a Large Ensemble".into());
+        s.now.artist = Some("Steve Reich Ensemble".into());
+        s.now.album = Some("Reich: Octet - Music for a Large Ensemble - Violin Phase".into());
+        s.now.name = Some("From The Depths w/ Drakeford - Steve Reich: Writings On Music (1965-2000)".into());
+        s.now.file = Some("https://stream.example/live1".into());
+        s.now.volume = Some(56);
+        s.now.song = Some(0);
+        s.now.playlistlength = Some(5);
+        s.now.duration = Some(434.0);
+        s.now.continuation = Some("similar".into());
+        for h in 4..=60u16 {
+            for w in 4..=200u16 {
+                let out = screen(&s, w, h);
+                assert!(out.contains("56%"), "{w}x{h} shows no level:\n{out}");
+            }
+        }
+    }
+
+    /// The rail at 129x40 (the usability harness size) shows the transport word AND
+    /// the level for a playing track whose full transport line is wider than the rail.
+    #[test]
+    fn rail_at_129x40_keeps_transport_word_and_level() {
+        let mut s = TuiState::new();
+        s.now.state = Some("play".into());
+        s.now.title = Some("Ascent".into());
+        s.now.artist = Some("Fixture Band".into());
+        s.now.album = Some("Stream Summit".into());
+        s.now.name = Some("From The Depths w/ Drakeford".into());
+        s.now.file = Some("https://stream.example/live1".into());
+        s.now.volume = Some(100);
+        s.now.song = Some(0);
+        s.now.playlistlength = Some(3);
+        s.now.elapsed = Some(1.3);
+        s.now.duration = Some(120.0);
+        let out = screen(&s, 129, 40);
+        assert!(out.contains("playing \u{b7}"), "no transport word:\n{out}");
+        assert!(out.contains("100%"), "no level:\n{out}");
+    }
+
+    /// A queue row at any width keeps some of its title, and its availability word
+    /// is whole or absent - never a bare ellipsis, never a clipped "on"/"str".
+    #[test]
+    fn queue_rows_keep_title_and_whole_label_at_every_width() {
+        let mut s = TuiState::new();
+        s.screen = Screen::Queue;
+        let row = |pos: usize, title: &str, uri: &str, off: Option<&str>| {
+            let mut it = hypodj_client::model::QueueItem { pos, title: title.into(), uri: Some(uri.into()), artist: None, album_uri: None, artist_uri: None, details: Vec::new() };
+            if let Some(v) = off {
+                it.details.push(("X-Offline".into(), v.into()));
+            }
+            it
+        };
+        s.queue = vec![
+            row(0, "An Extremely Long Title That Never Ends In Any Terminal", "song/1", Some("1")),
+            row(1, "\u{6771}\u{4eac}\u{306e}\u{591c}\u{306e}\u{97f3}\u{697d}", "song/2", Some("0")),
+            row(2, "NTS", "station/x", Some("0")),
+        ];
+        let words = ["on disk", "stream only", "live stream"];
+        let firsts = ["An", "\u{6771}", "NTS"];
+        for w in 10..=90u16 {
+            let out = screen(&s, w, 24);
+            for (i, first) in firsts.iter().enumerate() {
+                let line = out
+                    .lines()
+                    .find(|l| l.contains(&format!("{}. ", i + 1)) && !l.contains("Queue"))
+                    .unwrap_or_else(|| panic!("{w}: row {} missing:\n{out}", i + 1));
+                let after = &line[line.find(&format!("{}. ", i + 1)).unwrap()..];
+                assert!(after.contains(first), "{w}: row {} lost its title: {line:?}", i + 1);
+                let t = line.trim_end();
+                let whole = words.iter().any(|x| t.ends_with(x));
+                let clipped = words.iter().flat_map(|x| (2..x.len()).map(move |n| &x[..n])).any(|p| t.ends_with(&format!("  {p}")));
+                assert!(whole || !clipped, "{w}: row {} label clipped: {line:?}", i + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_stream_row_reads_live_stream_even_with_x_offline() {
+        for (uri, off) in [("station/x", "0"), ("https://a.example/s", "0"), ("station/y", "1")] {
+            let mut it = hypodj_client::model::QueueItem { pos: 0, title: "t".into(), uri: Some(uri.into()), artist: None, album_uri: None, artist_uri: None, details: Vec::new() };
+            it.details.push(("X-Offline".into(), off.into()));
+            assert_eq!(row_availability(&it), Some("live stream"), "{uri} X-Offline={off}");
+        }
+        let mut song = hypodj_client::model::QueueItem { pos: 0, title: "t".into(), uri: Some("song/1".into()), artist: None, album_uri: None, artist_uri: None, details: Vec::new() };
+        song.details.push(("X-Offline".into(), "0".into()));
+        assert_eq!(row_availability(&song), Some("stream only"));
     }
 
     fn screen(s: &TuiState, w: u16, h: u16) -> String {
