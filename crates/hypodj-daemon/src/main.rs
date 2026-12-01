@@ -217,7 +217,21 @@ async fn main() -> anyhow::Result<()> {
         // `llm-llama` builds consult a local GGUF named by HYPODJ_NL_MODEL, and only
         // for asks the rules miss; an unset variable or a missing file stays
         // rules-only rather than failing the daemon.
-        #[cfg(feature = "llm-llama")]
+        // `llm-gpud` builds ask the shared spirivia-gpud worker; it holds the
+        // model, so the daemon loads nothing. Wired when its socket exists
+        // (socket activation starts the worker on the first ask).
+        #[cfg(feature = "llm-gpud")]
+        let model = match hypodj_nl::gpud::GpudBackend::open() {
+            Some(b) => {
+                tracing::info!(socket = %b.socket().display(), "NL model: spirivia-gpud");
+                Some(Box::new(hypodj_nl::LlmTranslator::new(b)) as Box<dyn Translator>)
+            }
+            None => {
+                tracing::warn!("spirivia-gpud socket absent; NL stays rules-only");
+                None
+            }
+        };
+        #[cfg(all(feature = "llm-llama", not(feature = "llm-gpud")))]
         // The model loads and evaluates its fixed prompt prefix on a side thread
         // at startup, so the first ask the rules miss is answered from the warm
         // cache instead of paying the load and the prefix (it queues behind the
@@ -237,7 +251,7 @@ async fn main() -> anyhow::Result<()> {
                 Box::new(hypodj_nl::LlmTranslator::new(b)) as Box<dyn Translator>
             })
         });
-        #[cfg(not(feature = "llm-llama"))]
+        #[cfg(not(any(feature = "llm-llama", feature = "llm-gpud")))]
         let model: Option<Box<dyn Translator>> = None;
         let with_model = model.is_some();
         let translator: Arc<dyn Translator> = Arc::new(hypodj_nl::HybridTranslator::new(model));

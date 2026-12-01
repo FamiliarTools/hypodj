@@ -48,6 +48,8 @@ path = "src/bin/fuzzy_bench.rs"
 # libclang + a model file - a deploy/ops artifact).
 llm = ["hypodj-nl/llm"]
 llm-llama = ["hypodj-nl/llm-llama"]
+# The shared engine: NL asks the rules miss go to spirivia-gpud over its socket.
+llm-gpud = ["hypodj-nl/llm-gpud"]
 
 [build-dependencies]
 # emit() from build.rs: bakes HYPODJ_BUILD_INFO for the enriched --version.

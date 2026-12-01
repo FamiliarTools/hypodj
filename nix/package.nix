@@ -29,7 +29,16 @@ rustPlatform.buildRustPackage {
 
   src = lib.cleanSource ../.;
 
-  cargoLock.lockFile = ../Cargo.lock;
+  # The lock carries one git dependency, spirivia-infer-client (hypodj-nl's
+  # optional `llm-gpud` wire contract), from the private gitea repo. The sandbox
+  # cannot reach it over ssh, so it is fetched at EVAL time by builtins.fetchGit
+  # with the locked rev, under the evaluating user's ssh (root's known_hosts pins
+  # gitea.gui.wf for the flake inputs already). A lock always lists optional
+  # deps, so every package from this lock needs it, feature on or off.
+  cargoLock = {
+    lockFile = ../Cargo.lock;
+    allowBuiltinFetchGit = true;
+  };
 
   nativeBuildInputs = [ pkg-config makeWrapper ];
   # mpv.pc (for libmpv2-sys at build) + libmpv.so (DT_NEEDED at runtime).
