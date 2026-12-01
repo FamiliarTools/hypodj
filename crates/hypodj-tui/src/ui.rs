@@ -1473,6 +1473,20 @@ fn status_line(np: &NowPlaying, elapsed: Option<f64>, width: usize) -> String {
     // Narrower than `playing · 7:14 total`: the edge would clip the level first, so the
     // level moves to the front and the rest yields to it. The bare number is the floor
     // that still fits a three-column pane.
+    // Before that, the clock goes first: the transport word and the level still fit a
+    // rail (`playing · vol 100%`), and the word is what says the deck is alive.
+    let word = match np.state.as_deref() {
+        Some("play") => Some("playing"),
+        Some("pause") => Some("paused"),
+        Some("stop") => Some("stopped"),
+        _ => None,
+    };
+    if let (Some(v), Some(w)) = (volume, word) {
+        let line = format!("{w} \u{00b7} vol {v}%");
+        if text_cells(&line) <= width {
+            return line;
+        }
+    }
     if let Some(v) = volume {
         for line in [format!("vol {v}%"), format!("{v}%")] {
             if text_cells(&line) <= width {
@@ -5700,5 +5714,18 @@ mod album_grid_feel_tests {
             assert_eq!(b[(x, y)].bg, selection_style(bg, true).bg.unwrap(), "{w}x{h}");
             assert!(!b[(x, y)].modifier.contains(ratatui::style::Modifier::REVERSED), "{w}x{h}");
         }
+    }
+
+    /// A rail too narrow for the clock keeps the transport word beside the level:
+    /// "vol 100%" alone left the usability journeys unable to tell a live deck.
+    #[test]
+    fn a_narrow_rail_keeps_the_transport_word_with_the_level() {
+        let mut np = NowPlaying::default();
+        np.state = Some("play".into());
+        np.volume = Some(100);
+        np.duration = Some(180.0);
+        let line = status_line(&np, Some(5.0), 31);
+        assert_eq!(line, "playing \u{b7} vol 100%");
+        assert_eq!(status_line(&np, Some(5.0), 9), "vol 100%");
     }
 }
