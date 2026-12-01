@@ -4242,12 +4242,18 @@ fn render_list_tile(f: &mut Frame, rect: Rect) {
     let block = Block::default().borders(Borders::ALL).border_style(Style::default().quiet());
     let inner = block.inner(rect);
     f.render_widget(block, rect);
-    let words = ["on this device", "your arcs", "your lanes", "newest, recent"];
+    // Each shelf has a short form for a tile sized down to fill the grid's height;
+    // a word is never cut mid-way, the shorter form is used instead.
+    let words = [("on this device", "on device"), ("your arcs", "arcs"), ("your lanes", "lanes"), ("newest, recent", "newest")];
+    let width = inner.width as usize;
     let n = (inner.height as usize).min(words.len());
     let top = inner.y + (inner.height - n as u16) / 2;
     let lines: Vec<Line> = words[..n]
         .iter()
-        .map(|w| Line::from(Span::styled(*w, Style::default().quiet())))
+        .map(|(long, short)| {
+            let w = if text_cells(long) <= width { *long } else { *short };
+            Line::from(Span::styled(w, Style::default().quiet()))
+        })
         .collect();
     f.render_widget(
         Paragraph::new(lines).alignment(Alignment::Center),
@@ -5853,7 +5859,9 @@ mod album_grid_feel_tests {
         s.grid_art.insert("Lists".into(), Some(crate::art::AlbumArt::for_test_solid([200, 40, 40])));
         let out = text(&draw(&s, 180, 45)).join("\n");
         // The tile names what Shelves holds, the same words its listing uses.
-        assert!(out.contains("on this device") && out.contains("newest, recent"), "{out}");
+        // At this size the tile is narrow, so the short forms show, never a cut word.
+        assert!(out.contains("on device") && out.contains("newest"), "{out}");
+        assert!(!out.contains("on this de\u{2502}"), "no word cut at the frame:\n{out}");
         assert!(out.contains('\u{250c}'), "a framed tile:\n{out}");
     }
 
