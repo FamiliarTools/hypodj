@@ -17,6 +17,7 @@ mod menu;
 mod pump;
 mod sigil;
 mod state;
+mod support;
 mod ui;
 mod worker;
 
@@ -146,19 +147,38 @@ fn run() -> Result<(), MpdError> {
     // response lands within the first few poll cycles).
     request_refresh(&workers.req_tx, &mut state);
 
-    let res = event_loop(&mut terminal, &mut state, &workers);
+    // The client run is recorded at start (first_seen on a first run); the one
+    // mention's 60 s floor counts from here.
+    let mut sup = support::SupportUi::open_default(support::today());
+    let started = Instant::now();
+    let mut ctx = Local { sup: &mut sup, started, host: &host, port };
+    let res = event_loop(&mut terminal, &mut state, &workers, &mut ctx);
 
     teardown(&workers);
     restore_terminal(&mut terminal).ok();
     res
 }
 
+/// What the interactive loop alone holds for support and feedback: the support
+/// file's owner, the run's start (for the mention's 60 s floor), and the daemon's
+/// address (the feedback draft asks it for its version and, when ticked, the journal).
+struct Local<'a> {
+    sup: &'a mut support::SupportUi,
+    started: Instant,
+    host: &'a str,
+    port: u16,
+}
+
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     state: &mut TuiState,
     workers: &Workers,
+    local: &mut Local,
 ) -> Result<(), MpdError> {
     let req_tx = &workers.req_tx;
+    // The support fold re-reads a small file; once a second is plenty for a line
+    // that waits for a minute of silence anyway.
+    let mut last_support: Option<Instant> = None;
     let mut last_refresh = Instant::now();
     // The terminal title last emitted; sync only on change to avoid OSC spam on
     // every tick. Seeded to the setup_terminal() startup title.
@@ -252,6 +272,14 @@ fn event_loop(
         if quit {
             break;
         }
+        // Support and feedback need the terminal (the editor) or the support file, so
+        // they run here, never in `dispatch` (which the headless pump shares).
+        let (mine, intents): (Vec<Intent>, Vec<Intent>) = intents
+            .into_iter()
+            .partition(|i| matches!(i, Intent::Feedback | Intent::Supporter(_) | Intent::OpenUrl(_)));
+        for intent in mine {
+            run_local(terminal, state, local, &mut sixels, intent);
+        }
         if !intents.is_empty() {
             // Convert the coalesced intents into worker Reqs; the worker runs them off
             // the render path so a Subsonic-backed browse/enqueue never blocks input
@@ -293,6 +321,11 @@ fn event_loop(
         // Keep the album sigil in step: rebuild only when the album identity changes
         // (static, cached - never regenerated per frame).
         update_sigil(state);
+
+        if last_support.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            last_support = Some(Instant::now());
+            local.sup.fold(state, support::today(), local.started.elapsed().as_secs());
+        }
 
         // Safety net: an idle-push wake normally drives liveness, but a missed wake
         // or a silently-dropped command socket is caught here. request_refresh is
@@ -454,6 +487,9 @@ fn dispatch(
                     is_playing: state.now.state.as_deref() == Some("play"),
                 });
             }
+            // The interactive loop runs these itself (`run_local`): they need the
+            // terminal or the support file, which the headless pump never touches.
+            Intent::Feedback | Intent::Supporter(_) | Intent::OpenUrl(_) => {}
             Intent::Quit => {}
         }
     }
@@ -1084,6 +1120,105 @@ fn teardown(workers: &Workers) {
             let _ = h.shutdown(Shutdown::Both);
         }
     }
+}
+
+/// Run one support / feedback intent in the interactive loop.
+fn run_local(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    state: &mut TuiState,
+    local: &mut Local,
+    sixels: &mut ui::SixelScreen,
+    intent: Intent,
+) {
+    use hypodj_client::support::copy::{self, gui};
+    match intent {
+        Intent::Supporter(yes) => {
+            local.sup.set_supporter(state, yes, support::today());
+            state.open_support();
+            state.set_status(if yes { copy::THANKS } else { copy::FORGOTTEN });
+        }
+        Intent::OpenUrl(url) => {
+            if hypodj_app::support::open_uri(&url) {
+                state.set_status(gui::HANDED);
+            } else {
+                state.set_status(format!("{} {url}", gui::NO_HANDLER));
+            }
+        }
+        Intent::Feedback => {
+            match write_feedback(terminal, local, sixels) {
+                Ok(Some(text)) => state.open_draft(text),
+                Ok(None) => state.set_status("Nothing written; nothing sent."),
+                Err(e) => state.set_status(e),
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The feedback draft: the template in `$VISUAL`/`$EDITOR` with the TUI suspended
+/// (as `git commit` does), then the person's text plus, only if they ticked the box,
+/// the DJ's last actions scrubbed of anything naming the server. `Ok(None)` when they
+/// wrote nothing. The temp file is gone before this returns.
+fn write_feedback(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    local: &Local,
+    sixels: &mut ui::SixelScreen,
+) -> Result<Option<String>, String> {
+    use hypodj_client::feedback::{self, Context};
+    let editor = std::env::var("VISUAL")
+        .ok()
+        .or_else(|| std::env::var("EDITOR").ok())
+        .filter(|e| !e.trim().is_empty())
+        .ok_or_else(|| "set $EDITOR (or $VISUAL) to write feedback".to_string())?;
+    // A short-lived socket of its own: the version now, the journal later if asked.
+    let mut conn = hypodj_client::mpd::MpdConn::connect(local.host, local.port).ok();
+    let ctx = Context {
+        version: hypodj_build_info::version(env!("CARGO_PKG_VERSION"), option_env!("HYPODJ_BUILD_INFO")),
+        front_end: "dj-gui".into(),
+        daemon: conn.as_ref().map(|c| c.protocol_version().to_string()),
+        os: Context::os_name(std::fs::read_to_string("/etc/os-release").ok().as_deref(), std::env::consts::OS),
+        layout: terminal.size().ok().map(|s| format!("{}x{}", s.width, s.height)),
+    };
+    let file = std::env::temp_dir().join(format!("hypodj-feedback-{}.txt", std::process::id()));
+    std::fs::write(&file, feedback::template(&ctx)).map_err(|e| format!("could not write the draft: {e}"))?;
+    // Hand the terminal to the editor, then take it back whatever happened.
+    let _ = disable_raw_mode();
+    let _ = terminal.backend_mut().execute(LeaveAlternateScreen);
+    let _ = terminal.show_cursor();
+    // Through sh so an EDITOR with arguments (`code --wait`) works, as git does.
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("{editor} \"$1\""))
+        .arg("sh")
+        .arg(&file)
+        .status();
+    let _ = enable_raw_mode();
+    let _ = terminal.backend_mut().execute(EnterAlternateScreen);
+    let _ = terminal.clear();
+    sixels.invalidate();
+    let saved = std::fs::read_to_string(&file);
+    let _ = std::fs::remove_file(&file);
+    let saved = match (status, saved) {
+        (Ok(s), Ok(t)) if s.success() => t,
+        _ => return Err("the editor did not finish; nothing was sent".to_string()),
+    };
+    let edited = feedback::parse_edited(&saved);
+    if edited.is_untouched(&ctx) {
+        return Ok(None);
+    }
+    let journal: Vec<String> = match (&mut conn, edited.attach_journal) {
+        (Some(c), true) => c
+            .command("journal")
+            .map(|p| {
+                hypodj_client::model::parse_journal(&p)
+                    .into_iter()
+                    .map(|e| hypodj_app::support::scrub(&e.did))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    Ok(Some(feedback::final_text(&edited, &journal)))
 }
 
 fn setup_terminal() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {

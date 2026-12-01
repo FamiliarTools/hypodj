@@ -459,10 +459,15 @@ fn render_heard_overlay(f: &mut Frame, region: Rect, state: &TuiState) {
     // Title and close key both come from the panel kind, so the overlay can never
     // tell the human to press a letter that does not close what they are looking at.
     let (name, key) = (state.panel.title(), state.panel.close_key());
+    // The draft has no close letter: its chooser line says what every key does.
+    let closes = match state.panel {
+        crate::state::Panel::Feedback => "Esc discards".to_string(),
+        _ => format!("{key} closes"),
+    };
     let title = if max_scroll > 0 {
-        format!("{name} ({}/{})  j/k scroll  {key} closes", scroll + 1, max_scroll + 1)
+        format!("{name} ({}/{})  j/k scroll  {closes}", scroll + 1, max_scroll + 1)
     } else {
-        format!("{name}  {key} closes")
+        format!("{name}  {closes}")
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -4646,6 +4651,15 @@ fn render_command(f: &mut Frame, area: ratatui::layout::Rect, state: &TuiState) 
                 let lines: Vec<Line> =
                     rows.into_iter().map(|row| Line::from(Span::styled(row, style))).collect();
                 f.render_widget(Paragraph::new(lines), area);
+                return;
+            }
+            // The one support mention sits where the status line lives, plain text,
+            // nothing moved: it is a sentence, not an alert.
+            None if state.mention => {
+                f.render_widget(
+                    Paragraph::new(Line::from(hypodj_client::support::copy::MENTION)),
+                    area,
+                );
                 return;
             }
             None => {

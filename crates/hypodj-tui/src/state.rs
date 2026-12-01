@@ -597,6 +597,12 @@ pub enum Panel {
     /// The saved arcs and recent listening sessions, opened with `a`. A digit replays
     /// the keyed row ([`TuiState::arc_targets`]).
     Arcs,
+    /// The Support page, opened with `S` (or `?` then `S`, or `:support`). `o`/`m`
+    /// open the two links, `f` writes feedback, `d` says (or forgets) "I support it".
+    Support,
+    /// The finished feedback draft, read in full before the hand-off: `m` mail, `g`
+    /// GitHub issue, anything else discards. Nothing is sent from here.
+    Feedback,
 }
 
 impl Panel {
@@ -607,6 +613,8 @@ impl Panel {
             Panel::Journal => "Journal",
             Panel::Why => "Why",
             Panel::Arcs => "Arcs",
+            Panel::Support => "Support HypoDJ",
+            Panel::Feedback => "Feedback draft",
         }
     }
 
@@ -617,6 +625,9 @@ impl Panel {
             Panel::Journal => 'U',
             Panel::Why => 'w',
             Panel::Arcs => 'a',
+            Panel::Support => 'S',
+            // Any key but `m`/`g` discards; Esc is the one the title names.
+            Panel::Feedback => '\u{1b}',
         }
     }
 }
@@ -657,6 +668,13 @@ pub enum Intent {
     /// Translate a DJ View NL query via the Claude Code backend (on the dedicated CC
     /// worker thread, never the command socket), ending in a Confirm popup.
     Cc(String),
+    /// Write feedback: suspend the TUI for `$EDITOR` on a draft, then show it for the
+    /// mail / GitHub choice. Handled by the render loop, which owns the terminal.
+    Feedback,
+    /// The honour-system flag: `true` says "I support it", `false` forgets it.
+    Supporter(bool),
+    /// Hand a URL to the person's own browser or mail client (`xdg-open`).
+    OpenUrl(String),
     /// Leave the session.
     Quit,
 }
@@ -1219,6 +1237,16 @@ pub struct TuiState {
     /// The cached album sigil, rebuilt only when the album identity changes (static -
     /// never regenerated per frame).
     pub sigil: Option<crate::sigil::Sigil>,
+    /// The one unasked support mention is on the status line. Set only by
+    /// [`crate::support::SupportUi`] (which retires it on disk the moment it shows);
+    /// any key clears it, and `f` / `s` while it shows are its own two actions.
+    pub mention: bool,
+    /// The person said they support HypoDJ (honour system), as the support file says.
+    /// Decides which Support page variant opens.
+    pub supporter: bool,
+    /// The feedback text on show in the [`Panel::Feedback`] panel, the exact text the
+    /// hand-off would carry.
+    pub draft: Option<String>,
 }
 
 /// Perceptual floor / ceiling (dBFS) for the level normalize. Below the floor is
@@ -1313,6 +1341,9 @@ impl Default for TuiState {
             sixel_frame: RefCell::new(Vec::new()),
             truecolor: false,
             sigil: None,
+            mention: false,
+            supporter: false,
+            draft: None,
         }
     }
 }
@@ -1446,6 +1477,7 @@ impl TuiState {
         self.heard.reset();
         self.card = None;
         self.card_scroll.reset();
+        self.draft = None;
         self.card_uri = None;
         self.card_more.clear();
         self.card_art = None;
@@ -1537,6 +1569,48 @@ impl TuiState {
         self.arc_targets = targets;
     }
 
+    /// The Support page, in the variant for this person. Opened by `S`.
+    pub fn open_support(&mut self) {
+        use hypodj_client::support::copy::gui;
+        let row = |k: &str, what: &str, how: &str| format!("  {k}  {what:<28}  {how}");
+        let mut lines: Vec<String> = Vec::new();
+        if self.supporter {
+            lines.push(gui::SUPPORTER_INTRO.to_string());
+            lines.push(String::new());
+            lines.push(row("f", "send feedback", "opens a draft"));
+            lines.push(row(" ", gui::PORTAL, gui::PORTAL_WHERE));
+            lines.push(row("d", gui::FORGET, ""));
+        } else {
+            lines.extend(gui::PAGE_INTRO.lines().map(str::to_string));
+            lines.push(String::new());
+            lines.push(row("o", gui::PAY_ONCE, "opens the browser"));
+            lines.push(row("m", gui::MONTHLY, "opens the browser"));
+            lines.push(row("f", "send feedback", "opens a draft"));
+            lines.push(row("d", gui::I_SUPPORT, ""));
+            lines.push(String::new());
+            lines.push(gui::VENDOR_NOTE.to_string());
+        }
+        self.open_panel(Panel::Support, lines);
+    }
+
+    /// Show the finished feedback text for the hand-off choice. The panel holds the
+    /// whole text the URL would carry, so nothing leaves that was not on screen.
+    pub fn open_draft(&mut self, text: String) {
+        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+        lines.push(String::new());
+        lines.push(hypodj_client::support::copy::SEND_CHOOSER.to_string());
+        self.open_panel(Panel::Feedback, lines);
+        self.draft = Some(text);
+    }
+
+    /// A text input has focus: the `:` / `/` line, a confirm, the DJ ask line, or
+    /// the Find query. The one mention never appears over typing.
+    pub fn input_focused(&self) -> bool {
+        self.mode != Mode::Normal
+            || self.screen == Screen::Dj
+            || (self.screen == Screen::Find && self.find.focus == Focus::Query)
+    }
+
     fn open_panel(&mut self, panel: Panel, lines: Vec<String>) {
         if lines.is_empty() {
             return;
@@ -1584,6 +1658,26 @@ impl TuiState {
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Intent> {
         // Any keypress dismisses a stale banner; the action below may set a new one.
         self.clear_status();
+        // The one support mention: any key retires it (already written on show) AND
+        // does its normal job. Only `f` and `s`, while it shows on a plain Normal
+        // screen, are its own: tell me, support it.
+        if std::mem::take(&mut self.mention)
+            && self.mode == Mode::Normal
+            && self.menu.is_none()
+            && !self.help_open
+            && !self.heard_open
+            && self.card.is_none()
+            && key.modifiers.is_empty()
+        {
+            match key.code {
+                KeyCode::Char('f') => return Some(Intent::Feedback),
+                KeyCode::Char('s') => {
+                    self.open_support();
+                    return None;
+                }
+                _ => {}
+            }
+        }
         let fkey = self.mode == Mode::Normal && matches!(key.code, KeyCode::F(1..=5));
         let out = match self.mode {
             Mode::Normal => self.key_normal(key),
@@ -1623,6 +1717,12 @@ impl TuiState {
                     self.help_open = false;
                     self.help.reset();
                 }
+                // `?` then `S`: the About group's one entry, reachable from the help.
+                KeyCode::Char('S') => {
+                    self.help_open = false;
+                    self.help.reset();
+                    self.open_support();
+                }
                 // Every other key either scrolls or is swallowed, which is what makes
                 // this a true modal.
                 code => {
@@ -1635,6 +1735,14 @@ impl TuiState {
         // its own letter, Esc or q close it, j/k/PgUp/PgDn scroll. A ledger takes longer
         // to read than the next keypress, so it must NOT be dismissed by any key the way
         // a one-line banner is.
+        if self.heard_open && self.panel == Panel::Feedback {
+            return self.key_feedback(key);
+        }
+        if self.heard_open && self.panel == Panel::Support {
+            if let Some(out) = self.key_support(key) {
+                return out;
+            }
+        }
         if self.heard_open {
             // Offsets clamped against the renderer's measured max, same as help.
             match key.code {
@@ -1962,7 +2070,60 @@ impl TuiState {
                 self.help_open = true;
                 None
             }
+            Act::Support => {
+                self.open_support();
+                None
+            }
             Act::Quit => Some(Intent::Quit),
+        }
+    }
+
+    /// The Support page's own keys. `Some(out)` when the key was one of them; `None`
+    /// lets the shared panel keys (its letter, Esc, q, scrolling) handle it.
+    fn key_support(&mut self, key: KeyEvent) -> Option<Option<Intent>> {
+        use hypodj_client::support::copy::gui;
+        if !key.modifiers.is_empty() {
+            return None;
+        }
+        let out = match key.code {
+            KeyCode::Char('o') if !self.supporter => Intent::OpenUrl(gui::PAY_ONCE_URL.to_string()),
+            KeyCode::Char('m') if !self.supporter => Intent::OpenUrl(gui::MONTHLY_URL.to_string()),
+            KeyCode::Char('f') => Intent::Feedback,
+            KeyCode::Char('d') => Intent::Supporter(!self.supporter),
+            _ => return None,
+        };
+        self.heard_open = false;
+        self.heard.reset();
+        Some(Some(out))
+    }
+
+    /// The draft panel: `m` mail, `g` GitHub issue, scroll keys scroll, anything else
+    /// discards. The URL is built here from the text on screen, so what is handed
+    /// over is exactly what was read.
+    fn key_feedback(&mut self, key: KeyEvent) -> Option<Intent> {
+        use hypodj_client::feedback;
+        let plain = key.modifiers.is_empty();
+        let url = match key.code {
+            KeyCode::Char('m') if plain => self.draft.as_deref().map(feedback::mailto_url),
+            KeyCode::Char('g') if plain => self.draft.as_deref().map(feedback::issue_url),
+            KeyCode::Char('j' | 'k') | KeyCode::Up | KeyCode::Down | KeyCode::PageUp
+            | KeyCode::PageDown | KeyCode::Char(' ')
+                if plain || !matches!(key.code, KeyCode::Char(_)) =>
+            {
+                self.heard.on_key(key.code);
+                return None;
+            }
+            _ => None,
+        };
+        self.heard_open = false;
+        self.heard.reset();
+        self.draft = None;
+        match url {
+            Some(u) => Some(Intent::OpenUrl(u)),
+            None => {
+                self.set_status("Discarded; nothing sent.");
+                None
+            }
         }
     }
 
@@ -2970,6 +3131,22 @@ impl TuiState {
     /// verb goes to Command and a phrase goes to NL - one routing source.
     fn submit(&mut self) -> Option<Intent> {
         let words: Vec<String> = self.input.split_whitespace().map(str::to_string).collect();
+        // `support` and `feedback` are the person going there: intercepted before
+        // route(), so a request about money or a message never reaches the translator.
+        match words.as_slice() {
+            [w] if w == "support" => {
+                self.mode = Mode::Normal;
+                self.input.clear();
+                self.open_support();
+                return None;
+            }
+            [w] if w == "feedback" => {
+                self.mode = Mode::Normal;
+                self.input.clear();
+                return Some(Intent::Feedback);
+            }
+            _ => {}
+        }
         let action = route(&words);
         self.mode = Mode::Normal;
         self.input.clear();
