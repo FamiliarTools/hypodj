@@ -1829,8 +1829,8 @@ impl TuiState {
         // removed from dispatch while a row still advertises it - so help and behavior
         // can never drift. Keys with no row (Backspace, a freed `f`) fall through to a
         // safe no-op.
-        if let Some(()) = self.key_grid(key) {
-            return None;
+        if let Some(intent) = self.key_grid(key) {
+            return intent;
         }
         if let Some(act) = keymap::match_key(key, self.screen) {
             return self.apply_act(act);
@@ -1854,13 +1854,13 @@ impl TuiState {
         }
     }
 
-    /// The Albums cover grid's 2D cursor: Left/Right step a cell, j/k and Up/Down a
-    /// row. Claimed HERE, before the keymap, because in the list Left/Right mean
-    /// back/drill and j/k move over `active_browse()` - and only the Albums browse is
-    /// ever moved, never the queue cursor. `h`/`l` keep their list meaning (back out,
-    /// open) and Enter still plays, so the grid changes how the cursor MOVES and
-    /// nothing about what a key DOES to an album.
-    fn key_grid(&mut self, key: KeyEvent) -> Option<()> {
+    /// The Albums cover grid's keys. Claimed HERE, before the keymap, because in the
+    /// list `h`/`l` and Left/Right mean back/drill and Enter plays - and only the Albums
+    /// browse is ever moved, never the queue cursor. In the grid all four directions
+    /// move (h/j/k/l like the arrows), Enter opens the album under the cursor, and
+    /// Alt+Enter (or Shift+Enter where the terminal reports it) plays it unopened.
+    /// Back out of an opened album stays `h` / Left / Esc: that view is a list.
+    fn key_grid(&mut self, key: KeyEvent) -> Option<Option<Intent>> {
         // `grid_cols` is 0 whenever the last frame drew the LIST (a small terminal),
         // and then these keys keep their list meaning.
         if self.screen != Screen::Albums
@@ -1870,10 +1870,15 @@ impl TuiState {
             return None;
         }
         // Read from the same table the `?` overlay renders, so the two cannot drift.
-        let (dx, dy) = keymap::grid_step(key)?;
-        let down = self.server_down();
-        self.albums.grid_move_active(dx, dy, down);
-        Some(())
+        Some(match keymap::grid_action(key)? {
+            keymap::GridDo::Step(dx, dy) => {
+                let down = self.server_down();
+                self.albums.grid_move_active(dx, dy, down);
+                None
+            }
+            keymap::GridDo::Open => self.open_selected(),
+            keymap::GridDo::Play => self.enter_action(),
+        })
     }
 
     /// Execute a resolved [`keymap::Act`]. The ONE place a normal-mode binding turns
@@ -3690,12 +3695,13 @@ mod tests {
                     KeyMatch::Ctrl(c) => KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
                     KeyMatch::Code(code) => KeyEvent::new(code, KeyModifiers::NONE),
                 };
-                assert_eq!(crate::keymap::grid_step(key), Some(g.step), "{m:?}");
+                let key = KeyEvent::new(key.code, key.modifiers | g.with);
+                assert_eq!(crate::keymap::grid_action(key), Some(g.does), "{m:?}");
             }
         }
         // A Ctrl-arrow is not a grid key.
         assert_eq!(
-            crate::keymap::grid_step(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL)),
+            crate::keymap::grid_action(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL)),
             None
         );
     }
@@ -5088,15 +5094,28 @@ mod tests {
     }
 
     #[test]
-    fn grid_keeps_l_as_open_and_enter_as_play() {
+    fn grid_moves_with_hjkl_enter_opens_alt_enter_plays() {
         let mut s = TuiState::new();
         s.screen = Screen::Albums;
-        s.albums.rows = album_rows(3);
+        s.albums.rows = album_rows(6);
         s.albums.grid_cols.set(3);
         s.albums.selected = 1;
-        // `l` still opens the album under the cursor, exactly as in the list.
-        let opened = s.handle_key(ch('l'));
-        assert_eq!(opened, Some(Intent::BrowseInto("album/1".into())));
+        // h / l move like the arrows: the grid has four directions, not two.
+        assert_eq!(s.handle_key(ch('l')), None);
+        assert_eq!(s.albums.selected, 2);
+        assert_eq!(s.handle_key(ch('h')), None);
+        assert_eq!(s.albums.selected, 1);
+        // Enter looks into the album under the cursor.
+        assert_eq!(s.handle_key(key(KeyCode::Enter)), Some(Intent::BrowseInto("album/1".into())));
+        // Alt+Enter (and Shift+Enter, where reported) plays it without opening it.
+        for m in [KeyModifiers::ALT, KeyModifiers::SHIFT] {
+            assert_eq!(
+                s.handle_key(KeyEvent::new(KeyCode::Enter, m)),
+                Some(Intent::Enqueue { uri: "album/1".into(), play: true }),
+                "{m:?}"
+            );
+        }
+        assert_eq!(s.selected, 0, "the queue cursor never moved");
     }
 
     #[test]

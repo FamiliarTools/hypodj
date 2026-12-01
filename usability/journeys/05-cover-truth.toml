@@ -16,7 +16,7 @@ script = [
   "key F2",
   "wait 6",
   "key Right",
-  "key Enter",
+  "key M-Enter",
   "key Right",
   "key Space",
   "wait 10",

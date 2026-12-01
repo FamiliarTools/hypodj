@@ -13,7 +13,7 @@ script = [
   "key Right",
   "key j",
   "snap moved",
-  "key l",
+  "key Enter",
   "wait 4",
   "snap opened",
 ]
@@ -65,7 +65,7 @@ severity = "S0"
 truth = ["status.playlistlength == 0"]
 
 [[check]]
-name = "l opens the album the cursor named"
+name = "Enter opens the album the cursor named"
 severity = "S0"
 sizes = ["129x40"]
 screen_require_any = ["Slack Water 05"]

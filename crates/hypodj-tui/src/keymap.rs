@@ -323,31 +323,59 @@ pub const VIEW_KEYS: &[ViewKey] = &[
     ViewKey { view: HelpView::Info, matchers: &[Char('?')], keys: "?", help: "this help" },
 ];
 
-/// The Albums COVER GRID's 2D cursor. A table rather than a match so the dispatch
+/// What a cover-grid key does. Movement is a step; Enter opens the album under the
+/// cursor (the grid is a place to look into, so the plain activation key looks in),
+/// and Alt+Enter or Shift+Enter plays it without opening it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridDo {
+    Step(i32, i32),
+    Open,
+    Play,
+}
+
+/// The Albums COVER GRID's keys. A table rather than a match so the dispatch
 /// (`TuiState::key_grid`) and the help overlay read the same rows: what `?` says the
-/// grid does is what the grid does.
+/// grid does is what the grid does. `with` names a modifier the key must carry
+/// (Shift+Enter only arrives on terminals that report it; Alt+Enter arrives as
+/// ESC CR on every terminal, so it is the portable spelling of the same gesture).
 pub struct GridKey {
     pub matchers: &'static [KeyMatch],
+    pub with: KeyModifiers,
     pub keys: &'static str,
-    pub step: (i32, i32),
+    pub does: GridDo,
     pub help: &'static str,
 }
 
+const NO_MOD: KeyModifiers = KeyModifiers::NONE;
+
 pub const GRID_KEYS: &[GridKey] = &[
-    GridKey { matchers: &[Code(KeyCode::Left)], keys: "left", step: (-1, 0), help: "previous cover" },
-    GridKey { matchers: &[Code(KeyCode::Right)], keys: "right", step: (1, 0), help: "next cover" },
-    GridKey { matchers: &[Char('j'), Code(KeyCode::Down), Ctrl('n')], keys: "j / down / C-n", step: (0, 1), help: "cover row below" },
-    GridKey { matchers: &[Char('k'), Code(KeyCode::Up), Ctrl('p')], keys: "k / up / C-p", step: (0, -1), help: "cover row above" },
+    GridKey { matchers: &[Char('h'), Code(KeyCode::Left)], with: NO_MOD, keys: "h / left", does: GridDo::Step(-1, 0), help: "previous cover" },
+    GridKey { matchers: &[Char('l'), Code(KeyCode::Right)], with: NO_MOD, keys: "l / right", does: GridDo::Step(1, 0), help: "next cover" },
+    GridKey { matchers: &[Char('j'), Code(KeyCode::Down), Ctrl('n')], with: NO_MOD, keys: "j / down / C-n", does: GridDo::Step(0, 1), help: "cover row below" },
+    GridKey { matchers: &[Char('k'), Code(KeyCode::Up), Ctrl('p')], with: NO_MOD, keys: "k / up / C-p", does: GridDo::Step(0, -1), help: "cover row above" },
+    GridKey { matchers: &[Code(KeyCode::Enter)], with: KeyModifiers::ALT, keys: "alt+enter", does: GridDo::Play, help: "play the album without opening it" },
+    GridKey { matchers: &[Code(KeyCode::Enter)], with: KeyModifiers::SHIFT, keys: "shift+enter", does: GridDo::Play, help: "the same, where the terminal reports shift" },
+    GridKey { matchers: &[Code(KeyCode::Enter)], with: NO_MOD, keys: "enter", does: GridDo::Open, help: "open the album" },
 ];
 
-/// The grid step for `key`, if it is a grid key. A `Code` matcher never fires with
-/// Ctrl held, so a Ctrl-arrow keeps whatever meaning the shared table gives it.
-pub fn grid_step(key: KeyEvent) -> Option<(i32, i32)> {
+/// The grid action for `key`, if it is a grid key. A `Code` matcher never fires with
+/// Ctrl held, so a Ctrl-arrow keeps whatever meaning the shared table gives it. A
+/// row with a modifier needs it; a plain row refuses Alt and Shift on a non-char key,
+/// so Alt+Enter can never also open.
+pub fn grid_action(key: KeyEvent) -> Option<GridDo> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt_shift = KeyModifiers::ALT | KeyModifiers::SHIFT;
     GRID_KEYS
         .iter()
-        .find(|g| g.matchers.iter().any(|m| !(ctrl && matches!(m, Code(_))) && m.matches(key)))
-        .map(|g| g.step)
+        .find(|g| {
+            let mods_ok = if g.with.is_empty() {
+                matches!(key.code, KeyCode::Char(_)) || !key.modifiers.intersects(alt_shift)
+            } else {
+                key.modifiers.contains(g.with)
+            };
+            mods_ok && g.matchers.iter().any(|m| !(ctrl && matches!(m, Code(_))) && m.matches(key))
+        })
+        .map(|g| g.does)
 }
 
 /// Resolve a key event to its Act, honoring the readline-first ordering (a Ctrl chord

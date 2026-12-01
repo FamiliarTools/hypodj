@@ -69,6 +69,11 @@ enum Step {
 
 fn parse_key(name: &str) -> Result<KeyEvent, String> {
     let plain = |c| KeyEvent::new(c, KeyModifiers::NONE);
+    // `M-<key>`: the key with Alt held, as a terminal sends ESC then the key.
+    if let Some(rest) = name.strip_prefix("M-") {
+        let k = parse_key(rest)?;
+        return Ok(KeyEvent::new(k.code, k.modifiers | KeyModifiers::ALT));
+    }
     if let Some(rest) = name.strip_prefix("C-") {
         let mut it = rest.chars();
         return match (it.next(), it.next()) {
