@@ -22,6 +22,8 @@ ApplicationWindow {
     readonly property var albumsv: backend.albums ? JSON.parse(backend.albums) : ({ "rows": [], "note": "Loading albums" })
     readonly property var albumv: backend.album ? JSON.parse(backend.album) : ({ "title": "", "uri": "", "rows": [] })
     readonly property var searchv: backend.search ? JSON.parse(backend.search) : null
+    // Support and feedback words, all from hypodj_client's copy module.
+    readonly property var words: backend.words ? JSON.parse(backend.words) : ({})
     // The room's lightness, read from the colour the host style actually paints the
     // window with (Fusion and Breeze take it from the palette; Material sets it from
     // its own theme without touching the palette): the instrument follows it.
@@ -38,7 +40,20 @@ ApplicationWindow {
         // one supersedes, so the open dialog simply takes the newer token and body.
         onConfirmPlan: (token, body) => { planDialog.token = token; planDialog.body = body; planDialog.open() }
         onConfirmCommand: (command, question) => { clearDialog.command = command; clearDialog.title = question; clearDialog.open() }
+        onFeedbackReady: (context, journal) => feedbackDialog.begin(context, journal)
+        // A new snapshot may be the resting moment the mention waits for.
+        onNowChanged: win.considerMention()
     }
+
+    // The one unasked mention: only when stopped with nothing left, after a
+    // minute open, never over a focused text field. The 60 s floor can pass with
+    // no snapshot arriving, so look again now and then.
+    function considerMention() {
+        const f = win.activeFocusItem
+        backend.considerMention(!!f && (f instanceof TextField || f instanceof TextArea))
+    }
+    Timer { interval: 10000; repeat: true; running: true; onTriggered: win.considerMention() }
+    function openFeedback() { backend.requestFeedback(win.width + "x" + win.height) }
 
     Component.onCompleted: {
         backend.setRoom(roomDark, false)
@@ -47,6 +62,26 @@ ApplicationWindow {
     }
 
     header: ToolBar {
+        // The hamburger menu: support and feedback above About.
+        ToolButton {
+            id: menuButton
+            text: "☰"
+            Accessible.name: "Main Menu"
+            ToolTip.visible: hovered
+            ToolTip.text: "Main Menu"
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            z: 1
+            onClicked: mainMenu.open()
+            Menu {
+                id: mainMenu
+                y: menuButton.height
+                MenuItem { text: win.words.menuSupport; onTriggered: supportDialog.open() }
+                MenuItem { text: win.words.menuFeedback; onTriggered: win.openFeedback() }
+                MenuSeparator {}
+                MenuItem { text: "About HypoDJ"; onTriggered: aboutDialog.open() }
+            }
+        }
         ColumnLayout {
             anchors.fill: parent
             spacing: 0
@@ -200,6 +235,28 @@ ApplicationWindow {
                 wrapMode: Text.Wrap
                 horizontalAlignment: Text.AlignHCenter
                 font.bold: true
+            }
+        }
+
+        // The one mention. Inline, not a popup: it waits for the person and never
+        // times out on them. Closing it or either action is final (it is retired
+        // the moment it shows).
+        Pane {
+            id: mentionBar
+            visible: backend.mention
+            Layout.fillWidth: true
+            RowLayout {
+                anchors.fill: parent
+                Label { text: win.words.mentionTitle || ""; font.bold: true; Layout.fillWidth: true }
+                Button { text: win.words.mentionTell || ""; flat: true; onClicked: { backend.hideMention(); win.openFeedback() } }
+                Button { text: win.words.mentionSupport || ""; highlighted: true; onClicked: { backend.hideMention(); supportDialog.open() } }
+                ToolButton {
+                    text: "✕"
+                    Accessible.name: win.words.close || "Close"
+                    ToolTip.visible: hovered
+                    ToolTip.text: win.words.close || "Close"
+                    onClicked: backend.hideMention()
+                }
             }
         }
 
@@ -504,6 +561,215 @@ ApplicationWindow {
         }
     }
 
+    // Support HypoDJ: the page in pieces, the two links, feedback, and the
+    // honour-system button (or, for a supporter, thanks and its undo).
+    Dialog {
+        id: supportDialog
+        title: win.words.menuSupport || ""
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(460, win.width - 24)
+        ColumnLayout {
+            width: parent.width
+            spacing: 12
+            Label {
+                text: backend.supporter ? win.words.supporterIntro : win.words.intro
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+                Layout.fillWidth: true
+            }
+            Repeater {
+                model: backend.supporter ? [] : [[win.words.payOnce, win.words.payOnceUrl], [win.words.monthly, win.words.monthlyUrl]]
+                ItemDelegate {
+                    required property var modelData
+                    text: modelData[0] + "  \u2197"
+                    Accessible.name: modelData[0]
+                    ToolTip.visible: hovered
+                    ToolTip.text: modelData[1]
+                    Layout.fillWidth: true
+                    onClicked: backend.openUrl(modelData[1])
+                }
+            }
+            Label {
+                visible: backend.supporter
+                text: (win.words.portal || "") + ": " + (win.words.portalWhere || "")
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+            ItemDelegate {
+                text: (win.words.menuFeedback || "") + "  \u203a"
+                Layout.fillWidth: true
+                onClicked: { supportDialog.close(); win.openFeedback() }
+            }
+            Label {
+                visible: !backend.supporter
+                text: win.words.vendor || ""
+                opacity: 0.7
+                font.pointSize: Math.max(1, Qt.application.font.pointSize - 1)
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+            Button {
+                text: backend.supporter ? win.words.forget : win.words.iSupport
+                Layout.alignment: Qt.AlignHCenter
+                onClicked: {
+                    if (backend.supporter) backend.forgetSupporter(); else backend.markSupporter()
+                    supportDialog.close()
+                }
+            }
+        }
+        footer: DialogButtonBox {
+            Button { text: win.words.close || "Close"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole }
+        }
+    }
+
+    // Send Feedback: the included context (read-only, expandable), the person's
+    // words, the journal opt-in showing exactly what it would attach, and the two
+    // hand-offs, each behind a confirm. Nothing is sent from here.
+    Dialog {
+        id: feedbackDialog
+        property string context: ""
+        property string journal: ""
+        title: win.words.menuFeedback || ""
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(560, win.width - 24)
+        function begin(ctx, jr) {
+            context = ctx
+            journal = jr
+            draft.text = ""
+            attach.checked = false
+            showContext.checked = false
+            open()
+        }
+        ColumnLayout {
+            width: parent.width
+            spacing: 10
+            Label { text: win.words.draftNote || ""; opacity: 0.7; wrapMode: Text.Wrap; Layout.fillWidth: true }
+            Switch { id: showContext; text: win.words.included || "" }
+            Label {
+                visible: showContext.checked
+                text: feedbackDialog.context
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+                Layout.leftMargin: 12
+            }
+            Label { text: win.words.prompt || ""; font.bold: true }
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 150
+                TextArea {
+                    id: draft
+                    wrapMode: TextEdit.Wrap
+                    Accessible.name: win.words.prompt || ""
+                }
+            }
+            CheckBox { id: attach; text: win.words.journalBox || "" }
+            Label {
+                visible: attach.checked
+                text: feedbackDialog.journal === "" ? win.words.journalNone : feedbackDialog.journal.split("\n").map(l => "- " + l).join("\n")
+                textFormat: Text.PlainText
+                opacity: 0.7
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignHCenter
+                spacing: 12
+                Button {
+                    text: win.words.sendMail || ""
+                    highlighted: true
+                    enabled: draft.text.trim() !== ""
+                    onClicked: handoff.ask(true)
+                }
+                Button {
+                    text: win.words.sendIssue || ""
+                    enabled: draft.text.trim() !== ""
+                    onClicked: handoff.ask(false)
+                }
+            }
+        }
+        footer: DialogButtonBox {
+            Button { text: win.words.cancel || "Cancel"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole }
+        }
+    }
+
+    // The explicit confirm before the draft leaves the app for the person's own
+    // mail app or browser.
+    Dialog {
+        id: handoff
+        property string url: ""
+        property bool failed: false
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(440, win.width - 24)
+        function ask(mail) {
+            url = backend.feedbackUrl(mail, draft.text, attach.checked)
+            if (url === "") return
+            failed = false
+            title = mail ? win.words.confirmMail : win.words.confirmIssue
+            open()
+        }
+        Label {
+            width: parent.width
+            text: handoff.failed ? handoff.url : win.words.confirmBody || ""
+            textFormat: Text.PlainText
+            wrapMode: Text.WrapAnywhere
+        }
+        footer: DialogButtonBox {
+            Button { text: handoff.failed ? (win.words.close || "Close") : (win.words.cancel || "Cancel"); DialogButtonBox.buttonRole: DialogButtonBox.RejectRole }
+            Button {
+                visible: !handoff.failed
+                text: win.words.open || "Open"
+                highlighted: true
+                DialogButtonBox.buttonRole: DialogButtonBox.ApplyRole
+                onClicked: {
+                    if (backend.openUrl(handoff.url)) {
+                        handoff.close()
+                        feedbackDialog.close()
+                        backend.reply = win.words.handed
+                        replyCard.visible = true
+                    } else {
+                        handoff.failed = true
+                        handoff.title = win.words.noHandler
+                    }
+                }
+            }
+        }
+    }
+
+    Dialog {
+        id: aboutDialog
+        title: "About HypoDJ"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(420, win.width - 24)
+        ColumnLayout {
+            width: parent.width
+            spacing: 8
+            Label { text: "HypoDJ " + (win.words.version || ""); font.bold: true }
+            Label {
+                text: "A listening companion: your Subsonic library, played by a daemon you can talk to."
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+            Label { text: "Guilherme Fontes \u00b7 FSL-1.1-MIT"; opacity: 0.7 }
+            Repeater {
+                model: [["Website", "https://github.com/FamiliarTools/hypodj"], ["Report an Issue", "https://github.com/FamiliarTools/hypodj/issues"], [win.words.payOnce, win.words.payOnceUrl], [win.words.monthly, win.words.monthlyUrl]]
+                ItemDelegate {
+                    required property var modelData
+                    text: modelData[0] + "  \u2197"
+                    Layout.fillWidth: true
+                    onClicked: backend.openUrl(modelData[1])
+                }
+            }
+        }
+        footer: DialogButtonBox {
+            Button { text: win.words.close || "Close"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole }
+        }
+    }
+
     // Headless proof hook: with DJQ_SCREENSHOT=<png> show DJQ_PAGE (playing, albums,
     // album, search), optionally run DJQ_SEARCH or DJQ_ASK, grab the whole window
     // after DJQ_SETTLE seconds and quit. It reads the window's own frame, never the
@@ -520,8 +786,24 @@ ApplicationWindow {
             if (s !== "") searchField.text = s
             const a = backend.env("DJQ_ASK")
             if (a !== "") backend.ask(a)
+            // DJQ_OPEN: support | feedback | about (DJQ_FEEDBACK_BODY prefills,
+            // DJQ_FEEDBACK_JOURNAL ticks the box).
+            const o = backend.env("DJQ_OPEN")
+            if (o === "support") supportDialog.open()
+            else if (o === "about") aboutDialog.open()
+            else if (o === "feedback") win.openFeedback()
+            if (o === "feedback") fillDraft.start()
             if (page === "album") openFirst.start()
             shoot.start()
+        }
+    }
+    Timer {
+        id: fillDraft
+        interval: 1500
+        onTriggered: {
+            draft.text = backend.env("DJQ_FEEDBACK_BODY")
+            if (backend.env("DJQ_FEEDBACK_JOURNAL") !== "") attach.checked = true
+            showContext.checked = true
         }
     }
     Timer {

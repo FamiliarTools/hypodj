@@ -10,4 +10,5 @@ description = "The toolkit-free half of the HypoDJ desktop apps (djg, djq): view
 # word or a request. Over hypodj-client only: it must NEVER depend on hypodj-core.
 [dependencies]
 hypodj-client = { path = "../hypodj-client" }
+hypodj-build-info = { path = "../hypodj-build-info" }
 async-channel = "2"

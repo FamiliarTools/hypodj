@@ -65,6 +65,52 @@ You support HypoDJ. Thank you.
     pub const MAIL_SUBJECT: &str = "HypoDJ feedback";
     pub const ISSUE_REPO: &str = "FamiliarTools/hypodj";
     pub const ISSUE_TITLE: &str = "Feedback";
+
+    /// The window front ends (djg, djq) lay the same page out as a dialog: the
+    /// same words as [`PAGE`] / [`PAGE_SUPPORTER`], in pieces (a test keeps them
+    /// in step).
+    pub mod gui {
+        pub const MENU_SUPPORT: &str = "Support HypoDJ";
+        pub const MENU_FEEDBACK: &str = "Send Feedback";
+        pub const PAGE_INTRO: &str = "\
+HypoDJ is built by one person, in the open.
+The source is yours to run. Paying keeps the work going:
+the updates, the research, the next idea.";
+        pub const PAY_ONCE: &str = "pay once, what you want";
+        pub const PAY_ONCE_URL: &str = "https://hypodj.familiartools.tech/#get";
+        pub const MONTHLY: &str = "EUR 4 a month";
+        pub const MONTHLY_URL: &str = "https://hypodj.familiartools.tech/#support";
+        pub const VENDOR_NOTE: &str =
+            "(Familiar Tools sells it through Polar, which handles VAT and invoices.)";
+        pub const SUPPORTER_INTRO: &str = "You support HypoDJ. Thank you.";
+        pub const PORTAL: &str = "manage your support";
+        pub const PORTAL_WHERE: &str = "polar.sh customer portal";
+        /// The honour-system button (`djc support done`).
+        pub const I_SUPPORT: &str = "I already support it";
+        /// Its undo (`djc support undo`).
+        pub const FORGET: &str = "Forget that";
+        /// The one unasked mention, as a banner title and its two actions.
+        pub const MENTION_TITLE: &str = "Liking HypoDJ?";
+        pub const MENTION_TELL: &str = "Tell me";
+        pub const MENTION_SUPPORT: &str = "Support it";
+        /// The feedback dialog.
+        pub const DRAFT_NOTE: &str = "Edit anything. Nothing is sent until you choose mail or GitHub, \
+and then your own app sends it.";
+        pub const CONTEXT_LABEL: &str = "Included";
+        pub const JOURNAL_BOX: &str = "Attach the DJ's last 5 actions (what it did and why)";
+        pub const JOURNAL_NONE: &str = "The player gave no actions to attach.";
+        pub const SEND_MAIL: &str = "Send by Mail";
+        pub const SEND_ISSUE: &str = "Open GitHub Issue";
+        /// The explicit confirm before the hand-off.
+        pub const CONFIRM_MAIL: &str = "Open this draft in your mail app?";
+        pub const CONFIRM_ISSUE: &str = "Open this draft as a GitHub issue in your browser?";
+        pub const CONFIRM_BODY: &str = "Nothing is sent until you send it from there.";
+        pub const HANDED: &str = "Handed over; send it from there.";
+        pub const NO_HANDLER: &str = "No mail app or browser took it. Open this yourself:";
+        pub const OPEN: &str = "Open";
+        pub const CANCEL: &str = "Cancel";
+        pub const CLOSE: &str = "Close";
+    }
 }
 
 /// Distinct listening days before the mention is due (Guilherme's to tune).
@@ -504,6 +550,21 @@ mod tests {
         assert_eq!(page(None), copy::PAGE);
         s.mark_supporter(day(0));
         assert_eq!(page(Some(&s)), copy::PAGE_SUPPORTER);
+    }
+
+    /// The window copy is the text copy in pieces: approving one approves both.
+    #[test]
+    fn gui_pieces_match_the_page() {
+        use copy::gui;
+        for piece in [gui::PAGE_INTRO, gui::PAY_ONCE, gui::MONTHLY, gui::VENDOR_NOTE] {
+            assert!(copy::PAGE.contains(piece), "{piece}");
+        }
+        for url in [gui::PAY_ONCE_URL, gui::MONTHLY_URL] {
+            assert!(copy::PAGE.contains(url.trim_start_matches("https://")), "{url}");
+        }
+        assert!(copy::PAGE_SUPPORTER.contains(gui::SUPPORTER_INTRO));
+        assert!(copy::PAGE_SUPPORTER.contains(gui::PORTAL));
+        assert!(copy::PAGE_SUPPORTER.contains(gui::PORTAL_WHERE));
     }
 
     fn tmpdir(tag: &str) -> PathBuf {

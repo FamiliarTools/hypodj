@@ -39,6 +39,12 @@ pub mod qobject {
         #[qproperty(QString, instrument)]
         /// HypoDJ's last reply; QML shows it in the reply card above the ask entry.
         #[qproperty(QString, reply)]
+        /// Every support and feedback word, as JSON (hypodj_client copy::gui).
+        #[qproperty(QString, words)]
+        /// The person said they support (honour system).
+        #[qproperty(bool, supporter)]
+        /// The one unasked mention is on screen.
+        #[qproperty(bool, mention)]
         type Backend = super::BackendRust;
 
         /// A plan echoed and waiting: QML asks, then calls `confirm` or `cancel`.
@@ -58,6 +64,11 @@ pub mod qobject {
         #[qsignal]
         #[cxx_name = "albumOpened"]
         fn album_opened(self: Pin<&mut Backend>);
+        /// The feedback draft's context line and the journal it would attach
+        /// (newline separated, newest first; empty when none).
+        #[qsignal]
+        #[cxx_name = "feedbackReady"]
+        fn feedback_ready(self: Pin<&mut Backend>, context: QString, journal: QString);
 
         #[qinvokable]
         unsafe fn start(self: Pin<&mut Backend>, window: *mut QQuickWindow);
@@ -89,6 +100,33 @@ pub mod qobject {
         fn env(self: &Backend, name: &QString) -> QString;
         #[qinvokable]
         fn screenshot(self: &Backend, path: &QString) -> bool;
+        /// Open Send Feedback: asks the daemon for its version and journal, then
+        /// `feedbackReady`. `layout` is the window size.
+        #[qinvokable]
+        #[cxx_name = "requestFeedback"]
+        fn request_feedback(self: Pin<&mut Backend>, layout: &QString);
+        /// The hand-off URL for the draft, or empty when nothing was written.
+        #[qinvokable]
+        #[cxx_name = "feedbackUrl"]
+        fn feedback_url(self: &Backend, mail: bool, body: &QString, attach: bool) -> QString;
+        /// Hand a URL to the person's own browser or mail app. False: no handler.
+        #[qinvokable]
+        #[cxx_name = "openUrl"]
+        fn open_url(self: &Backend, url: &QString) -> bool;
+        #[qinvokable]
+        #[cxx_name = "markSupporter"]
+        fn mark_supporter(self: Pin<&mut Backend>);
+        #[qinvokable]
+        #[cxx_name = "forgetSupporter"]
+        fn forget_supporter(self: Pin<&mut Backend>);
+        /// Look again whether the mention is due (QML's timer; `typing` is a
+        /// focused text field).
+        #[qinvokable]
+        #[cxx_name = "considerMention"]
+        fn consider_mention(self: Pin<&mut Backend>, typing: bool);
+        #[qinvokable]
+        #[cxx_name = "hideMention"]
+        fn hide_mention(self: Pin<&mut Backend>);
     }
 
     impl cxx_qt::Threading for Backend {}
@@ -104,7 +142,10 @@ use serde_json::{json, Value};
 use hypodj_app::view::{self, HitKind};
 use hypodj_app::worker::{self, Msg, Req};
 use hypodj_client::config::{self, Env};
+use hypodj_client::feedback::{self, Context};
 use hypodj_client::model::{NowPlaying, QueueItem};
+use hypodj_client::support::copy::{self, gui};
+use hypodj_app::support::{self as app_support, Asker};
 
 use qobject::*;
 
@@ -117,6 +158,9 @@ pub struct BackendRust {
     cover: QString,
     instrument: QString,
     reply: QString,
+    words: QString,
+    supporter: bool,
+    mention: bool,
     tx: Option<Sender<Req>>,
     /// The QQuickWindow, for the screenshot hook only (address; GUI thread only).
     window: usize,
@@ -125,6 +169,13 @@ pub struct BackendRust {
     dark: bool,
     high_contrast: bool,
     search_query: String,
+    /// Support state; `None` until `start`.
+    asker: Option<Asker>,
+    opened: Option<std::time::Instant>,
+    /// The draft context from the last `request_feedback`, and its journal.
+    fb_ctx: Option<Context>,
+    fb_journal: Vec<String>,
+    fb_layout: String,
 }
 
 fn join(a: Option<&str>, b: Option<&str>) -> Option<String> {
@@ -204,6 +255,25 @@ pub fn now_json(now: &NowPlaying, queue: &[QueueItem]) -> Value {
     })
 }
 
+/// Every support and feedback word QML shows, from the one copy module.
+pub fn words_json() -> Value {
+    json!({
+        "menuSupport": gui::MENU_SUPPORT, "menuFeedback": gui::MENU_FEEDBACK,
+        "intro": gui::PAGE_INTRO, "payOnce": gui::PAY_ONCE, "payOnceUrl": gui::PAY_ONCE_URL,
+        "monthly": gui::MONTHLY, "monthlyUrl": gui::MONTHLY_URL, "vendor": gui::VENDOR_NOTE,
+        "supporterIntro": gui::SUPPORTER_INTRO, "portal": gui::PORTAL, "portalWhere": gui::PORTAL_WHERE,
+        "iSupport": gui::I_SUPPORT, "forget": gui::FORGET, "thanks": copy::THANKS, "forgotten": copy::FORGOTTEN,
+        "mentionTitle": gui::MENTION_TITLE, "mentionTell": gui::MENTION_TELL, "mentionSupport": gui::MENTION_SUPPORT,
+        "draftNote": gui::DRAFT_NOTE, "prompt": copy::DRAFT_PROMPT, "included": gui::CONTEXT_LABEL,
+        "journalBox": gui::JOURNAL_BOX, "journalNone": gui::JOURNAL_NONE,
+        "sendMail": gui::SEND_MAIL, "sendIssue": gui::SEND_ISSUE,
+        "confirmMail": gui::CONFIRM_MAIL, "confirmIssue": gui::CONFIRM_ISSUE, "confirmBody": gui::CONFIRM_BODY,
+        "handed": gui::HANDED, "noHandler": gui::NO_HANDLER,
+        "open": gui::OPEN, "cancel": gui::CANCEL, "close": gui::CLOSE,
+        "version": env!("CARGO_PKG_VERSION"),
+    })
+}
+
 /// The cover's average colour on a coarse grid, and the cover as a `data:` URL.
 fn cover_of(bytes: &[u8]) -> Option<([u8; 3], QString)> {
     let img = QImage::from_data(bytes, None)?;
@@ -241,11 +311,17 @@ impl qobject::Backend {
         let (host, port) = config::resolve(None, None, &env);
         let (out_tx, out_rx) = async_channel::unbounded::<Msg>();
         let handles = worker::spawn(host, port, out_tx);
+        let asker = Asker::open_default(app_support::today());
+        let supporter = asker.is_supporter();
         {
             let mut me = self.as_mut().rust_mut();
             me.tx = Some(handles.cmd);
             me.window = window as usize;
+            me.asker = Some(asker);
+            me.opened = Some(std::time::Instant::now());
         }
+        self.as_mut().set_words(q(&words_json().to_string()));
+        self.as_mut().set_supporter(supporter);
         let qt = self.qt_thread();
         std::thread::spawn(move || {
             while let Ok(msg) = out_rx.recv_blocking() {
@@ -314,6 +390,60 @@ impl qobject::Backend {
         unsafe { djq_grab(self.window as *mut QQuickWindow, path) }
     }
 
+    fn request_feedback(mut self: Pin<&mut Self>, layout: &QString) {
+        self.as_mut().rust_mut().fb_layout = layout.to_string();
+        self.send(Req::Feedback);
+    }
+
+    fn feedback_url(&self, mail: bool, body: &QString, attach: bool) -> QString {
+        let Some(ctx) = &self.fb_ctx else { return QString::default() };
+        match app_support::draft_text(ctx, &body.to_string(), attach, &self.fb_journal) {
+            Some(t) => q(&if mail { feedback::mailto_url(&t) } else { feedback::issue_url(&t) }),
+            None => QString::default(),
+        }
+    }
+
+    fn open_url(&self, url: &QString) -> bool {
+        app_support::open_uri(&url.to_string())
+    }
+
+    fn mark_supporter(mut self: Pin<&mut Self>) {
+        if let Some(a) = self.as_mut().rust_mut().asker.as_mut() {
+            a.mark_supporter(app_support::today());
+        }
+        self.as_mut().set_mention(false);
+        self.as_mut().set_supporter(true);
+        self.say(copy::THANKS);
+    }
+
+    fn forget_supporter(mut self: Pin<&mut Self>) {
+        if let Some(a) = self.as_mut().rust_mut().asker.as_mut() {
+            a.forget_supporter(app_support::today());
+        }
+        self.as_mut().set_supporter(false);
+        self.say(copy::FORGOTTEN);
+    }
+
+    /// Show the mention if this is the moment, and retire it in the same motion:
+    /// shown once, whatever the person does next.
+    fn consider_mention(mut self: Pin<&mut Self>, typing: bool) {
+        if *self.mention() {
+            return;
+        }
+        let open = self.opened.map(|o| o.elapsed().as_secs()).unwrap_or(0);
+        let due = self.asker.as_ref().is_some_and(|a| a.should_mention(open, typing));
+        if due {
+            if let Some(a) = self.as_mut().rust_mut().asker.as_mut() {
+                a.retire(app_support::today());
+            }
+            self.set_mention(true);
+        }
+    }
+
+    fn hide_mention(self: Pin<&mut Self>) {
+        self.set_mention(false);
+    }
+
     fn restyle(self: Pin<&mut Self>) {
         let inst = hypodj_style::qt::instrument(self.cover_avg, self.dark, self.high_contrast)
             .map(|i| json!({"ground": i.ground, "ink": i.ink, "quiet": i.ink_quiet, "ember": i.ember}).to_string())
@@ -330,6 +460,14 @@ impl qobject::Backend {
         match msg {
             Msg::Snapshot { now, queue } => {
                 self.as_mut().set_now(q(&now_json(&now, &queue).to_string()));
+                // Count the listening day; anything playing takes the mention down
+                // (already retired; this only clears the screen).
+                if let Some(a) = self.as_mut().rust_mut().asker.as_mut() {
+                    a.snapshot(&now, queue.len(), app_support::today());
+                }
+                if !app_support::stopped_and_done(&now, queue.len()) {
+                    self.as_mut().set_mention(false);
+                }
                 // Cover: ask once per track.
                 if self.art_file != now.file {
                     {
@@ -434,6 +572,19 @@ impl qobject::Backend {
             }
             Msg::ConfirmCommand { command, question } => self.confirm_command(q(&command), q(&question)),
             Msg::ShowPlaying => self.show_playing(),
+            Msg::Feedback { daemon, journal } => {
+                let layout = Some(self.fb_layout.clone()).filter(|l| !l.is_empty());
+                let ctx = app_support::context("djq", daemon, layout);
+                let line = ctx.line();
+                let journal: Vec<String> = journal.into_iter().take(feedback::JOURNAL_LINES).collect();
+                let shown = journal.join("\n");
+                {
+                    let mut me = self.as_mut().rust_mut();
+                    me.fb_ctx = Some(ctx);
+                    me.fb_journal = journal;
+                }
+                self.feedback_ready(q(&line), q(&shown));
+            }
         }
     }
 }
@@ -461,6 +612,16 @@ mod tests {
         assert_eq!(v["volume"], 40);
         assert_eq!(v["upNext"][0]["title"], "Two");
         assert_eq!(v["upNext"].as_array().unwrap().len(), 1);
+    }
+
+    /// QML reads every support word from here; none may be missing or empty.
+    #[test]
+    fn support_words_are_all_present() {
+        let w = words_json();
+        for (k, v) in w.as_object().unwrap() {
+            assert!(v.as_str().is_some_and(|s| !s.is_empty()), "{k}");
+        }
+        assert_eq!(w["payOnceUrl"], "https://hypodj.familiartools.tech/#get");
     }
 
     #[test]
