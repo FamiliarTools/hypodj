@@ -4233,13 +4233,14 @@ fn render_location_header(f: &mut Frame, head: Rect, location: &str, keys: &str)
     f.render_widget(Paragraph::new(Line::from(spans)), head);
 }
 
-/// The smart lists' tile: a quiet frame naming what is inside, so it reads as a
+/// The Shelves tile: a quiet frame naming what is inside (the same shelves
+/// `lsinfo Shelves` lists, in its order), so it reads as a
 /// folder of lists and never as an album's cover.
 fn render_list_tile(f: &mut Frame, rect: Rect) {
     let block = Block::default().borders(Borders::ALL).border_style(Style::default().quiet());
     let inner = block.inner(rect);
     f.render_widget(block, rect);
-    let words = ["newest", "recent", "frequent", "random"];
+    let words = ["on this device", "your arcs", "your lanes", "newest, recent"];
     let n = (inner.height as usize).min(words.len());
     let top = inner.y + (inner.height - n as u16) / 2;
     let lines: Vec<Line> = words[..n]
@@ -5791,7 +5792,8 @@ mod album_grid_feel_tests {
         let mut s = albums();
         s.grid_art.insert("Lists".into(), Some(crate::art::AlbumArt::for_test_solid([200, 40, 40])));
         let out = text(&draw(&s, 180, 45)).join("\n");
-        assert!(out.contains("newest") && out.contains("recent"), "{out}");
+        // The tile names what Shelves holds, the same words its listing uses.
+        assert!(out.contains("on this device") && out.contains("newest, recent"), "{out}");
         assert!(out.contains('\u{250c}'), "a framed tile:\n{out}");
     }
 
