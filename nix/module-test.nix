@@ -43,7 +43,23 @@ let
   mir = server.systemd.services.hypodj-mir.serviceConfig;
   route = server.services.caddy.virtualHosts."music.example".extraConfig;
 
+  # The daemon, with and without the ListenBrainz opt-in. Off by default.
+  daemonBase = {
+    services.hypodj = {
+      enable = true;
+      server = { url = "https://music.example"; username = "u"; passwordFile = "/run/secrets/pw"; };
+    };
+  };
+  daemonDefault = eval daemonBase;
+  daemonOptIn = eval (lib.recursiveUpdate daemonBase { services.hypodj.similar.listenbrainz = true; });
+  daemonEnv = c: c.systemd.services.hypodj.serviceConfig.Environment;
+
   checks = [
+    (expect "ListenBrainz is off by default" (!(daemonDefault.services.hypodj.similar.listenbrainz)))
+    (expect "default daemon env carries no similar opt-in"
+      (!(lib.any (lib.hasPrefix "HYPODJ_SIMILAR_ON") (daemonEnv daemonDefault))))
+    (expect "the opt-in sets HYPODJ_SIMILAR_ON=listenbrainz"
+      (lib.elem "HYPODJ_SIMILAR_ON=listenbrainz" (daemonEnv daemonOptIn)))
     (expect "two writers are refused"
       (lib.any (m: lib.hasInfix "both write" m) (failing twoWriters)))
     (expect "pull alone passes" (failing pullOnly == [ ]))

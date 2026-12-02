@@ -85,6 +85,41 @@ impl Off {
     }
 }
 
+/// Rungs that send data off the machine, and so run ONLY when asked for
+/// (`HYPODJ_SIMILAR_ON=listenbrainz`). Local-first: with nothing set, a seed's
+/// MusicBrainz ids never leave the machine. Only ListenBrainz is a rung of this
+/// kind (Navidrome is the user's own server, the embedding lookup is local).
+/// `HYPODJ_SIMILAR_OFF` still wins over an opt-in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct On {
+    pub listenbrainz: bool,
+}
+
+impl On {
+    /// Parse a comma/space separated list of opt-in rungs. Unknown words (including
+    /// rungs that need no opt-in) are ignored and returned so the caller can warn.
+    pub fn parse(s: &str) -> (On, Vec<String>) {
+        let mut on = On::default();
+        let mut unknown = Vec::new();
+        for w in s.split([',', ' ']).map(str::trim).filter(|w| !w.is_empty()) {
+            match w.to_ascii_lowercase().as_str() {
+                "listenbrainz" => on.listenbrainz = true,
+                _ => unknown.push(w.to_string()),
+            }
+        }
+        (on, unknown)
+    }
+}
+
+impl Off {
+    /// The effective switches once the opt-ins are applied: a network rung that was
+    /// not opted in is off, and an explicit off beats an opt-in.
+    pub fn with_opt_in(mut self, on: On) -> Off {
+        self.listenbrainz = self.listenbrainz || !on.listenbrainz;
+        self
+    }
+}
+
 /// A rung's songs, plus an optional note on HOW it found them (evidence for `why`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Found {
@@ -518,6 +553,24 @@ mod tests {
         assert_eq!(w.rung, Some(Rung::Embedding));
         assert_eq!(*f.asked.borrow(), ["embedding"]);
         assert_eq!(w.evidence[0], "navidrome: switched off");
+    }
+
+    #[test]
+    fn listenbrainz_is_off_unless_opted_in_and_off_wins() {
+        // Nothing set: off (nothing leaves the machine).
+        assert!(Off::default().with_opt_in(On::default()).listenbrainz);
+        // Opted in: on, and the local rungs are untouched.
+        let (on, unknown) = On::parse("ListenBrainz");
+        assert!(unknown.is_empty());
+        let eff = Off::default().with_opt_in(on);
+        assert_eq!(eff, Off::default());
+        // An explicit off beats the opt-in.
+        let (off, _) = Off::parse("listenbrainz");
+        assert!(off.with_opt_in(on).listenbrainz);
+        // Words that are not opt-in rungs are returned, never enabled.
+        let (on, unknown) = On::parse("navidrome, bogus");
+        assert_eq!(on, On::default());
+        assert_eq!(unknown, ["navidrome", "bogus"]);
     }
 
     // ADVERSARIAL: a finite, non-zero vector whose squared norm overflows f32.
