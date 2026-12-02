@@ -245,6 +245,28 @@ resident): `nix build .#nl-model` fetches it, pinned by hash. Every model plan i
 refused unless its words and numbers appear in the request, and is echoed before
 it arms, like any other.
 
+### Where "songs like this" comes from, and what leaves the machine
+
+Radio, autofill and the continuation walk look for similar songs down one
+ladder, stopping at the first rung that answers: your Navidrome server's own
+similar list, then the local audio-embedding lookup (measured features, fully
+offline), then ListenBrainz, then the seed's genre, then random songs from your
+library. Only the ListenBrainz rung talks to anyone else, so **it is off by
+default**. Nothing about what is playing leaves your machine unless you switch it
+on:
+
+- `HYPODJ_SIMILAR_ON=listenbrainz` (daemon environment) turns the ListenBrainz
+  rung on. With the Nix module, set `services.hypodj.similar.listenbrainz = true;`
+  (default `false`), which sets that variable for you.
+- When it is on, it is asked only after the Navidrome list and the embedding
+  lookup both came up empty. It sends the MusicBrainz ids of the playing
+  recording and its artist (no account, no email, no listening history) to
+  `labs.api.listenbrainz.org` over HTTPS, redirects are not followed, and each
+  answer is cached for a week under the state directory.
+- `HYPODJ_SIMILAR_OFF=navidrome,embedding,listenbrainz` switches rungs off, and
+  wins over `HYPODJ_SIMILAR_ON`. The daemon logs a warning at start when the
+  ListenBrainz rung is on.
+
 ## Layout
 
 | Crate | What |

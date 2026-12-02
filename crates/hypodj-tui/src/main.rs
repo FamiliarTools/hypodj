@@ -1179,8 +1179,8 @@ fn write_feedback(
         os: Context::os_name(std::fs::read_to_string("/etc/os-release").ok().as_deref(), std::env::consts::OS),
         layout: terminal.size().ok().map(|s| format!("{}x{}", s.width, s.height)),
     };
-    let file = std::env::temp_dir().join(format!("hypodj-feedback-{}.txt", std::process::id()));
-    std::fs::write(&file, feedback::template(&ctx)).map_err(|e| format!("could not write the draft: {e}"))?;
+    let draft = feedback::Draft::create(&feedback::template(&ctx))
+        .map_err(|e| format!("could not write the draft: {e}"))?;
     // Hand the terminal to the editor, then take it back whatever happened.
     let _ = disable_raw_mode();
     let _ = terminal.backend_mut().execute(LeaveAlternateScreen);
@@ -1190,14 +1190,14 @@ fn write_feedback(
         .arg("-c")
         .arg(format!("{editor} \"$1\""))
         .arg("sh")
-        .arg(&file)
+        .arg(draft.path())
         .status();
     let _ = enable_raw_mode();
     let _ = terminal.backend_mut().execute(EnterAlternateScreen);
     let _ = terminal.clear();
     sixels.invalidate();
-    let saved = std::fs::read_to_string(&file);
-    let _ = std::fs::remove_file(&file);
+    let saved = draft.read();
+    drop(draft);
     let saved = match (status, saved) {
         (Ok(s), Ok(t)) if s.success() => t,
         _ => return Err("the editor did not finish; nothing was sent".to_string()),

@@ -44,9 +44,13 @@ use crate::llm::{ChatTurn, GenError, LlmBackend};
 pub const MODEL: &str = "granite-4.2-3b";
 /// The protocol version this client speaks in the hello.
 const PROTOCOL: u64 = 1;
-/// The spec's per-part frame limit (1 GiB). A reply of a plan is a few hundred
-/// bytes; the limit only stops a corrupt length from allocating.
-const MAX_PART: usize = 1 << 30;
+/// The most JSON a reply frame may carry (the spec allows 1 GiB per part; this
+/// client does not). A plan reply, `hello` and `status` are a few KB, so 1 MiB is
+/// generous, and it stops a corrupt or hostile length from allocating a gigabyte.
+const MAX_JSON_PART: usize = 1 << 20;
+/// The most binary a reply frame may carry. This client never uses it: it is read
+/// through to a sink (never allocated) and the bound only ends a runaway stream.
+const MAX_BINARY_PART: usize = 16 << 20;
 /// Max tokens one plan may take; the longest plan object is well under this.
 const MAX_TOKENS: u32 = 96;
 /// Ceiling for the whole ask. Measured on bubble-gum (2026-12-01): a warm
@@ -89,8 +93,8 @@ fn read_frame(r: &mut impl Read) -> std::io::Result<Value> {
     r.read_exact(&mut head)?;
     let jl = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
     let bl = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
-    if jl > MAX_PART || bl > MAX_PART {
-        return Err(bad(format!("frame part over 1 GiB ({jl}, {bl})")));
+    if jl > MAX_JSON_PART || bl > MAX_BINARY_PART {
+        return Err(bad(format!("frame part over the limit ({jl}, {bl})")));
     }
     let mut body = vec![0u8; jl];
     r.read_exact(&mut body)?;
@@ -109,13 +113,21 @@ fn fail(v: &Value) -> String {
 }
 
 /// The socket path: `$SPIRIVIA_GPU_SOCKET`, else
-/// `$XDG_RUNTIME_DIR/spirivia/gpu.sock` (the spec's default).
-pub fn default_socket() -> PathBuf {
-    if let Some(p) = std::env::var_os("SPIRIVIA_GPU_SOCKET") {
-        return PathBuf::from(p);
+/// `$XDG_RUNTIME_DIR/spirivia/gpu.sock` (the spec's default). `None` when neither
+/// is set to a usable (absolute) path: the client fails closed, with no fallback
+/// to a shared directory such as /tmp where another user could plant a socket.
+pub fn default_socket() -> Option<PathBuf> {
+    socket_from(
+        std::env::var_os("SPIRIVIA_GPU_SOCKET").map(PathBuf::from),
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+    )
+}
+
+fn socket_from(explicit: Option<PathBuf>, runtime_dir: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(p) = explicit.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(p);
     }
-    let run = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    run.join("spirivia/gpu.sock")
+    runtime_dir.filter(|d| d.is_absolute()).map(|d| d.join("spirivia/gpu.sock"))
 }
 
 /// A spirivia-gpud client backend. Holds only the socket path; it connects per
@@ -131,14 +143,15 @@ impl GpudBackend {
         Self { socket, deadline: DEADLINE }
     }
 
-    pub fn from_env() -> Self {
-        Self::new(default_socket())
+    /// `None` when no socket path can be derived from the environment (fail closed).
+    pub fn from_env() -> Option<Self> {
+        default_socket().map(Self::new)
     }
 
     /// `Some` only when the socket exists, so a caller wires the model path only
     /// when gpud is installed and otherwise stays rules-only.
     pub fn open() -> Option<Self> {
-        let b = Self::from_env();
+        let b = Self::from_env()?;
         b.socket.exists().then_some(b)
     }
 
@@ -311,6 +324,28 @@ mod tests {
             write_frame(&mut s, &reply).unwrap();
             req
         })
+    }
+
+    #[test]
+    fn no_socket_path_without_a_runtime_dir_and_never_tmp() {
+        let rt = |s: &str| Some(PathBuf::from(s));
+        assert_eq!(socket_from(None, None), None);
+        assert_eq!(socket_from(None, rt("relative/run")), None);
+        assert_eq!(socket_from(rt(""), None), None);
+        assert_eq!(socket_from(None, rt("/run/user/1000")), rt("/run/user/1000/spirivia/gpu.sock"));
+        assert_eq!(socket_from(rt("/x/gpu.sock"), rt("/run/user/1000")), rt("/x/gpu.sock"));
+    }
+
+    #[test]
+    fn oversized_frame_parts_are_refused_before_allocating() {
+        let mut head = Vec::new();
+        head.extend_from_slice(&((MAX_JSON_PART as u32) + 1).to_le_bytes());
+        head.extend_from_slice(&0u32.to_le_bytes());
+        assert!(read_frame(&mut head.as_slice()).is_err());
+        let mut head = Vec::new();
+        head.extend_from_slice(&2u32.to_le_bytes());
+        head.extend_from_slice(&((MAX_BINARY_PART as u32) + 1).to_le_bytes());
+        assert!(read_frame(&mut head.as_slice()).is_err());
     }
 
     #[test]

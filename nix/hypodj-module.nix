@@ -140,6 +140,10 @@ let
   # opens the real device. Default null so the service never grabs the speakers
   # while mopidy runs.
   audioEnv = "HYPODJ_AUDIO=${cfg.audio}";
+  # HYPODJ_SIMILAR_ON: the opt-in for similar sources that send data off the
+  # machine. Absent unless `similar.listenbrainz` is set, so by default nothing
+  # about the playing song leaves the machine.
+  similarEnv = lib.optional cfg.similar.listenbrainz "HYPODJ_SIMILAR_ON=listenbrainz";
 
   # ---- NixOS systemd.services.hypodj ----
   nixosService = {
@@ -155,7 +159,7 @@ let
 
     serviceConfig = {
       # Foreground long-running process; no sd_notify -> Type=simple (default).
-      Environment = [ audioEnv ];
+      Environment = [ audioEnv ] ++ similarEnv;
       ExecStartPre = execStartPre;
       ExecStart = "${pkgs.runtimeShell} -c ${lib.escapeShellArg execStart}";
 
@@ -219,7 +223,7 @@ let
     };
     Service = {
       # Type=simple (default): foreground process, no sd_notify.
-      Environment = [ audioEnv "RUNTIME_CONFIG=%t/hypodj/config.toml" ];
+      Environment = [ audioEnv "RUNTIME_CONFIG=%t/hypodj/config.toml" ] ++ similarEnv;
       ExecStartPre = execStartPre;
       ExecStart = "${pkgs.runtimeShell} -c ${lib.escapeShellArg execStart}";
       RuntimeDirectory = "hypodj";
@@ -429,6 +433,21 @@ in
       description = ''
         Audio output policy (maps to HYPODJ_AUDIO). "null" (default) keeps hypodj
         headless so it never grabs the speakers; "device" opens the real device.
+      '';
+    };
+
+    similar.listenbrainz = mkOption {
+      type = types.bool;
+      default = false;
+      example = true;
+      description = ''
+        Opt in to ListenBrainz as a "songs like this" source (maps to
+        HYPODJ_SIMILAR_ON=listenbrainz). OFF by default: hypodj is local-first and
+        sends nothing off the machine unless you ask. When on, and only when the
+        Navidrome similar list and the local audio-embedding lookup both come up
+        empty, the MusicBrainz ids of the playing recording and its artist (no
+        account, no listening history) are sent to labs.api.listenbrainz.org over
+        HTTPS, and the answer is cached under the state directory.
       '';
     };
 

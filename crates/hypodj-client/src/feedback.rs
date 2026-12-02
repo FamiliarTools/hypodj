@@ -11,6 +11,74 @@
 
 use crate::support::copy;
 
+/// The editor draft on disk: a file made exclusively (`O_EXCL`, so a pre-planted
+/// file or symlink is refused, never followed), mode 0600, with an unpredictable
+/// name, in `$XDG_RUNTIME_DIR` (per-user, 0700) when that is set and usable, else the
+/// system temp dir. Removed when dropped, whatever the editor did.
+#[derive(Debug)]
+pub struct Draft {
+    path: std::path::PathBuf,
+}
+
+impl Draft {
+    /// Write `contents` to a fresh draft file in the per-user runtime dir (or temp dir).
+    pub fn create(contents: &str) -> std::io::Result<Draft> {
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .filter(|d| d.is_absolute() && d.is_dir())
+            .unwrap_or_else(std::env::temp_dir);
+        Self::create_in(&dir, contents)
+    }
+
+    /// As [`Draft::create`], in `dir`.
+    pub fn create_in(dir: &std::path::Path, contents: &str) -> std::io::Result<Draft> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut last = None;
+        for _ in 0..16 {
+            let path = dir.join(format!("hypodj-feedback-{:016x}{:016x}.txt", random_u64(), random_u64()));
+            match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+                Ok(mut f) => {
+                    let draft = Draft { path };
+                    // On a write failure `draft` drops and removes the empty file.
+                    f.write_all(contents.as_bytes())?;
+                    return Ok(draft);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| std::io::Error::other("no free draft file name")))
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// The draft as the editor left it.
+    pub fn read(&self) -> std::io::Result<String> {
+        std::fs::read_to_string(&self.path)
+    }
+}
+
+impl Drop for Draft {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Eight unpredictable bytes: the kernel's entropy, else a clock-and-address mix
+/// (the name only has to be hard to guess; `O_EXCL` is what makes a clash harmless).
+fn random_u64() -> u64 {
+    use std::io::Read;
+    let mut b = [0u8; 8];
+    if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).is_ok() {
+        return u64::from_le_bytes(b);
+    }
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    t ^ (&b as *const _ as u64).rotate_left(32) ^ u64::from(std::process::id())
+}
+
 /// URLs longer than this are truncated by mail clients and GitHub alike.
 pub const URL_CAP: usize = 6_000;
 /// How many journal entries the opt-in attaches.
@@ -200,6 +268,33 @@ pub fn issue_url(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn draft_is_private_exclusive_and_removed_on_drop() {
+        use super::Draft;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("hypodj-draft-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = Draft::create_in(&dir, "hello").unwrap();
+        let b = Draft::create_in(&dir, "other").unwrap();
+        assert_ne!(a.path(), b.path());
+        assert_eq!(a.read().unwrap(), "hello");
+        let mode = std::fs::metadata(a.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // A pre-planted symlink at a name is never followed (create_new refuses it).
+        let target = dir.join("victim");
+        std::fs::write(&target, "keep").unwrap();
+        let link = dir.join("planted");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let r = std::fs::OpenOptions::new().write(true).create_new(true).open(&link);
+        assert!(r.is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        let (pa, pb) = (a.path().to_path_buf(), b.path().to_path_buf());
+        drop(a);
+        drop(b);
+        assert!(!pa.exists() && !pb.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
 
     #[test]
     fn final_text_scrubs_every_attached_journal_line() {

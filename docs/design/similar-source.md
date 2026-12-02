@@ -51,3 +51,17 @@ the existing search/library_match) -> local audio-feature embeddings (P4, fully
 offline) -> genre/random. The embedding rung alone already removes the network
 dependency; ListenBrainz adds the cultural "people who play X play Y" signal
 Last.fm gave.
+
+## Status: opt-in, off by default
+
+The ListenBrainz rung is built (`crates/hypodj-core/src/listenbrainz.rs`, rung 3 of
+`similar::walk`) but is **off unless asked for**, because it is the one similar
+source that sends data off the machine (the MusicBrainz ids of the playing
+recording and artist). Local-first: the default ladder is Navidrome, local
+embeddings, genre, random.
+
+- On: `HYPODJ_SIMILAR_ON=listenbrainz`, or `services.hypodj.similar.listenbrainz = true;`
+  in the Nix module (default `false`).
+- Off always wins: `HYPODJ_SIMILAR_OFF=listenbrainz` beats the opt-in.
+- The client is HTTPS only, follows no redirects, and refuses an answer over 2 MiB
+  (read in chunks, never whole before the check).

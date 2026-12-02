@@ -159,6 +159,10 @@ impl Http {
             .user_agent(user_agent())
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(REQUEST_TIMEOUT)
+            // The endpoint is fixed and answers directly: never follow a redirect
+            // (to another host or otherwise) and never speak plain HTTP.
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(true)
             .build()
             .unwrap_or_default();
         Http(c)
@@ -171,13 +175,26 @@ impl Default for Http {
     }
 }
 
+/// The most of an answer that is ever held in memory. A similar list is a few tens
+/// of KB; anything past this is refused, not truncated into unparseable JSON.
+pub const MAX_BODY_BYTES: usize = 2 << 20;
+
 impl Fetch for Http {
     async fn get(&self, url: &str) -> Result<(u16, String), String> {
-        let r = self.0.get(url).send().await.map_err(|e| e.without_url().to_string())?;
+        let mut r = self.0.get(url).send().await.map_err(|e| e.without_url().to_string())?;
         let status = r.status().as_u16();
-        // Bounded: a similar list is a few tens of KB.
-        let body = r.text().await.map_err(|e| e.without_url().to_string())?;
-        Ok((status, body.chars().take(2 << 20).collect()))
+        if r.content_length().is_some_and(|n| n > MAX_BODY_BYTES as u64) {
+            return Err("answer too large".into());
+        }
+        // Streamed with a hard cap: the body is never read whole before the check.
+        let mut body: Vec<u8> = Vec::new();
+        while let Some(chunk) = r.chunk().await.map_err(|e| e.without_url().to_string())? {
+            if body.len() + chunk.len() > MAX_BODY_BYTES {
+                return Err("answer too large".into());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok((status, String::from_utf8_lossy(&body).into_owned()))
     }
 }
 

@@ -1289,6 +1289,7 @@ mod tests {
         // paid and shown here rather than as timeouts in the measured rows.
         let t0 = std::time::Instant::now();
         let w = gpud::GpudBackend::from_env()
+            .expect("SPIRIVIA_GPU_SOCKET or XDG_RUNTIME_DIR is set")
             .with_deadline(std::time::Duration::from_secs(900))
             .ask(&[ChatTurn { role: "user", content: "say ok".into() }])
             .expect("warm-up generate");
