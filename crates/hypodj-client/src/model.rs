@@ -479,6 +479,32 @@ pub fn store_badge_short(line: &str) -> Option<String> {
     })
 }
 
+/// The store line at a GLANCE, for the always-on footer: `395/404` while the mirror
+/// fills, `395/404 held` when something is stopping it, and NOTHING once every song is
+/// on disk. The footer is looked at all day; the breakdown (`+ 24 more on disk`, what is
+/// still coming, the progress strip, the reason) only matters when he asks, and
+/// `dj status` always carries it.
+///
+/// A head this does not recognise falls back to [`store_badge_short`] rather than to
+/// silence: a new shape of line arriving verbatim is the safe direction.
+pub fn store_badge_glance(line: &str) -> Option<String> {
+    let short = store_badge_short(line)?;
+    let held = short.ends_with(" (held)");
+    let head = short.trim_end_matches(" (held)");
+    let nums: Vec<&str> = head.split(|c: char| !c.is_ascii_digit()).filter(|t| !t.is_empty()).collect();
+    if head.starts_with("all ") && !held {
+        return None;
+    }
+    let tail = if held { " held" } else { "" };
+    match (head.split_once(" of "), nums.as_slice()) {
+        (Some((have, _)), [_, total, ..]) if have.chars().all(|c| c.is_ascii_digit()) => {
+            Some(format!("{have}/{total}{tail}"))
+        }
+        _ if head.starts_with("all ") => Some("held".to_string()),
+        _ => Some(short),
+    }
+}
+
 /// Format a `secs` remaining as a compact human-readable string: `Hh MMm`, `MMm`,
 /// or `Ss`. Used by both clients so the armed-feature render reads consistently.
 pub fn fmt_remaining(secs: u64) -> String {
@@ -981,6 +1007,17 @@ mod tests {
         // Absent pair -> no cover (a library song or a coverless stream).
         let np2 = now_playing(&status, &p(&[("file", "song/7"), ("Title", "X")]));
         assert_eq!(np2.cover, None);
+    }
+
+    #[test]
+    fn store_badge_glance_is_a_ratio_or_nothing() {
+        let line = "395 of 404 songs + 24 more on disk - 9 still coming [xx], 12.1 of 20 GiB, waiting for wifi";
+        assert_eq!(store_badge_glance(line).as_deref(), Some("395/404 held"));
+        assert_eq!(store_badge_glance("318 of 347 songs, 3 of 9 GiB").as_deref(), Some("318/347"));
+        assert_eq!(store_badge_glance("all 347 songs, 9 of 9 GiB"), None);
+        assert_eq!(store_badge_glance("all 347 songs, 9 of 9 GiB, paused").as_deref(), Some("held"));
+        assert_eq!(store_badge_glance("syncing soon").as_deref(), Some("syncing soon"));
+        assert_eq!(store_badge_glance(""), None);
     }
 
     #[test]

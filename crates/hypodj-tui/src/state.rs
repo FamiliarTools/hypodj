@@ -1069,6 +1069,13 @@ pub struct TuiState {
     /// swapping the cover on the same uri each fires exactly one fetch, never per
     /// frame (task kmrhj8m).
     pub art_req_key: Option<(String, Option<String>)>,
+    /// A failed fetch for [`TuiState::art_req_key`]: when to ask again, and how many
+    /// times it has failed. Without it one transient miss (the daemon's remote cover
+    /// fetch is bounded at 2.5s against a CDN) stuck for the life of the key, and a
+    /// stream's key is its station image, which holds for a whole show: the pane kept
+    /// the sigil for hours while every other client, having asked at another moment,
+    /// drew the cover.
+    pub art_retry: Option<(Instant, u32)>,
     /// The cover for the song the INFO CARD is showing, and the key it was asked for.
     ///
     /// The card owns its own art rather than borrowing the now-playing pane's. An
@@ -1302,6 +1309,7 @@ impl Default for TuiState {
             refresh_dirty: false,
             epoch: 0,
             art_req_key: None,
+            art_retry: None,
             art_album: None,
             fkey_hinted: false,
             held_plans: Vec::new(),

@@ -751,6 +751,7 @@ fn apply_inbound(tx: &Sender<Req>, state: &mut TuiState, msg: Inbound) {
             // completes, costs nothing, and is discarded here.
             if art_want(&state.now) == Some(key.clone()) {
                 state.art_album = art.as_ref().map(|_| state.album_identity());
+                state.art_retry = art_retry_after(art.is_some(), state.art_retry, Instant::now());
                 state.art = art;
             } else if state.card_art_key.as_ref() == Some(&key.0) {
                 // The card's own cover. Keyed so a reply for a card that has since
@@ -970,11 +971,43 @@ fn art_want(now: &hypodj_client::model::NowPlaying) -> Option<(String, Option<St
 /// stream) has no cover to hold FOR, and a fetch that resolves to `None` adopts that
 /// `None` in the [`Inbound::Art`] arm, which drops the held cover.
 fn request_art(art_tx: &Sender<(String, Option<String>)>, state: &mut TuiState) {
+    request_art_at(art_tx, state, Instant::now())
+}
+
+/// Most times a failed cover fetch is asked again for one key. With the doubling from
+/// [`ART_RETRY_FIRST`] that is about five minutes of trying, after which the miss is
+/// taken as real (a station image that is genuinely gone).
+const ART_RETRY_MAX: u32 = 6;
+const ART_RETRY_FIRST: Duration = Duration::from_secs(5);
+
+/// The retry slot after a fetch for the current key resolves: cleared on a hit,
+/// otherwise the next attempt, doubling from [`ART_RETRY_FIRST`], until
+/// [`ART_RETRY_MAX`] failures. `None` with failures spent means give up.
+fn art_retry_after(hit: bool, prev: Option<(Instant, u32)>, now: Instant) -> Option<(Instant, u32)> {
+    if hit {
+        return None;
+    }
+    let failures = prev.map_or(0, |(_, n)| n) + 1;
+    (failures <= ART_RETRY_MAX)
+        .then(|| (now + ART_RETRY_FIRST.saturating_mul(1 << (failures - 1)), failures))
+}
+
+fn request_art_at(art_tx: &Sender<(String, Option<String>)>, state: &mut TuiState, now: Instant) {
     let want = art_want(&state.now);
     if state.art_req_key == want {
+        // Same key: only a due retry of a failed fetch asks again. The slot keeps its
+        // failure count but moves its deadline out of reach until the reply resets it,
+        // so one due retry is one request, not one per frame.
+        if let (Some(key), Some((at, n))) = (want, state.art_retry) {
+            if now >= at {
+                state.art_retry = Some((now + Duration::from_secs(3600), n));
+                let _ = art_tx.send(key);
+            }
+        }
         return;
     }
     state.art_req_key = want.clone();
+    state.art_retry = None;
     match want {
         Some(key) => {
             let _ = art_tx.send(key);
@@ -1846,6 +1879,32 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_cover_is_asked_again_on_the_same_key_then_given_up() {
+        let (tx, rx) = mpsc::channel::<(String, Option<String>)>();
+        let mut state = TuiState::new();
+        state.now = np(Some("https://s/live"), Some("https://x/a.jpg"));
+        let t0 = Instant::now();
+        request_art_at(&tx, &mut state, t0);
+        assert_eq!(rx.try_iter().count(), 1);
+        // The fetch misses: a retry is scheduled, not a give-up.
+        state.art_retry = art_retry_after(false, state.art_retry, t0);
+        request_art_at(&tx, &mut state, t0 + Duration::from_secs(4));
+        assert_eq!(rx.try_iter().count(), 0, "not before the backoff");
+        request_art_at(&tx, &mut state, t0 + Duration::from_secs(5));
+        assert_eq!(rx.try_iter().count(), 1, "the same key is asked again");
+        request_art_at(&tx, &mut state, t0 + Duration::from_secs(6));
+        assert_eq!(rx.try_iter().count(), 0, "one request per due retry, not per frame");
+        // A hit clears it; a key change resets it.
+        assert_eq!(art_retry_after(true, state.art_retry, t0), None);
+        let mut slot = None;
+        for _ in 0..ART_RETRY_MAX {
+            slot = art_retry_after(false, slot, t0);
+            assert!(slot.is_some());
+        }
+        assert_eq!(art_retry_after(false, slot, t0), None, "gives up after the cap");
+    }
+
+    #[test]
     fn request_art_fires_once_per_key_transition() {
         let (tx, rx) = mpsc::channel::<(String, Option<String>)>();
         let mut state = TuiState::new();
@@ -1877,6 +1936,32 @@ mod tests {
         request_art(&tx, &mut state);
         let sent2: Vec<_> = rx.try_iter().collect();
         assert_eq!(sent2, vec![("https://s/live".into(), Some("https://x/b.jpg".into()))]);
+    }
+
+    #[test]
+    fn a_failed_cover_fetch_is_retried_on_the_same_key() {
+        let (tx, rx) = mpsc::channel::<(String, Option<String>)>();
+        let mut state = TuiState::new();
+        state.now = np(Some("https://s/live"), Some("https://x/a.jpg"));
+        let t0 = Instant::now();
+        request_art_at(&tx, &mut state, t0);
+        assert_eq!(rx.try_iter().count(), 1);
+        // The fetch misses: a retry is scheduled, not before it is due.
+        state.art_retry = art_retry_after(false, state.art_retry, t0);
+        request_art_at(&tx, &mut state, t0 + Duration::from_secs(1));
+        assert_eq!(rx.try_iter().count(), 0, "not before the backoff");
+        request_art_at(&tx, &mut state, t0 + ART_RETRY_FIRST);
+        assert_eq!(rx.try_iter().count(), 1, "the same key is asked again");
+        request_art_at(&tx, &mut state, t0 + ART_RETRY_FIRST);
+        assert_eq!(rx.try_iter().count(), 0, "one request per due retry, not per frame");
+        // A hit clears it; ART_RETRY_MAX misses give up.
+        assert_eq!(art_retry_after(true, state.art_retry, t0), None);
+        let mut slot = None;
+        for _ in 0..ART_RETRY_MAX {
+            slot = art_retry_after(false, slot, t0);
+            assert!(slot.is_some());
+        }
+        assert_eq!(art_retry_after(false, slot, t0), None);
     }
 
     #[test]

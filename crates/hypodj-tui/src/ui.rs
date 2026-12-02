@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::Frame;
 
 use hypodj_client::model::{
-    server_words, store_badge, store_badge_short, FieldState, HintKind, NowPlaying,
+    server_words, store_badge_glance, FieldState, HintKind, NowPlaying,
 };
 
 use crate::keymap;
@@ -2428,16 +2428,10 @@ mod tests {
                 .into(),
         );
         let out = render_to_lines_sized(&s, 129, 30).join("\n");
-        assert!(
-            out.contains(
-                "offline: 384 of 446 songs - 62 still coming \
-                 [\u{25c9}\u{25c9}\u{25c9}\u{25c9}\u{25c9}\u{25c9}\u{25c9}\u{25c9}\u{25c9}\u{25c9}], \
-                 3 songs left out, 4 songs will not download"
-            ),
-            "the FULL badge survives at 129 columns - not the `(held)` step-down, which \
-             would trade both reasons away for the size clause:\n{out}"
-        );
-        assert!(!out.contains("(held)"), "the step-down did not fire:\n{out}");
+        // The footer is looked at all day: a ratio and whether it is held, never the
+        // breakdown, the progress strip or the reasons (`dj status` carries those).
+        assert!(out.contains("offline 384/446 held"), "{out}");
+        assert!(!out.contains("still coming"), "no breakdown in the footer:\n{out}");
         assert!(out.contains("? help"), "and the hint keeps its corner:\n{out}");
     }
 
@@ -2451,7 +2445,7 @@ mod tests {
             Some("318 of 347 tracks, 12.1 of 16.0 GiB, paused while streaming".into());
         let out = render_to_lines_sized(&s, 70, 30).join("\n");
         assert!(
-            out.contains("offline: 318 of 347 tracks (held)"),
+            out.contains("offline 318/347 held"),
             "the count survives, and the fact that something stops it:\n{out}"
         );
         assert!(
@@ -2487,11 +2481,11 @@ mod tests {
         s.undo_offer = Some("agent cleared 7 - u to undo (4s)".into());
         let out = render_to_lines_sized(&s, 80, 30).join("\n");
         assert!(out.contains("agent cleared 7 - u to undo (4s)"), "{out}");
-        assert!(!out.contains("offline:"), "the store badge yields the slot:\n{out}");
+        assert!(!out.contains("offline"), "the store badge yields the slot:\n{out}");
         // And it hands the slot straight back once there is nothing to retract.
         s.undo_offer = None;
         let out = render_to_lines_sized(&s, 80, 30).join("\n");
-        assert!(out.contains("offline: 318 of 347 tracks"), "{out}");
+        assert!(out.contains("offline 318/347"), "{out}");
     }
 
     #[test]
@@ -2873,22 +2867,22 @@ mod tests {
             Some("318 of 347 tracks, 12.1 of 16.0 GiB, paused while streaming".into());
         let out = render_to_lines_sized(&s, 100, 30).join("\n");
         assert!(
-            out.contains("offline: 318 of 347 tracks, paused while streaming"),
-            "the badge names its SUBJECT and the reason it is held:\n{out}"
+            out.contains("offline 318/347 held"),
+            "the badge names its SUBJECT and that it is held:\n{out}"
         );
         assert!(out.contains("? help"), "and it does not displace the help hint:\n{out}");
 
         // No store line -> nothing drawn, exactly like the armed/field HUDs.
         s.now.store = None;
         let out = render_to_lines_sized(&s, 100, 30).join("\n");
-        assert!(!out.contains("offline:"), "a lean status draws no badge:\n{out}");
+        assert!(!out.contains("offline"), "a lean status draws no badge:\n{out}");
 
         // A narrow terminal keeps the ambient row for itself rather than truncating the
         // badge into nonsense - `dj status` always carries the full sentence.
         s.now.store =
             Some("318 of 347 tracks, 12.1 of 16.0 GiB, paused while streaming".into());
         let out = render_to_lines_sized(&s, 40, 30).join("\n");
-        assert!(!out.contains("offline:"), "no badge where it would eat the whole row:\n{out}");
+        assert!(!out.contains("offline"), "no badge where it would eat the whole row:\n{out}");
     }
 
     #[test]
@@ -4743,14 +4737,8 @@ fn render_command(f: &mut Frame, area: ratatui::layout::Rect, state: &TuiState) 
                     .or_else(|| Some("  u to undo".to_string()).filter(|_| state.undo_offer.is_some()).filter(fits))
                     .or_else(|| {
                         store
-                            .and_then(store_badge)
-                            .map(|b| format!("  offline: {b}"))
-                            .filter(fits)
-                    })
-                    .or_else(|| {
-                        store
-                            .and_then(store_badge_short)
-                            .map(|b| format!("  offline: {b}"))
+                            .and_then(store_badge_glance)
+                            .map(|b| format!("  offline {b}"))
                             .filter(fits)
                     });
                 let badge_len = badge.as_ref().map_or(0, |b| text_cells(&b));
