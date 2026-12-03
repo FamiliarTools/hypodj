@@ -72,12 +72,14 @@ services.hypodj.features = {
 ```
 
 The unit runs at `Nice=19`, `CPUSchedulingPolicy=idle`, `IOSchedulingClass=idle`,
-`CPUQuota=200%` (two cores), `MemoryHigh=3G` / `MemoryMax=4G`, only on AC
+`CPUQuota=200%` (two cores), `MemoryHigh=4G` / `MemoryMax=5G`, `OOMPolicy=continue`
+(a worker the kernel kills costs that track, not the unit), only on AC
 (`ConditionACPower=true`), and `hypodj-mir` still admits each worker by measured
-headroom inside those bounds and holds each running worker to
-`workerMemory` (default `3G`) and `maxTrackSeconds` (default 7200). Keep `jobs` x
-`workerMemory` under `memoryMax`: with the defaults the unit's own `MemoryMax=4G`
-fits one worker, not two, so a host that wants `jobs = 2` also raises `memoryMax`. `models = false` is the classic extractor only.
+headroom inside those bounds (the host's MemAvailable and the unit's own cgroup
+room, whichever is tighter) and holds each running worker to `workerMemory`
+(default `3G`) and `maxTrackSeconds` (default 7200). `workerMemory` above
+`memoryMax` is refused at evaluation; keep `memoryHigh` above `workerMemory`, or a
+worker is throttled before the batch's own cap can act. `models = false` is the classic extractor only.
 On NixOS it runs as the daemon's dynamic user with no network. Watch a run with
 `journalctl --user -u hypodj-mir` (Home-Manager).
 
@@ -116,8 +118,9 @@ line before it in `journalctl -u hypodj-mir`, then its length with `ffprobe`).
    across the whole track instead of all of it, so the heads' time is bounded.
 2. *`--worker-memory` (default 3G; env `HYPODJ_MIR_WORKER_MEMORY`; module option
    `features.workerMemory`) is the hard cap while the worker runs.* `hypodj-mir`
-   polls `/proc/<pid>/status` every 200 ms and `SIGKILL`s the child's process
-   group when its resident set plus swap passes the budget. Swap counts: the
+   polls `/proc` every 200 ms and `SIGKILL`s the child's process group when the
+   resident set plus swap of the whole group (a wrapper's children included; a
+   descendant that leaves the group with `setsid` is not seen) passes the budget. Swap counts: the
    canned worker was at 5.2 GiB resident and 3.9 GiB in swap, and a worker that is
    merely being swapped is still hurting the host. It is measured, not set as
    `RLIMIT_AS`/`RLIMIT_DATA`: TensorFlow reserves a great deal of address space it
@@ -128,20 +131,22 @@ line before it in `journalctl -u hypodj-mir`, then its length with `ffprobe`).
    Why 3 GiB: a TF worker is 1.1 to 1.5 GiB on anything up to an hour, and 3 GiB
    takes about 2.7 hours at the measured slope; it kills anything stranger, with
    the transient peaks (2.3 GiB seen) inside it. It is also what admission assumes
-   per worker, so `jobs` x 3 GiB is the most the batch can hold.
+   per worker, so `jobs` x 3 GiB is roughly the most the batch can hold (the poll
+   can overshoot by what a worker allocates in 200 ms, and a classic-only worker
+   is admitted at 0.5 GiB against the same cap).
 3. *`--max-track-seconds` (default 7200; env `HYPODJ_MIR_MAX_TRACK_S`; module option
    `features.maxTrackSeconds`).* The classic extractor measures the length; a track
    longer than this is refused by the heads before they load it, and recorded as
-   `too_long`. Two hours is about 2.5 GiB of the budget. Raise both together.
+   `too_long` (an extractor that reports no length skips this check; the budget
+   still holds). Two hours is about 2.5 GiB of the budget. Raise both together.
 4. *The host floor.* While workers run, if the host's MemAvailable falls under
    1.5 GiB (half the admission reserve) the youngest running worker is killed, the
    one that has cost the least to lose, and no other for 5 s while the memory
    comes back. That kill is not recorded against the track: the next run may have
    the room.
 
-**Failures are recorded, not retried every night.** A track killed over budget, or
-refused as too long, or failing for any other reason, leaves `<out>/<id>.fail`
-beside the feature files (not a `.json` name, so the daemon and `hypodj-mir pull`
+**Failures are recorded, not retried every night.** A track killed over budget, refused as too long, or whose extractor
+exits non-zero, leaves `<out>/<id>.fail` beside the feature files (not a `.json` name, so the daemon and `hypodj-mir pull`
 never read it). It holds the song id, the source fingerprint, extractor version,
 model set, a `reason` (`memory_budget`, `too_long` or `error`), the `limit` in
 force, a time and a count. The next run holds the track back (and says how many it
@@ -149,13 +154,29 @@ held):
 
 | reason | held back until |
 |---|---|
-| `memory_budget` | `--worker-memory` is raised above the recorded budget |
+| `memory_budget` | `--worker-memory` is raised above the recorded budget, or 30 days pass |
 | `too_long` | `--max-track-seconds` is raised above the recorded cap |
-| `error` | a day after the last failure, doubling each time, up to 30 days |
+| `error` | 20 hours after the last failure, doubling each time, up to 30 days |
+
+Not recorded, so tried again next run: a worker killed by the host floor, one ended
+by a signal this batch did not send (the kernel OOM killer, a service stop), a
+failure to start the extractor, unparseable output, a full disk. An `error`
+(non-zero exit) is written only when the same run also wrote at least one feature
+file, so a broken extractor or wheel cannot blacklist the library in one night. A
+record dated in the future (a wrong clock) never holds anything.
 
 A changed file, extractor version or model set makes a record stale and the track
 is tried again; a successful analysis deletes it; a finished library pass removes
 records for songs the library no longer has. Delete a `.fail` file to retry now.
+Songs whose id is not a plain file name (letters, digits, `-`, `_`) are skipped,
+as the store itself refuses them.
+
+**The segmented helper against the old one** (bubble-gum, 3 Dec 2026, two real
+FLAC tracks of 233 s and 249 s, all six models): embedding cosine 0.99991 and
+0.99966; voice, relaxed and danceable within 0.009 (probabilities); arousal and
+valence within 0.015 (a 1 to 9 scale). Small, and the same on both tracks, so
+`EXTRACTOR_VERSION` is not bumped and existing feature files stay valid; a
+re-analysis would write marginally different numbers, not different meanings.
 
 ## On the music server (the whole library)
 

@@ -63,9 +63,16 @@ let
     (expect "the batch passes a per-worker memory budget and a track cap by default"
       (lib.hasInfix "--worker-memory 3G --max-track-seconds 7200" mir.ExecStart))
     (expect "the memory budget and track cap are configurable"
-      (lib.hasInfix "--worker-memory 2G --max-track-seconds 7200"
-        (eval { services.hypodj.features = { enable = true; workerMemory = "2G"; maxTrackSeconds = 7200; }; })
+      (lib.hasInfix "--worker-memory 2G --max-track-seconds 3600"
+        (eval { services.hypodj.features = { enable = true; workerMemory = "2G"; maxTrackSeconds = 3600; }; })
           .systemd.services.hypodj-mir.serviceConfig.ExecStart))
+    (expect "a worker budget above memoryMax is refused"
+      (lib.any (m: lib.hasInfix "workerMemory" m)
+        (failing (eval { services.hypodj.features = { enable = true; workerMemory = "8G"; memoryMax = "4G"; }; }))))
+    (expect "the default budget fits the default unit"
+      (failing (eval { services.hypodj.features.enable = true; }) == [ ]))
+    (expect "the unit survives a worker the kernel kills"
+      (mir.OOMPolicy == "continue"))
     (expect "two writers are refused"
       (lib.any (m: lib.hasInfix "both write" m) (failing twoWriters)))
     (expect "pull alone passes" (failing pullOnly == [ ]))

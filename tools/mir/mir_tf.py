@@ -8,13 +8,16 @@ stems used. Needs the `essentia-tensorflow` wheel and the MTG model files
 (CC BY-NC-SA 4.0, fetched by the user, never shipped; see docs/mir.md).
 Run by `hypodj-mir`, which owns validity, headroom and the atomic write.
 
-Memory is bounded. The track is decoded once to mono 16 kHz (64 KB per second of
-audio: 230 MB an hour, the only part that grows with length), then run through the
-models one SEGMENT at a time (HYPODJ_MIR_SEGMENT_S, default 60 s). Only a running
-sum of the per-patch outputs is kept, never every patch's activations or a Python
-list of them, which is what used to grow without bound. Tracks longer than
-HYPODJ_MIR_TF_MAX_S (default 7200 s) are sampled: evenly spaced segments across the
-whole track, HYPODJ_MIR_TF_MAX_S of audio in all (docs/mir.md).
+Memory still grows with the track (measured about 0.2 MiB per second of audio,
+64 KB of it the decoded mono 16 kHz track), so hypodj-mir caps the track length
+and kills the worker over its memory budget; this helper only keeps the constant
+and the transient peak down. The decoded track is run through the models one
+SEGMENT at a time (HYPODJ_MIR_SEGMENT_S, default 60 s, at least 10 s), keeping a
+running sum of the per-patch outputs rather than every patch's activations or a
+Python list of them. Tracks longer than HYPODJ_MIR_TF_MAX_S (default 7200 s) are
+sampled: evenly spaced segments across the whole track, HYPODJ_MIR_TF_MAX_S of
+audio in all (docs/mir.md). The means differ from a whole-track call by a few
+patches at each segment edge (embedding cosine >= 0.9997 on real tracks).
 """
 import json
 import os
@@ -24,8 +27,10 @@ os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
 
 SEGMENT_S = 60.0
 MAX_S = 7200.0
-# A tail shorter than this is folded into the segment before it: a model patch is
-# a few seconds, and a sliver would yield no patches at all.
+# The shortest segment worth running: a model patch is a few seconds.
+MIN_SEGMENT_S = 10.0
+# A tail shorter than this (or half a segment, if smaller) is folded into the
+# segment before it: a sliver would yield no patches at all.
 MIN_TAIL_S = 30.0
 
 
@@ -43,11 +48,14 @@ def plan_segments(duration, segment=SEGMENT_S, cap=MAX_S):
     evenly spaced segments across its whole length."""
     if duration <= 0:
         return []
+    segment = max(segment, MIN_SEGMENT_S)
+    cap = max(cap, segment)
+    tail = min(MIN_TAIL_S, segment / 2)
     if duration <= cap:
         segs, t = [], 0.0
         while t < duration:
             n = min(segment, duration - t)
-            if n < MIN_TAIL_S and segs:
+            if n < tail and segs:
                 s0, l0 = segs[-1]
                 segs[-1] = (s0, l0 + n)
             else:

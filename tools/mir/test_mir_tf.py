@@ -32,6 +32,14 @@ class PlanSegments(unittest.TestCase):
         self.assertGreater(segs[-1][0], 9 * 3600)  # reaches the end, not just the start
         self.assertTrue(all(s + n <= 10 * 3600 for s, n in segs))
 
+    def test_small_segment_sizes_still_segment_and_never_exceed_the_cap(self):
+        segs = mir_tf.plan_segments(600, 20, 7200)
+        self.assertEqual(len(segs), 30)  # 20 s each, not folded into one
+        self.assertLessEqual(max(n for _, n in mir_tf.plan_segments(600, 60, 30)), 60)
+        self.assertLessEqual(sum(n for _, n in mir_tf.plan_segments(5000, 60, 30)), 60 + 1e-9)
+        # an absurd segment size is clamped, so the loop is bounded
+        self.assertLessEqual(len(mir_tf.plan_segments(3600, 0.001, 7200)), 360)
+
     def test_nothing_to_plan(self):
         self.assertEqual(mir_tf.plan_segments(0), [])
 

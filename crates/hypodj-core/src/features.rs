@@ -346,13 +346,18 @@ pub enum FailReason {
     /// The track is longer than the batch is willing to load. `limit` is the cap
     /// in seconds.
     TooLong,
-    /// Anything else (a corrupt file, an extractor that exits non-zero). `limit`
+    /// The extractor or helper exited non-zero on its own (a corrupt file). `limit`
     /// is 0; it is retried on a doubling back-off.
     Error,
 }
 
-/// The longest wait before a recorded [`FailReason::Error`] is retried.
+/// The longest wait before a recorded failure is retried: a memory kill is tried
+/// again after this long even with the limit unchanged (a one-off spike, or a fixed
+/// helper), and an [`FailReason::Error`] back-off never exceeds it.
 pub const FAIL_BACKOFF_MAX_SECS: u64 = 30 * 86_400;
+/// The first [`FailReason::Error`] wait: a little under a day, so a nightly batch
+/// retries the next night rather than the one after.
+const FAIL_BACKOFF_BASE_SECS: u64 = 20 * 3_600;
 
 /// `<song_id>.fail`: the record that a track was given up on, kept beside the
 /// feature files so a nightly batch does not retry the same file for ever. Not a
@@ -392,10 +397,10 @@ pub fn read_failure(path: &Path) -> Option<FailureRecord> {
 }
 
 /// Seconds to wait after the `attempts`-th consecutive [`FailReason::Error`]:
-/// one day, doubling, capped at [`FAIL_BACKOFF_MAX_SECS`].
+/// 20 hours, doubling, capped at [`FAIL_BACKOFF_MAX_SECS`].
 pub fn error_backoff_secs(attempts: u32) -> u64 {
     let doublings = attempts.saturating_sub(1).min(16);
-    86_400u64.saturating_mul(1u64 << doublings).min(FAIL_BACKOFF_MAX_SECS)
+    FAIL_BACKOFF_BASE_SECS.saturating_mul(1u64 << doublings).min(FAIL_BACKOFF_MAX_SECS)
 }
 
 impl FailureRecord {
@@ -415,17 +420,23 @@ impl FailureRecord {
         if !self.describes(id, source, models) {
             return false;
         }
+        // A record from the future is a clock that was wrong when it was written:
+        // never a reason to hold a track.
+        if self.at > now {
+            return false;
+        }
+        let age = now - self.at;
         match self.reason {
-            FailReason::MemoryBudget => budget <= self.limit,
+            FailReason::MemoryBudget => budget <= self.limit && age < FAIL_BACKOFF_MAX_SECS,
             FailReason::TooLong => max_seconds <= self.limit,
-            FailReason::Error => now < self.at.saturating_add(error_backoff_secs(self.attempts)),
+            FailReason::Error => age < error_backoff_secs(self.attempts),
         }
     }
 
     /// The record for a new failure, counting on `prev` when it is the same key.
     pub fn next(prev: Option<&FailureRecord>, id: &str, source: &SourceKey, models: &[String], reason: FailReason, detail: String, limit: u64, now: u64) -> FailureRecord {
         let attempts = prev
-            .filter(|p| p.describes(id, source, models))
+            .filter(|p| p.describes(id, source, models) && p.reason == reason)
             .map_or(1, |p| p.attempts.saturating_add(1));
         FailureRecord {
             song_id: id.to_string(),
@@ -1220,13 +1231,22 @@ mod tests {
     fn error_failure_backs_off_and_doubles() {
         let m = vec!["m".to_string()];
         let r = rec(FailReason::Error, 0, 1000, 1);
-        assert!(r.should_skip("s1", &key(), &m, GIB, 1, 1000 + 86_399));
-        assert!(!r.should_skip("s1", &key(), &m, GIB, 1, 1000 + 86_400));
-        assert_eq!(error_backoff_secs(1), 86_400);
-        assert_eq!(error_backoff_secs(2), 2 * 86_400);
-        assert_eq!(error_backoff_secs(3), 4 * 86_400);
+        assert!(r.should_skip("s1", &key(), &m, GIB, 1, 1000 + 72_000 - 1));
+        assert!(!r.should_skip("s1", &key(), &m, GIB, 1, 1000 + 72_000), "the next night retries");
+        assert_eq!(error_backoff_secs(1), 72_000);
+        assert_eq!(error_backoff_secs(2), 144_000);
+        assert_eq!(error_backoff_secs(3), 288_000);
         assert_eq!(error_backoff_secs(99), FAIL_BACKOFF_MAX_SECS);
-        assert_eq!(error_backoff_secs(0), 86_400);
+        assert_eq!(error_backoff_secs(0), 72_000);
+    }
+
+    #[test]
+    fn a_memory_failure_expires_and_a_future_record_never_holds() {
+        let m = vec!["m".to_string()];
+        let r = rec(FailReason::MemoryBudget, 3 * GIB, 1000, 1);
+        assert!(r.should_skip("s1", &key(), &m, 3 * GIB, 1, 1000 + FAIL_BACKOFF_MAX_SECS - 1));
+        assert!(!r.should_skip("s1", &key(), &m, 3 * GIB, 1, 1000 + FAIL_BACKOFF_MAX_SECS), "a spike is retried in the end");
+        assert!(!r.should_skip("s1", &key(), &m, 3 * GIB, 1, 999), "written by a clock ahead of this one");
     }
 
     #[test]
@@ -1249,6 +1269,8 @@ mod tests {
         assert_eq!(first.attempts, 1);
         let second = FailureRecord::next(Some(&first), "s1", &key(), &m, FailReason::Error, "x".into(), 0, 20);
         assert_eq!((second.attempts, second.at), (2, 20));
+        let other_reason = FailureRecord::next(Some(&second), "s1", &key(), &m, FailReason::MemoryBudget, "x".into(), 1, 30);
+        assert_eq!(other_reason.attempts, 1, "memory kills do not inflate an error back-off");
         let moved = SourceKey { size: 11, ..key() };
         let fresh = FailureRecord::next(Some(&second), "s1", &moved, &m, FailReason::Error, "x".into(), 0, 30);
         assert_eq!(fresh.attempts, 1, "a changed file starts counting again");

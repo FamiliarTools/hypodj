@@ -260,6 +260,15 @@ let
   # server itself (`source.library`, `--library`). It only READS audio and only
   # WRITES the features dir, which the daemon re-reads when its mtime moves.
   fcfg = cfg.features;
+  # "3G" / "512M" / "4096K" / "100" as bytes; null for anything else (a decimal,
+  # a percentage, `infinity`), where the size assertions simply do not apply.
+  memBytes = s:
+    let m = builtins.match "([0-9]+)([KMGkmg]?)" s;
+    in if m == null then null
+       else
+         let n = lib.toInt (builtins.elemAt m 0);
+             u = lib.toLower (builtins.elemAt m 1);
+         in n * (if u == "k" then 1024 else if u == "m" then 1048576 else if u == "g" then 1073741824 else 1);
   lib' = fcfg.source.library;
   isLibrary = lib' != null;
   pullOn = fcfg.pull.url != null;
@@ -309,6 +318,9 @@ let
     CPUQuota = fcfg.cpuQuota;
     MemoryHigh = fcfg.memoryHigh;
     MemoryMax = fcfg.memoryMax;
+    # A worker the kernel kills inside this cgroup must cost that one track, not the
+    # whole batch (systemd's default, `stop`, would end the unit).
+    OOMPolicy = "continue";
     # The TF helper sizes its thread pool from the affinity mask; hypodj-mir
     # narrows it per worker, this caps the whole tree.
     Environment = [ "HYPODJ_AUDIO=null" ];
@@ -521,7 +533,7 @@ in
         '';
       };
       workerMemory = mkOption {
-        type = types.strMatching "[0-9]+(\\.[0-9]+)?[KMGkmg]?";
+        type = types.strMatching "[1-9][0-9]*([.][0-9]+)?[KMGkmg]?";
         default = "3G";
         example = "2G";
         description = ''
@@ -529,8 +541,9 @@ in
           `3G`). hypodj-mir polls each child and kills it, recording a
           `<id>.fail` so the track is not retried every night, the moment it
           passes this. It is also what admission assumes per worker. A TF worker
-          measured 1.1 GiB on a short track, growing 0.2 MiB per second of audio; 3G takes a track of about 2.7 hours. Keep
-          `jobs` x this under `memoryMax`; the batch does not check it for you.
+          measured 1.1 GiB on a short track, growing 0.2 MiB per second of audio; 3G takes a track of about 2.7 hours.
+          At least 64M, at most `memoryMax` (asserted); the batch also admits
+          only as many workers as the unit's cgroup has room for.
         '';
       };
       maxTrackSeconds = mkOption {
@@ -538,8 +551,8 @@ in
         default = 7200;
         description = ''
           The longest track (seconds) the learned heads will load; a longer one
-          is recorded as `too_long` and skipped. Its decoded audio costs 64 KB
-          per second against `workerMemory`. Raised past 7200 s, the heads still read only 7200 s of audio, in
+          is recorded as `too_long` and skipped. A track costs about 0.2 MiB per
+          second against `workerMemory` (docs/mir.md). Raised past 7200 s, the heads still read only 7200 s of audio, in
           evenly spaced segments across the track (docs/mir.md).
         '';
       };
@@ -550,13 +563,13 @@ in
       };
       memoryHigh = mkOption {
         type = types.str;
-        default = "3G";
-        description = "systemd MemoryHigh (reclaim pressure starts here).";
+        default = "4G";
+        description = "systemd MemoryHigh (reclaim pressure starts here). Keep it above `workerMemory`, or a worker is throttled before the batch's own cap can act.";
       };
       memoryMax = mkOption {
         type = types.str;
-        default = "4G";
-        description = "systemd MemoryMax (hard cap on the whole batch tree; at least `jobs` x `workerMemory`, which is the per-worker cap hypodj-mir itself enforces).";
+        default = "5G";
+        description = "systemd MemoryMax (hard cap on the whole batch tree; at least `workerMemory`, the per-worker cap hypodj-mir itself enforces; it admits only as many workers as fit under this).";
       };
       storeDir = mkOption {
         type = types.nullOr types.str;
@@ -688,6 +701,11 @@ in
   # the shared-state bug (each prunes what the other wrote).
   (mkIf (fcfg.enable || pullOn || fcfg.publish.enable) {
     assertions = [
+      {
+        assertion = !fcfg.enable || memBytes fcfg.workerMemory == null || memBytes fcfg.memoryMax == null
+          || memBytes fcfg.workerMemory <= memBytes fcfg.memoryMax;
+        message = "services.hypodj.features: workerMemory (${fcfg.workerMemory}) is above memoryMax (${fcfg.memoryMax}); one worker could never fit the unit.";
+      }
       {
         assertion = !(fcfg.enable && pullOn);
         message = "services.hypodj.features: enable (the local batch) and pull.url both write ${featuresDir}; set one.";

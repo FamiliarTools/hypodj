@@ -12,6 +12,9 @@
 //! - the HOST's MemAvailable falls under the floor and it is the youngest running
 //!   worker (the one that has cost the least to lose).
 //!
+//! The footprint is summed over the child's whole process group, so a wrapper that
+//! forks cannot hide its worker.
+//!
 //! Why polling `/proc/<pid>/status` and not `RLIMIT_AS`/`RLIMIT_DATA`: TensorFlow
 //! reserves a great deal of virtual address space it never touches, so a limit on
 //! address space either misfires on a healthy worker or has to be set so high it
@@ -21,9 +24,9 @@
 //! NixOS and Home-Manager; the poll works wherever `/proc` does.
 
 use std::io::Read;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// How often a running child is measured. Growth is bounded by what a process can
@@ -67,6 +70,36 @@ fn footprint(pid: u32) -> Option<Footprint> {
     std::fs::read_to_string(format!("/proc/{pid}/status")).ok().map(|s| parse_status(&s))
 }
 
+/// The process group id in a `/proc/<pid>/stat` line. The command name is in
+/// parentheses and may hold anything, so fields are counted from the LAST `)`:
+/// state, ppid, pgrp.
+pub fn parse_stat_pgrp(stat: &str) -> Option<u32> {
+    let after = &stat[stat.rfind(')')? + 1..];
+    after.split_whitespace().nth(2)?.parse().ok()
+}
+
+/// Resident plus swapped bytes of every process in group `pgid`: the child and
+/// whatever it forked, so a wrapper script cannot hide its worker from the budget.
+/// (A descendant that left the group with `setsid` is not seen.)
+fn group_total(pgid: u32) -> u64 {
+    let Ok(rd) = std::fs::read_dir("/proc") else { return 0 };
+    let mut total = 0u64;
+    for e in rd.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        if pid != pgid {
+            let in_group = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|s| parse_stat_pgrp(&s))
+                == Some(pgid);
+            if !in_group {
+                continue;
+            }
+        }
+        total = total.saturating_add(footprint(pid).map_or(0, Footprint::total));
+    }
+    total
+}
+
 /// What the watchdog decides on one poll.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -91,8 +124,12 @@ pub fn judge(used: u64, budget: u64, avail: u64, floor: u64, youngest: bool) -> 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RunError {
     Spawn(String),
-    /// Exited unsuccessfully on its own (the text is the exit status).
+    /// Exited with a non-zero code on its own (the text is the exit status): the
+    /// track's problem, as far as anyone can tell.
     Exit(String),
+    /// Ended by a signal this guard did not send (the kernel OOM killer, an
+    /// operator, a service stop): says nothing about the track.
+    Signalled(i32),
     /// Killed: it outgrew its budget. Will not fix itself.
     OverBudget { peak: u64, budget: u64 },
     /// Killed: the host ran low and this was the youngest worker. Transient.
@@ -103,6 +140,8 @@ pub enum RunError {
 #[derive(Debug)]
 pub struct Ran {
     pub stdout: Vec<u8>,
+    /// Asserted in tests; the journal's summary line reports the children's maxrss.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub peak: u64,
 }
 
@@ -125,7 +164,9 @@ impl HostGuard {
         HostGuard { floor, avail: Box::new(avail), state: Mutex::new(HostState::default()) }
     }
 
-    fn register(&self, who: usize) -> Registration<'_> {
+    /// Mark worker `who` as running from now (once per track, so "youngest" means
+    /// the track started last). Dropping the guard unmarks it.
+    pub fn register(&self, who: usize) -> Registration<'_> {
         self.state.lock().unwrap().running.push((who, Instant::now()));
         Registration { host: self, who }
     }
@@ -144,7 +185,7 @@ impl HostGuard {
     }
 }
 
-struct Registration<'a> {
+pub struct Registration<'a> {
     host: &'a HostGuard,
     who: usize,
 }
@@ -160,44 +201,68 @@ impl Drop for Registration<'_> {
 
 fn kill_group(child: &mut Child) {
     // The child leads its own process group (see `run`), so its descendants die
-    // with it. SAFETY: kill has no memory-safety preconditions.
+    // with it. It is not reaped yet, so its pid cannot have been reused.
+    // SAFETY: kill has no memory-safety preconditions.
     unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
     let _ = child.kill();
     let _ = child.wait();
 }
 
-/// Run `cmd` as worker `who` under the guard. `capture` keeps its stdout (bounded);
-/// otherwise stdout is discarded. stderr is always discarded.
+/// How long to wait for the stdout reader once the child is gone. A descendant
+/// that outlived it and still holds the pipe must not hang the batch.
+const READER_GRACE: Duration = Duration::from_secs(2);
+
+/// Run `cmd` as worker `who` under the guard; the caller holds the worker's
+/// [`Registration`]. `capture` keeps its stdout (bounded); otherwise stdout is
+/// discarded. stderr is always discarded.
 pub fn run(mut cmd: Command, who: usize, budget: u64, host: &HostGuard, capture: bool) -> Result<Ran, RunError> {
     cmd.stdin(Stdio::null())
         .stdout(if capture { Stdio::piped() } else { Stdio::null() })
         .stderr(Stdio::null())
         .process_group(0);
-    // SAFETY: only async-signal-safe prctl runs between fork and exec. If
-    // hypodj-mir itself dies, the child must not outlive it holding gigabytes.
+    // SAFETY: only async-signal-safe calls run between fork and exec. If
+    // hypodj-mir itself dies, the child must not outlive it holding gigabytes; the
+    // getppid check closes the window where it died before the prctl landed.
+    let parent = unsafe { libc::getpid() };
     unsafe {
-        cmd.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0);
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0) != 0
+                || libc::getppid() != parent
+            {
+                return Err(std::io::Error::other("cannot tie the worker to hypodj-mir"));
+            }
             Ok(())
         });
     }
     let mut child = cmd.spawn().map_err(|e| RunError::Spawn(e.to_string()))?;
-    let _reg = host.register(who);
-    let reader = child.stdout.take().map(|mut out| {
+    let pgid = child.id();
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    if let Some(mut out) = child.stdout.take() {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = (&mut out).take(STDOUT_CAP).read_to_end(&mut buf);
+            let _ = tx.send(buf);
             // Keep draining so a chatty child never blocks on a full pipe.
             let _ = std::io::copy(&mut out, &mut std::io::sink());
-            buf
-        })
-    });
+        });
+    } else {
+        drop(tx);
+    }
+    let collect = |rx: mpsc::Receiver<Vec<u8>>| rx.recv_timeout(READER_GRACE).unwrap_or_default();
     let mut peak = 0u64;
     let verdict = loop {
         match child.try_wait() {
             Ok(Some(st)) => {
-                let stdout = reader.map(|r| r.join().unwrap_or_default()).unwrap_or_default();
-                return if st.success() { Ok(Ran { stdout, peak }) } else { Err(RunError::Exit(st.to_string())) };
+                // The leader is gone; anything it left behind in the group goes too.
+                // SAFETY: kill has no memory-safety preconditions. The group still
+                // has members only if they hold its id, so no unrelated reuse.
+                unsafe { libc::kill(-(pgid as i32), libc::SIGKILL) };
+                let stdout = collect(rx);
+                return match (st.success(), st.signal()) {
+                    (true, _) => Ok(Ran { stdout, peak }),
+                    (false, Some(sig)) => Err(RunError::Signalled(sig)),
+                    (false, None) => Err(RunError::Exit(st.to_string())),
+                };
             }
             Ok(None) => {}
             Err(e) => {
@@ -205,17 +270,21 @@ pub fn run(mut cmd: Command, who: usize, budget: u64, host: &HostGuard, capture:
                 return Err(RunError::Exit(e.to_string()));
             }
         }
-        let used = footprint(child.id()).map_or(0, Footprint::total);
+        let used = group_total(pgid);
         peak = peak.max(used);
         match host.must_yield(who, used, budget) {
             Verdict::Fine => std::thread::sleep(POLL),
-            v => break v,
+            v => {
+                // It may have ended between the poll and now: then it is not a kill.
+                if let Ok(Some(_)) = child.try_wait() {
+                    continue;
+                }
+                break v;
+            }
         }
     };
     kill_group(&mut child);
-    if let Some(r) = reader {
-        let _ = r.join();
-    }
+    let _ = collect(rx);
     Err(match verdict {
         Verdict::OverBudget { budget, .. } => RunError::OverBudget { peak, budget },
         Verdict::HostLow { avail, floor } => RunError::HostLow { avail, floor },
@@ -223,10 +292,16 @@ pub fn run(mut cmd: Command, who: usize, budget: u64, host: &HostGuard, capture:
     })
 }
 
-/// A size such as `3G`, `512M`, `2048K`, `1.5G` or plain bytes. `None` for zero or
-/// anything else.
+/// The smallest budget accepted: a TF helper needs about 1 GiB to start, but the
+/// batch is also used classic-only; anything under this is a typo (`3` meaning
+/// three bytes would kill and record every track).
+pub const MIN_BUDGET: u64 = 64 << 20;
+
+/// A size such as `3G`, `3GiB`, `512M`, `2048K`, `1.5G` or plain bytes. `None` for
+/// zero, anything unparseable, or anything under [`MIN_BUDGET`].
 pub fn parse_size(s: &str) -> Option<u64> {
     let s = s.trim();
+    let s = s.strip_suffix("iB").or_else(|| s.strip_suffix('B')).unwrap_or(s);
     let (num, mult) = match s.chars().last()? {
         'k' | 'K' => (&s[..s.len() - 1], 1u64 << 10),
         'm' | 'M' => (&s[..s.len() - 1], 1 << 20),
@@ -235,7 +310,7 @@ pub fn parse_size(s: &str) -> Option<u64> {
     };
     let v: f64 = num.trim().parse().ok()?;
     let bytes = v * mult as f64;
-    (bytes.is_finite() && bytes >= 1.0 && bytes < u64::MAX as f64).then_some(bytes as u64)
+    (bytes.is_finite() && bytes >= MIN_BUDGET as f64 && bytes < u64::MAX as f64).then_some(bytes as u64)
 }
 
 #[cfg(test)]
@@ -287,39 +362,64 @@ mod tests {
     #[test]
     fn sizes_parse() {
         assert_eq!(parse_size("3G"), Some(3 << 30));
+        assert_eq!(parse_size("3GiB"), Some(3 << 30));
+        assert_eq!(parse_size("3GB"), Some(3 << 30));
         assert_eq!(parse_size("512m"), Some(512 << 20));
-        assert_eq!(parse_size("2048K"), Some(2 << 20));
+        assert_eq!(parse_size("131072K"), Some(128 << 20));
         assert_eq!(parse_size("1.5G"), Some(3 << 29));
-        assert_eq!(parse_size("4096"), Some(4096));
-        for bad in ["", "0", "G", "-1G", "abc", "1X", "nan"] {
+        assert_eq!(parse_size("67108864"), Some(MIN_BUDGET));
+        for bad in ["", "0", "G", "-1G", "abc", "1X", "nan", "3", "4096", "10M", "0G"] {
             assert_eq!(parse_size(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_group_id_is_read_from_after_the_last_paren() {
+        assert_eq!(parse_stat_pgrp("123 (python3) S 1 456 456 0 -1 4194560"), Some(456));
+        assert_eq!(parse_stat_pgrp("123 (a) b) c (d) R 7 99 99 0"), Some(99), "a name with parens");
+        assert_eq!(parse_stat_pgrp("garbage"), None);
+        assert_eq!(parse_stat_pgrp("1 (x) S 1"), None);
     }
 
     // ---- a fake worker: this test binary, re-run as a child that allocates ----
 
     const ALLOC_ENV: &str = "HYPODJ_GUARD_TEST_ALLOC_MIB";
+    const HOLD_ENV: &str = "HYPODJ_GUARD_TEST_HOLD_MS";
+    const SPAWN_ENV: &str = "HYPODJ_GUARD_TEST_SPAWN_MIB";
 
     /// Not a test when run normally. Re-executed by the tests below with
     /// `HYPODJ_GUARD_TEST_ALLOC_MIB` set: touches that much memory in 16 MiB steps,
-    /// then (if it survives) prints `done` and exits.
+    /// holds it for `..._HOLD_MS`, then (if it survives) prints `done` and exits.
+    /// With `..._SPAWN_MIB` it hands the allocation to a grandchild and only waits.
     #[test]
     fn fake_worker_child() {
-        let Some(mib) = std::env::var(ALLOC_ENV).ok().and_then(|v| v.parse::<usize>().ok()) else { return };
+        let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
+        if let Some(mib) = env(SPAWN_ENV) {
+            // A wrapper: the memory is held by a child of this process.
+            let mut c = Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact", "--nocapture", "--test-threads=1", "guard::tests::fake_worker_child"])
+                .env_remove(SPAWN_ENV)
+                .env(ALLOC_ENV, mib.to_string())
+                .env(HOLD_ENV, "30000");
+            let mut kid = c.spawn().unwrap();
+            let _ = kid.wait();
+            return;
+        }
+        let Some(mib) = env(ALLOC_ENV) else { return };
         let mut held: Vec<Vec<u8>> = Vec::new();
         for _ in 0..mib.div_ceil(16) {
             held.push(vec![1u8; 16 << 20]);
             std::thread::sleep(Duration::from_millis(20));
         }
-        // Let the guard see the final size before exiting.
-        std::thread::sleep(Duration::from_millis(600));
+        std::thread::sleep(Duration::from_millis(env(HOLD_ENV).unwrap_or(600)));
         println!("done {}", held.len());
     }
 
-    fn fake_worker(mib: u64) -> Command {
+    fn fake_worker(mib: u64, hold_ms: u64) -> Command {
         let mut c = Command::new(std::env::current_exe().unwrap());
         c.args(["--exact", "--nocapture", "--test-threads=1", "guard::tests::fake_worker_child"])
-            .env(ALLOC_ENV, mib.to_string());
+            .env(ALLOC_ENV, mib.to_string())
+            .env(HOLD_ENV, hold_ms.to_string());
         c
     }
 
@@ -327,7 +427,8 @@ mod tests {
     fn a_worker_that_allocates_past_its_budget_is_killed_and_the_batch_goes_on() {
         let host = HostGuard::new(0, || u64::MAX);
         let t0 = Instant::now();
-        let r = run(fake_worker(600), 0, 200 * MIB, &host, true);
+        let reg = host.register(0);
+        let r = run(fake_worker(600, 600), 0, 200 * MIB, &host, true);
         match r {
             Err(RunError::OverBudget { peak, budget }) => {
                 assert_eq!(budget, 200 * MIB);
@@ -337,10 +438,24 @@ mod tests {
             other => panic!("expected OverBudget, got {other:?}"),
         }
         assert!(t0.elapsed() < Duration::from_secs(20));
-        // The same guard then runs the next worker fine: nothing is left registered.
-        let ok = run(fake_worker(16), 0, 400 * MIB, &host, true).expect("a small worker passes");
+        // The same guard then runs the next worker fine.
+        let ok = run(fake_worker(16, 600), 0, 400 * MIB, &host, true).expect("a small worker passes");
         assert!(String::from_utf8_lossy(&ok.stdout).contains("done 1"), "{:?}", String::from_utf8_lossy(&ok.stdout));
         assert!(ok.peak > 0);
+        drop(reg);
+    }
+
+    #[test]
+    fn memory_held_by_a_workers_child_counts_against_the_budget() {
+        let host = HostGuard::new(0, || u64::MAX);
+        let _reg = host.register(0);
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", "--nocapture", "--test-threads=1", "guard::tests::fake_worker_child"])
+            .env(SPAWN_ENV, "500");
+        match run(c, 0, 200 * MIB, &host, true) {
+            Err(RunError::OverBudget { peak, .. }) => assert!(peak > 200 * MIB),
+            other => panic!("a forking wrapper must not hide its worker: {other:?}"),
+        }
     }
 
     #[test]
@@ -349,17 +464,23 @@ mod tests {
         let a = avail.clone();
         let host = Arc::new(HostGuard::new(1 << 30, move || a.load(Ordering::SeqCst)));
         std::thread::scope(|s| {
-            // worker 0 starts first and is allowed to finish; worker 1 is the youngest.
+            // Worker 0 starts first and outlives the squeeze; worker 1 is the youngest.
             let h0 = host.clone();
-            let old = s.spawn(move || run(fake_worker(64), 0, 4096 * MIB, &h0, true));
-            std::thread::sleep(Duration::from_millis(500));
+            let old = s.spawn(move || {
+                let _r = h0.register(0);
+                run(fake_worker(32, 4000), 0, 4096 * MIB, &h0, true)
+            });
+            std::thread::sleep(Duration::from_millis(400));
             let h1 = host.clone();
-            let young = s.spawn(move || run(fake_worker(64), 1, 4096 * MIB, &h1, true));
-            std::thread::sleep(Duration::from_millis(500));
+            let young = s.spawn(move || {
+                let _r = h1.register(1);
+                run(fake_worker(32, 8000), 1, 4096 * MIB, &h1, true)
+            });
+            std::thread::sleep(Duration::from_millis(600));
             avail.store(MIB, Ordering::SeqCst);
             let young = young.join().unwrap();
-            avail.store(u64::MAX, Ordering::SeqCst);
             assert!(matches!(young, Err(RunError::HostLow { .. })), "{young:?}");
+            // The squeeze is still on: the older worker is spared while it ends.
             let old = old.join().unwrap();
             assert!(old.is_ok(), "the older worker survives: {old:?}");
         });
@@ -368,10 +489,27 @@ mod tests {
     #[test]
     fn a_failing_child_reports_its_exit_not_a_memory_kill() {
         let host = HostGuard::new(0, || u64::MAX);
+        let _reg = host.register(0);
         let r = run(Command::new("false"), 0, GIB_TEST, &host, false);
         assert!(matches!(r, Err(RunError::Exit(_))), "{r:?}");
         let r = run(Command::new("/nonexistent/hypodj-worker"), 0, GIB_TEST, &host, false);
         assert!(matches!(r, Err(RunError::Spawn(_))), "{r:?}");
+        let mut c = Command::new("sh");
+        c.args(["-c", "kill -TERM $$"]);
+        let r = run(c, 0, GIB_TEST, &host, false);
+        assert!(matches!(r, Err(RunError::Signalled(15))), "an outside signal is not the track's fault: {r:?}");
+    }
+
+    #[test]
+    fn a_descendant_holding_the_pipe_cannot_hang_the_batch() {
+        let host = HostGuard::new(0, || u64::MAX);
+        let _reg = host.register(0);
+        let mut c = Command::new("sh");
+        c.args(["-c", "sleep 60 & echo hi"]);
+        let t0 = Instant::now();
+        let r = run(c, 0, GIB_TEST, &host, true).expect("the leader exited cleanly");
+        assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), "hi");
+        assert!(t0.elapsed() < Duration::from_secs(10), "returned in {:?}", t0.elapsed());
     }
 
     const GIB_TEST: u64 = 1 << 30;
