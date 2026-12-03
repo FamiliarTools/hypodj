@@ -2281,6 +2281,11 @@ impl TuiState {
                 .map(|it| Intent::Command(format!("play {}", it.pos))),
             Screen::Albums => {
                 let row = self.albums.rows.get(self.albums.selected)?;
+                // A shelf is a menu of albums, not something playable: the daemon
+                // ACKs `add list/newest` as "unsupported uri". Enter opens it instead.
+                if is_shelf_uri(&row.uri) {
+                    return Some(Intent::BrowseInto(row.uri.clone()));
+                }
                 Some(Intent::Enqueue { uri: row.uri.clone(), play: true })
             }
             Screen::Playlists => {
@@ -2393,7 +2398,7 @@ impl TuiState {
         }
         self.set_status(if uri.starts_with("artist/") {
             "can't star an artist - open it and star an album".to_string()
-        } else if uri.starts_with("list/") || uri.starts_with("shelf/") || uri == "Shelves" {
+        } else if is_shelf_uri(uri) {
             "can't star a shelf - open it and star an album".to_string()
         } else if uri.starts_with("station/") {
             // Subsonic has no star endpoint for internet radio at all, but the thing
@@ -4150,6 +4155,18 @@ mod tests {
     }
 
     #[test]
+    fn enter_on_a_shelf_row_opens_it_instead_of_queueing() {
+        // `add list/newest` is ACKed "unsupported uri"; a shelf is a menu, so Enter opens it.
+        for uri in ["list/newest", "shelf/Jazz", "Shelves"] {
+            let mut s = TuiState::new();
+            s.screen = Screen::Albums;
+            s.albums.rows = vec![brow("shelf", uri, true)];
+            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(s.handle_key(enter), Some(Intent::BrowseInto(uri.into())), "{uri}");
+        }
+    }
+
+    #[test]
     fn radio_on_an_unseedable_row_says_why_instead_of_acting() {
         // A row with no library id must never emit a command the daemon would ACK, and
         // must never be a dead key either: each case states its own reason.
@@ -5073,6 +5090,22 @@ mod tests {
                 artist_uri: None, on_disk: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn shift_h_l_leave_and_enter_while_h_l_still_move_covers() {
+        let mut s = TuiState::new();
+        s.screen = Screen::Albums;
+        s.albums.rows = album_rows(6);
+        s.albums.grid_cols.set(4);
+        s.albums.stack.push(Default::default());
+        let shift = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT);
+        assert_eq!(s.handle_key(ch('l')), None);
+        assert_eq!(s.albums.selected, 1, "l still steps covers");
+        assert_eq!(s.handle_key(shift('L')), Some(Intent::BrowseInto("album/1".into())));
+        assert_eq!(s.handle_key(shift('H')), Some(Intent::BrowseBack));
+        assert_eq!(s.handle_key(ch('h')), None);
+        assert_eq!(s.albums.selected, 0, "h still steps covers");
     }
 
     #[test]
@@ -6423,3 +6456,9 @@ mod tests {
     }
 }
 
+
+/// A shelf row (`Shelves`, `shelf/<genre>`, `list/<smart list>`) browses into albums;
+/// it has no queue form.
+fn is_shelf_uri(uri: &str) -> bool {
+    uri.starts_with("list/") || uri.starts_with("shelf/") || uri == "Shelves"
+}

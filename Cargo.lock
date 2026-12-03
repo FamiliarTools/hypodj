@@ -835,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "dj-gui"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "crossterm",
  "hypodj-app",
@@ -1578,7 +1578,7 @@ dependencies = [
 
 [[package]]
 name = "hypodj-app"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-channel",
  "hypodj-build-info",
@@ -1587,11 +1587,11 @@ dependencies = [
 
 [[package]]
 name = "hypodj-build-info"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "hypodj-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "hypodj-build-info",
  "hypodj-client",
@@ -1602,7 +1602,7 @@ dependencies = [
 
 [[package]]
 name = "hypodj-client"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "hypodj-dsl",
  "hypodj-style",
@@ -1612,7 +1612,7 @@ dependencies = [
 
 [[package]]
 name = "hypodj-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1639,7 +1639,7 @@ dependencies = [
 
 [[package]]
 name = "hypodj-daemon"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "hypodj-build-info",
@@ -1657,11 +1657,11 @@ dependencies = [
 
 [[package]]
 name = "hypodj-dsl"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "hypodj-gtk"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-channel",
  "gtk4",
@@ -1673,7 +1673,7 @@ dependencies = [
 
 [[package]]
 name = "hypodj-mcp"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "hypodj-client",
  "hypodj-dsl",
@@ -1683,7 +1683,7 @@ dependencies = [
 
 [[package]]
 name = "hypodj-nl"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "hypodj-core",
@@ -1698,7 +1698,7 @@ dependencies = [
 
 [[package]]
 name = "hypodj-qt"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-channel",
  "cxx",
@@ -1713,7 +1713,7 @@ dependencies = [
 
 [[package]]
 name = "hypodj-search"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "hypodj-client",
  "tokio",
@@ -1722,7 +1722,7 @@ dependencies = [
 
 [[package]]
 name = "hypodj-sense"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "rustface",
@@ -1730,7 +1730,7 @@ dependencies = [
 
 [[package]]
 name = "hypodj-style"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "egui",
  "ratatui",
