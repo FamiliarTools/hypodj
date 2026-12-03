@@ -165,6 +165,7 @@ mod tests {
 
     fn album(id: &str, name: &str, artist: &str, plays: Option<u32>, starred: bool) -> Album {
         Album {
+            tags: Default::default(),
             id: AlbumId(id.into()),
             name: name.into(),
             artist: artist.into(),

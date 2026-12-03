@@ -224,6 +224,13 @@ async fn main() -> anyhow::Result<()> {
         // `llm-gpud` builds ask the shared spirivia-gpud worker; it holds the
         // model, so the daemon loads nothing. Wired when its socket exists
         // (socket activation starts the worker on the first ask).
+        // The meaning search asks the same gpud for query expansion and text
+        // embeddings; unwired, it stays literal only.
+        #[cfg(feature = "llm-gpud")]
+        if let Some(b) = hypodj_nl::gpud::GpudBackend::open() {
+            handler.set_meaning_brain(Arc::new(b));
+            tracing::info!("meaning search: spirivia-gpud");
+        }
         #[cfg(feature = "llm-gpud")]
         let model = match hypodj_nl::gpud::GpudBackend::open() {
             Some(b) => {

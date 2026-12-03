@@ -33,51 +33,6 @@ const ENQUEUE_REPEAT_WINDOW: Duration = Duration::from_millis(600);
 /// Scrub step in seconds for ctrl+f (forward) / ctrl+b (back).
 const SCRUB_STEP: i32 = 5;
 
-/// Incremental jump-to-match search over an active list. Case-insensitive
-/// `contains`, scanning from `origin` forward and wrapping once through the whole
-/// list. Pure and testable - no self, no IO.
-///
-/// - empty query -> `Some(origin)` (cursor stays put)
-/// - no match -> `None`
-/// - empty list -> `None`
-pub fn search_jump(labels: &[&str], query: &str, origin: usize) -> Option<usize> {
-    if query.is_empty() {
-        return Some(origin);
-    }
-    search_step(labels, query, origin, true)
-}
-
-/// Scan for the next case-insensitive `contains` match starting AT `origin`,
-/// stepping forward (`forward`) or backward, wrapping once through the whole list.
-/// Pure and testable - the shared engine behind `search_jump` (forward from the
-/// origin) and the `n`/`N` repeat-search jumps (which step off the current match).
-///
-/// - empty query -> `None`
-/// - empty list -> `None`
-/// - no match -> `None`
-pub fn search_step(labels: &[&str], query: &str, origin: usize, forward: bool) -> Option<usize> {
-    if query.is_empty() {
-        return None;
-    }
-    let n = labels.len();
-    if n == 0 {
-        return None;
-    }
-    let q = query.to_lowercase();
-    let start = origin % n;
-    for step in 0..n {
-        let i = if forward {
-            (start + step) % n
-        } else {
-            (start + n - (step % n)) % n
-        };
-        if labels[i].to_lowercase().contains(&q) {
-            return Some(i);
-        }
-    }
-    None
-}
-
 /// Derive the top visible row for a scrolloff viewport. Pure and testable: given
 /// the selected row `sel`, the queue length `n`, the viewport height `h`, and the
 /// previous offset `prev`, return the new top row.
@@ -665,6 +620,9 @@ pub enum Intent {
     /// Run a library query on the dedicated find socket. NOT a mutation, so it must
     /// never set `sent_mutation` and never trail a `request_refresh`.
     Find(String),
+    /// Ask what the `/` line means (`meaning <q>`): which albums carry it in their
+    /// metadata and which are close to it. Debounced by its worker; NOT a mutation.
+    Meaning(String),
     /// Translate a DJ View NL query via the Claude Code backend (on the dedicated CC
     /// worker thread, never the command socket), ending in a Confirm popup.
     Cc(String),
@@ -1050,6 +1008,10 @@ pub struct TuiState {
     /// screen change). Drives `n`/`N` repeat jumps and the standing substring
     /// highlight while in Normal mode; empty means no standing search.
     pub last_search: String,
+    /// The daemon's `meaning` answer for the `/` query it echoes (the raw query as
+    /// typed). Read only while that query is the live input or the standing search,
+    /// so a stale answer can never colour another query's rows.
+    pub meaning: Option<(String, crate::meaning::MeaningHits)>,
     /// True while a `Req::Refresh` is outstanding on the worker (set when one is
     /// sent, cleared when its `Snapshot` lands). Gates wake-driven refreshes so a
     /// wake-storm collapses to one refresh (see [`wake_wants_refresh`]).
@@ -1298,6 +1260,7 @@ impl Default for TuiState {
             art: None,
             search_origin: 0,
             last_search: String::new(),
+            meaning: None,
             refresh_in_flight: false,
             refresh_dirty: false,
             epoch: 0,
@@ -2905,28 +2868,111 @@ impl TuiState {
         Some(Intent::Find(q))
     }
 
-    /// The labels of the active list, as the eye sees them, for search matching.
-    fn active_labels(&self) -> Vec<String> {
+    /// The rows of the active list for search matching: the label the eye sees, the
+    /// metadata the row carries beyond it, and the uris the daemon's `meaning`
+    /// answer is keyed by.
+    fn active_rows(&self) -> Vec<crate::meaning::RowKeys> {
+        use crate::meaning::RowKeys;
+        let browse_rows = |b: &Browse| -> Vec<RowKeys> {
+            b.rows
+                .iter()
+                .map(|r| RowKeys {
+                    label: r.label.clone(),
+                    meta: r.artist.iter().cloned().collect(),
+                    uris: [Some(&r.uri), r.album_uri.as_ref(), r.artist_uri.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .cloned()
+                        .collect(),
+                })
+                .collect()
+        };
         match self.screen {
             Screen::Queue => self
                 .queue
                 .iter()
-                .map(|it| match &it.artist {
-                    Some(a) => format!("{} - {}", it.title, a),
-                    None => it.title.clone(),
+                .map(|it| RowKeys {
+                    label: match &it.artist {
+                        Some(a) => format!("{} - {}", it.title, a),
+                        None => it.title.clone(),
+                    },
+                    // Everything the daemon sent for the row that describes the
+                    // music, not the file: album, genre, year, composer, comment.
+                    meta: it
+                        .details
+                        .iter()
+                        .filter(|(k, _)| {
+                            matches!(k.as_str(), "Album" | "AlbumArtist" | "Genre" | "Date" | "Composer" | "Performer" | "Comment" | "Label")
+                        })
+                        .map(|(_, v)| v.clone())
+                        .collect(),
+                    uris: [it.uri.as_ref(), it.album_uri.as_ref(), it.artist_uri.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .cloned()
+                        .collect(),
                 })
                 .collect(),
-            Screen::Albums => self.albums.rows.iter().map(|r| r.label.clone()).collect(),
-            Screen::Playlists => self.playlists.rows.iter().map(|r| r.label.clone()).collect(),
+            Screen::Albums => browse_rows(&self.albums),
+            Screen::Playlists => browse_rows(&self.playlists),
             // The DJ pane has no navigable list to search.
             Screen::Dj => Vec::new(),
             // `/` inside a drill steps the DRILL rows; over the hit list it steps
             // the hits. Both are real lists the eye can see, so both are searchable.
-            Screen::Find if self.find.drilling => {
-                self.find.drill.rows.iter().map(|r| r.label.clone()).collect()
-            }
-            Screen::Find => self.find.hits.rows.iter().map(|r| r.label.clone()).collect(),
+            Screen::Find if self.find.drilling => browse_rows(&self.find.drill),
+            Screen::Find => self
+                .find
+                .hits
+                .rows
+                .iter()
+                .map(|r| RowKeys {
+                    label: r.label.clone(),
+                    meta: r.artist.iter().cloned().chain(std::iter::once(r.trailer.clone())).collect(),
+                    uris: [Some(&r.uri), r.album_uri.as_ref(), r.artist_uri.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .cloned()
+                        .collect(),
+                })
+                .collect(),
         }
+    }
+
+    /// The daemon's meaning answer, when it answers `query`.
+    pub fn meaning_for(&self, query: &str) -> Option<&crate::meaning::MeaningHits> {
+        self.meaning.as_ref().filter(|(q, _)| !query.is_empty() && q == query).map(|(_, h)| h)
+    }
+
+    /// How each row of the active list matches `query`.
+    fn classes_for(&self, query: &str) -> Vec<Option<crate::meaning::RowMatch>> {
+        crate::meaning::classify(&self.active_rows(), query, self.meaning_for(query))
+    }
+
+    /// How each row of the ACTIVE list matches the query driving the highlight, for
+    /// the renderer: a label hit underlines as before, a metadata hit and a related
+    /// one are drawn apart from it.
+    pub fn row_classes(&self) -> Vec<Option<crate::meaning::RowMatch>> {
+        self.classes_for(self.highlight_query())
+    }
+
+    /// Fold a `meaning` answer; it re-runs a live jump so a related row can catch
+    /// the cursor when nothing literal did. A reply for a query no longer typed or
+    /// standing is dropped.
+    pub fn fold_meaning(&mut self, query: String, hits: crate::meaning::MeaningHits) {
+        let live = self.mode == Mode::Search && self.input == query;
+        if !live && self.last_search != query {
+            return;
+        }
+        self.meaning = Some((query, hits));
+        if live {
+            self.run_search();
+        }
+    }
+
+    /// The Meaning intent for the live `/` line: none for a query too short to mean
+    /// anything (one letter would ask the model about "k").
+    fn meaning_intent(&self) -> Option<Intent> {
+        (self.input.trim().chars().count() >= 2).then(|| Intent::Meaning(self.input.clone()))
     }
 
     /// The active list's current cursor index (Queue or the active browse).
@@ -2956,9 +3002,8 @@ impl TuiState {
     /// Re-run the incremental search from `search_origin` against the current input,
     /// moving the active cursor to the match (or sticking at the origin on no match).
     fn run_search(&mut self) {
-        let labels = self.active_labels();
-        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let i = search_jump(&refs, &self.input, self.search_origin).unwrap_or(self.search_origin);
+        let classes = self.classes_for(&self.input.clone());
+        let i = crate::meaning::order(&classes, self.search_origin).first().copied().unwrap_or(self.search_origin);
         self.set_active_cursor(i);
     }
 
@@ -2969,11 +3014,8 @@ impl TuiState {
         if self.last_search.is_empty() {
             return;
         }
-        let labels = self.active_labels();
-        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let cur = self.active_cursor();
-        let origin = if forward { cur + 1 } else { cur.saturating_sub(1) };
-        if let Some(i) = search_step(&refs, &self.last_search, origin, forward) {
+        let classes = self.classes_for(&self.last_search.clone());
+        if let Some(i) = crate::meaning::step(&classes, self.active_cursor(), forward) {
             self.set_active_cursor(i);
         }
     }
@@ -3039,12 +3081,12 @@ impl TuiState {
             KeyCode::Backspace => {
                 self.input.pop();
                 self.run_search();
-                None
+                self.meaning_intent()
             }
             KeyCode::Char(c) => {
                 self.input.push(c);
                 self.run_search();
-                None
+                self.meaning_intent()
             }
             _ => None,
         }
@@ -4452,7 +4494,7 @@ mod tests {
             crate::state::BrowseRow { label: "Sweden".into(), uri: "song/1".into(), is_dir: false, song_count: None, artist: None, album_uri: None, artist_uri: None, on_disk: None, },
         ];
         s.find.drilling = true;
-        assert_eq!(s.active_labels(), vec!["Sweden".to_string()]);
+        assert_eq!(s.active_rows().iter().map(|r| r.label.clone()).collect::<Vec<_>>(), vec!["Sweden".to_string()]);
     }
 
     #[test]
@@ -4800,22 +4842,6 @@ mod tests {
         assert_eq!(s.last_search, "");
     }
 
-    #[test]
-    fn search_step_directions_wrap_and_case() {
-        let labels = ["Alpha", "Beta", "Gamma", "beta two"];
-        // Forward from origin 2 finds index 3 (wrapping would reach 1).
-        assert_eq!(search_step(&labels, "beta", 2, true), Some(3));
-        // Backward from origin 2 finds index 1.
-        assert_eq!(search_step(&labels, "beta", 2, false), Some(1));
-        // Case-insensitive.
-        assert_eq!(search_step(&labels, "GAMMA", 0, true), Some(2));
-        // Forward wrap from a late origin.
-        assert_eq!(search_step(&labels, "alpha", 3, true), Some(0));
-        // Empty query / empty list / no match -> None.
-        assert_eq!(search_step(&labels, "", 0, true), None);
-        assert_eq!(search_step(&[], "x", 0, true), None);
-        assert_eq!(search_step(&labels, "zzz", 0, true), None);
-    }
 
     #[test]
     fn album_mark_none_partial_full() {
@@ -5324,24 +5350,6 @@ mod tests {
         assert_eq!(s.search_origin, 1);
     }
 
-    #[test]
-    fn search_jump_matches_wraps_and_cases() {
-        let labels = ["Alpha", "Beta", "Gamma", "beta two"];
-        // Forward match from origin 0.
-        assert_eq!(search_jump(&labels, "Beta", 0), Some(1));
-        // Case-insensitive.
-        assert_eq!(search_jump(&labels, "gamma", 0), Some(2));
-        // Wrap-around from a late origin: from 3, "alpha" wraps to index 0.
-        assert_eq!(search_jump(&labels, "alpha", 3), Some(0));
-        // From origin 2, "beta" finds index 3 first (forward), not 1.
-        assert_eq!(search_jump(&labels, "beta", 2), Some(3));
-        // Empty query keeps the cursor at origin.
-        assert_eq!(search_jump(&labels, "", 2), Some(2));
-        // No match -> None.
-        assert_eq!(search_jump(&labels, "zzz", 0), None);
-        // Empty list -> None.
-        assert_eq!(search_jump(&[], "x", 0), None);
-    }
 
     #[test]
     fn search_mode_transitions() {

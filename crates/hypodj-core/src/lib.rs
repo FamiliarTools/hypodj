@@ -32,6 +32,7 @@ pub mod intelligence;
 pub(crate) mod journal;
 pub mod library_match;
 pub mod listenbrainz;
+pub mod meaning;
 pub mod model;
 pub mod mpd;
 pub mod mpris;

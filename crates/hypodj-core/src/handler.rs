@@ -3044,6 +3044,12 @@ pub struct HypodjHandler {
     /// The whole-library name index behind the `searchall` typo fallback, filled
     /// and refreshed by [`crate::fuzzy::run`]; empty until the first build lands.
     fuzzy: Arc<crate::fuzzy::Slot>,
+    /// The `meaning` search: its model seam (unset = literal only), its album
+    /// index (rebuilt lazily when the fuzzy index moves; a tokio mutex so one build
+    /// runs at a time) and the memo of what queries meant.
+    meaning_brain: OnceLock<Arc<dyn crate::meaning::Brain>>,
+    meaning_index: tokio::sync::Mutex<Option<Arc<crate::meaning::MeaningIndex>>>,
+    meaning_cache: crate::meaning::MeaningCache,
     player: PlayerHandle,
     state: Arc<Mutex<State>>,
     /// Fired when a subsystem changes, to wake `idle`.
@@ -4211,6 +4217,9 @@ impl HypodjHandler {
         Self {
             client,
             fuzzy: Arc::default(),
+            meaning_brain: OnceLock::new(),
+            meaning_index: tokio::sync::Mutex::new(None),
+            meaning_cache: Default::default(),
             player,
             state: Arc::new(Mutex::new(init_state)),
             changed: Arc::new(Notify::new()),
@@ -7350,6 +7359,102 @@ impl HypodjHandler {
     /// Register the injected NL translator (rules + optional local model). Called
     /// once by the daemon, same pattern as [`Self::set_plan_timers`]. When never
     /// called, `nl` ACKs [`NlError::NotAvailable`] (degrades gracefully).
+    /// Inject the `meaning` search's local model. Unset, the search is literal only.
+    pub fn set_meaning_brain(&self, brain: Arc<dyn crate::meaning::Brain>) {
+        let _ = self.meaning_brain.set(brain);
+    }
+
+    /// The current meaning index, rebuilt when the fuzzy index it came from was
+    /// replaced, or when the previous build could not embed (the model was down) and
+    /// a model is wired. `None` until the fuzzy index has landed.
+    async fn meaning_index(&self) -> Option<Arc<crate::meaning::MeaningIndex>> {
+        let fuzzy = self.fuzzy.get()?;
+        let brain = self.meaning_brain.get().cloned();
+        let mut slot = self.meaning_index.lock().await;
+        if let Some(ix) = slot.as_ref() {
+            if ix.source == fuzzy.built_at && (ix.has_vectors() || brain.is_none()) {
+                return Some(ix.clone());
+            }
+        }
+        let mut ix = crate::meaning::MeaningIndex::literal_only(&fuzzy);
+        if let Some(b) = brain {
+            let texts: Vec<String> = ix.docs.iter().map(|d| d.text.clone()).collect();
+            let started = std::time::Instant::now();
+            match tokio::task::spawn_blocking(move || b.embed(&texts)).await {
+                Ok(Ok(v)) => {
+                    ix = ix.with_vectors(v);
+                    tracing::info!(albums = ix.docs.len(), embedded = ix.has_vectors(), took = ?started.elapsed(), "meaning index built");
+                }
+                Ok(Err(e)) => tracing::warn!(error = %e, "meaning index: embedding failed; literal only until the model answers"),
+                Err(e) => tracing::warn!(error = %e, "meaning index: embed task failed"),
+            }
+        }
+        let ix = Arc::new(ix);
+        *slot = Some(ix.clone());
+        Some(ix)
+    }
+
+    /// `meaning <query>`: literal metadata hits, then related ones. See
+    /// [`crate::meaning`]. Read-only; never touches the queue or the library.
+    async fn meaning(&self, args: Vec<String>) -> MpdResponse {
+        if args.len() > 1 {
+            return ack(ACK_ERROR_ARG, "meaning", "meaning takes exactly one query argument");
+        }
+        let query = args.into_iter().next().unwrap_or_default();
+        if query.trim().is_empty() {
+            return MpdResponse::ok();
+        }
+        let Some(index) = self.meaning_index().await else {
+            return ack(ACK_ERROR_UNKNOWN, "meaning", "the library index is still building; try again shortly");
+        };
+        let canon = crate::meaning::canonical(&query);
+        let mut related = String::from("ok");
+        let mut meant: Option<Arc<crate::meaning::QueryMeaning>> = None;
+        match self.meaning_brain.get().cloned() {
+            None => related = "off: no local model".into(),
+            Some(_) if !index.has_vectors() => related = "off: the local model did not embed the library".into(),
+            Some(b) => {
+                if let Some(m) = self.meaning_cache.get(&canon) {
+                    meant = Some(m);
+                } else {
+                    let c = canon.clone();
+                    let r = tokio::task::spawn_blocking(move || {
+                        // A failed expansion still leaves the canonical query to embed:
+                        // weaker, but a meaning rather than none.
+                        let exp = b
+                            .generate(crate::meaning::EXPAND_SYSTEM, &c)
+                            .map_err(|e| tracing::warn!(error = %e, "meaning: expansion failed; embedding the query alone"))
+                            .ok()
+                            .and_then(|t| crate::meaning::clean_expansion(&t));
+                        let text = crate::meaning::query_text(&c, exp.as_deref());
+                        let v = b.embed(&[text])?;
+                        let vec = v.into_iter().next().ok_or("no query vector")?;
+                        Ok::<_, String>((exp, vec))
+                    })
+                    .await;
+                    match r {
+                        Ok(Ok((expansion, vec))) => {
+                            let full = expansion.is_some();
+                            let m = Arc::new(crate::meaning::QueryMeaning { expansion, vec });
+                            // Only a fully answered meaning is memoised, so a model
+                            // that was briefly down is asked again next time.
+                            if full {
+                                self.meaning_cache.put(&canon, m.clone());
+                            } else {
+                                related = "degraded: the query was not spelled out".into();
+                            }
+                            meant = Some(m);
+                        }
+                        Ok(Err(e)) => related = format!("off: {e}"),
+                        Err(e) => related = format!("off: {e}"),
+                    }
+                }
+            }
+        }
+        let hits = crate::meaning::rank(&index, &query, meant.as_deref());
+        MpdResponse::Pairs(crate::meaning::render(&hits, &canon, meant.as_deref(), &related))
+    }
+
     pub fn set_translator(&self, translator: Arc<dyn Translator>) {
         let _ = self.translator.set(translator);
     }
@@ -17728,6 +17833,7 @@ impl MpdHandler for HypodjHandler {
             MpdCommand::Find(filters) => self.search_filtered(filters, true).await,
             MpdCommand::Search(filters) => self.search_filtered(filters, false).await,
             MpdCommand::SearchAll(args) => self.search_all(args).await,
+            MpdCommand::Meaning(args) => self.meaning(args).await,
             MpdCommand::FindAdd(filters) => self.find_add(filters, true).await,
             MpdCommand::SearchAdd(filters) => self.find_add(filters, false).await,
             MpdCommand::Count(filters) => self.count(filters).await,
@@ -21603,6 +21709,7 @@ mod tests {
     // list is what recovers it).
     fn radio_test_album(id: &str, artist: &str) -> Album {
         Album {
+            tags: Default::default(),
             id: AlbumId(id.to_string()),
             name: format!("Album {id}"),
             created: None,
@@ -28607,6 +28714,7 @@ mod tests {
             cover_art: None,
         }];
         let albums = vec![Album {
+            tags: Default::default(),
             id: AlbumId("al1".into()),
             name: "Warm".into(),
             artist: "Ron Trent".into(),

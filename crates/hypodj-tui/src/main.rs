@@ -13,6 +13,7 @@ mod album_color;
 mod art;
 mod find;
 mod keymap;
+mod meaning;
 mod menu;
 mod pump;
 mod sigil;
@@ -421,6 +422,11 @@ fn dispatch(
             Intent::Find(query) => {
                 let _ = find_tx.send(Req::Find(query));
             }
+            // The same dedicated socket family; its router hands it to the debounced
+            // meaning worker. Not a mutation either.
+            Intent::Meaning(query) => {
+                let _ = find_tx.send(Req::Meaning(query));
+            }
             // Its own socket, never the FIFO command socket: a detail lookup that waits
             // on Navidrome must not head-of-line-block the refreshes that keep
             // now-playing alive.
@@ -793,6 +799,13 @@ fn apply_resp(tx: &Sender<Req>, state: &mut TuiState, kind: RespKind) {
         // last one may be allowed to paint. Same guarantee as a generation counter,
         // no new plumbing, and the degenerate case (the same query twice) is
         // harmless because the two answers are identical.
+        // A failed meaning ask leaves the jump literal-only; it says why only through
+        // the absence of related rows, because the `/` line is mid-typing.
+        RespKind::Meaning { query, result } => {
+            if let Ok(hits) = result {
+                state.fold_meaning(query, hits);
+            }
+        }
         RespKind::Find { query, result } => {
             let awaited = matches!(&state.find.phase, crate::find::Phase::Loading(q) if *q == query);
             if !awaited {

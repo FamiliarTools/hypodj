@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use crate::config::ServerConfig;
 use crate::model::{
-    Album, AlbumId, Artist, ArtistId, Favorite, Genre, Playlist, PlaylistId, Song, SongId, Station,
+    Album, AlbumId, AlbumTags, Artist, ArtistId, Favorite, Genre, Playlist, PlaylistId, Song, SongId, Station,
     StationId,
 };
 use opensubsonic::{AlbumListType, data};
@@ -1143,6 +1143,12 @@ fn map_album(a: data::AlbumId3) -> Album {
         created: a.created,
         play_count: a.play_count.map(i64_to_u32),
         starred: a.starred.is_some(),
+        tags: AlbumTags {
+            labels: a.record_labels.unwrap_or_default().into_iter().map(|l| l.name).collect(),
+            genres: a.genres.unwrap_or_default().into_iter().map(|g| g.name).collect(),
+            moods: a.moods.unwrap_or_default(),
+            release_types: a.release_types.unwrap_or_default(),
+        },
     }
 }
 

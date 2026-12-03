@@ -88,6 +88,12 @@ fn write_frame(w: &mut impl Write, j: &Value) -> std::io::Result<()> {
 
 /// Read one frame and return its JSON part; a binary part is read and dropped.
 fn read_frame(r: &mut impl Read) -> std::io::Result<Value> {
+    read_frame_bin(r, false).map(|(j, _)| j)
+}
+
+/// Read one frame: its JSON part and, when `keep`, its binary part (an embedding
+/// reply's f32 LE vectors). Otherwise the binary part is drained and dropped.
+fn read_frame_bin(r: &mut impl Read, keep: bool) -> std::io::Result<(Value, Vec<u8>)> {
     let bad = |m: String| std::io::Error::new(std::io::ErrorKind::InvalidData, m);
     let mut head = [0u8; 8];
     r.read_exact(&mut head)?;
@@ -98,8 +104,15 @@ fn read_frame(r: &mut impl Read) -> std::io::Result<Value> {
     }
     let mut body = vec![0u8; jl];
     r.read_exact(&mut body)?;
-    std::io::copy(&mut r.take(bl as u64), &mut std::io::sink())?;
-    serde_json::from_slice(&body).map_err(|e| bad(format!("frame JSON: {e}")))
+    let mut bin = Vec::new();
+    if keep {
+        bin.resize(bl, 0);
+        r.read_exact(&mut bin)?;
+    } else {
+        std::io::copy(&mut r.take(bl as u64), &mut std::io::sink())?;
+    }
+    let j = serde_json::from_slice(&body).map_err(|e| bad(format!("frame JSON: {e}")))?;
+    Ok((j, bin))
 }
 
 /// An `error` frame as one line: its kind, and for `busy` the suggested delay.
@@ -275,6 +288,82 @@ impl LlmBackend for GpudBackend {
         let a = self.ask(chat)?;
         tracing::debug!(cpu_s = a.cpu_s, gpu_s = a.gpu_s, "NL asked spirivia-gpud");
         Ok(plan_text(&a.text).to_string())
+    }
+}
+
+/// The job the meaning search's cost is charged to in gpud's accounting.
+const MEANING_JOB: &str = "hypodj-meaning";
+/// Tokens a query expansion may take: one line of at most a dozen descriptors.
+const EXPAND_TOKENS: u32 = 80;
+/// Texts per `embed_text` request.
+const EMBED_BATCH: usize = 32;
+
+impl GpudBackend {
+    /// One bounded request/response on a fresh connection: hello, `req`, then the
+    /// final `done` frame (JSON and binary), all inside the deadline.
+    fn call(&self, req: &Value) -> Result<(Value, Vec<u8>), String> {
+        let started = Instant::now();
+        let mut s = UnixStream::connect(&self.socket).map_err(|e| format!("gpud {}: {e}", self.socket.display()))?;
+        let left = || -> Result<Duration, String> {
+            match self.deadline.checked_sub(started.elapsed()) {
+                Some(d) if !d.is_zero() => Ok(d),
+                _ => Err(format!("gpud: deadline {:?} passed", self.deadline)),
+            }
+        };
+        let io = |e: std::io::Error| format!("gpud socket after {:?}: {e}", started.elapsed());
+        s.set_write_timeout(Some(left()?)).map_err(|e| e.to_string())?;
+        write_frame(&mut s, &json!({"op": "hello", "version": PROTOCOL})).map_err(io)?;
+        s.set_read_timeout(Some(left()?)).map_err(|e| e.to_string())?;
+        let h = read_frame(&mut s).map_err(io)?;
+        if h["type"] != "hello" || h["version"].as_u64() != Some(PROTOCOL) {
+            return Err(fail(&h));
+        }
+        s.set_write_timeout(Some(left()?)).map_err(|e| e.to_string())?;
+        write_frame(&mut s, req).map_err(io)?;
+        loop {
+            s.set_read_timeout(Some(left()?)).map_err(|e| e.to_string())?;
+            let (r, bin) = read_frame_bin(&mut s, true).map_err(io)?;
+            match r["type"].as_str() {
+                Some("part") => continue,
+                Some("error") => return Err(fail(&r)),
+                Some("done") => return Ok((r, bin)),
+                other => return Err(format!("gpud unexpected frame type {other:?}")),
+            }
+        }
+    }
+}
+
+/// The meaning search's model seam: query expansion on the text model, album and
+/// query vectors on gpud's text embedder. Greedy and seeded like the NL ask, so the
+/// same query spells out the same way.
+impl hypodj_core::meaning::Brain for GpudBackend {
+    fn generate(&self, system: &str, user: &str) -> Result<String, String> {
+        let req = json!({
+            "op": "generate",
+            "job": MEANING_JOB,
+            "model": MODEL,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "max_tokens": EXPAND_TOKENS,
+            "temperature": 0.0,
+            "seed": SEED,
+            "stop": ["\n"],
+        });
+        let (d, _) = self.call(&req)?;
+        d["text"].as_str().map(str::to_string).ok_or_else(|| "gpud done frame without text".to_string())
+    }
+
+    fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+        let mut out = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(EMBED_BATCH) {
+            let (d, bin) = self.call(&json!({"op": "embed_text", "job": MEANING_JOB, "texts": chunk}))?;
+            let dim = d["dim"].as_u64().unwrap_or(0) as usize;
+            if dim == 0 || bin.len() != dim * 4 * chunk.len() {
+                return Err(format!("gpud embed_text: {} bytes for {} texts of dim {dim}", bin.len(), chunk.len()));
+            }
+            let v: Vec<f32> = bin.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            out.extend(v.chunks(dim).map(<[f32]>::to_vec));
+        }
+        Ok(out)
     }
 }
 
