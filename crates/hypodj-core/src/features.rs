@@ -334,6 +334,113 @@ pub fn file_path(dir: &Path, song_id: &str) -> PathBuf {
     dir.join(format!("{song_id}.json"))
 }
 
+/// Why a track was given up on. Only the reasons that will NOT fix themselves are
+/// recorded; a worker killed because the HOST ran low is not one (the next run may
+/// well have the room), so it is never written.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FailReason {
+    /// The worker outgrew its per-worker memory budget and was killed. `limit` is
+    /// that budget in bytes.
+    MemoryBudget,
+    /// The track is longer than the batch is willing to load. `limit` is the cap
+    /// in seconds.
+    TooLong,
+    /// Anything else (a corrupt file, an extractor that exits non-zero). `limit`
+    /// is 0; it is retried on a doubling back-off.
+    Error,
+}
+
+/// The longest wait before a recorded [`FailReason::Error`] is retried.
+pub const FAIL_BACKOFF_MAX_SECS: u64 = 30 * 86_400;
+
+/// `<song_id>.fail`: the record that a track was given up on, kept beside the
+/// feature files so a nightly batch does not retry the same file for ever. Not a
+/// `.json` name, so neither the daemon's feature scan nor `hypodj-mir pull` ever
+/// reads it. It carries the validity key, so it dies with the file it describes:
+/// a changed file, extractor version or model set makes it stale.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct FailureRecord {
+    pub song_id: String,
+    pub source: SourceKey,
+    pub extractor_version: String,
+    pub models: Vec<String>,
+    pub reason: FailReason,
+    /// Human text for the journal and for whoever opens the file.
+    pub detail: String,
+    /// The budget (bytes) or cap (seconds) in force when it failed; see [`FailReason`].
+    pub limit: u64,
+    /// Unix seconds of the latest failure.
+    pub at: u64,
+    /// Consecutive failures of this exact key.
+    pub attempts: u32,
+}
+
+/// The path of `song_id`'s failure record under `dir`.
+pub fn fail_path(dir: &Path, song_id: &str) -> PathBuf {
+    dir.join(format!("{song_id}.fail"))
+}
+
+/// Whether `name` is a failure record's file name.
+pub fn is_fail_name(name: &str) -> bool {
+    name.strip_suffix(".fail").is_some_and(|stem| !stem.is_empty())
+}
+
+/// Read a failure record; `None` when absent, oversized or malformed.
+pub fn read_failure(path: &Path) -> Option<FailureRecord> {
+    serde_json::from_slice(&read_bounded(path)?).ok()
+}
+
+/// Seconds to wait after the `attempts`-th consecutive [`FailReason::Error`]:
+/// one day, doubling, capped at [`FAIL_BACKOFF_MAX_SECS`].
+pub fn error_backoff_secs(attempts: u32) -> u64 {
+    let doublings = attempts.saturating_sub(1).min(16);
+    86_400u64.saturating_mul(1u64 << doublings).min(FAIL_BACKOFF_MAX_SECS)
+}
+
+impl FailureRecord {
+    /// True when this record still describes `id` at `source` under the current
+    /// extractor version and model set.
+    pub fn describes(&self, id: &str, source: &SourceKey, models: &[String]) -> bool {
+        self.song_id == id
+            && &self.source == source
+            && self.extractor_version == EXTRACTOR_VERSION
+            && self.models == models
+    }
+
+    /// Whether the batch should leave this track alone now. `limit` is the budget
+    /// (bytes) and `max_seconds` the length cap in force this run: a record is
+    /// lifted the moment the operator raises the limit that stopped it.
+    pub fn should_skip(&self, id: &str, source: &SourceKey, models: &[String], budget: u64, max_seconds: u64, now: u64) -> bool {
+        if !self.describes(id, source, models) {
+            return false;
+        }
+        match self.reason {
+            FailReason::MemoryBudget => budget <= self.limit,
+            FailReason::TooLong => max_seconds <= self.limit,
+            FailReason::Error => now < self.at.saturating_add(error_backoff_secs(self.attempts)),
+        }
+    }
+
+    /// The record for a new failure, counting on `prev` when it is the same key.
+    pub fn next(prev: Option<&FailureRecord>, id: &str, source: &SourceKey, models: &[String], reason: FailReason, detail: String, limit: u64, now: u64) -> FailureRecord {
+        let attempts = prev
+            .filter(|p| p.describes(id, source, models))
+            .map_or(1, |p| p.attempts.saturating_add(1));
+        FailureRecord {
+            song_id: id.to_string(),
+            source: source.clone(),
+            extractor_version: EXTRACTOR_VERSION.to_string(),
+            models: models.to_vec(),
+            reason,
+            detail,
+            limit,
+            at: now,
+            attempts,
+        }
+    }
+}
+
 /// How many analysis workers the measured headroom allows right now (the design's
 /// "match force to headroom": a level computed from data, never a constant).
 ///
@@ -1069,6 +1176,95 @@ mod tests {
         }
         stop.store(true, Ordering::Relaxed);
         w.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn key() -> SourceKey {
+        SourceKey { size: 9, suffix: "flac".into(), created: None }
+    }
+
+    fn rec(reason: FailReason, limit: u64, at: u64, attempts: u32) -> FailureRecord {
+        FailureRecord {
+            song_id: "s1".into(),
+            source: key(),
+            extractor_version: EXTRACTOR_VERSION.into(),
+            models: vec!["m".into()],
+            reason,
+            detail: "d".into(),
+            limit,
+            at,
+            attempts,
+        }
+    }
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn memory_budget_failure_is_skipped_until_the_budget_is_raised() {
+        let m = vec!["m".to_string()];
+        let r = rec(FailReason::MemoryBudget, 3 * GIB, 100, 1);
+        assert!(r.should_skip("s1", &key(), &m, 3 * GIB, 14400, 999_999_999));
+        assert!(r.should_skip("s1", &key(), &m, 2 * GIB, 14400, 0), "a lower budget cannot do better");
+        assert!(!r.should_skip("s1", &key(), &m, 4 * GIB, 14400, 0), "raising the budget lifts it");
+    }
+
+    #[test]
+    fn too_long_failure_is_skipped_until_the_cap_is_raised() {
+        let m = vec!["m".to_string()];
+        let r = rec(FailReason::TooLong, 14400, 100, 1);
+        assert!(r.should_skip("s1", &key(), &m, 3 * GIB, 14400, 5));
+        assert!(!r.should_skip("s1", &key(), &m, 3 * GIB, 28800, 5));
+    }
+
+    #[test]
+    fn error_failure_backs_off_and_doubles() {
+        let m = vec!["m".to_string()];
+        let r = rec(FailReason::Error, 0, 1000, 1);
+        assert!(r.should_skip("s1", &key(), &m, GIB, 1, 1000 + 86_399));
+        assert!(!r.should_skip("s1", &key(), &m, GIB, 1, 1000 + 86_400));
+        assert_eq!(error_backoff_secs(1), 86_400);
+        assert_eq!(error_backoff_secs(2), 2 * 86_400);
+        assert_eq!(error_backoff_secs(3), 4 * 86_400);
+        assert_eq!(error_backoff_secs(99), FAIL_BACKOFF_MAX_SECS);
+        assert_eq!(error_backoff_secs(0), 86_400);
+    }
+
+    #[test]
+    fn a_stale_failure_record_never_skips() {
+        let m = vec!["m".to_string()];
+        let r = rec(FailReason::MemoryBudget, 3 * GIB, 100, 4);
+        let other_file = SourceKey { size: 10, ..key() };
+        assert!(!r.should_skip("s1", &other_file, &m, GIB, 1, 0), "the file changed");
+        assert!(!r.should_skip("s1", &key(), &["m".to_string(), "n".to_string()], GIB, 1, 0), "the model set changed");
+        assert!(!r.should_skip("s2", &key(), &m, GIB, 1, 0), "another song");
+        let mut old = r.clone();
+        old.extractor_version = "0".into();
+        assert!(!old.should_skip("s1", &key(), &m, GIB, 1, 0), "the extractor changed");
+    }
+
+    #[test]
+    fn failure_attempts_count_only_the_same_key() {
+        let m = vec!["m".to_string()];
+        let first = FailureRecord::next(None, "s1", &key(), &m, FailReason::Error, "x".into(), 0, 10);
+        assert_eq!(first.attempts, 1);
+        let second = FailureRecord::next(Some(&first), "s1", &key(), &m, FailReason::Error, "x".into(), 0, 20);
+        assert_eq!((second.attempts, second.at), (2, 20));
+        let moved = SourceKey { size: 11, ..key() };
+        let fresh = FailureRecord::next(Some(&second), "s1", &moved, &m, FailReason::Error, "x".into(), 0, 30);
+        assert_eq!(fresh.attempts, 1, "a changed file starts counting again");
+    }
+
+    #[test]
+    fn failure_record_round_trips_and_has_its_own_name() {
+        let dir = std::env::temp_dir().join(format!("hypodj-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let r = rec(FailReason::MemoryBudget, 3 * GIB, 100, 2);
+        std::fs::write(fail_path(&dir, "s1"), serde_json::to_vec(&r).unwrap()).unwrap();
+        assert_eq!(read_failure(&fail_path(&dir, "s1")), Some(r));
+        assert_eq!(read_failure(&fail_path(&dir, "nope")), None);
+        assert!(is_fail_name("s1.fail") && !is_fail_name("s1.json") && !is_fail_name(".fail"));
+        assert_ne!(fail_path(&dir, "s1"), file_path(&dir, "s1"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

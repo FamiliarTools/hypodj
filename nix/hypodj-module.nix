@@ -288,7 +288,9 @@ let
       [ "--store" storeDir ];
   mirArgs =
     [ "${cfg.package}/bin/hypodj-mir" ] ++ sourceArgs ++ [ "--out" featuresDir
-      "--jobs" (toString fcfg.jobs) ]
+      "--jobs" (toString fcfg.jobs)
+      "--worker-memory" fcfg.workerMemory
+      "--max-track-seconds" (toString fcfg.maxTrackSeconds) ]
     ++ lib.optionals fcfg.models [
       "--models" "${fcfg.modelsPackage}"
       "--tf-python" "${fcfg.tfPython}/bin/python3"
@@ -518,6 +520,29 @@ in
           (free cores, MemAvailable) before every track, so this is only the cap.
         '';
       };
+      workerMemory = mkOption {
+        type = types.strMatching "[0-9]+(\\.[0-9]+)?[KMGkmg]?";
+        default = "3G";
+        example = "2G";
+        description = ''
+          Hard memory budget per analysis worker (resident set plus swap, e.g.
+          `3G`). hypodj-mir polls each child and kills it, recording a
+          `<id>.fail` so the track is not retried every night, the moment it
+          passes this. It is also what admission assumes per worker. A TF worker
+          measured 1.1 GiB on a short track, growing 0.2 MiB per second of audio; 3G takes a track of about 2.7 hours. Keep
+          `jobs` x this under `memoryMax`; the batch does not check it for you.
+        '';
+      };
+      maxTrackSeconds = mkOption {
+        type = types.ints.positive;
+        default = 7200;
+        description = ''
+          The longest track (seconds) the learned heads will load; a longer one
+          is recorded as `too_long` and skipped. Its decoded audio costs 64 KB
+          per second against `workerMemory`. Raised past 7200 s, the heads still read only 7200 s of audio, in
+          evenly spaced segments across the track (docs/mir.md).
+        '';
+      };
       cpuQuota = mkOption {
         type = types.str;
         default = "200%";
@@ -531,7 +556,7 @@ in
       memoryMax = mkOption {
         type = types.str;
         default = "4G";
-        description = "systemd MemoryMax (hard cap; a TF worker peaks at about 1.4 to 2.1 GiB).";
+        description = "systemd MemoryMax (hard cap on the whole batch tree; at least `jobs` x `workerMemory`, which is the per-worker cap hypodj-mir itself enforces).";
       };
       storeDir = mkOption {
         type = types.nullOr types.str;

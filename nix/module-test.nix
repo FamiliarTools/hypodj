@@ -60,6 +60,12 @@ let
       (!(lib.any (lib.hasPrefix "HYPODJ_SIMILAR_ON") (daemonEnv daemonDefault))))
     (expect "the opt-in sets HYPODJ_SIMILAR_ON=listenbrainz"
       (lib.elem "HYPODJ_SIMILAR_ON=listenbrainz" (daemonEnv daemonOptIn)))
+    (expect "the batch passes a per-worker memory budget and a track cap by default"
+      (lib.hasInfix "--worker-memory 3G --max-track-seconds 7200" mir.ExecStart))
+    (expect "the memory budget and track cap are configurable"
+      (lib.hasInfix "--worker-memory 2G --max-track-seconds 7200"
+        (eval { services.hypodj.features = { enable = true; workerMemory = "2G"; maxTrackSeconds = 7200; }; })
+          .systemd.services.hypodj-mir.serviceConfig.ExecStart))
     (expect "two writers are refused"
       (lib.any (m: lib.hasInfix "both write" m) (failing twoWriters)))
     (expect "pull alone passes" (failing pullOnly == [ ]))
