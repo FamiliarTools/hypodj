@@ -32,7 +32,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// File header, so a truncated / foreign / old-format file is a clean miss.
-const MAGIC: &[u8] = b"HDJCOVER1\n";
+///
+/// Version 2 (2026-12-03): entries are written only for covers the server marked
+/// cacheable. Version 1 stores may hold the server's "no art" placeholder under an
+/// id that never changes when art is added, and nothing in a v1 file says which,
+/// so the bump turns every v1 file into a miss: each cover is refetched once and
+/// rewritten in place (same key, same filename). A v1 file whose key is never asked
+/// for again just ages out through the budget sweep like any cold entry.
+const MAGIC: &[u8] = b"HDJCOVER2\n";
 
 /// Extension every entry carries. The sweep considers nothing else, which is what
 /// makes the directory safe to share.
@@ -259,6 +266,7 @@ mod tests {
         assert_eq!(decode(b"", "k"), None);
         assert_eq!(decode(b"not ours at all", "k"), None);
         assert_eq!(decode(MAGIC, "k"), None, "header but no key line");
+        assert_eq!(decode(b"HDJCOVER1\nk\nIMAGE", "k"), None, "a v1 entry is a miss");
         let mut no_body = MAGIC.to_vec();
         no_body.extend_from_slice(b"k\n");
         assert_eq!(decode(&no_body, "k"), None, "key but no image bytes");

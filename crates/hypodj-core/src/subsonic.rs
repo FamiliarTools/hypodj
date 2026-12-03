@@ -189,8 +189,27 @@ fn refused_status(code: u16) -> bool {
     matches!(code, 401 | 403 | 404 | 410)
 }
 
+/// Cover bytes plus whether the server allows keeping them (see
+/// [`SubsonicClient::cover_art_fetch`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoverArt {
+    pub bytes: Vec<u8>,
+    pub cacheable: bool,
+}
+
+/// Does a (lowercased) `Cache-Control` value permit storing the response? Pure, so
+/// the header rule is unit-testable without a server. Absent means yes.
+pub fn cache_control_allows_store(cc: &str) -> bool {
+    !cc.split(',').map(str::trim).any(|d| {
+        d == "no-store" || d == "no-cache" || d == "max-age=0"
+    })
+}
+
 pub struct SubsonicClient {
     inner: opensubsonic::Client,
+    /// The same bounded client `inner` rides, kept so [`Self::cover_art_fetch`] can
+    /// read the response HEADERS, which the upstream `get_cover_art` discards.
+    http: reqwest::Client,
     /// Names of the OpenSubsonic extensions the server advertised. Filled once
     /// by [`SubsonicClient::probe_extensions`] right after connect (see below on
     /// why this is a separate async step, not part of the sync `connect`).
@@ -231,9 +250,10 @@ impl SubsonicClient {
         let inner = opensubsonic::Client::new(&cfg.url, auth)
             .map_err(|e| SubsonicError::Init(e.to_string()))?
             .with_client_name(&cfg.client_name)
-            .with_http_client(http);
+            .with_http_client(http.clone());
         Ok(Self {
             inner,
+            http,
             supported_exts: HashSet::new(),
         })
     }
@@ -914,6 +934,49 @@ impl SubsonicClient {
             .await
             .map_err(|e| SubsonicError::Request(e.to_string()))?;
         Ok(bytes.to_vec())
+    }
+
+    /// Fetch cover art AND the server's verdict on whether those bytes may be kept.
+    ///
+    /// Navidrome answers a cover id it has no art for with its generic placeholder
+    /// image, a 200 like any other, but marks it `Cache-Control: no-store`; real art
+    /// comes back `public, max-age=31536000, immutable` (observed live 2026-12-03).
+    /// The id itself is NOT versioned by the art: a song's `mf-<id>_<hex>` id stayed
+    /// identical across a cover.jpg rewrite and rescan. So the header is the only
+    /// signal that separates "this is the cover" from "there is no cover YET", and a
+    /// disk cache that ignores it pins the placeholder for good. `cacheable` is false
+    /// for `no-store` / `no-cache` / `max-age=0`; a server that sends no
+    /// Cache-Control at all keeps the old behaviour (cacheable).
+    pub async fn cover_art_fetch(&self, cover_id: &str) -> Result<CoverArt, SubsonicError> {
+        let url = self.cover_art_url(cover_id)?;
+        let resp = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| SubsonicError::Request(e.to_string()))?;
+        let header = |name| {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        };
+        // A Subsonic error rides a 200 with a JSON body on binary endpoints too.
+        let content_type = header(reqwest::header::CONTENT_TYPE);
+        if content_type.contains("json") || content_type.contains("xml") {
+            return Err(SubsonicError::Request(format!(
+                "getCoverArt returned {content_type}, not an image"
+            )));
+        }
+        let cacheable = cache_control_allows_store(&header(reqwest::header::CACHE_CONTROL));
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| SubsonicError::Request(e.to_string()))?
+            .to_vec();
+        Ok(CoverArt { bytes, cacheable })
     }
 
     // ── stored playlists (GAP cusq3zaw: persist a curated queue) ───────────
@@ -1960,6 +2023,16 @@ mod tests {
     }
 
     #[test]
+    fn cover_cacheability_follows_the_servers_cache_control() {
+        // The two shapes Navidrome actually sends (live, 2026-12-03).
+        assert!(cache_control_allows_store("public, max-age=31536000, immutable"));
+        assert!(!cache_control_allows_store("no-store"), "the placeholder");
+        assert!(!cache_control_allows_store("private, no-cache"));
+        assert!(!cache_control_allows_store("max-age=0"));
+        assert!(cache_control_allows_store(""), "no header keeps the old behaviour");
+    }
+
+    #[test]
     fn redact_secrets_strips_every_auth_param_and_nothing_else() {
         let raw = "error sending request for url (http://h:4533/rest/getStarred2?u=alice&t=abc123&s=salt9&v=1.16.1&c=hypodj&f=json&p=enc:7365&apiKey=K)";
         let red = redact_secrets(raw);
@@ -2008,6 +2081,7 @@ mod tests {
             client.search3("anything").await.err(),
             client.song(&SongId("x".into())).await.err(),
             client.cover_art("x").await.err(),
+            client.cover_art_fetch("x").await.err(),
         ];
         for e in errs {
             let e = e.expect("an unreachable server must error");

@@ -3030,6 +3030,10 @@ fn short_reqwest_error(e: &reqwest::Error) -> String {
     }
 }
 
+/// How long a `no-store` cover (the server's placeholder) is reused in memory: long
+/// enough for one chunked `albumart` read, short enough that new art shows promptly.
+const COVER_NOSTORE_TTL: Duration = Duration::from_secs(30);
+
 fn build_cover_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(2))
@@ -3079,6 +3083,11 @@ pub struct HypodjHandler {
     /// albumart in many small offset chunks; caching avoids re-fetching the whole
     /// image per chunk. Longer TTL (art rarely changes).
     cover_cache: TtlLru<String, Vec<u8>>,
+    /// Covers the server said NOT to keep (`Cache-Control: no-store`, i.e. Navidrome's
+    /// "no art" placeholder). Held only long enough to serve one client's run of
+    /// `albumart` offset chunks without refetching per chunk, and never written to
+    /// disk, so an album that gains art shows it within [`COVER_NOSTORE_TTL`].
+    cover_nostore: TtlLru<String, Vec<u8>>,
     /// The DISK layer under [`Self::cover_cache`], when one is configured. Same keys,
     /// so a cover fetched by any path is warm for every other path and survives both
     /// the memory cache's TTL and a daemon restart. Unset (`None`) in a raw handler
@@ -4234,6 +4243,7 @@ impl HypodjHandler {
             listings: TtlLru::new(256, Duration::from_secs(60)),
             dir_cache: TtlLru::new(256, Duration::from_secs(60)),
             cover_cache: TtlLru::new(64, Duration::from_secs(600)),
+            cover_nostore: TtlLru::new(16, COVER_NOSTORE_TTL),
             cover_store: std::sync::OnceLock::new(),
             cover_prefetch: tokio::sync::Mutex::new(()),
             cover_prefetch_dirty: std::sync::atomic::AtomicBool::new(false),
@@ -8079,7 +8089,7 @@ impl HypodjHandler {
                     // One bounded fetch through the remote cover guards; it also warms
                     // the cover cache under the key `albumart` will ask for.
                     let key = format!("remote/{fav}");
-                    if self.cover_bytes(&key, || self.fetch_remote_cover(&fav)).await.is_some() {
+                    if self.cover_bytes(&key, || self.fetch_remote_cover_kept(&fav)).await.is_some() {
                         let icon = StationIdentity {
                             name: None,
                             image_url: Some(fav),
@@ -11576,12 +11586,20 @@ impl HypodjHandler {
     ///
     /// `fetch` is only awaited on a full miss, and NO lock is held across it (the
     /// cache is internally synchronized and the disk store takes none).
+    ///
+    /// Only bytes the server marked cacheable are kept (see
+    /// [`crate::subsonic::SubsonicClient::cover_art_fetch`]): a `no-store` answer is
+    /// the "no art yet" placeholder under an id that will NOT change when art is
+    /// added, so persisting it would pin the blank cover forever.
     async fn cover_bytes<F, Fut>(&self, key: &str, fetch: F) -> Option<Vec<u8>>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Option<Vec<u8>>>,
+        Fut: std::future::Future<Output = Option<crate::subsonic::CoverArt>>,
     {
         if let Some(b) = self.cover_cache.get(&key.to_string()) {
+            return Some(b);
+        }
+        if let Some(b) = self.cover_nostore.get(&key.to_string()) {
             return Some(b);
         }
         if let Some(store) = self.cover_store.get() {
@@ -11591,7 +11609,12 @@ impl HypodjHandler {
                 return Some(b);
             }
         }
-        let bytes = fetch().await.filter(|b| !b.is_empty())?;
+        let crate::subsonic::CoverArt { bytes, cacheable } =
+            fetch().await.filter(|c| !c.bytes.is_empty())?;
+        if !cacheable {
+            self.cover_nostore.put(key.to_string(), bytes.clone());
+            return Some(bytes);
+        }
         self.cover_cache.put(key.to_string(), bytes.clone());
         if let Some(store) = self.cover_store.get() {
             store.put(key, &bytes);
@@ -11686,7 +11709,7 @@ impl HypodjHandler {
                     // lookup and no network at all.
                     let _ = this
                         .cover_bytes(&key, || async {
-                            this.client.cover_art(&cover_id).await.ok()
+                            this.client.cover_art_fetch(&cover_id).await.ok()
                         })
                         .await;
                 }
@@ -18721,7 +18744,7 @@ impl HypodjHandler {
         // errored: gracefully ACK no-exist (never panic).
         let key = format!("cover/{cover_id}");
         let Some(bytes) =
-            self.cover_bytes(&key, || async { self.client.cover_art(cover_id).await.ok() }).await
+            self.cover_bytes(&key, || async { self.client.cover_art_fetch(cover_id).await.ok() }).await
         else {
             return ack(ACK_ERROR_NO_EXIST, "albumart", "No file exists");
         };
@@ -18783,7 +18806,7 @@ impl HypodjHandler {
                 let cache_key = format!("cover/{cover_id}");
                 match self
                     .cover_bytes(&cache_key, || async {
-                        self.client.cover_art(&cover_id).await.ok()
+                        self.client.cover_art_fetch(&cover_id).await.ok()
                     })
                     .await
                 {
@@ -18798,7 +18821,7 @@ impl HypodjHandler {
             StreamCoverSource::Remote(cover_url) => {
                 let cache_key = format!("remote/{cover_url}");
                 match self
-                    .cover_bytes(&cache_key, || self.fetch_remote_cover(&cover_url))
+                    .cover_bytes(&cache_key, || self.fetch_remote_cover_kept(&cover_url))
                     .await
                 {
                     Some(b) => b,
@@ -18854,6 +18877,13 @@ impl HypodjHandler {
     /// timeout / empty body. NO spawned task: the fetch lives and dies inside this
     /// request future, bounded by the client's 2.5s timeout, so it can never leak
     /// or wedge the art worker.
+    /// [`Self::fetch_remote_cover`] shaped for [`Self::cover_bytes`]. A third-party
+    /// cover is keyed by its own URL, so it is kept as before.
+    async fn fetch_remote_cover_kept(&self, url: &str) -> Option<crate::subsonic::CoverArt> {
+        let bytes = self.fetch_remote_cover(url).await?;
+        Some(crate::subsonic::CoverArt { bytes, cacheable: true })
+    }
+
     async fn fetch_remote_cover(&self, url: &str) -> Option<Vec<u8>> {
         const MAX_COVER_BYTES: u64 = 2 * 1024 * 1024;
         if !url.starts_with("https://") && !is_loopback_http_url(url) {
@@ -32077,6 +32107,56 @@ mod tests {
         h.bust_star_caches();
     }
 
+    fn kept(b: &[u8]) -> crate::subsonic::CoverArt {
+        crate::subsonic::CoverArt { bytes: b.to_vec(), cacheable: true }
+    }
+
+    #[tokio::test]
+    async fn a_placeholder_is_never_persisted_so_new_art_shows_after_it() {
+        // The 2026-12-03 bug: an album fetched while it had no art got Navidrome's
+        // `no-store` placeholder written to disk under an id that does NOT change
+        // when cover.jpg is added, so it stayed blank forever. Placeholder first,
+        // then the server gains art: the next read (a fresh handler over the same
+        // disk, i.e. a restart, or the same one past the short no-store window)
+        // must return the NEW art, and that art must then be a disk hit.
+        let dir = store_tmpdir("covers-placeholder");
+        let root = dir.join("covers");
+        let open = || {
+            Arc::new(crate::cover_store::CoverStore::open(root.clone(), 8 * 1024 * 1024).unwrap())
+        };
+        let placeholder = crate::subsonic::CoverArt { bytes: b"PLACEHOLDER".to_vec(), cacheable: false };
+        {
+            let Some((h, _rx)) = handler_with_null_player() else { return };
+            h.set_cover_store(open());
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let fetch = || async {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(placeholder.clone())
+            };
+            assert_eq!(h.cover_bytes("cover/mf-a_1", fetch).await.as_deref(), Some(&b"PLACEHOLDER"[..]));
+            // A chunked read of the placeholder does not refetch per chunk.
+            assert_eq!(h.cover_bytes("cover/mf-a_1", fetch).await.as_deref(), Some(&b"PLACEHOLDER"[..]));
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+        assert_eq!(open().get("cover/mf-a_1"), None, "the placeholder never reached disk");
+
+        let Some((h, _rx)) = handler_with_null_player() else { return };
+        h.set_cover_store(open());
+        assert_eq!(
+            h.cover_bytes("cover/mf-a_1", || async { Some(kept(b"REALART")) }).await.as_deref(),
+            Some(&b"REALART"[..]),
+            "the art added on the server is what comes back"
+        );
+        let Some((h2, _rx2)) = handler_with_null_player() else { return };
+        h2.set_cover_store(open());
+        assert_eq!(
+            h2.cover_bytes("cover/mf-a_1", || async { None }).await.as_deref(),
+            Some(&b"REALART"[..]),
+            "and the real art is a disk hit afterwards"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn a_cover_on_disk_is_served_without_touching_the_server() {
         // The whole point of the disk layer: after a restart (or after the memory
@@ -32122,7 +32202,7 @@ mod tests {
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let fetch = || async {
             calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Some(b"FRESH".to_vec())
+            Some(kept(b"FRESH"))
         };
         assert_eq!(h.cover_bytes("cover/c2", fetch).await.as_deref(), Some(&b"FRESH"[..]));
         assert_eq!(h.cover_bytes("cover/c2", fetch).await.as_deref(), Some(&b"FRESH"[..]));
@@ -32144,14 +32224,14 @@ mod tests {
         let covers = crate::cover_store::CoverStore::open(root.clone(), 8 * 1024 * 1024).unwrap();
         h.set_cover_store(Arc::new(covers));
 
-        assert_eq!(h.cover_bytes("cover/c3", || async { Some(Vec::new()) }).await, None);
+        assert_eq!(h.cover_bytes("cover/c3", || async { Some(kept(b"")) }).await, None);
         assert_eq!(h.cover_bytes("cover/c4", || async { None }).await, None);
         let reopened = crate::cover_store::CoverStore::open(root, 8 * 1024 * 1024).unwrap();
         assert_eq!(reopened.get("cover/c3"), None);
         assert_eq!(reopened.get("cover/c4"), None);
         // A later good answer for the same key still lands.
         assert_eq!(
-            h.cover_bytes("cover/c3", || async { Some(b"LATER".to_vec()) }).await.as_deref(),
+            h.cover_bytes("cover/c3", || async { Some(kept(b"LATER")) }).await.as_deref(),
             Some(&b"LATER"[..]),
         );
         let _ = std::fs::remove_dir_all(&dir);
