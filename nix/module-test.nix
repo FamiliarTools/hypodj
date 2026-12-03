@@ -61,7 +61,7 @@ let
     (expect "the opt-in sets HYPODJ_SIMILAR_ON=listenbrainz"
       (lib.elem "HYPODJ_SIMILAR_ON=listenbrainz" (daemonEnv daemonOptIn)))
     (expect "the batch passes a per-worker memory budget and a track cap by default"
-      (lib.hasInfix "--worker-memory 3G --max-track-seconds 7200" mir.ExecStart))
+      (lib.hasInfix "--worker-memory 3G --max-track-seconds 2700" mir.ExecStart))
     (expect "the memory budget and track cap are configurable"
       (lib.hasInfix "--worker-memory 2G --max-track-seconds 3600"
         (eval { services.hypodj.features = { enable = true; workerMemory = "2G"; maxTrackSeconds = 3600; }; })

@@ -52,16 +52,19 @@ const HOST_FLOOR: u64 = RESERVE / 2;
 /// Admission estimate for a classic-only worker: the extractor measured 160-300 MB.
 const PER_WORKER_CLASSIC: u64 = GIB / 2;
 /// The default per-worker memory budget (`--worker-memory`): the most a worker's
-/// resident set plus swap may reach before the guard kills it. A TF worker
-/// measured 1.1 GiB on a two-minute track and 1.3 GiB on a 20-minute one, growing
-/// about 0.2 MiB per second of audio (bubble-gum, 2026-12-03, docs/mir.md
-/// "Memory"), so 3 GiB takes a track of about 2.7 hours and kills anything beyond.
+/// resident set plus swap may reach before the guard kills it. The classic
+/// extractor measured 0.16 GiB on a two-minute track and 2.9 GiB on an hour (about
+/// 0.8 MiB per second of audio); the TF helper 1.1 GiB and 0.2 MiB per second
+/// (bubble-gum, 2026-12-03, docs/mir.md "Memory"). 3 GiB takes every track up to
+/// the default length cap with margin, and kills anything stranger.
 /// It is also what admission assumes per worker, so `jobs` x this is the most the
 /// batch can hold.
 const DEFAULT_WORKER_MEMORY: u64 = 3 * GIB;
-/// The longest track (seconds) the TF heads will load: `--max-track-seconds`. Two
-/// hours is about 1.1 + 1.4 = 2.5 GiB of the 3 GiB budget at the measured growth.
-const DEFAULT_MAX_TRACK_SECS: u64 = 2 * 3600;
+/// The longest track (seconds) analysed at all: `--max-track-seconds`. The classic
+/// extractor grows about 0.8 MiB per second of audio (2.9 GiB for an hour, measured
+/// on bubble-gum, 2026-12-03), the TF helper about 0.2; 45 minutes is about 2.2 GiB
+/// of the 3 GiB budget at the heavier rate.
+const DEFAULT_MAX_TRACK_SECS: u64 = 45 * 60;
 /// Cores handed to one TF worker (it barely uses more, design measurement).
 const TF_CPUS: usize = 2;
 const YIELD_SLEEP: Duration = Duration::from_secs(15);
@@ -212,6 +215,9 @@ struct Job {
     label: String,
     audio: PathBuf,
     source: SourceKey,
+    /// Length in seconds as the library or the store's sidecar reports it. It lets
+    /// a track over `--max-track-seconds` be refused before ANY child loads it.
+    duration: Option<u64>,
 }
 
 /// The host's MemAvailable, or `None` when `/proc/meminfo` cannot be read.
@@ -367,7 +373,8 @@ fn collect_store_jobs(store: &Path, out: &Path, models: &[String]) -> (Vec<Job>,
             sc.song.artist.as_deref().unwrap_or("?"),
             sc.song.title
         );
-        jobs.push(Job { id, label, audio, source });
+        let duration = sc.song.duration_secs.map(u64::from).filter(|d| *d > 0);
+        jobs.push(Job { id, label, audio, source, duration });
     }
     (jobs, fresh)
 }
@@ -639,7 +646,13 @@ fn library_jobs(root: &Path, disk: &DiskIndex, entries: &[LibraryEntry], out: &P
             continue;
         }
         match resolve_entry(root, disk, e) {
-            Ok(audio) => r.jobs.push(Job { id, label: e.label.clone(), audio, source }),
+            Ok(audio) => r.jobs.push(Job {
+                id,
+                label: e.label.clone(),
+                audio,
+                source,
+                duration: e.duration_secs.map(u64::from).filter(|d| *d > 0),
+            }),
             Err(why) => {
                 r.unresolved += 1;
                 println!("hypodj-mir: skip {} ({id}): {why}: {}", e.label, e.path);
@@ -1001,6 +1014,12 @@ fn analyse(a: &Args, models: &[String], tmp: &Path, worker: usize, job: &Job, ho
     let other = |e: String| JobError::Other(e);
     // One registration per track, so "youngest" is the track that started last.
     let _running = host.register(worker);
+    // The classic extractor is the heavier of the two children (measured 0.8 MiB per
+    // second of audio, 2.9 GiB for an hour) and loads the whole file, so a track
+    // whose length is already known is refused before it runs.
+    if let Some(secs) = job.duration.filter(|d| *d > a.max_track_secs) {
+        return Err(JobError::TooLong { secs, max: a.max_track_secs });
+    }
     let raw_path = tmp.join(format!("{}.classic.json", job.id));
     let mut classic = Command::new(&a.extractor);
     classic.arg(&job.audio).arg(&raw_path);
@@ -1011,10 +1030,9 @@ fn analyse(a: &Args, models: &[String], tmp: &Path, worker: usize, job: &Job, ho
         features::parse_classic(&raw).ok_or_else(|| other("unparseable extractor output".into()))?;
     let mut embedding = None;
     if let Some((mdir, py, script)) = &a.tf {
-        // The helper loads the whole decoded track (64 KB per second), so a track
-        // beyond the cap is refused before it is loaded, not killed after.
-        // (An extractor that reports no length skips this check; the memory
-        // budget still holds.)
+        // A track whose length was not known up front is checked against what the
+        // classic extractor measured. (An extractor that reports no length skips
+        // this; the memory budget still holds.)
         if let Some(len) = classic_length_secs(&raw).filter(|l| *l > a.max_track_secs as f64) {
             return Err(JobError::TooLong { secs: len as u64, max: a.max_track_secs });
         }
@@ -1327,6 +1345,7 @@ mod tests {
                 indexed: None,
             },
             label: format!("a - {id}"),
+            duration_secs: None,
         }
     }
 
@@ -1542,6 +1561,7 @@ mod tests {
             label: id.into(),
             audio: PathBuf::from("/nonexistent"),
             source: SourceKey { size: 1, suffix: "flac".into(), created: None },
+            duration: None,
         }
     }
 
@@ -1573,8 +1593,8 @@ mod tests {
         let mem = JobError::Memory { peak: 4 << 30, budget: 3 << 30 };
         assert_eq!(mem.record().map(|r| (r.0, r.2)), Some((MemoryBudget, 3 << 30)));
         assert!(mem.to_string().starts_with("memory_budget:"));
-        let long = JobError::TooLong { secs: 40000, max: 7200 };
-        assert_eq!(long.record().map(|r| (r.0, r.2)), Some((TooLong, 7200)));
+        let long = JobError::TooLong { secs: 40000, max: 2700 };
+        assert_eq!(long.record().map(|r| (r.0, r.2)), Some((TooLong, 2700)));
         assert_eq!(JobError::Failed("exited 1".into()).record().map(|r| r.0), Some(Error));
         assert_eq!(JobError::Other("cannot run python".into()).record(), None, "a broken install is not the track's fault");
         assert_eq!(JobError::HostLow { avail: 1 << 20 }.record(), None, "a host squeeze is not the track's fault");
@@ -1591,10 +1611,10 @@ mod tests {
         assert!(!dir.join("s1.json").exists(), "no feature file for a failed track");
 
         let mut jobs = vec![job("s1"), job("s2")];
-        assert_eq!(hold_failed(&mut jobs, &args(&dir, 3 << 30, 7200), &models), 1);
+        assert_eq!(hold_failed(&mut jobs, &args(&dir, 3 << 30, 2700), &models), 1);
         assert_eq!(jobs.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(), ["s2"], "the batch carries on with the rest");
         let mut jobs = vec![job("s1")];
-        assert_eq!(hold_failed(&mut jobs, &args(&dir, 6 << 30, 7200), &models), 0, "a raised budget retries it");
+        assert_eq!(hold_failed(&mut jobs, &args(&dir, 6 << 30, 2700), &models), 0, "a raised budget retries it");
 
         record_failure(&dir, &j, &models, &JobError::Memory { peak: 7 << 30, budget: 6 << 30 });
         let again = features::read_failure(&features::fail_path(&dir, "s1")).unwrap();
@@ -1603,6 +1623,22 @@ mod tests {
         record_failure(&dir, &job("s3"), &models, &JobError::HostLow { avail: 0 });
         record_failure(&dir, &job("s4"), &models, &JobError::Other("boom".into()));
         assert!(!features::fail_path(&dir, "s3").exists() && !features::fail_path(&dir, "s4").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_track_over_the_length_cap_is_refused_before_any_child_runs() {
+        let dir = tmp("precap");
+        let host = guard::HostGuard::new(0, || u64::MAX);
+        let mut j = job("long");
+        j.duration = Some(3 * 3600);
+        // The extractor path does not exist: reaching it would be a Spawn error.
+        let r = analyse(&args(&dir, 3 << 30, 2700), &[], &dir, 0, &j, &host);
+        assert_eq!(r.err(), Some(JobError::TooLong { secs: 3 * 3600, max: 2700 }));
+        let mut ok = job("short");
+        ok.duration = Some(600);
+        let r = analyse(&args(&dir, 3 << 30, 2700), &[], &dir, 0, &ok, &host);
+        assert!(matches!(r, Err(JobError::Other(ref e)) if e.contains("cannot run")), "{r:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1209,6 +1209,8 @@ pub struct LibraryEntry {
     pub fingerprint: crate::store::Fingerprint,
     /// "artist - title", for logs.
     pub label: String,
+    /// The length the server reports, in seconds, when it reports one.
+    pub duration_secs: Option<u32>,
 }
 
 fn map_library_entry(c: data::Child) -> Option<LibraryEntry> {
@@ -1221,7 +1223,8 @@ fn map_library_entry(c: data::Child) -> Option<LibraryEntry> {
         indexed: None,
     };
     let label = format!("{} - {}", song.artist.as_deref().unwrap_or("?"), song.title);
-    Some(LibraryEntry { id: song.id, path, fingerprint, label })
+    let duration_secs = song.duration_secs;
+    Some(LibraryEntry { id: song.id, path, fingerprint, label, duration_secs })
 }
 
 fn map_song(c: data::Child) -> Song {

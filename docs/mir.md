@@ -77,7 +77,7 @@ The unit runs at `Nice=19`, `CPUSchedulingPolicy=idle`, `IOSchedulingClass=idle`
 (`ConditionACPower=true`), and `hypodj-mir` still admits each worker by measured
 headroom inside those bounds (the host's MemAvailable and the unit's own cgroup
 room, whichever is tighter) and holds each running worker to `workerMemory`
-(default `3G`) and `maxTrackSeconds` (default 7200). `workerMemory` above
+(default `3G`) and `maxTrackSeconds` (default 2700). `workerMemory` above
 `memoryMax` is refused at evaluation; keep `memoryHigh` above `workerMemory`, or a
 worker is throttled before the batch's own cap can act. `models = false` is the classic extractor only.
 On NixOS it runs as the daemon's dynamic user with no network. Watch a run with
@@ -87,38 +87,44 @@ On NixOS it runs as the daemon's dynamic user with no network. Watch a run with
 
 An analysis child (the classic extractor, the TF helper) is a separate process,
 and until 3 Dec 2026 nothing watched it once it was running: admission looked at
-the host only before a worker started. On canned-ideapad one TF helper grew to
-5.2 GiB resident plus 3.9 GiB swapped while `--jobs 4` had the other workers
-yielding, and the kernel OOM killer took the whole host down (the CI runners
-first). That happened on four nights.
+the host only before a worker started. On canned-ideapad one child, named
+`streaming_extra` by the kernel (that is the classic Essentia
+`streaming_extractor_music`, not the TF script), reached 5.2 GiB resident plus
+3.9 GiB swapped while `--jobs 4` had the other workers yielding, and the kernel OOM
+killer took the whole host down (the CI runners first). That happened on four
+nights.
 
-**Measured** (bubble-gum, 3 Dec 2026, synthetic tone-plus-noise, the TF helper on
-two cores, before this change): peak RSS 1.25 GiB for 120 s of audio, 1.35 GiB for
-480 s, 1.46 GiB for 1200 s. So the heads cost about 1.1 GiB to load plus about
-0.2 MiB per second of audio, 0.7 GiB an hour; only a third of that slope is the
-decoded audio itself (64 KB per second), the rest is TensorFlow and Essentia growing
-slowly over the whole-track calls, which I did not explain further. The earlier
-"peaks near 2.1 GiB" figure was one run on a 170 s track, not a bound. Nothing
-capped the length, so nothing capped the memory. At that slope a footprint of 9 GiB
-(canned-ideapad, 3 Dec) is a track of order 10 hours, or a file that behaves worse
-than the synthetic ones; these measurements cannot say which. The track that was
-running at the kill is for the host's operator to name (the last `[n/N] ... (id)`
-line before it in `journalctl -u hypodj-mir`, then its length with `ffprobe`).
+**Root cause.** The classic extractor loads the whole file and keeps its
+frame-level pools for it, so its memory is proportional to the track's length and
+nothing capped the length. Measured on bubble-gum, 3 Dec 2026 (synthetic
+tone-plus-noise, one core): 0.16 GiB for 120 s of audio, 0.45 GiB for 480 s,
+1.0 GiB for 1200 s and 2.9 GiB for 3600 s, about 0.8 MiB per second, 2.9 GiB an
+hour. So 5.2 GiB resident is a track of about 1.8 hours and 9 GiB (with the swap)
+about 3.2 hours: a DJ mix or long recording, which matches the hour-long mixes that
+failed analysis before. The extractor's own `startTime`/`endTime` profile keys
+bound the audio analysed but not the memory (a 300 s window of the one-hour file
+still took 1.4 GiB, about 0.4 MiB per second of FILE), so they are not a fix. The
+TF helper is the lighter child: about 1.1 GiB to load plus 0.2 MiB per second
+(1.25, 1.35 and 1.46 GiB for 120, 480 and 1200 s before this change). The earlier
+"peaks near 2.1 GiB" figure was one run on a 170 s track, not a bound. Real music
+may differ from the synthetic files; the budget below does not depend on the
+slope being exact.
 
 **What bounds it now**, from the inside out:
 
-1. *The helper runs the models on 60 s segments* (`HYPODJ_MIR_SEGMENT_S`), keeping
+1. *The TF helper runs the models on 60 s segments* (`HYPODJ_MIR_SEGMENT_S`), keeping
    only a running sum of each model's per-patch output, so the mean is the one the
    whole-track call gave up to the few patches that straddle a segment boundary,
    and no Python list of every embedding is built. That lowers the constant and the
    transient peak (the musicnn model peaked 1.4 GiB on 60 s segments against
    2.3 GiB on 300 s ones; the 20-minute file went 1.46 to 1.29 GiB), but the
    slope per second of audio is unchanged: it is not what makes a long track safe.
-   Beyond `HYPODJ_MIR_TF_MAX_S` (default 7200 s) it reads evenly spaced segments
+   Beyond `HYPODJ_MIR_TF_MAX_S` (default 7200 s, only reachable if the track cap is raised) it reads evenly spaced segments
    across the whole track instead of all of it, so the heads' time is bounded.
 2. *`--worker-memory` (default 3G; env `HYPODJ_MIR_WORKER_MEMORY`; module option
    `features.workerMemory`) is the hard cap while the worker runs.* `hypodj-mir`
-   polls `/proc` every 200 ms and `SIGKILL`s the child's process group when the
+   polls `/proc` every 200 ms, for BOTH child kinds (the classic extractor and the
+   TF helper), and `SIGKILL`s the child's process group when the
    resident set plus swap of the whole group (a wrapper's children included; a
    descendant that leaves the group with `setsid` is not seen) passes the budget. Swap counts: the
    canned worker was at 5.2 GiB resident and 3.9 GiB in swap, and a worker that is
@@ -128,17 +134,21 @@ line before it in `journalctl -u hypodj-mir`, then its length with `ffprobe`).
    so high it guards nothing. A transient systemd scope per worker would be tighter
    but needs a user manager or a delegated cgroup that the batch does not always
    have. The child also dies with `hypodj-mir` (`PR_SET_PDEATHSIG`).
-   Why 3 GiB: a TF worker is 1.1 to 1.5 GiB on anything up to an hour, and 3 GiB
-   takes about 2.7 hours at the measured slope; it kills anything stranger, with
-   the transient peaks (2.3 GiB seen) inside it. It is also what admission assumes
+   Why 3 GiB: the heavier child, the classic extractor, needs about 2.2 GiB for
+   the longest track allowed (45 minutes) and a TF worker 1.1 to 1.7 GiB, with
+   transient peaks (2.3 GiB seen) inside it; and it sits comfortably under the
+   5 GiB `MemoryHigh` canned-ideapad runs. It is also what admission assumes
    per worker, so `jobs` x 3 GiB is roughly the most the batch can hold (the poll
    can overshoot by what a worker allocates in 200 ms, and a classic-only worker
    is admitted at 0.5 GiB against the same cap).
-3. *`--max-track-seconds` (default 7200; env `HYPODJ_MIR_MAX_TRACK_S`; module option
-   `features.maxTrackSeconds`).* The classic extractor measures the length; a track
-   longer than this is refused by the heads before they load it, and recorded as
-   `too_long` (an extractor that reports no length skips this check; the budget
-   still holds). Two hours is about 2.5 GiB of the budget. Raise both together.
+3. *`--max-track-seconds` (default 2700; env `HYPODJ_MIR_MAX_TRACK_S`; module option
+   `features.maxTrackSeconds`).* A track longer than this is refused before any
+   child loads it and recorded as `too_long`: the length comes from the library
+   listing or the store's sidecar, and failing that from what the classic extractor
+   measured (then the heads are refused, the extractor having already run under the
+   budget). Such tracks get no feature file; to analyse them raise this and
+   `--worker-memory` together (about 0.8 MiB per second of audio for the classic
+   extractor).
 4. *The host floor.* While workers run, if the host's MemAvailable falls under
    1.5 GiB (half the admission reserve) the youngest running worker is killed, the
    one that has cost the least to lose, and no other for 5 s while the memory

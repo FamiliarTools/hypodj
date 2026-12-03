@@ -541,19 +541,23 @@ in
           `3G`). hypodj-mir polls each child and kills it, recording a
           `<id>.fail` so the track is not retried every night, the moment it
           passes this. It is also what admission assumes per worker. A TF worker
-          measured 1.1 GiB on a short track, growing 0.2 MiB per second of audio; 3G takes a track of about 2.7 hours.
+          measured: the classic extractor 0.8 MiB per second of audio (2.9 GiB for an hour),
+          the TF helper 1.1 GiB plus 0.2 MiB per second. 3G takes everything up to
+          `maxTrackSeconds` and leaves room well under a 5G unit.
           At least 64M, at most `memoryMax` (asserted); the batch also admits
           only as many workers as the unit's cgroup has room for.
         '';
       };
       maxTrackSeconds = mkOption {
         type = types.ints.positive;
-        default = 7200;
+        default = 2700;
         description = ''
-          The longest track (seconds) the learned heads will load; a longer one
-          is recorded as `too_long` and skipped. A track costs about 0.2 MiB per
-          second against `workerMemory` (docs/mir.md). Raised past 7200 s, the heads still read only 7200 s of audio, in
-          evenly spaced segments across the track (docs/mir.md).
+          The longest track (seconds) analysed at all; a longer one is recorded as
+          `too_long` and skipped before any extractor loads it. The classic
+          extractor costs about 0.8 MiB per second of audio against
+          `workerMemory`, so raise this and `workerMemory` together (docs/mir.md).
+          The learned heads read at most 7200 s of audio of any track, in evenly
+          spaced segments.
         '';
       };
       cpuQuota = mkOption {
