@@ -71,6 +71,9 @@ let
         (failing (eval { services.hypodj.features = { enable = true; workerMemory = "8G"; memoryMax = "4G"; }; }))))
     (expect "the default budget fits the default unit"
       (failing (eval { services.hypodj.features.enable = true; }) == [ ]))
+    (expect "a worker budget above memoryHigh is refused too"
+      (lib.any (m: lib.hasInfix "memoryHigh" m)
+        (failing (eval { services.hypodj.features = { enable = true; workerMemory = "4G"; memoryMax = "6G"; }; }))))
     (expect "the unit survives a worker the kernel kills"
       (mir.OOMPolicy == "continue"))
     (expect "two writers are refused"

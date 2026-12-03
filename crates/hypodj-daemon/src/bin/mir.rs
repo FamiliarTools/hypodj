@@ -1223,14 +1223,15 @@ fn main() {
     let done = Mutex::new((0usize, 0usize, Duration::ZERO)); // (written, failed, wall sum)
     let doubtful: Mutex<Vec<(Job, JobError)>> = Mutex::new(Vec::new());
     let stalled: Mutex<Option<Instant>> = Mutex::new(None);
+    let stop = std::sync::atomic::AtomicBool::new(false);
     // Failures that are not per-track outcomes already on record (a memory kill, a
     // length refusal): what makes a run with nothing written exit non-zero.
     let unexplained = std::sync::atomic::AtomicUsize::new(0);
     let started = Instant::now();
     std::thread::scope(|s| {
         for w in 0..a.jobs {
-            let (a, models, tmp, queue, done, running, host, doubtful, stalled, unexplained) =
-                (&a, &models, &tmp, &queue, &done, &running, &host, &doubtful, &stalled, &unexplained);
+            let (a, models, tmp, queue, done, running, host, doubtful, stalled, unexplained, stop) =
+                (&a, &models, &tmp, &queue, &done, &running, &host, &doubtful, &stalled, &unexplained, &stop);
             s.spawn(move || loop {
                 // Measure BEFORE taking a track: worker w runs only while the
                 // headroom allows more than w workers.
@@ -1268,8 +1269,11 @@ fn main() {
                                 STALL_LIMIT.as_secs() / 60,
                                 a.worker_memory >> 20
                             );
-                            std::process::exit(3);
+                            stop.store(true, Ordering::SeqCst);
                         }
+                    }
+                    if stop.load(Ordering::SeqCst) {
+                        return;
                     }
                     std::thread::sleep(YIELD_SLEEP);
                 }
@@ -1321,10 +1325,7 @@ fn main() {
                     }
                     // An exit code could as well be a broken install: held until the
                     // run is known to work (below).
-                    Some(e @ JobError::Failed(_)) => {
-                        unexplained.fetch_add(1, Ordering::SeqCst);
-                        doubtful.lock().unwrap().push((job, e))
-                    }
+                    Some(e @ JobError::Failed(_)) => doubtful.lock().unwrap().push((job, e)),
                     Some(_) => {
                         unexplained.fetch_add(1, Ordering::SeqCst);
                     }
@@ -1334,7 +1335,11 @@ fn main() {
         }
     });
     let _ = std::fs::remove_dir_all(&tmp);
-    finish_pass(&a.out, keep.as_ref(), truncated);
+    let stopped = stop.load(Ordering::SeqCst);
+    // A stalled run did not cover the library: no marker, no prune.
+    if !stopped {
+        finish_pass(&a.out, keep.as_ref(), truncated);
+    }
     let (written, failed, wall) = *done.lock().unwrap();
     // Exit-code failures count against their tracks only when this run also
     // analysed something: then the install works and the files are the problem.
@@ -1345,12 +1350,21 @@ fn main() {
     // state where almost everything is already fresh, by that fresh library plus
     // only a handful of failures (a broken extractor would fail every track).
     let works = written > 0 || (fresh > 0 && doubtful.len() <= 3);
-    if works {
-        for (job, e) in &doubtful {
+    // Decided per track: recorded when the install is shown to work, or when this
+    // exact file already carries an `error` record (an earlier run proved the
+    // install then, and the back-off must keep counting).
+    let mut unrecorded = 0;
+    for (job, e) in &doubtful {
+        let known = features::read_failure(&features::fail_path(&a.out, &job.id))
+            .is_some_and(|r| r.reason == features::FailReason::Error && r.describes(&job.id, &job.source, &models));
+        if works || known {
             record_failure(&a.out, job, &models, e);
+        } else {
+            unrecorded += 1;
         }
-    } else if !doubtful.is_empty() {
-        println!("hypodj-mir: nothing was written and the library is not up to date, so {} failures are not recorded against their tracks", doubtful.len());
+    }
+    if unrecorded > 0 {
+        println!("hypodj-mir: nothing was written and the library is not up to date, so {unrecorded} failures are not recorded against their tracks");
     }
     let (cpu, maxrss) = rusage_children();
     println!(
@@ -1366,7 +1380,10 @@ fn main() {
     // backs off instead of retrying it every night; it is not the batch failing.
     // Only a run that wrote nothing while some failure is unexplained is: a memory
     // kill or a length refusal is a normal, recorded outcome.
-    if written == 0 && unexplained.load(Ordering::SeqCst) > 0 {
+    if stopped {
+        std::process::exit(3);
+    }
+    if written == 0 && unexplained.load(Ordering::SeqCst) + unrecorded > 0 {
         std::process::exit(1);
     }
 }

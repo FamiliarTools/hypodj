@@ -77,8 +77,8 @@ The unit runs at `Nice=19`, `CPUSchedulingPolicy=idle`, `IOSchedulingClass=idle`
 (`ConditionACPower=true`), and `hypodj-mir` still admits each worker by measured
 headroom inside those bounds (the host's MemAvailable and the unit's own cgroup
 room, whichever is tighter) and holds each running worker to `workerMemory`
-(default `3G`) and `maxTrackSeconds` (default 2700). `workerMemory` above
-`memoryMax` is refused at evaluation; keep `memoryHigh` above `workerMemory`, or a
+(default `3G`) and `maxTrackSeconds` (default 2700). `workerMemory` plus 512M
+above `memoryHigh` or `memoryMax` is refused at evaluation; keep `memoryHigh` above `workerMemory`, or a
 worker is throttled before the batch's own cap can act. `models = false` is the classic extractor only.
 On NixOS it runs as the daemon's dynamic user with no network. Watch a run with
 `journalctl --user -u hypodj-mir` (Home-Manager).
@@ -173,8 +173,10 @@ held):
 Not recorded, so tried again next run: a worker killed by the host floor, one ended
 by a signal this batch did not send (the kernel OOM killer, a service stop), a
 failure to start the extractor, unparseable output, a full disk. An `error`
-(non-zero exit) is written only when the same run also wrote at least one feature
-file, so a broken extractor or wheel cannot blacklist the library in one night. A
+(non-zero exit) is written only when the run shows the install works (it wrote a
+feature file, or the library is otherwise up to date and only a few tracks failed),
+or when that file already has an `error` record, so a broken extractor or wheel
+cannot blacklist the library in one night. A
 record dated in the future (a wrong clock) never holds anything.
 
 A changed file, extractor version or model set makes a record stale and the track

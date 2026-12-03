@@ -716,6 +716,12 @@ in
   (mkIf (fcfg.enable || pullOn || fcfg.publish.enable) {
     assertions = [
       {
+        # Admission honours memory.high too: a worker must fit under it.
+        assertion = !fcfg.enable || memBytes fcfg.workerMemory == null || memBytes fcfg.memoryHigh == null
+          || memBytes fcfg.workerMemory + 536870912 <= memBytes fcfg.memoryHigh;
+        message = "services.hypodj.features: workerMemory (${fcfg.workerMemory}) plus 512M of slack must fit under memoryHigh (${fcfg.memoryHigh}), or no worker could ever start.";
+      }
+      {
         # The batch process and the page cache of the tracks it reads need room too.
         assertion = !fcfg.enable || memBytes fcfg.workerMemory == null || memBytes fcfg.memoryMax == null
           || memBytes fcfg.workerMemory + 536870912 <= memBytes fcfg.memoryMax;
