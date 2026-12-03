@@ -2,9 +2,9 @@
 //!
 //! Admission (`features::workers_for`) only looks at the host BEFORE a worker
 //! starts; nothing used to watch a worker once it ran, so one track that made the
-//! TensorFlow helper grow could eat the whole machine (canned-ideapad, 3 Dec 2026:
-//! one helper reached 9 GiB and the kernel OOM killer took the host's CI runners
-//! first). This module runs a child under a watchdog that polls `/proc` and kills
+//! child grow could eat the whole machine (canned-ideapad, 3 Dec 2026: the classic
+//! Essentia extractor, `streaming_extra` to the kernel, reached 5 GiB resident plus
+//! 3.9 GiB swapped and the OOM killer took the host's CI runners first). This module runs a child under a watchdog that polls `/proc` and kills
 //! it when
 //!
 //! - its own footprint (resident set plus swapped-out pages) passes the
@@ -29,9 +29,11 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-/// How often a running child is measured. Growth is bounded by what a process can
-/// touch in this long (a few hundred MiB at the worst), well inside the headroom
-/// the floor leaves.
+/// How often a running child is measured. Normally growth in that time is a few
+/// hundred MiB at most; the poll itself runs at the batch's own (idle) priority, so
+/// under heavy load or quota throttling it can be late. The unit's `MemoryMax` is
+/// the hard stop behind it, and `MemorySwapMax` bounds what a late poll can push to
+/// swap.
 pub const POLL: Duration = Duration::from_millis(200);
 /// After the guard kills a worker for the host, no other is killed for this long:
 /// the freed memory needs a moment to show in MemAvailable.
@@ -174,14 +176,15 @@ impl HostGuard {
     /// `Some((avail, floor))` when `who` must give way now.
     fn must_yield(&self, who: usize, used: u64, budget: u64) -> Verdict {
         let avail = (self.avail)();
-        let mut st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap();
         let youngest = st.running.iter().max_by_key(|(_, t)| *t).is_some_and(|(w, _)| *w == who);
         let cooling = st.cooldown_until.is_some_and(|t| Instant::now() < t);
-        let v = judge(used, budget, avail, self.floor, youngest && !cooling);
-        if matches!(v, Verdict::HostLow { .. }) {
-            st.cooldown_until = Some(Instant::now() + COOLDOWN);
-        }
-        v
+        judge(used, budget, avail, self.floor, youngest && !cooling)
+    }
+
+    /// Start the cooldown once a host-low kill has actually happened.
+    fn killed_for_host(&self) {
+        self.state.lock().unwrap().cooldown_until = Some(Instant::now() + COOLDOWN);
     }
 }
 
@@ -254,8 +257,9 @@ pub fn run(mut cmd: Command, who: usize, budget: u64, host: &HostGuard, capture:
         match child.try_wait() {
             Ok(Some(st)) => {
                 // The leader is gone; anything it left behind in the group goes too.
-                // SAFETY: kill has no memory-safety preconditions. The group still
-                // has members only if they hold its id, so no unrelated reuse.
+                // If it left nothing the id is free, and a reuse in the microseconds
+                // since the reap is the (accepted) price of not using waitid.
+                // SAFETY: kill has no memory-safety preconditions.
                 unsafe { libc::kill(-(pgid as i32), libc::SIGKILL) };
                 let stdout = collect(rx);
                 return match (st.success(), st.signal()) {
@@ -284,6 +288,9 @@ pub fn run(mut cmd: Command, who: usize, budget: u64, host: &HostGuard, capture:
         }
     };
     kill_group(&mut child);
+    if matches!(verdict, Verdict::HostLow { .. }) {
+        host.killed_for_host();
+    }
     let _ = collect(rx);
     Err(match verdict {
         Verdict::OverBudget { budget, .. } => RunError::OverBudget { peak, budget },
@@ -356,6 +363,7 @@ mod tests {
         let _b = host.register(1);
         assert_eq!(host.must_yield(0, 1, 100), Verdict::Fine, "worker 0 is older");
         assert_eq!(host.must_yield(1, 1, 100), Verdict::HostLow { avail: 10, floor: 1000 });
+        host.killed_for_host();
         assert_eq!(host.must_yield(1, 1, 100), Verdict::Fine, "cooling down after a kill");
     }
 

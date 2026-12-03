@@ -137,10 +137,12 @@ slope being exact.
    Why 3 GiB: the heavier child, the classic extractor, needs about 2.2 GiB for
    the longest track allowed (45 minutes) and a TF worker 1.1 to 1.7 GiB, with
    transient peaks (2.3 GiB seen) inside it; and it sits comfortably under the
-   5 GiB `MemoryHigh` canned-ideapad runs. It is also what admission assumes
+   5 GiB `MemoryHigh` / 6 GiB `MemoryMax` canned-ideapad runs with `jobs = 1`. It is also what admission assumes
    per worker, so `jobs` x 3 GiB is roughly the most the batch can hold (the poll
-   can overshoot by what a worker allocates in 200 ms, and a classic-only worker
-   is admitted at 0.5 GiB against the same cap).
+   can overshoot by what a worker allocates in 200 ms, and more when the batch's
+   own idle-priority poll is starved; `MemoryMax` is the hard stop behind it, and
+   `features.memorySwapMax` bounds what a late poll can push to swap). Admission
+   assumes the full budget per worker for either child.
 3. *`--max-track-seconds` (default 2700; env `HYPODJ_MIR_MAX_TRACK_S`; module option
    `features.maxTrackSeconds`).* A track longer than this is refused before any
    child loads it and recorded as `too_long`: the length comes from the library

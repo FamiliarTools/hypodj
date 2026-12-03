@@ -266,7 +266,7 @@ let
     let m = builtins.match "([0-9]+)([KMGkmg]?)" s;
     in if m == null then null
        else
-         let n = lib.toInt (builtins.elemAt m 0);
+         let n = lib.toIntBase10 (builtins.elemAt m 0);
              u = lib.toLower (builtins.elemAt m 1);
          in n * (if u == "k" then 1024 else if u == "m" then 1048576 else if u == "g" then 1073741824 else 1);
   lib' = fcfg.source.library;
@@ -321,6 +321,9 @@ let
     # A worker the kernel kills inside this cgroup must cost that one track, not the
     # whole batch (systemd's default, `stop`, would end the unit).
     OOMPolicy = "continue";
+  } // lib.optionalAttrs (fcfg.memorySwapMax != null) {
+    MemorySwapMax = fcfg.memorySwapMax;
+  } // {
     # The TF helper sizes its thread pool from the affinity mask; hypodj-mir
     # narrows it per worker, this caps the whole tree.
     Environment = [ "HYPODJ_AUDIO=null" ];
@@ -541,10 +544,11 @@ in
           `3G`). hypodj-mir polls each child and kills it, recording a
           `<id>.fail` so the track is not retried every night, the moment it
           passes this. It is also what admission assumes per worker. A TF worker
-          measured: the classic extractor 0.8 MiB per second of audio (2.9 GiB for an hour),
-          the TF helper 1.1 GiB plus 0.2 MiB per second. 3G takes everything up to
-          `maxTrackSeconds` and leaves room well under a 5G unit.
-          At least 64M, at most `memoryMax` (asserted); the batch also admits
+          The classic extractor measured 0.8 MiB per second of audio (2.9 GiB for an
+          hour); the TF helper 1.1 GiB plus 0.2 MiB per second. 3G takes everything
+          up to `maxTrackSeconds` and fits well under a 5G unit.
+          At least 64M (refused at start). For whole-number sizes it is asserted
+          that this plus 512M of slack fits under `memoryMax`; the batch also admits
           only as many workers as the unit's cgroup has room for.
         '';
       };
@@ -569,6 +573,12 @@ in
         type = types.str;
         default = "4G";
         description = "systemd MemoryHigh (reclaim pressure starts here). Keep it above `workerMemory`, or a worker is throttled before the batch's own cap can act.";
+      };
+      memorySwapMax = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "1G";
+        description = "systemd MemorySwapMax for the batch. null leaves swap unlimited; set it so a worker the poll catches late cannot push gigabytes to swap.";
       };
       memoryMax = mkOption {
         type = types.str;
@@ -706,9 +716,10 @@ in
   (mkIf (fcfg.enable || pullOn || fcfg.publish.enable) {
     assertions = [
       {
+        # The batch process and the page cache of the tracks it reads need room too.
         assertion = !fcfg.enable || memBytes fcfg.workerMemory == null || memBytes fcfg.memoryMax == null
-          || memBytes fcfg.workerMemory <= memBytes fcfg.memoryMax;
-        message = "services.hypodj.features: workerMemory (${fcfg.workerMemory}) is above memoryMax (${fcfg.memoryMax}); one worker could never fit the unit.";
+          || memBytes fcfg.workerMemory + 536870912 <= memBytes fcfg.memoryMax;
+        message = "services.hypodj.features: workerMemory (${fcfg.workerMemory}) plus 512M of slack must fit under memoryMax (${fcfg.memoryMax}), or no worker could ever start.";
       }
       {
         assertion = !(fcfg.enable && pullOn);

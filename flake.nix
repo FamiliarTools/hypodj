@@ -96,6 +96,15 @@
           package = self.packages.${system}.hypodj;
         };
 
+        # The pure parts of the TF helper (segment planning, pooling), no TensorFlow.
+        # The guard's Rust tests run with the workspace tests in the devshell: the
+        # package check phase is scoped to hypodj-core on purpose (nix/package.nix).
+        checks.mir-tf-helper = pkgs.runCommand "mir-tf-helper-test" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+          cd ${./tools/mir}
+          python3 -B -m unittest test_mir_tf -v
+          touch $out
+        '';
+
         apps.hypodj = {
           type = "app";
           program = "${self.packages.${system}.hypodj}/bin/hypodj";

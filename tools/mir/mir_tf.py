@@ -17,7 +17,7 @@ running sum of the per-patch outputs rather than every patch's activations or a
 Python list of them. Tracks longer than HYPODJ_MIR_TF_MAX_S (default 7200 s) are
 sampled: evenly spaced segments across the whole track, HYPODJ_MIR_TF_MAX_S of
 audio in all (docs/mir.md). The means differ from a whole-track call by a few
-patches at each segment edge (embedding cosine >= 0.9997 on real tracks).
+patches at each segment edge (embedding cosine 0.9997 and 0.9999 on two real tracks).
 """
 import json
 import os
@@ -164,6 +164,8 @@ def main():
             va_pool.add(deam(musicnn(audio)))
         del audio
 
+    if emb_pool.n == 0 and va_pool.n == 0:
+        sys.exit("no analysable audio (the track decoded to nothing the models could use)")
     out = {"models": []}
     if effnet is not None:
         out["models"].append(EFFNET)

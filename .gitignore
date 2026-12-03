@@ -7,3 +7,4 @@
 .direnv/
 .envrc
 .claude/
+__pycache__/
