@@ -1214,17 +1214,17 @@ mod tests {
     fn memory_budget_failure_is_skipped_until_the_budget_is_raised() {
         let m = vec!["m".to_string()];
         let r = rec(FailReason::MemoryBudget, 3 * GIB, 100, 1);
-        assert!(r.should_skip("s1", &key(), &m, 3 * GIB, 14400, 999_999_999));
-        assert!(r.should_skip("s1", &key(), &m, 2 * GIB, 14400, 0), "a lower budget cannot do better");
-        assert!(!r.should_skip("s1", &key(), &m, 4 * GIB, 14400, 0), "raising the budget lifts it");
+        assert!(r.should_skip("s1", &key(), &m, 3 * GIB, 14400, 1000));
+        assert!(r.should_skip("s1", &key(), &m, 2 * GIB, 14400, 1000), "a lower budget cannot do better");
+        assert!(!r.should_skip("s1", &key(), &m, 4 * GIB, 14400, 1000), "raising the budget lifts it");
     }
 
     #[test]
     fn too_long_failure_is_skipped_until_the_cap_is_raised() {
         let m = vec!["m".to_string()];
         let r = rec(FailReason::TooLong, 14400, 100, 1);
-        assert!(r.should_skip("s1", &key(), &m, 3 * GIB, 14400, 5));
-        assert!(!r.should_skip("s1", &key(), &m, 3 * GIB, 28800, 5));
+        assert!(r.should_skip("s1", &key(), &m, 3 * GIB, 14400, 200));
+        assert!(!r.should_skip("s1", &key(), &m, 3 * GIB, 28800, 200));
     }
 
     #[test]
