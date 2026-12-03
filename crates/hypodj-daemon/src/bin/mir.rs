@@ -25,6 +25,7 @@
 //!               --password-file FILE) --out DIR [--extractor PATH]
 //!              [--models DIR --tf-python PATH --tf-script PATH]
 //!              [--jobs N] [--limit N] [--allow-battery]
+//!              [--worker-memory SIZE] [--max-track-seconds N]
 //!   hypodj-mir pull --from URL --out DIR
 
 use hypodj_core::features::{
@@ -32,9 +33,11 @@ use hypodj_core::features::{
     FEATURES_SCHEMA,
 };
 use hypodj_core::subsonic::LibraryEntry;
+#[path = "mir/guard.rs"]
+mod guard;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -42,13 +45,29 @@ use std::time::{Duration, Instant};
 const GIB: u64 = 1 << 30;
 /// RAM left for everything else on the machine before a worker may start.
 const RESERVE: u64 = 3 * GIB;
-/// Measured peak RSS per worker: classic extractor 160-300 MB; with the TF heads
-/// 2.1 GB on a 170 s track (bubble-gum, 2026-11-25), rounded up.
-const PER_WORKER_CLASSIC: u64 = GIB / 2;
-const PER_WORKER_TF: u64 = 3 * GIB;
+/// While workers run, the host's MemAvailable must stay above this or the youngest
+/// worker is killed (guard.rs). Half the admission reserve: admission should keep
+/// the host well above it, so reaching it means something grew past its estimate.
+const HOST_FLOOR: u64 = RESERVE / 2;
+/// The default per-worker memory budget (`--worker-memory`): the most a worker's
+/// resident set plus swap may reach before the guard kills it. The classic
+/// extractor measured 0.16 GiB on a two-minute track and 2.9 GiB on an hour (about
+/// 0.8 MiB per second of audio); the TF helper 1.1 GiB and 0.2 MiB per second
+/// (bubble-gum, 2026-12-03, docs/mir.md "Memory"). 3 GiB takes every track up to
+/// the default length cap with margin, and kills anything stranger.
+/// It is also what admission assumes per worker, so `jobs` x this is the most the
+/// batch can hold.
+const DEFAULT_WORKER_MEMORY: u64 = 3 * GIB;
+/// The longest track (seconds) analysed at all: `--max-track-seconds`. The classic
+/// extractor grows about 0.8 MiB per second of audio (2.9 GiB for an hour, measured
+/// on bubble-gum, 2026-12-03), the TF helper about 0.2; 45 minutes is about 2.2 GiB
+/// of the 3 GiB budget at the heavier rate.
+const DEFAULT_MAX_TRACK_SECS: u64 = 45 * 60;
 /// Cores handed to one TF worker (it barely uses more, design measurement).
 const TF_CPUS: usize = 2;
 const YIELD_SLEEP: Duration = Duration::from_secs(15);
+/// How long worker 0 may be refused with nothing running before the batch gives up.
+const STALL_LIMIT: Duration = Duration::from_secs(20 * 60);
 
 /// Where the songs to analyse come from.
 enum Source {
@@ -68,11 +87,15 @@ struct Args {
     jobs: usize,
     limit: Option<usize>,
     allow_battery: bool,
+    /// Per-worker memory budget in bytes (resident + swap).
+    worker_memory: u64,
+    /// Longest track analysed at all, in seconds.
+    max_track_secs: u64,
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: hypodj-mir (--store DIR | --library DIR --subsonic-url URL --subsonic-user U --password-file FILE) --out DIR [--extractor PATH] [--models DIR --tf-python PATH --tf-script PATH] [--jobs N] [--limit N] [--allow-battery]\n       hypodj-mir pull --from URL --out DIR"
+        "usage: hypodj-mir (--store DIR | --library DIR --subsonic-url URL --subsonic-user U --password-file FILE) --out DIR [--extractor PATH] [--models DIR --tf-python PATH --tf-script PATH] [--jobs N] [--limit N] [--allow-battery] [--worker-memory SIZE] [--max-track-seconds N]\n       hypodj-mir pull --from URL --out DIR"
     );
     std::process::exit(2)
 }
@@ -83,6 +106,19 @@ fn parse_args() -> Args {
     let (mut library, mut url, mut user, mut pwfile) = (None, None, None, None);
     let mut extractor = "streaming_extractor_music".to_string();
     let (mut jobs, mut limit, mut allow_battery) = (2usize, None, false);
+    // Flags win over the environment (HYPODJ_MIR_WORKER_MEMORY, HYPODJ_MIR_MAX_TRACK_S).
+    let mut worker_memory = std::env::var("HYPODJ_MIR_WORKER_MEMORY").ok().map(|v| {
+        guard::parse_size(&v).unwrap_or_else(|| {
+            eprintln!("HYPODJ_MIR_WORKER_MEMORY={v:?} is not a size of at least 64M (try 3G)");
+            usage()
+        })
+    });
+    let mut max_track_secs = std::env::var("HYPODJ_MIR_MAX_TRACK_S").ok().map(|v| {
+        v.parse::<u64>().ok().filter(|n| *n > 0).unwrap_or_else(|| {
+            eprintln!("HYPODJ_MIR_MAX_TRACK_S={v:?} is not a positive number of seconds");
+            usage()
+        })
+    });
     while let Some(a) = it.next() {
         let mut val = || it.next().unwrap_or_else(|| usage());
         match a.as_str() {
@@ -99,6 +135,16 @@ fn parse_args() -> Args {
             "--jobs" => jobs = val().parse().unwrap_or_else(|_| usage()),
             "--limit" => limit = Some(val().parse().unwrap_or_else(|_| usage())),
             "--allow-battery" => allow_battery = true,
+            "--worker-memory" => {
+                let v = val();
+                worker_memory = Some(guard::parse_size(&v).unwrap_or_else(|| {
+                    eprintln!("--worker-memory {v:?} is not a size of at least 64M (try 3G)");
+                    usage()
+                }))
+            }
+            "--max-track-seconds" => {
+                max_track_secs = Some(val().parse().ok().filter(|n| *n > 0).unwrap_or_else(|| usage()))
+            }
             _ => usage(),
         }
     }
@@ -128,6 +174,8 @@ fn parse_args() -> Args {
         jobs: jobs.max(1),
         limit,
         allow_battery,
+        worker_memory: worker_memory.unwrap_or(DEFAULT_WORKER_MEMORY),
+        max_track_secs: max_track_secs.unwrap_or(DEFAULT_MAX_TRACK_SECS),
     }
 }
 
@@ -167,19 +215,75 @@ struct Job {
     label: String,
     audio: PathBuf,
     source: SourceKey,
+    /// Length in seconds as the library or the store's sidecar reports it. It lets
+    /// a track over `--max-track-seconds` be refused before ANY child loads it.
+    duration: Option<u64>,
 }
 
+/// The host's MemAvailable, or `None` when `/proc/meminfo` cannot be read.
+fn mem_available_opt() -> Option<u64> {
+    std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
+        s.lines()
+            .find(|l| l.starts_with("MemAvailable:"))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|kb| kb.parse::<u64>().ok())
+            .map(|kb| kb * 1024)
+    })
+}
+
+/// For admission: unreadable means "none", so nothing new starts.
 fn mem_available() -> u64 {
-    std::fs::read_to_string("/proc/meminfo")
+    mem_available_opt().unwrap_or(0)
+}
+
+/// Bytes left under the tightest memory limit of this process's cgroup or any
+/// ancestor (`memory.max` minus `memory.current`), `None` when there is no limit.
+/// The unit's `MemoryMax` is a cgroup limit the host's MemAvailable knows nothing
+/// about: without this, `jobs` workers are admitted into a cgroup that fits fewer.
+fn cgroup_headroom() -> Option<u64> {
+    let rel = std::fs::read_to_string("/proc/self/cgroup")
         .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("MemAvailable:"))
-                .and_then(|l| l.split_whitespace().nth(1))
-                .and_then(|kb| kb.parse::<u64>().ok())
-        })
-        .map(|kb| kb * 1024)
-        .unwrap_or(0)
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("0::").map(str::to_owned)))?;
+    let mut dir = PathBuf::from("/sys/fs/cgroup").join(rel.trim_start_matches('/'));
+    let mut room: Option<u64> = None;
+    loop {
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).ok();
+        if let (Some(max), Some(cur)) = (read("memory.max"), read("memory.current")) {
+            let left = cgroup_room(&max, read("memory.high").as_deref(), &cur, read("memory.stat").as_deref());
+            if let Some(left) = left {
+                room = Some(room.map_or(left, |r| r.min(left)));
+            }
+        }
+        if dir == Path::new("/sys/fs/cgroup") || !dir.pop() {
+            break;
+        }
+    }
+    room
+}
+
+/// Room left under one cgroup's limit (the tighter of `memory.max` and
+/// `memory.high`; "max" means none). `memory.current` counts the page cache the
+/// batch charges by reading audio, and that is reclaimable the moment anything
+/// needs it, so the file cache and reclaimable slab in `memory.stat` come off what
+/// is counted as used: otherwise reading a few GiB of tracks would make a healthy
+/// unit look full and stall the batch for ever.
+fn cgroup_room(max: &str, high: Option<&str>, current: &str, stat: Option<&str>) -> Option<u64> {
+    let num = |s: &str| s.trim().parse::<u64>().ok();
+    let limit = [Some(max), high].into_iter().flatten().filter_map(num).min()?;
+    let used = num(current)?;
+    let stat_of = |key: &str| {
+        stat.and_then(|s| s.lines().find_map(|l| l.strip_prefix(key)?.trim().parse::<u64>().ok())).unwrap_or(0)
+    };
+    let reclaimable = ["inactive_file ", "active_file ", "slab_reclaimable "].iter().map(|k| stat_of(k)).sum::<u64>();
+    Some(limit.saturating_sub(used.saturating_sub(reclaimable)))
+}
+
+/// The memory figure admission divides by the per-worker budget. `workers_for`
+/// takes `reserve` off it, and the reserve is for the HOST, not for the cgroup, so
+/// the cgroup's headroom is lifted by the reserve first: the result is then
+/// min(host available - reserve, cgroup room).
+fn admission_memory(host_avail: u64, cgroup_room: Option<u64>, reserve: u64) -> u64 {
+    cgroup_room.map_or(host_avail, |room| host_avail.min(room.saturating_add(reserve)))
 }
 
 /// CPUs online system-wide: the denominator `/proc/loadavg` is measured over.
@@ -286,7 +390,8 @@ fn collect_store_jobs(store: &Path, out: &Path, models: &[String]) -> (Vec<Job>,
             sc.song.artist.as_deref().unwrap_or("?"),
             sc.song.title
         );
-        jobs.push(Job { id, label, audio, source });
+        let duration = sc.song.duration_secs.map(u64::from).filter(|d| *d > 0);
+        jobs.push(Job { id, label, audio, source, duration });
     }
     (jobs, fresh)
 }
@@ -370,7 +475,8 @@ impl PassMarker {
 
 /// End of a library pass: prune to `keep` and publish the marker, but only when
 /// the pass covered the whole library (`keep` from a complete listing, no
-/// `--limit` truncation). A partial pass leaves the dir and any older marker
+/// `--limit` truncation; tracks held back by a `<id>.fail` record count as
+/// covered, they were decided, not skipped). A partial pass leaves the dir and any older marker
 /// alone, so a puller never prunes against it.
 fn finish_pass(out: &Path, keep: Option<&HashSet<String>>, truncated: bool) -> Option<PassMarker> {
     let keep = keep.filter(|k| !k.is_empty() && !truncated)?;
@@ -557,7 +663,13 @@ fn library_jobs(root: &Path, disk: &DiskIndex, entries: &[LibraryEntry], out: &P
             continue;
         }
         match resolve_entry(root, disk, e) {
-            Ok(audio) => r.jobs.push(Job { id, label: e.label.clone(), audio, source }),
+            Ok(audio) => r.jobs.push(Job {
+                id,
+                label: e.label.clone(),
+                audio,
+                source,
+                duration: e.duration_secs.map(u64::from).filter(|d| *d > 0),
+            }),
             Err(why) => {
                 r.unresolved += 1;
                 println!("hypodj-mir: skip {} ({id}): {why}: {}", e.label, e.path);
@@ -578,7 +690,16 @@ fn prune(dir: &Path, keep: &HashSet<String>) -> usize {
     let mut n = 0;
     for e in rd.flatten() {
         let name = e.file_name();
-        let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(".json")) else { continue };
+        let Some(name) = name.to_str() else { continue };
+        if features::is_fail_name(name) {
+            // A failure record for a song the library dropped: not counted (and
+            // `pull` never reads it), only tidied.
+            if !name.strip_suffix(".fail").is_some_and(|stem| keep.contains(stem)) {
+                let _ = std::fs::remove_file(e.path());
+            }
+            continue;
+        }
+        let Some(stem) = name.strip_suffix(".json") else { continue };
         if !keep.contains(stem) && std::fs::remove_file(e.path()).is_ok() {
             n += 1;
         }
@@ -841,41 +962,115 @@ fn pull_main(mut it: impl Iterator<Item = String>) -> ! {
     }
 }
 
-fn analyse(a: &Args, models: &[String], tmp: &Path, worker: usize, job: &Job) -> Result<FeatureFile, String> {
-    let raw_path = tmp.join(format!("{}.classic.json", job.id));
-    let st = Command::new(&a.extractor)
-        .arg(&job.audio)
-        .arg(&raw_path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| format!("cannot run {}: {e}", a.extractor))?;
-    if !st.success() {
-        return Err(format!("extractor exited {st}"));
+/// Why a track produced no feature file. Which of these is recorded, and how it is
+/// retried, is [`JobError::record`].
+#[derive(Debug, PartialEq)]
+enum JobError {
+    /// A child outgrew `--worker-memory` and was killed.
+    Memory { peak: u64, budget: u64 },
+    /// The host ran low while this was the youngest worker; killed, not recorded.
+    HostLow { avail: u64 },
+    /// Longer than `--max-track-seconds`; no child is run for it.
+    TooLong { secs: u64, max: u64 },
+    /// The extractor or helper exited non-zero by itself: a bad file, as far as
+    /// anyone can tell. Recorded, but only once the run has shown it can analyse
+    /// something (see `main`), so a broken setup does not blacklist the library.
+    Failed(String),
+    /// Anything that says nothing about the track: cannot spawn, an outside signal,
+    /// unparseable output, a full disk. Never recorded; the next run tries again.
+    Other(String),
+}
+
+impl std::fmt::Display for JobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mib = |b: &u64| b >> 20;
+        match self {
+            JobError::Memory { peak, budget } => {
+                write!(f, "memory_budget: killed at {} MiB (budget {} MiB)", mib(peak), mib(budget))
+            }
+            JobError::HostLow { avail } => {
+                write!(f, "host_memory: killed, host MemAvailable {} MiB; will retry next run", mib(avail))
+            }
+            JobError::TooLong { secs, max } => write!(f, "too_long: {secs} s, over the {max} s limit"),
+            JobError::Failed(e) | JobError::Other(e) => f.write_str(e),
+        }
     }
-    let raw = std::fs::read_to_string(&raw_path).map_err(|e| e.to_string())?;
+}
+
+impl JobError {
+    /// What to write to `<id>.fail`: reason, text and limit; `None` when the next
+    /// run may simply succeed.
+    fn record(&self) -> Option<(features::FailReason, String, u64)> {
+        use features::FailReason::*;
+        match self {
+            JobError::Memory { budget, .. } => Some((MemoryBudget, self.to_string(), *budget)),
+            JobError::TooLong { max, .. } => Some((TooLong, self.to_string(), *max)),
+            JobError::Failed(_) => Some((Error, self.to_string(), 0)),
+            JobError::Other(_) | JobError::HostLow { .. } => None,
+        }
+    }
+}
+
+fn guarded(e: guard::RunError, what: &str) -> JobError {
+    match e {
+        guard::RunError::Spawn(e) => JobError::Other(format!("cannot run {what}: {e}")),
+        guard::RunError::Exit(st) => JobError::Failed(format!("{what} exited {st}")),
+        // A crash in the decoder is the file's doing; a kill or a stop is not.
+        guard::RunError::Signalled(sig)
+            if [libc::SIGSEGV, libc::SIGABRT, libc::SIGBUS, libc::SIGFPE, libc::SIGILL].contains(&sig) =>
+        {
+            JobError::Failed(format!("{what} crashed with signal {sig}"))
+        }
+        guard::RunError::Signalled(sig) => JobError::Other(format!("{what} was ended by signal {sig}")),
+        guard::RunError::OverBudget { peak, budget } => JobError::Memory { peak, budget },
+        guard::RunError::HostLow { avail, .. } => JobError::HostLow { avail },
+    }
+}
+
+/// The track length in seconds the classic extractor measured.
+fn classic_length_secs(raw: &str) -> Option<f64> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    v.get("metadata")?.get("audio_properties")?.get("length")?.as_f64().filter(|l| l.is_finite() && *l >= 0.0)
+}
+
+fn analyse(a: &Args, models: &[String], tmp: &Path, worker: usize, job: &Job, host: &guard::HostGuard) -> Result<FeatureFile, JobError> {
+    let other = |e: String| JobError::Other(e);
+    // One registration per track, so "youngest" is the track that started last.
+    let _running = host.register(worker);
+    // The classic extractor is the heavier of the two children (measured 0.8 MiB per
+    // second of audio, 2.9 GiB for an hour) and loads the whole file, so a track
+    // whose length is already known is refused before it runs.
+    if let Some(secs) = job.duration.filter(|d| *d > a.max_track_secs) {
+        return Err(JobError::TooLong { secs, max: a.max_track_secs });
+    }
+    let raw_path = tmp.join(format!("{}.classic.json", job.id));
+    let mut classic = Command::new(&a.extractor);
+    classic.arg(&job.audio).arg(&raw_path);
+    guard::run(classic, worker, a.worker_memory, host, false).map_err(|e| guarded(e, &a.extractor))?;
+    let raw = std::fs::read_to_string(&raw_path).map_err(|e| other(e.to_string()))?;
     let _ = std::fs::remove_file(&raw_path);
     let (mut scalars, timeline) =
-        features::parse_classic(&raw).ok_or("unparseable extractor output")?;
+        features::parse_classic(&raw).ok_or_else(|| other("unparseable extractor output".into()))?;
+    // A track whose length was not known up front is checked against what the
+    // classic extractor measured (it has already run, under the budget). An
+    // extractor that reports no length skips this.
+    if let Some(len) = classic_length_secs(&raw).filter(|l| *l > a.max_track_secs as f64) {
+        return Err(JobError::TooLong { secs: len as u64, max: a.max_track_secs });
+    }
     let mut embedding = None;
     if let Some((mdir, py, script)) = &a.tf {
-        let out = Command::new(py)
-            .arg("-I")
+        let mut tf = Command::new(py);
+        tf.arg("-I")
             .arg(script)
             .arg(mdir)
             .arg(&job.audio)
             .env("HYPODJ_MIR_CPUS", TF_CPUS.to_string())
-            .env("HYPODJ_MIR_CPU_OFFSET", (worker * TF_CPUS).to_string())
-            .stderr(Stdio::null())
-            .output()
-            .map_err(|e| format!("cannot run TF helper: {e}"))?;
-        if !out.status.success() {
-            return Err(format!("TF helper exited {}", out.status));
-        }
-        let tf = features::parse_tf(&String::from_utf8_lossy(&out.stdout))
-            .ok_or("unparseable TF helper output")?;
+            .env("HYPODJ_MIR_CPU_OFFSET", (worker * TF_CPUS).to_string());
+        let ran = guard::run(tf, worker, a.worker_memory, host, true).map_err(|e| guarded(e, "TF helper"))?;
+        let tf = features::parse_tf(&String::from_utf8_lossy(&ran.stdout))
+            .ok_or_else(|| other("unparseable TF helper output".into()))?;
         if tf.models != models {
-            return Err(format!("TF helper used {:?}, expected {:?}", tf.models, models));
+            return Err(other(format!("TF helper used {:?}, expected {:?}", tf.models, models)));
         }
         scalars = Scalars {
             voice: tf.voice,
@@ -900,6 +1095,36 @@ fn analyse(a: &Args, models: &[String], tmp: &Path, worker: usize, job: &Job) ->
         embedding,
         timeline,
     })
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Write `<id>.fail` for a failure that will not fix itself (see
+/// [`JobError::record`]); a transient one leaves nothing behind.
+fn record_failure(out: &Path, job: &Job, models: &[String], err: &JobError) {
+    let Some((reason, detail, limit)) = err.record() else { return };
+    let path = features::fail_path(out, &job.id);
+    let prev = features::read_failure(&path);
+    let rec = features::FailureRecord::next(prev.as_ref(), &job.id, &job.source, models, reason, detail, limit, unix_now());
+    if let Err(e) = serde_json::to_vec(&rec)
+        .map_err(|e| e.to_string())
+        .and_then(|b| hypodj_core::resume::atomic_write_bytes(&path, &b).map_err(|e| e.to_string()))
+    {
+        eprintln!("hypodj-mir: cannot write {}: {e}", path.display());
+    }
+}
+
+/// Drop the jobs an earlier failure record says to leave alone, and say how many.
+fn hold_failed(jobs: &mut Vec<Job>, a: &Args, models: &[String]) -> usize {
+    let now = unix_now();
+    let before = jobs.len();
+    jobs.retain(|j| {
+        !features::read_failure(&features::fail_path(&a.out, &j.id))
+            .is_some_and(|r| r.should_skip(&j.id, &j.source, models, a.worker_memory, a.max_track_secs, now))
+    });
+    before - jobs.len()
 }
 
 fn summary(ff: &FeatureFile) -> String {
@@ -957,6 +1182,15 @@ fn main() {
     }
     let models = a.tf.as_ref().map(|(m, _, _)| tf_models(m)).unwrap_or_default();
     let (mut jobs, fresh, keep) = collect_jobs(&a, &models);
+    let unsafe_ids = jobs.len();
+    jobs.retain(|j| hypodj_core::store::is_storable_id(&j.id));
+    if jobs.len() < unsafe_ids {
+        eprintln!("hypodj-mir: skipped {} songs whose id is not a plain file name", unsafe_ids - jobs.len());
+    }
+    let held = hold_failed(&mut jobs, &a, &models);
+    if held > 0 {
+        println!("hypodj-mir: {held} held back by an earlier failure record (<id>.fail in {})", a.out.display());
+    }
     let truncated = a.limit.is_some_and(|n| jobs.len() > n);
     if let Some(n) = a.limit {
         jobs.truncate(n);
@@ -972,16 +1206,32 @@ fn main() {
     }
     let tmp = std::env::temp_dir().join(format!("hypodj-mir-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).expect("temp dir");
-    let (cpus, per_mem) = if a.tf.is_some() { (TF_CPUS, PER_WORKER_TF) } else { (1, PER_WORKER_CLASSIC) };
+    // Admission assumes the full budget per worker for either child: the classic
+    // extractor is the heavier one (0.8 MiB per second, 2.2 GiB at the length cap).
+    let (cpus, per_mem) = (if a.tf.is_some() { TF_CPUS } else { 1 }, a.worker_memory);
     let (online, usable) = (online_cpus(), usable_cpus());
-    println!("hypodj-mir: {usable} usable of {online} online CPUs");
+    println!(
+        "hypodj-mir: {usable} usable of {online} online CPUs; worker memory budget {} MiB, host floor {} MiB",
+        a.worker_memory >> 20,
+        HOST_FLOOR >> 20
+    );
+    // An unreadable meminfo must not read as "no memory": the guard would kill a
+    // worker every few seconds for nothing.
+    let host = guard::HostGuard::new(HOST_FLOOR, || mem_available_opt().unwrap_or(u64::MAX));
     let running = std::sync::atomic::AtomicUsize::new(0);
     let queue = Mutex::new(jobs.into_iter().collect::<VecDeque<_>>());
     let done = Mutex::new((0usize, 0usize, Duration::ZERO)); // (written, failed, wall sum)
+    let doubtful: Mutex<Vec<(Job, JobError)>> = Mutex::new(Vec::new());
+    let stalled: Mutex<Option<Instant>> = Mutex::new(None);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    // Failures that are not per-track outcomes already on record (a memory kill, a
+    // length refusal): what makes a run with nothing written exit non-zero.
+    let unexplained = std::sync::atomic::AtomicUsize::new(0);
     let started = Instant::now();
     std::thread::scope(|s| {
         for w in 0..a.jobs {
-            let (a, models, tmp, queue, done, running) = (&a, &models, &tmp, &queue, &done, &running);
+            let (a, models, tmp, queue, done, running, host, doubtful, stalled, unexplained, stop) =
+                (&a, &models, &tmp, &queue, &done, &running, &host, &doubtful, &stalled, &unexplained, &stop);
             s.spawn(move || loop {
                 // Measure BEFORE taking a track: worker w runs only while the
                 // headroom allows more than w workers.
@@ -992,7 +1242,7 @@ fn main() {
                         load1(),
                         running.load(Ordering::SeqCst) * cpus,
                         cpus,
-                        mem_available(),
+                        admission_memory(mem_available(), cgroup_headroom(), RESERVE),
                         RESERVE,
                         per_mem,
                         a.jobs,
@@ -1008,24 +1258,45 @@ fn main() {
                         load1(),
                         mem_available() as f64 / GIB as f64
                     );
+                    // Nothing running and still refused: the limits can never fit a
+                    // worker (or something else holds the memory). Say so and stop,
+                    // rather than yield for ever with the timer unit stuck active.
+                    if w == 0 && running.load(Ordering::SeqCst) == 0 {
+                        let since = *stalled.lock().unwrap().get_or_insert_with(Instant::now);
+                        if since.elapsed() > STALL_LIMIT {
+                            eprintln!(
+                                "hypodj-mir: no worker could start for {} minutes with nothing running (worker budget {} MiB); check the unit's memory limits",
+                                STALL_LIMIT.as_secs() / 60,
+                                a.worker_memory >> 20
+                            );
+                            stop.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    if stop.load(Ordering::SeqCst) {
+                        return;
+                    }
                     std::thread::sleep(YIELD_SLEEP);
                 }
+                *stalled.lock().unwrap() = None;
                 let Some(job) = queue.lock().unwrap().pop_front() else { return };
                 let t0 = Instant::now();
                 running.fetch_add(1, Ordering::SeqCst);
-                let res = analyse(a, models, tmp, w, &job).and_then(|ff| {
-                    let bytes = serde_json::to_vec(&ff).map_err(|e| e.to_string())?;
+                let res = analyse(a, models, tmp, w, &job, host).and_then(|ff| {
+                    let bytes = serde_json::to_vec(&ff).map_err(|e| JobError::Other(e.to_string()))?;
                     hypodj_core::resume::atomic_write_bytes(
                         &features::file_path(&a.out, &job.id),
                         &bytes,
                     )
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| JobError::Other(e.to_string()))?;
+                    // Analysed after all (a raised budget, a smaller file): the old
+                    // record is obsolete.
+                    let _ = std::fs::remove_file(features::fail_path(&a.out, &job.id));
                     Ok(ff)
                 });
                 running.fetch_sub(1, Ordering::SeqCst);
                 let dt = t0.elapsed();
                 let mut d = done.lock().unwrap();
-                match res {
+                let failure = match res {
                     Ok(ff) => {
                         d.0 += 1;
                         d.2 += dt;
@@ -1038,18 +1309,63 @@ fn main() {
                             dt.as_secs_f64(),
                             summary(&ff)
                         );
+                        None
                     }
                     Err(e) => {
                         d.1 += 1;
                         println!("[{}/{}] {} ({}) FAILED: {e}", d.0 + d.1, total, job.label, job.id);
+                        Some(e)
                     }
+                };
+                drop(d); // the record is a disk write: not under the shared counter lock
+                match failure {
+                    // Per-track by nature: the track outgrew its budget or its cap.
+                    Some(e @ (JobError::Memory { .. } | JobError::TooLong { .. })) => {
+                        record_failure(&a.out, &job, models, &e)
+                    }
+                    // An exit code could as well be a broken install: held until the
+                    // run is known to work (below).
+                    Some(e @ JobError::Failed(_)) => doubtful.lock().unwrap().push((job, e)),
+                    Some(_) => {
+                        unexplained.fetch_add(1, Ordering::SeqCst);
+                    }
+                    None => {}
                 }
             });
         }
     });
     let _ = std::fs::remove_dir_all(&tmp);
-    finish_pass(&a.out, keep.as_ref(), truncated);
+    let stopped = stop.load(Ordering::SeqCst);
+    // A stalled run did not cover the library: no marker, no prune.
+    if !stopped {
+        finish_pass(&a.out, keep.as_ref(), truncated);
+    }
     let (written, failed, wall) = *done.lock().unwrap();
+    // Exit-code failures count against their tracks only when this run also
+    // analysed something: then the install works and the files are the problem.
+    // A run where nothing succeeded may just be a broken extractor or wheel, and
+    // must not hold back the whole library.
+    let doubtful = doubtful.into_inner().unwrap();
+    // "The install works" is shown by this run writing a file, or, in the steady
+    // state where almost everything is already fresh, by that fresh library plus
+    // only a handful of failures (a broken extractor would fail every track).
+    let works = written > 0 || (fresh > 0 && doubtful.len() <= 3);
+    // Decided per track: recorded when the install is shown to work, or when this
+    // exact file already carries an `error` record (an earlier run proved the
+    // install then, and the back-off must keep counting).
+    let mut unrecorded = 0;
+    for (job, e) in &doubtful {
+        let known = features::read_failure(&features::fail_path(&a.out, &job.id))
+            .is_some_and(|r| r.reason == features::FailReason::Error && r.describes(&job.id, &job.source, &models));
+        if works || known {
+            record_failure(&a.out, job, &models, e);
+        } else {
+            unrecorded += 1;
+        }
+    }
+    if unrecorded > 0 {
+        println!("hypodj-mir: nothing was written and the library is not up to date, so {unrecorded} failures are not recorded against their tracks");
+    }
     let (cpu, maxrss) = rusage_children();
     println!(
         "hypodj-mir: wrote {written}, failed {failed}; wall {:.1}s total, {:.1}s/track; child CPU {:.1}s ({:.1}s/track); peak child RSS {} MiB",
@@ -1059,10 +1375,15 @@ fn main() {
         cpu / (written + failed).max(1) as f64,
         maxrss >> 20
     );
-    // A per-track failure (a corrupt file, an hour-long mix the extractor gives
-    // up on) is reported above and counted, and the next run retries it; it is
-    // not the batch failing. Only a run that wrote nothing while failing is.
-    if failed > 0 && written == 0 {
+    // A per-track failure (a corrupt file, a track that outgrew its memory budget)
+    // is reported above and counted, and recorded as `<id>.fail` so the next run
+    // backs off instead of retrying it every night; it is not the batch failing.
+    // Only a run that wrote nothing while some failure is unexplained is: a memory
+    // kill or a length refusal is a normal, recorded outcome.
+    if stopped {
+        std::process::exit(3);
+    }
+    if written == 0 && unexplained.load(Ordering::SeqCst) + unrecorded > 0 {
         std::process::exit(1);
     }
 }
@@ -1097,6 +1418,7 @@ mod tests {
                 indexed: None,
             },
             label: format!("a - {id}"),
+            duration_secs: None,
         }
     }
 
@@ -1303,6 +1625,139 @@ mod tests {
         assert_eq!((m.songs, m.files), (2, 2));
         assert!(!dir.join("gone.json").exists());
         assert_eq!(PassMarker::parse(&std::fs::read(dir.join(PASS_MARKER)).unwrap()), Some(m));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn job(id: &str) -> Job {
+        Job {
+            id: id.into(),
+            label: id.into(),
+            audio: PathBuf::from("/nonexistent"),
+            source: SourceKey { size: 1, suffix: "flac".into(), created: None },
+            duration: None,
+        }
+    }
+
+    fn args(out: &Path, worker_memory: u64, max_track_secs: u64) -> Args {
+        Args {
+            source: Source::Store(PathBuf::from("/nonexistent")),
+            out: out.to_path_buf(),
+            extractor: "x".into(),
+            tf: None,
+            jobs: 1,
+            limit: None,
+            allow_battery: false,
+            worker_memory,
+            max_track_secs,
+        }
+    }
+
+    #[test]
+    fn classic_length_comes_from_the_audio_properties() {
+        assert_eq!(classic_length_secs(r#"{"metadata":{"audio_properties":{"length":170.3}}}"#), Some(170.3));
+        assert_eq!(classic_length_secs(r#"{"metadata":{}}"#), None);
+        assert_eq!(classic_length_secs("not json"), None);
+        assert_eq!(classic_length_secs(r#"{"metadata":{"audio_properties":{"length":-1}}}"#), None);
+    }
+
+    #[test]
+    fn only_failures_that_will_not_fix_themselves_are_recorded() {
+        use features::FailReason::*;
+        let mem = JobError::Memory { peak: 4 << 30, budget: 3 << 30 };
+        assert_eq!(mem.record().map(|r| (r.0, r.2)), Some((MemoryBudget, 3 << 30)));
+        assert!(mem.to_string().starts_with("memory_budget:"));
+        let long = JobError::TooLong { secs: 40000, max: 2700 };
+        assert_eq!(long.record().map(|r| (r.0, r.2)), Some((TooLong, 2700)));
+        assert_eq!(JobError::Failed("exited 1".into()).record().map(|r| r.0), Some(Error));
+        assert_eq!(JobError::Other("cannot run python".into()).record(), None, "a broken install is not the track's fault");
+        assert_eq!(JobError::HostLow { avail: 1 << 20 }.record(), None, "a host squeeze is not the track's fault");
+    }
+
+    #[test]
+    fn a_memory_failure_is_held_back_until_the_budget_is_raised_then_cleared_by_success() {
+        let dir = tmp("heldfail");
+        let models = vec!["m".to_string()];
+        let j = job("s1");
+        record_failure(&dir, &j, &models, &JobError::Memory { peak: 4 << 30, budget: 3 << 30 });
+        let rec = features::read_failure(&features::fail_path(&dir, "s1")).expect("written");
+        assert_eq!((rec.reason, rec.limit, rec.attempts), (features::FailReason::MemoryBudget, 3 << 30, 1));
+        assert!(!dir.join("s1.json").exists(), "no feature file for a failed track");
+
+        let mut jobs = vec![job("s1"), job("s2")];
+        assert_eq!(hold_failed(&mut jobs, &args(&dir, 3 << 30, 2700), &models), 1);
+        assert_eq!(jobs.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(), ["s2"], "the batch carries on with the rest");
+        let mut jobs = vec![job("s1")];
+        assert_eq!(hold_failed(&mut jobs, &args(&dir, 6 << 30, 2700), &models), 0, "a raised budget retries it");
+
+        record_failure(&dir, &j, &models, &JobError::Memory { peak: 7 << 30, budget: 6 << 30 });
+        let again = features::read_failure(&features::fail_path(&dir, "s1")).unwrap();
+        assert_eq!((again.attempts, again.limit), (2, 6 << 30));
+
+        record_failure(&dir, &job("s3"), &models, &JobError::HostLow { avail: 0 });
+        record_failure(&dir, &job("s4"), &models, &JobError::Other("boom".into()));
+        assert!(!features::fail_path(&dir, "s3").exists() && !features::fail_path(&dir, "s4").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_track_over_the_length_cap_is_refused_before_any_child_runs() {
+        let dir = tmp("precap");
+        let host = guard::HostGuard::new(0, || u64::MAX);
+        let mut j = job("long");
+        j.duration = Some(3 * 3600);
+        // The extractor path does not exist: reaching it would be a Spawn error.
+        let r = analyse(&args(&dir, 3 << 30, 2700), &[], &dir, 0, &j, &host);
+        assert_eq!(r.err(), Some(JobError::TooLong { secs: 3 * 3600, max: 2700 }));
+        let mut ok = job("short");
+        ok.duration = Some(600);
+        let r = analyse(&args(&dir, 3 << 30, 2700), &[], &dir, 0, &ok, &host);
+        assert!(matches!(r, Err(JobError::Other(ref e)) if e.contains("cannot run")), "{r:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_cache_does_not_count_against_cgroup_room() {
+        let g = 1u64 << 30;
+        // 5G limit, 3G "used" of which 2.5G is reclaimable file cache: 4.5G left.
+        let stat = format!("anon {g}\nfile {}\ninactive_file {}\nactive_file {}\nslab_reclaimable 0\n", 5 * g / 2, g, 3 * g / 2);
+        assert_eq!(cgroup_room(&(5 * g).to_string(), Some("max"), &(3 * g).to_string(), Some(&stat)), Some(5 * g - g / 2));
+        // memory.high tighter than memory.max wins; "max" means no limit at all.
+        assert_eq!(cgroup_room(&(6 * g).to_string(), Some(&(4 * g).to_string()), &g.to_string(), None), Some(3 * g));
+        assert_eq!(cgroup_room("max", Some("max"), "100", None), None);
+        assert_eq!(cgroup_room(&g.to_string(), None, &(2 * g).to_string(), None), Some(0));
+    }
+
+    #[test]
+    fn a_decoder_crash_is_the_files_fault_a_kill_is_not() {
+        let crash = guarded(guard::RunError::Signalled(libc::SIGSEGV), "x");
+        assert!(matches!(crash, JobError::Failed(_)) && crash.record().is_some());
+        let kill = guarded(guard::RunError::Signalled(libc::SIGKILL), "x");
+        assert!(matches!(kill, JobError::Other(_)) && kill.record().is_none());
+    }
+
+    #[test]
+    fn admission_memory_is_the_tighter_of_the_host_and_the_cgroup() {
+        let g = 1u64 << 30;
+        assert_eq!(admission_memory(10 * g, None, 3 * g), 10 * g, "no cgroup limit");
+        // A 4G cgroup with 3G used leaves 1G: after the 3G host reserve comes off in
+        // `workers_for`, 1G is what a worker may use.
+        assert_eq!(admission_memory(10 * g, Some(g), 3 * g) - 3 * g, g);
+        assert_eq!(admission_memory(5 * g, Some(8 * g), 3 * g), 5 * g, "the host is tighter");
+        assert_eq!(admission_memory(10 * g, Some(0), 3 * g), 3 * g, "a full cgroup admits nothing");
+        let workers = |room| features::workers_for(16, 16, 0.0, 0, 2, admission_memory(10 * g, room, 3 * g), 3 * g, 3 * g, 4);
+        assert_eq!(workers(None), 2);
+        assert_eq!(workers(Some(4 * g)), 1, "a 4G cgroup fits one 3G worker, not two");
+        assert_eq!(workers(Some(2 * g)), 0);
+    }
+
+    #[test]
+    fn prune_also_tidies_failure_records_for_dropped_songs() {
+        let dir = tmp("prunefail");
+        for n in ["keep.json", "keep.fail", "gone.fail"] {
+            write(&dir.join(n), b"{}");
+        }
+        assert_eq!(prune(&dir, &HashSet::from(["keep".to_string()])), 0, "records are not counted");
+        assert!(dir.join("keep.fail").exists() && !dir.join("gone.fail").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
