@@ -216,7 +216,15 @@ pub fn confirm_reply(held: &HeldStation, station: MpdResponse) -> MpdResponse {
     let undo = format!("undo: station rm \"{name}\"");
     let line = match outcome {
         Some("unchanged") => format!("station {name} was already saved - nothing changed"),
-        Some("updated") => format!("re-pointed station {name} to {}", held.resolved.stream_url),
+        // A same-named station already existed with another url. Name the url it
+        // had, so the overwrite is visible and the undo puts it back.
+        Some("updated") => match pairs.iter().find(|(k, _)| k == "X-PrevUrl") {
+            Some((_, prev)) => format!(
+                "re-pointed station {name} from {prev} to {} - undo: station add {prev} \"{name}\"",
+                held.resolved.stream_url
+            ),
+            None => format!("re-pointed station {name} to {}", held.resolved.stream_url),
+        },
         _ => format!("saved station {name} - {undo}"),
     };
     MpdResponse::pairs().pair(crate::handler::PAIR_RESULT, line).build()
@@ -296,6 +304,14 @@ mod tests {
         let ok = MpdResponse::pairs().pair("X-Station", "created").pair("Name", "BBC Radio 1Xtra").build();
         let MpdResponse::Pairs(p) = confirm_reply(&held, ok) else { panic!() };
         assert_eq!(p, vec![("result".into(), "saved station BBC Radio 1Xtra - undo: station rm \"BBC Radio 1Xtra\"".into())]);
+        let up = MpdResponse::pairs()
+            .pair("X-Station", "updated")
+            .pair("Name", "BBC Radio 1Xtra")
+            .pair("X-PrevUrl", "http://old.example/1x")
+            .build();
+        let MpdResponse::Pairs(p) = confirm_reply(&held, up) else { panic!() };
+        assert!(p[0].1.contains("from http://old.example/1x"), "{}", p[0].1);
+        assert!(p[0].1.ends_with("undo: station add http://old.example/1x \"BBC Radio 1Xtra\""), "{}", p[0].1);
     }
 
     #[tokio::test(start_paused = true)]
