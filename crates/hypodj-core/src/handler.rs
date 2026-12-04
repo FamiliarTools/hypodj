@@ -7519,7 +7519,8 @@ impl HypodjHandler {
     async fn nl_translate(&self, req: String, owner: u64) -> MpdResponse {
         // A URL in the sentence is decisive: the acquire parser reads the RAW
         // request and answers before any translator or model sees it.
-        if let Some(resp) = self.acquire.on_translate(&req, owner, || self.mint_nl_token()).await {
+        let stations = async { self.client.get_internet_radio_stations().await.map_err(|_| ()) };
+        if let Some(resp) = self.acquire.on_translate(&req, owner, || self.mint_nl_token(), stations).await {
             return resp;
         }
         let translator = match self.translator.get() {
@@ -19717,7 +19718,7 @@ fn station_name_count(stations: &[Station], name: &str) -> usize {
 /// or `None` when none carries that name. Backs the P1 station-name carry (task
 /// lq54isr): `add station/<name>` reads BOTH the canonical name (the Stream title) and
 /// the stream URL from one lookup. Pure (no network, no lock) so it is unit-testable.
-fn station_for_name<'a>(stations: &'a [Station], name: &str) -> Option<&'a Station> {
+pub(crate) fn station_for_name<'a>(stations: &'a [Station], name: &str) -> Option<&'a Station> {
     stations.iter().find(|s| s.name.eq_ignore_ascii_case(name))
 }
 

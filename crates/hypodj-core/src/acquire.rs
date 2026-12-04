@@ -24,6 +24,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 use url::Url;
 
+use crate::model::Station;
 use crate::mpd::{MpdResponse, StationCmd};
 use crate::station_resolve::{self, Resolved, ResolveError};
 
@@ -37,7 +38,7 @@ const ACK_UNKNOWN: u32 = 5;
 pub enum AcquireIntent {
     /// A URL to turn into a saved station. `page_scan` = the words say radio /
     /// station / stream, which lets the resolver read an HTML page for a link.
-    AddStation { url: Url, page_scan: bool },
+    AddStation { url: Url, page_scan: bool, name: Option<String> },
     /// A URL class that is recognised but not served (yet), or a bad URL. The
     /// string is the whole line the listener sees.
     Refuse(String),
@@ -93,7 +94,48 @@ pub fn parse(raw: &str) -> Option<AcquireIntent> {
     let page_scan = words
         .split(|c: char| !c.is_alphanumeric())
         .any(|w| matches!(w, "radio" | "station" | "stream"));
-    Some(AcquireIntent::AddStation { url, page_scan })
+    Some(AcquireIntent::AddStation { url, page_scan, name: name_override(&raw.replace(tok, " ")) })
+}
+
+/// PURE. A name he gave: `as "<name>"` or `named "<name>"` (double quotes). Only a
+/// quoted name counts, so ordinary words are never mistaken for one.
+pub fn name_override(words: &str) -> Option<String> {
+    let lower = words.to_ascii_lowercase();
+    for key in [" as \"", " named \""] {
+        if let Some(i) = lower.find(key) {
+            let rest = &words[i + key.len()..];
+            let end = rest.find('"')?;
+            let n = rest[..end].trim();
+            if !n.is_empty() {
+                return Some(n.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// What the station list already holds under the resolved name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Existing {
+    /// No station by that name.
+    New,
+    /// A station by that name with another url (the url it has now).
+    Replace(String),
+    /// The same name AND the same url: nothing to do.
+    Already,
+    /// The list could not be read; the echo says so.
+    Unknown,
+}
+
+/// PURE. Judge `r` against the station list, by the same name rule `station add`
+/// and `station rm` resolve with.
+pub fn existing(list: Result<&[Station], ()>, r: &Resolved) -> Existing {
+    let Ok(list) = list else { return Existing::Unknown };
+    match crate::handler::station_for_name(list, &r.name) {
+        None => Existing::New,
+        Some(s) if s.stream_url == r.stream_url => Existing::Already,
+        Some(s) => Existing::Replace(s.stream_url.clone()),
+    }
 }
 
 /// A held, echoed, unconfirmed station add.
@@ -126,10 +168,21 @@ fn refuse(line: &str) -> MpdResponse {
     MpdResponse::Ack { code: ACK_UNKNOWN, command: "nl".into(), message: line.to_string() }
 }
 
-/// The echo line: what the confirm will do.
-pub fn echo(r: &Resolved) -> String {
+/// The echo line: what the confirm will do, including what it would replace.
+pub fn echo(r: &Resolved, ex: &Existing) -> String {
     let what = if r.describe.is_empty() { String::new() } else { format!(" ({})", r.describe) };
-    format!("save station \"{}\" -> {}{what} | via rules", r.name, r.stream_url)
+    match ex {
+        Existing::Replace(old) => {
+            format!("replace station \"{}\" (now {old}) -> {}{what} | via rules", r.name, r.stream_url)
+        }
+        Existing::Unknown => format!(
+            "save station \"{}\" -> {}{what} | could not check existing stations | via rules",
+            r.name, r.stream_url
+        ),
+        Existing::New | Existing::Already => {
+            format!("save station \"{}\" -> {}{what} | via rules", r.name, r.stream_url)
+        }
+    }
 }
 
 impl AcquireDesk {
@@ -148,22 +201,38 @@ impl AcquireDesk {
     /// The `nl` arm calls this BEFORE the translator. `None` = not an acquire
     /// sentence; the translator runs as before. Otherwise the full reply: a
     /// refusal, or `nl_echo` + `nl_token` for a held station add.
-    pub async fn on_translate(
+    ///
+    /// `stations` reads the saved station list once (the source `lsinfo Stations`
+    /// uses); it is awaited only after a station resolved.
+    pub async fn on_translate<F>(
         &self,
         raw: &str,
         owner: u64,
         mint: impl FnOnce() -> String,
-    ) -> Option<MpdResponse> {
-        let (url, page_scan) = match parse(raw)? {
+        stations: F,
+    ) -> Option<MpdResponse>
+    where
+        F: std::future::Future<Output = Result<Vec<Station>, ()>>,
+    {
+        let (url, page_scan, name) = match parse(raw)? {
             AcquireIntent::Refuse(line) => return Some(refuse(&line)),
-            AcquireIntent::AddStation { url, page_scan } => (url, page_scan),
+            AcquireIntent::AddStation { url, page_scan, name } => (url, page_scan, name),
         };
         // Network awaits; no lock is held here.
-        let resolved = match self.resolve(&url, page_scan).await {
+        let mut resolved = match self.resolve(&url, page_scan).await {
             Ok(r) => r,
             Err(e) => return Some(refuse(&e.to_string())),
         };
-        let line = echo(&resolved);
+        if let Some(n) = name {
+            resolved.name = n;
+        }
+        let list = stations.await;
+        let ex = existing(list.as_deref().map_err(|_| ()), &resolved);
+        if ex == Existing::Already {
+            let line = format!("already saved: \"{}\"", resolved.name);
+            return Some(MpdResponse::pairs().pair("nl_answer", line).build());
+        }
+        let line = echo(&resolved, &ex);
         let token = mint();
         let mut g = self.held.lock().unwrap();
         g.retain(|_, h| h.created.elapsed() < HELD_TTL);
@@ -236,7 +305,7 @@ mod tests {
 
     fn add(raw: &str) -> (String, bool) {
         match parse(raw) {
-            Some(AcquireIntent::AddStation { url, page_scan }) => (url.to_string(), page_scan),
+            Some(AcquireIntent::AddStation { url, page_scan, .. }) => (url.to_string(), page_scan),
             other => panic!("{raw}: {other:?}"),
         }
     }
@@ -297,7 +366,7 @@ mod tests {
             describe: "HLS, AAC 101k".into(),
         };
         assert_eq!(
-            echo(&r),
+            echo(&r, &Existing::New),
             "save station \"BBC Radio 1Xtra\" -> https://a.files.bbci.co.uk/x/bbc_1xtra.m3u8 (HLS, AAC 101k) | via rules"
         );
         let held = HeldStation { resolved: r, owner: 1, created: Instant::now() };
@@ -314,11 +383,70 @@ mod tests {
         assert!(p[0].1.ends_with("undo: station add http://old.example/1x \"BBC Radio 1Xtra\""), "{}", p[0].1);
     }
 
+    #[test]
+    fn a_quoted_name_overrides_the_resolved_one() {
+        match parse("add https://www.bbc.co.uk/sounds/play/live/bbc_1xtra as \"ZZ probe\"") {
+            Some(AcquireIntent::AddStation { name, .. }) => assert_eq!(name.as_deref(), Some("ZZ probe")),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(name_override("add this as my station"), None, "unquoted words are not a name");
+    }
+
+    fn st(name: &str, url: &str) -> Station {
+        Station {
+            id: crate::model::StationId(name.into()),
+            name: name.into(),
+            stream_url: url.into(),
+            home_page_url: None,
+        }
+    }
+
+    fn held_desk(stub_url: &str) -> AcquireDesk {
+        let d = AcquireDesk::new();
+        *d.stub.lock().unwrap() =
+            Some(Ok(Resolved { stream_url: stub_url.into(), name: "BBC Radio 1Xtra".into(), describe: String::new() }));
+        d
+    }
+
+    fn pairs(r: MpdResponse) -> Vec<(String, String)> {
+        match r {
+            MpdResponse::Pairs(p) => p,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn echo_names_a_station_it_would_replace() {
+        let d = held_desk("https://new/1x");
+        let list = vec![st("NTS 1", "https://nts/1"), st("bbc radio 1xtra", "https://old/1x")];
+        let p = pairs(d.on_translate("add https://radio.example/x", 1, || "nl-r".into(), async { Ok(list) }).await.unwrap());
+        assert_eq!(p[0], ("nl_echo".into(), "replace station \"BBC Radio 1Xtra\" (now https://old/1x) -> https://new/1x | via rules".into()));
+        assert!(d.is_pending("nl-r"));
+    }
+
+    #[tokio::test]
+    async fn same_name_and_url_is_already_saved_and_mints_nothing() {
+        let d = held_desk("https://new/1x");
+        let list = vec![st("BBC Radio 1Xtra", "https://new/1x")];
+        let mut minted = false;
+        let p = pairs(d.on_translate("add https://radio.example/x", 1, || { minted = true; "nl-a".into() }, async { Ok(list) }).await.unwrap());
+        assert_eq!(p, vec![("nl_answer".into(), "already saved: \"BBC Radio 1Xtra\"".into())]);
+        assert!(!minted && !d.is_pending("nl-a"), "no token registered");
+    }
+
+    #[tokio::test]
+    async fn a_failed_list_read_does_not_block_the_echo() {
+        let d = held_desk("https://new/1x");
+        let p = pairs(d.on_translate("add https://radio.example/x", 1, || "nl-u".into(), async { Err(()) }).await.unwrap());
+        assert_eq!(p[0].1, "save station \"BBC Radio 1Xtra\" -> https://new/1x | could not check existing stations | via rules");
+        assert!(d.is_pending("nl-u"));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_held_verb_is_owner_scoped_and_expires() {
         let d = AcquireDesk::new();
         *d.stub.lock().unwrap() = Some(Ok(Resolved { stream_url: "https://s/x".into(), name: "X".into(), describe: String::new() }));
-        let r = d.on_translate("add https://radio.example/x", 7, || "nl-t1".into()).await.unwrap();
+        let r = d.on_translate("add https://radio.example/x", 7, || "nl-t1".into(), async { Ok(vec![]) }).await.unwrap();
         let MpdResponse::Pairs(p) = r else { panic!() };
         assert!(p.contains(&("nl_token".into(), "nl-t1".into())));
         assert!(d.take("nl-t1", 8).is_none(), "another connection cannot confirm it");
