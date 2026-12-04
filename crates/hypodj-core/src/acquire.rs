@@ -121,20 +121,28 @@ pub enum Existing {
     New,
     /// A station by that name with another url (the url it has now).
     Replace(String),
+    /// The url is already saved under another name (that name): confirm renames it.
+    Rename(String),
+    /// The name is one station and the url another: `station add` refuses this.
+    Conflict(String),
     /// The same name AND the same url: nothing to do.
     Already,
     /// The list could not be read; the echo says so.
     Unknown,
 }
 
-/// PURE. Judge `r` against the station list, by the same name rule `station add`
-/// and `station rm` resolve with.
+/// PURE. Judge `r` against the station list with the same keys `station add`'s
+/// upsert uses (the url, and the name by the rule `station rm` resolves with), so
+/// the echo names exactly the row the confirm will touch.
 pub fn existing(list: Result<&[Station], ()>, r: &Resolved) -> Existing {
     let Ok(list) = list else { return Existing::Unknown };
-    match crate::handler::station_for_name(list, &r.name) {
-        None => Existing::New,
-        Some(s) if s.stream_url == r.stream_url => Existing::Already,
-        Some(s) => Existing::Replace(s.stream_url.clone()),
+    let by_url = list.iter().find(|s| s.stream_url == r.stream_url);
+    match (by_url, crate::handler::station_for_name(list, &r.name)) {
+        (Some(u), Some(n)) if u.id == n.id => Existing::Already,
+        (Some(u), Some(_)) => Existing::Conflict(u.name.clone()),
+        (None, Some(n)) => Existing::Replace(n.stream_url.clone()),
+        (Some(u), None) => Existing::Rename(u.name.clone()),
+        (None, None) => Existing::New,
     }
 }
 
@@ -142,6 +150,8 @@ pub fn existing(list: Result<&[Station], ()>, r: &Resolved) -> Existing {
 #[derive(Debug, Clone)]
 pub struct HeldStation {
     pub resolved: Resolved,
+    /// What the echo said the confirm would touch.
+    pub existing: Existing,
     owner: u64,
     created: Instant,
 }
@@ -175,11 +185,14 @@ pub fn echo(r: &Resolved, ex: &Existing) -> String {
         Existing::Replace(old) => {
             format!("replace station \"{}\" (now {old}) -> {}{what} | via rules", r.name, r.stream_url)
         }
+        Existing::Rename(old) => {
+            format!("rename station \"{old}\" to \"{}\" ({}){what} | via rules", r.name, r.stream_url)
+        }
         Existing::Unknown => format!(
             "save station \"{}\" -> {}{what} | could not check existing stations | via rules",
             r.name, r.stream_url
         ),
-        Existing::New | Existing::Already => {
+        Existing::New | Existing::Already | Existing::Conflict(_) => {
             format!("save station \"{}\" -> {}{what} | via rules", r.name, r.stream_url)
         }
     }
@@ -232,11 +245,17 @@ impl AcquireDesk {
             let line = format!("already saved: \"{}\"", resolved.name);
             return Some(MpdResponse::pairs().pair("nl_answer", line).build());
         }
+        if let Existing::Conflict(other) = &ex {
+            return Some(refuse(&format!(
+                "refused: \"{}\" is another station, and that url is saved as \"{other}\"",
+                resolved.name
+            )));
+        }
         let line = echo(&resolved, &ex);
         let token = mint();
         let mut g = self.held.lock().unwrap();
         g.retain(|_, h| h.created.elapsed() < HELD_TTL);
-        g.insert(token.clone(), HeldStation { resolved, owner, created: Instant::now() });
+        g.insert(token.clone(), HeldStation { resolved, existing: ex, owner, created: Instant::now() });
         drop(g);
         Some(MpdResponse::pairs().pair("nl_echo", line).pair("nl_token", token).build())
     }
@@ -292,7 +311,13 @@ pub fn confirm_reply(held: &HeldStation, station: MpdResponse) -> MpdResponse {
                 "re-pointed station {name} from {prev} to {} - undo: station add {prev} \"{name}\"",
                 held.resolved.stream_url
             ),
-            None => format!("re-pointed station {name} to {}", held.resolved.stream_url),
+            None => match &held.existing {
+                Existing::Rename(old) => format!(
+                    "renamed station {old} to {name} - undo: station add {} \"{old}\"",
+                    held.resolved.stream_url
+                ),
+                _ => format!("re-pointed station {name} to {}", held.resolved.stream_url),
+            },
         },
         _ => format!("saved station {name} - {undo}"),
     };
@@ -369,7 +394,14 @@ mod tests {
             echo(&r, &Existing::New),
             "save station \"BBC Radio 1Xtra\" -> https://a.files.bbci.co.uk/x/bbc_1xtra.m3u8 (HLS, AAC 101k) | via rules"
         );
-        let held = HeldStation { resolved: r, owner: 1, created: Instant::now() };
+        let held = HeldStation { resolved: r.clone(), existing: Existing::New, owner: 1, created: Instant::now() };
+        let ren = HeldStation { resolved: r, existing: Existing::Rename("Old 1X".into()), owner: 1, created: Instant::now() };
+        let up = MpdResponse::pairs().pair("X-Station", "updated").pair("Name", "BBC Radio 1Xtra").build();
+        let MpdResponse::Pairs(p) = confirm_reply(&ren, up) else { panic!() };
+        assert_eq!(
+            p[0].1,
+            "renamed station Old 1X to BBC Radio 1Xtra - undo: station add https://a.files.bbci.co.uk/x/bbc_1xtra.m3u8 \"Old 1X\""
+        );
         let ok = MpdResponse::pairs().pair("X-Station", "created").pair("Name", "BBC Radio 1Xtra").build();
         let MpdResponse::Pairs(p) = confirm_reply(&held, ok) else { panic!() };
         assert_eq!(p, vec![("result".into(), "saved station BBC Radio 1Xtra - undo: station rm \"BBC Radio 1Xtra\"".into())]);
@@ -394,7 +426,7 @@ mod tests {
 
     fn st(name: &str, url: &str) -> Station {
         Station {
-            id: crate::model::StationId(name.into()),
+            id: crate::model::StationId(url.into()),
             name: name.into(),
             stream_url: url.into(),
             home_page_url: None,
@@ -432,6 +464,19 @@ mod tests {
         let p = pairs(d.on_translate("add https://radio.example/x", 1, || { minted = true; "nl-a".into() }, async { Ok(list) }).await.unwrap());
         assert_eq!(p, vec![("nl_answer".into(), "already saved: \"BBC Radio 1Xtra\"".into())]);
         assert!(!minted && !d.is_pending("nl-a"), "no token registered");
+    }
+
+    #[tokio::test]
+    async fn echo_names_a_station_it_would_rename_and_refuses_a_conflict() {
+        let d = held_desk("https://new/1x");
+        let list = vec![st("1Xtra old label", "https://new/1x")];
+        let p = pairs(d.on_translate("add https://radio.example/x", 1, || "nl-n".into(), async { Ok(list) }).await.unwrap());
+        assert_eq!(p[0].1, "rename station \"1Xtra old label\" to \"BBC Radio 1Xtra\" (https://new/1x) | via rules");
+        let list = vec![st("1Xtra old label", "https://new/1x"), st("BBC Radio 1Xtra", "https://old/1x")];
+        let r = d.on_translate("add https://radio.example/x", 1, || "nl-c".into(), async { Ok(list) }).await.unwrap();
+        let MpdResponse::Ack { message, .. } = r else { panic!("{r:?}") };
+        assert!(message.contains("saved as \"1Xtra old label\""), "{message}");
+        assert!(!d.is_pending("nl-c"));
     }
 
     #[tokio::test]
