@@ -987,6 +987,35 @@ mod tests {
         }
     }
 
+    /// THE AGENT-SURFACE INVARIANT (acquire doc 3.3): no tool is named for, or
+    /// emits a wire line of, `acquire`, `station` or `nl`, so an agent can neither
+    /// mint nor confirm a held acquire token nor write a station. The needles are
+    /// built at run time so this test's own text does not match itself.
+    #[test]
+    fn no_tool_reaches_acquire_station_or_nl() {
+        for t in catalog() {
+            let name = t["name"].as_str().unwrap_or_default().to_ascii_lowercase();
+            for w in ["acquire", "station", "nl"] {
+                assert!(!name.split('_').any(|p| p == w), "tool {name} names {w}");
+            }
+        }
+        let crate_src = [
+            ("tools.rs", include_str!("tools.rs")),
+            ("wire.rs", include_str!("wire.rs")),
+            ("rpc.rs", include_str!("rpc.rs")),
+            ("main.rs", include_str!("main.rs")),
+        ];
+        for (file, src) in crate_src {
+            let body = src.split("mod tests {").next().unwrap_or(src);
+            for verb in ["acquire", "station", "stations", "nl"] {
+                for q in ['"', '\'', '`'] {
+                    let needle = format!("{q}{verb} ");
+                    assert!(!body.contains(&needle), "{file} emits a `{verb}` wire line");
+                }
+            }
+        }
+    }
+
     #[test]
     fn arc_rows_keep_their_handles_and_the_empty_sentence_is_a_note() {
         let p = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();

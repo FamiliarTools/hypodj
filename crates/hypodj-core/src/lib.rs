@@ -48,6 +48,8 @@ pub mod shelves;
 pub mod similar;
 pub mod beyond;
 pub mod station_identity;
+pub mod station_resolve;
+pub mod acquire;
 pub mod station_meta;
 pub mod store;
 pub mod subsonic;

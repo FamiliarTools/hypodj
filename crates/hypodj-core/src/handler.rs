@@ -3184,6 +3184,10 @@ pub struct HypodjHandler {
     /// unbounded or arm a stale intent. A short std-`Mutex` scope, never across an
     /// `.await`.
     nl_pending: Mutex<HashMap<String, PendingNl>>,
+    /// Held ACQUIRE verbs (a station add from a pasted URL), keyed by an `nl`
+    /// token. Its own registry: only the `nl confirm` wire arm reaches it, never a
+    /// plan, the executor or `run_action_outcome` (see [`crate::acquire`]).
+    acquire: crate::acquire::AcquireDesk,
     /// The witnessed ask behind each DEFERRED plan an `nl confirm` armed, by plan id,
     /// so the journal entry its trigger produces later still carries his words.
     /// In memory only: a plan restored after a restart fires without one, and its
@@ -4276,6 +4280,7 @@ impl HypodjHandler {
             plan_immediate: OnceLock::new(),
             translator: OnceLock::new(),
             nl_pending: Mutex::new(HashMap::new()),
+            acquire: crate::acquire::AcquireDesk::new(),
             plan_asks: Mutex::new(HashMap::new()),
             next_nl_token: AtomicU64::new(0),
             nl_token_hasher: RandomState::new(),
@@ -7512,6 +7517,11 @@ impl HypodjHandler {
     /// NEVER arms (that is `nl confirm`, which re-validates against the CURRENT
     /// snapshot).
     async fn nl_translate(&self, req: String, owner: u64) -> MpdResponse {
+        // A URL in the sentence is decisive: the acquire parser reads the RAW
+        // request and answers before any translator or model sees it.
+        if let Some(resp) = self.acquire.on_translate(&req, owner, || self.mint_nl_token()).await {
+            return resp;
+        }
         let translator = match self.translator.get() {
             Some(t) => t.clone(),
             None => return ack(ACK_ERROR_UNKNOWN, "nl", &NlError::NotAvailable.to_string()),
@@ -7692,6 +7702,11 @@ impl HypodjHandler {
     /// outcome comes back as a `result` pair right after its `plan_id`, so a plain-NL
     /// ask that resolves to nothing reads "added 0 - no matches for X", not "armed".
     async fn nl_confirm(&self, token: &str, owner: u64) -> MpdResponse {
+        // A held acquire verb: the existing `station add`, answered as one `result`.
+        if let Some(held) = self.acquire.take(token, owner) {
+            let resp = self.handle_station(held.station_cmd()).await;
+            return crate::acquire::confirm_reply(&held, resp);
+        }
         // Pop ONLY when the token exists AND belongs to this connection. A confirm
         // from a different owner is treated as "no such token" (indistinguishable,
         // so it leaks nothing about another connection's pending plans).
@@ -7738,6 +7753,7 @@ impl HypodjHandler {
     /// Cancel: drop the token (idempotent OK), but ONLY for the owning connection;
     /// a cancel from another owner is a no-op OK (it never touches the pending map).
     fn nl_cancel(&self, token: &str, owner: u64) -> MpdResponse {
+        self.acquire.cancel(token, owner);
         let mut g = self.nl_pending.lock().unwrap();
         prune_expired_nl(&mut g);
         if matches!(g.get(token), Some(p) if p.owner == owner) {
@@ -25093,6 +25109,99 @@ mod tests {
         let resp = handler.handle(nl_confirm(&token, 1)).await;
         assert!(matches!(resp, MpdResponse::Ack { .. }));
         assert!(handler.plan_list().is_empty());
+    }
+
+    /// THE AGENT-SURFACE INVARIANT (acquire doc 3.3): a held acquire token cannot
+    /// be executed by any plan. Every `Action` variant, carrying the token and the
+    /// words `nl confirm` in every string slot, runs through `run_action_outcome`;
+    /// the token stays pending and no station write happens. Only the wire confirm
+    /// takes it.
+    #[tokio::test(start_paused = true)]
+    async fn no_plan_can_execute_a_held_acquire_token() {
+        use crate::plan::{ClearScope, CurateFilter, MoveDest, PlayMode, QueueSelector};
+        let Some((h, _e)) = handler_with_null_player() else { return };
+        *h.acquire.stub.lock().unwrap() = Some(Ok(crate::station_resolve::Resolved {
+            stream_url: "https://a.files.bbci.co.uk/x/bbc_1xtra.m3u8".into(),
+            name: "BBC Radio 1Xtra".into(),
+            describe: "HLS, AAC 101k".into(),
+        }));
+        let resp = h
+            .handle(nl_translate("add the radio stream: https://www.bbc.co.uk/sounds/play/live/bbc_1xtra", 1))
+            .await;
+        let echo = pair(&resp, "nl_echo").expect("an echo").to_string();
+        assert!(echo.starts_with("save station \"BBC Radio 1Xtra\""), "{echo}");
+        let token = pair(&resp, "nl_token").expect("a token").to_string();
+        let words = format!("nl confirm {token}");
+        let sels = || {
+            vec![
+                Selector::Query(words.clone()),
+                Selector::Query(token.clone()),
+                Selector::Arc(words.clone()),
+                Selector::Genre(words.clone()),
+                Selector::Station(Some(words.clone())),
+                Selector::Station(None),
+            ]
+        };
+        let qs = QueueSelector::QueryMatch(words.clone());
+        let mut actions = vec![
+            Action::Fade(FadeIntentIr::To { vol: 40, secs: 1.0 }),
+            Action::Stop,
+            Action::Pause,
+            Action::SetVolume(30),
+            Action::Remove { sel: qs.clone() },
+            Action::Move { sel: qs.clone(), dest: MoveDest::Position(1) },
+            Action::Clear { scope: ClearScope::All },
+            Action::Play { sel: qs.clone() },
+            Action::Noop,
+            Action::SetMode { mode: PlayMode::Random, on: true },
+            Action::Allow { filter: Some(CurateFilter::Artist(words.clone())) },
+            Action::Wake { selector: None, count: 1 },
+        ];
+        for s in sels() {
+            actions.push(Action::Enqueue { selector: s.clone(), count: 1 });
+            actions.push(Action::PlayNow { selector: s.clone(), count: 1 });
+            actions.push(Action::Wake { selector: Some(s), count: 1 });
+        }
+        // A new Action variant must be added above: this match fails to compile.
+        for a in &actions {
+            match a {
+                Action::Fade(_)
+                | Action::Stop
+                | Action::Pause
+                | Action::SetVolume(_)
+                | Action::Enqueue { .. }
+                | Action::Wake { .. }
+                | Action::Remove { .. }
+                | Action::Move { .. }
+                | Action::Clear { .. }
+                | Action::Play { .. }
+                | Action::PlayNow { .. }
+                | Action::Noop
+                | Action::SetMode { .. }
+                | Action::Allow { .. } => {}
+            }
+            let _ = h.run_action_outcome(a, &format!("mcp:{token}")).await;
+        }
+        assert!(h.acquire.is_pending(&token), "no plan consumed the held verb");
+        assert_eq!(h.acquire.confirmed(), 0, "zero station writes");
+        // Another connection cannot take it either; the owner can, once.
+        h.handle(nl_confirm(&token, 2)).await;
+        assert_eq!(h.acquire.confirmed(), 0);
+        h.handle(nl_confirm(&token, 1)).await;
+        assert_eq!(h.acquire.confirmed(), 1);
+        assert!(!h.acquire.is_pending(&token));
+    }
+
+    /// A refused URL answers one plain line and mints nothing.
+    #[tokio::test]
+    async fn an_acquire_refusal_is_one_plain_line() {
+        let Some((h, _e)) = handler_with_null_player() else { return };
+        let resp = h.handle(nl_translate("add http://127.0.0.1/live", 1)).await;
+        let MpdResponse::Ack { message, .. } = resp else { panic!("{resp:?}") };
+        assert_eq!(message, "refused: 127.0.0.1 resolves to a local address");
+        let resp = h.handle(nl_translate("get https://youtu.be/oNQ6r1tdzTc", 1)).await;
+        let MpdResponse::Ack { message, .. } = resp else { panic!("{resp:?}") };
+        assert!(message.contains("not available yet"), "{message}");
     }
 
     /// F1: the human confirms EXACTLY what arms. A plan whose fade duration is

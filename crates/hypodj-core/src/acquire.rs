@@ -1,0 +1,314 @@
+//! Acquire: sentences that bring something NEW in from outside (doc
+//! `docs/design/acquire.md`). In this unit only AddStation works end to end: a
+//! URL pasted into an `nl` sentence that resolves to a live radio stream is echoed,
+//! held under an `nl` token, and saved through the EXISTING `station add` path on
+//! `nl confirm`. Every other URL class answers one plain line.
+//!
+//! # The agent-surface invariant (doc 3.3)
+//!
+//! - [`parse`]'s only input is the RAW argument of the `nl` wire command. It never
+//!   sees translator output, a model's text or a plan field, so a URL in the
+//!   sentence never reaches any model.
+//! - A held verb lives in [`AcquireDesk`], its own registry, NOT in the plan
+//!   pending map. The only code path that executes it is the `nl confirm` wire
+//!   arm. Nothing in `plan.rs`, the executor or `run_action_outcome` can name it.
+//! - It is NOT a `plan::Action`: a station write is a human verb with a true
+//!   inverse (`station rm`), named in the result line, not a journaled effect.
+//! - `dj-mcp` has no acquire, station or `nl` tool (tested there).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use tokio::time::Instant;
+use url::Url;
+
+use crate::mpd::{MpdResponse, StationCmd};
+use crate::station_resolve::{self, Resolved, ResolveError};
+
+/// How long a held acquire verb waits for its confirm (same as an `nl` plan).
+const HELD_TTL: Duration = Duration::from_secs(300);
+/// The `nl` ACK code the existing arm uses for a refusal.
+const ACK_UNKNOWN: u32 = 5;
+
+/// What a sentence asks for, decided by rules over the raw text alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcquireIntent {
+    /// A URL to turn into a saved station. `page_scan` = the words say radio /
+    /// station / stream, which lets the resolver read an HTML page for a link.
+    AddStation { url: Url, page_scan: bool },
+    /// A URL class that is recognised but not served (yet), or a bad URL. The
+    /// string is the whole line the listener sees.
+    Refuse(String),
+}
+
+/// Hosts whose audio is fetched by the NAS door (doc 3.2), not yet built.
+const FETCH_SITES: &[(&str, &str)] = &[
+    ("youtube.com", "youtube"),
+    ("youtu.be", "youtube"),
+    ("music.youtube.com", "youtube"),
+    ("soundcloud.com", "soundcloud"),
+    ("bandcamp.com", "bandcamp"),
+    ("mixcloud.com", "mixcloud"),
+];
+
+/// PURE. The first `http(s)://` token in `raw`, trailing punctuation stripped.
+pub fn extract_url(raw: &str) -> Option<&str> {
+    let lower = raw.to_ascii_lowercase();
+    let start = [lower.find("https://"), lower.find("http://")].into_iter().flatten().min()?;
+    let tail = &raw[start..];
+    let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+    let tok = tail[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}', '>', '\'', '"']);
+    Some(tok)
+}
+
+/// PURE. Classify a raw `nl` request. `None` = no URL, so not an acquire sentence
+/// in this unit: the existing translator handles it, unchanged.
+///
+/// The ONLY input is the raw request string as the tokenizer delivered it.
+pub fn parse(raw: &str) -> Option<AcquireIntent> {
+    let tok = extract_url(raw)?;
+    let url = match Url::parse(tok) {
+        Ok(u) => u,
+        Err(_) => return Some(AcquireIntent::Refuse(format!("refused: {tok} is not a url I can read"))),
+    };
+    if let Err(e) = station_resolve::check_url(&url) {
+        return Some(AcquireIntent::Refuse(e.to_string()));
+    }
+    let host = url.host_str().unwrap_or_default().trim_start_matches("www.").to_ascii_lowercase();
+    for (h, site) in FETCH_SITES {
+        if host == *h || host.ends_with(&format!(".{h}")) {
+            return Some(AcquireIntent::Refuse(format!(
+                "fetching audio from {site} is not available yet"
+            )));
+        }
+    }
+    if host == "bbc.co.uk" && url.path().starts_with("/sounds/play/") && station_resolve::match_site(&url).is_none() {
+        return Some(AcquireIntent::Refuse(
+            "BBC Sounds programmes are not available - only live stations (bbc.co.uk/sounds/play/live/...)".into(),
+        ));
+    }
+    let words = raw.replace(tok, " ").to_ascii_lowercase();
+    let page_scan = words
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| matches!(w, "radio" | "station" | "stream"));
+    Some(AcquireIntent::AddStation { url, page_scan })
+}
+
+/// A held, echoed, unconfirmed station add.
+#[derive(Debug, Clone)]
+pub struct HeldStation {
+    pub resolved: Resolved,
+    owner: u64,
+    created: Instant,
+}
+
+impl HeldStation {
+    /// The existing `station add` this confirm runs.
+    pub fn station_cmd(&self) -> StationCmd {
+        StationCmd::Add { url: self.resolved.stream_url.clone(), name: self.resolved.name.clone() }
+    }
+}
+
+/// The held-verb registry. Its own map, so nothing that handles plans can reach it.
+#[derive(Default)]
+pub struct AcquireDesk {
+    held: Mutex<HashMap<String, HeldStation>>,
+    /// Confirms executed (each one is one `station add`). For the invariant tests.
+    confirmed: AtomicU64,
+    /// Test seam: a fixed resolution instead of the network.
+    #[cfg(test)]
+    pub(crate) stub: Mutex<Option<Result<Resolved, ResolveError>>>,
+}
+
+fn refuse(line: &str) -> MpdResponse {
+    MpdResponse::Ack { code: ACK_UNKNOWN, command: "nl".into(), message: line.to_string() }
+}
+
+/// The echo line: what the confirm will do.
+pub fn echo(r: &Resolved) -> String {
+    let what = if r.describe.is_empty() { String::new() } else { format!(" ({})", r.describe) };
+    format!("save station \"{}\" -> {}{what} | via rules", r.name, r.stream_url)
+}
+
+impl AcquireDesk {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    async fn resolve(&self, url: &Url, page_scan: bool) -> Result<Resolved, ResolveError> {
+        #[cfg(test)]
+        if let Some(r) = self.stub.lock().unwrap().clone() {
+            return r;
+        }
+        station_resolve::resolve(url, page_scan).await
+    }
+
+    /// The `nl` arm calls this BEFORE the translator. `None` = not an acquire
+    /// sentence; the translator runs as before. Otherwise the full reply: a
+    /// refusal, or `nl_echo` + `nl_token` for a held station add.
+    pub async fn on_translate(
+        &self,
+        raw: &str,
+        owner: u64,
+        mint: impl FnOnce() -> String,
+    ) -> Option<MpdResponse> {
+        let (url, page_scan) = match parse(raw)? {
+            AcquireIntent::Refuse(line) => return Some(refuse(&line)),
+            AcquireIntent::AddStation { url, page_scan } => (url, page_scan),
+        };
+        // Network awaits; no lock is held here.
+        let resolved = match self.resolve(&url, page_scan).await {
+            Ok(r) => r,
+            Err(e) => return Some(refuse(&e.to_string())),
+        };
+        let line = echo(&resolved);
+        let token = mint();
+        let mut g = self.held.lock().unwrap();
+        g.retain(|_, h| h.created.elapsed() < HELD_TTL);
+        g.insert(token.clone(), HeldStation { resolved, owner, created: Instant::now() });
+        drop(g);
+        Some(MpdResponse::pairs().pair("nl_echo", line).pair("nl_token", token).build())
+    }
+
+    /// Take the held verb for `token` if it exists, is live and is `owner`'s.
+    /// Called only from the `nl confirm` wire arm.
+    pub fn take(&self, token: &str, owner: u64) -> Option<HeldStation> {
+        let mut g = self.held.lock().unwrap();
+        g.retain(|_, h| h.created.elapsed() < HELD_TTL);
+        match g.get(token) {
+            Some(h) if h.owner == owner => {
+                self.confirmed.fetch_add(1, Ordering::Relaxed);
+                g.remove(token)
+            }
+            _ => None,
+        }
+    }
+
+    /// Drop `token` if it is `owner`'s (`nl cancel`). True when it was held here.
+    pub fn cancel(&self, token: &str, owner: u64) -> bool {
+        let mut g = self.held.lock().unwrap();
+        matches!(g.get(token), Some(h) if h.owner == owner) && g.remove(token).is_some()
+    }
+
+    /// Is `token` still pending here?
+    pub fn is_pending(&self, token: &str) -> bool {
+        self.held.lock().unwrap().contains_key(token)
+    }
+
+    /// Confirms executed so far.
+    pub fn confirmed(&self) -> u64 {
+        self.confirmed.load(Ordering::Relaxed)
+    }
+}
+
+/// Map the `station add` reply onto the `nl confirm` answer: an ACK passes
+/// through; a success becomes one `result` line naming the undo.
+pub fn confirm_reply(held: &HeldStation, station: MpdResponse) -> MpdResponse {
+    let MpdResponse::Pairs(pairs) = &station else { return station };
+    let outcome = pairs.iter().find(|(k, _)| k == "X-Station").map(|(_, v)| v.as_str());
+    let name = pairs
+        .iter()
+        .find(|(k, _)| k == "Name")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| held.resolved.name.clone());
+    let undo = format!("undo: station rm \"{name}\"");
+    let line = match outcome {
+        Some("unchanged") => format!("station {name} was already saved - nothing changed"),
+        Some("updated") => format!("re-pointed station {name} to {}", held.resolved.stream_url),
+        _ => format!("saved station {name} - {undo}"),
+    };
+    MpdResponse::pairs().pair(crate::handler::PAIR_RESULT, line).build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn add(raw: &str) -> (String, bool) {
+        match parse(raw) {
+            Some(AcquireIntent::AddStation { url, page_scan }) => (url.to_string(), page_scan),
+            other => panic!("{raw}: {other:?}"),
+        }
+    }
+
+    fn refused(raw: &str) -> String {
+        match parse(raw) {
+            Some(AcquireIntent::Refuse(l)) => l,
+            other => panic!("{raw}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_url_is_not_an_acquire_sentence() {
+        assert_eq!(parse("play something calmer"), None);
+        assert_eq!(parse("add the radio station bbc 1xtra"), None);
+    }
+
+    #[test]
+    fn the_bbc_sentence() {
+        let (u, scan) = add("add the radio stream: https://www.bbc.co.uk/sounds/play/live/bbc_1xtra");
+        assert_eq!(u, "https://www.bbc.co.uk/sounds/play/live/bbc_1xtra");
+        assert!(scan);
+        let (u, _) = add("save https://www.bbc.co.uk/sounds/play/live/bbc_6music.");
+        assert!(u.ends_with("bbc_6music"), "trailing dot stripped: {u}");
+    }
+
+    #[test]
+    fn other_url_classes_are_plain_refusals() {
+        assert!(refused("download https://www.youtube.com/watch?v=oNQ6r1tdzTc").contains("not available yet"));
+        assert!(refused("get https://youtu.be/oNQ6r1tdzTc please").contains("youtube"));
+        assert!(refused("grab https://artist.bandcamp.com/album/x").contains("bandcamp"));
+        assert!(refused("add https://www.bbc.co.uk/sounds/play/m0012345").contains("programmes"));
+        assert!(refused("add http://me:pw@radio.example/live").contains("credentials"));
+    }
+
+    #[test]
+    fn page_scan_needs_the_words() {
+        assert!(!add("add https://radio.example/listen").1);
+        assert!(add("add this station https://radio.example/listen").1);
+        // The word inside the URL is not a vote.
+        assert!(!add("add https://radio.example/stream").1);
+    }
+
+    /// The parser's sole input is the raw request string: a function pointer of
+    /// exactly `fn(&str) -> Option<AcquireIntent>` compiles, so no translator or
+    /// model output type can be handed to it.
+    #[test]
+    fn the_parser_takes_only_the_raw_string() {
+        let f: fn(&str) -> Option<AcquireIntent> = parse;
+        assert!(f("https://www.bbc.co.uk/sounds/play/live/bbc_1xtra").is_some());
+    }
+
+    #[test]
+    fn echo_and_result_lines() {
+        let r = Resolved {
+            stream_url: "https://a.files.bbci.co.uk/x/bbc_1xtra.m3u8".into(),
+            name: "BBC Radio 1Xtra".into(),
+            describe: "HLS, AAC 101k".into(),
+        };
+        assert_eq!(
+            echo(&r),
+            "save station \"BBC Radio 1Xtra\" -> https://a.files.bbci.co.uk/x/bbc_1xtra.m3u8 (HLS, AAC 101k) | via rules"
+        );
+        let held = HeldStation { resolved: r, owner: 1, created: Instant::now() };
+        let ok = MpdResponse::pairs().pair("X-Station", "created").pair("Name", "BBC Radio 1Xtra").build();
+        let MpdResponse::Pairs(p) = confirm_reply(&held, ok) else { panic!() };
+        assert_eq!(p, vec![("result".into(), "saved station BBC Radio 1Xtra - undo: station rm \"BBC Radio 1Xtra\"".into())]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_verb_is_owner_scoped_and_expires() {
+        let d = AcquireDesk::new();
+        *d.stub.lock().unwrap() = Some(Ok(Resolved { stream_url: "https://s/x".into(), name: "X".into(), describe: String::new() }));
+        let r = d.on_translate("add https://radio.example/x", 7, || "nl-t1".into()).await.unwrap();
+        let MpdResponse::Pairs(p) = r else { panic!() };
+        assert!(p.contains(&("nl_token".into(), "nl-t1".into())));
+        assert!(d.take("nl-t1", 8).is_none(), "another connection cannot confirm it");
+        assert!(d.is_pending("nl-t1"));
+        tokio::time::advance(HELD_TTL + Duration::from_secs(1)).await;
+        assert!(d.take("nl-t1", 7).is_none(), "expired");
+        assert_eq!(d.confirmed(), 0);
+    }
+}
