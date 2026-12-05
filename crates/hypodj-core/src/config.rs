@@ -70,6 +70,99 @@ pub struct Config {
     /// bounded-rate ramp through the one fade slot. Optional; ON by default.
     #[serde(default)]
     pub mood_volume: MoodVolumeConfig,
+    /// `[voice]`: the DJ voice mixed over the music on its own mpv deck, and the
+    /// duck the music takes under it. Optional; ON by default (nothing speaks until
+    /// something calls `voice say`).
+    #[serde(default)]
+    pub voice: VoiceConfig,
+}
+
+/// THE VOICE LAYER's tunables. The voice plays on its own mpv context with its own
+/// gain; the music dips under it as a RAMP through the one fade slot and comes back
+/// only to the level it had. Every knob is made total by [`VoiceConfig::normalize`].
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct VoiceConfig {
+    /// Whether a voice deck is spawned at all.
+    #[serde(default = "d_voice_enable")]
+    pub enable: bool,
+    /// How far the music dips under the voice, dB (positive). `0` speaks without a dip.
+    #[serde(default = "d_voice_duck_db")]
+    pub duck_db: f64,
+    /// The dip's length, seconds. The fade primitive never moves a level faster than
+    /// `[fade].min_slew_ms` (the startle floor), so a shorter value lands at that floor.
+    #[serde(default = "d_voice_duck_down_s")]
+    pub duck_down_secs: f64,
+    /// The rise back after the voice ends, seconds.
+    #[serde(default = "d_voice_duck_up_s")]
+    pub duck_up_secs: f64,
+    /// The music is never ducked below this level, dB: a duck is a dip, never
+    /// silence. A level already at or below it is not ducked at all.
+    #[serde(default = "d_voice_duck_floor_db")]
+    pub duck_floor_db: f64,
+    /// The voice deck's own gain, dB (0 = unity, never above).
+    #[serde(default = "d_voice_gain_db")]
+    pub gain_db: f64,
+}
+
+pub const DEFAULT_VOICE_DUCK_DB: f64 = 10.0;
+pub const DEFAULT_VOICE_DUCK_DOWN_SECS: f64 = 0.15;
+pub const DEFAULT_VOICE_DUCK_UP_SECS: f64 = 0.8;
+pub const DEFAULT_VOICE_DUCK_FLOOR_DB: f64 = -50.0;
+pub const DEFAULT_VOICE_GAIN_DB: f64 = 0.0;
+/// The deepest dip a config may ask for: past this a duck is a mute in all but name.
+pub const VOICE_DUCK_DB_MAX: f64 = 30.0;
+/// The longest a duck ramp may take either way, seconds.
+pub const VOICE_DUCK_SECS_MAX: f64 = 10.0;
+
+fn d_voice_enable() -> bool { true }
+fn d_voice_duck_db() -> f64 { DEFAULT_VOICE_DUCK_DB }
+fn d_voice_duck_down_s() -> f64 { DEFAULT_VOICE_DUCK_DOWN_SECS }
+fn d_voice_duck_up_s() -> f64 { DEFAULT_VOICE_DUCK_UP_SECS }
+fn d_voice_duck_floor_db() -> f64 { DEFAULT_VOICE_DUCK_FLOOR_DB }
+fn d_voice_gain_db() -> f64 { DEFAULT_VOICE_GAIN_DB }
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            duck_db: DEFAULT_VOICE_DUCK_DB,
+            duck_down_secs: DEFAULT_VOICE_DUCK_DOWN_SECS,
+            duck_up_secs: DEFAULT_VOICE_DUCK_UP_SECS,
+            duck_floor_db: DEFAULT_VOICE_DUCK_FLOOR_DB,
+            gain_db: DEFAULT_VOICE_GAIN_DB,
+        }
+    }
+}
+
+impl VoiceConfig {
+    /// TOTAL: every knob lands finite and in range whatever the TOML said, and no
+    /// clamp below is ever called with `lo > hi` (all bounds are constants).
+    pub fn normalize(&mut self) {
+        let fix = |v: &mut f64, default: f64, lo: f64, hi: f64| {
+            if !v.is_finite() {
+                *v = default;
+            }
+            *v = v.clamp(lo, hi);
+        };
+        fix(&mut self.duck_db, DEFAULT_VOICE_DUCK_DB, 0.0, VOICE_DUCK_DB_MAX);
+        fix(&mut self.duck_down_secs, DEFAULT_VOICE_DUCK_DOWN_SECS, 0.0, VOICE_DUCK_SECS_MAX);
+        fix(&mut self.duck_up_secs, DEFAULT_VOICE_DUCK_UP_SECS, 0.0, VOICE_DUCK_SECS_MAX);
+        // Strictly above the synth floor, so a ducked level is always audible.
+        let lo = crate::player::SYNTH_FLOOR_DB + 1.0;
+        fix(&mut self.duck_floor_db, DEFAULT_VOICE_DUCK_FLOOR_DB, lo, 0.0);
+        fix(&mut self.gain_db, DEFAULT_VOICE_GAIN_DB, crate::player::SYNTH_FLOOR_DB, 0.0);
+    }
+
+    /// The level the music dips to from `live_db`, or `None` when there is nothing to
+    /// dip (no duck configured, or the music is already at or under the floor). Never
+    /// below the floor, never above where it started.
+    pub fn duck_target(&self, live_db: f64) -> Option<f64> {
+        if !live_db.is_finite() || self.duck_db <= 0.0 || live_db <= self.duck_floor_db {
+            return None;
+        }
+        let t = (live_db - self.duck_db).max(self.duck_floor_db);
+        (t < live_db).then_some(t)
+    }
 }
 
 /// VOLUME FOLLOWS MOOD. When a named need starts ("calm not eerie", "more motion"),
@@ -1329,6 +1422,7 @@ impl Config {
         cfg.heard.normalize();
         cfg.tape.normalize();
         cfg.mood_volume.normalize();
+        cfg.voice.normalize();
         StreamConfig::normalize_list(&mut cfg.streams);
         Ok(cfg)
     }
@@ -1348,8 +1442,51 @@ impl Config {
         cfg.heard.normalize();
         cfg.tape.normalize();
         cfg.mood_volume.normalize();
+        cfg.voice.normalize();
         StreamConfig::normalize_list(&mut cfg.streams);
         Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod voice_config_tests {
+    use super::*;
+
+    #[test]
+    fn voice_defaults_and_normalize_is_total() {
+        let cfg = Config::from_str("[server]\nurl = \"http://x\"\nusername = \"u\"\npassword = \"p\"\n").unwrap();
+        assert_eq!(cfg.voice, VoiceConfig::default());
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1e9, 1e9] {
+            let mut v = VoiceConfig {
+                duck_db: bad,
+                duck_down_secs: bad,
+                duck_up_secs: bad,
+                duck_floor_db: bad,
+                gain_db: bad,
+                enable: true,
+            };
+            v.normalize();
+            assert!((0.0..=VOICE_DUCK_DB_MAX).contains(&v.duck_db), "{v:?}");
+            assert!((0.0..=VOICE_DUCK_SECS_MAX).contains(&v.duck_down_secs), "{v:?}");
+            assert!((0.0..=VOICE_DUCK_SECS_MAX).contains(&v.duck_up_secs), "{v:?}");
+            assert!(v.duck_floor_db > crate::player::SYNTH_FLOOR_DB && v.duck_floor_db <= 0.0, "{v:?}");
+            assert!(v.gain_db.is_finite() && v.gain_db <= 0.0, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn duck_target_dips_by_the_configured_amount_never_to_silence() {
+        let v = VoiceConfig::default();
+        assert_eq!(v.duck_target(0.0), Some(-10.0));
+        assert_eq!(v.duck_target(-12.5), Some(-22.5));
+        // Near the floor the dip is shortened to the floor, never past it.
+        assert_eq!(v.duck_target(-45.0), Some(-50.0));
+        // At or under the floor there is nothing to dip.
+        assert_eq!(v.duck_target(-50.0), None);
+        assert_eq!(v.duck_target(-60.0), None);
+        assert_eq!(v.duck_target(f64::NAN), None);
+        let off = VoiceConfig { duck_db: 0.0, ..VoiceConfig::default() };
+        assert_eq!(off.duck_target(0.0), None);
     }
 }
 
