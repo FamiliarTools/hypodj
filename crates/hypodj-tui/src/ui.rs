@@ -2782,6 +2782,7 @@ mod tests {
             artist: Some("C418".into()),
             artist_uri: None,
             match_uri: None,
+            starred: false,
         };
         s.menu = Some(Menu::new(target, 1));
         s
@@ -3320,7 +3321,7 @@ mod tests {
             label: "Minecraft - Volume Alpha".into(), uri: "album/9".into(),
             is_dir: true, song_count: Some(24),
             artist: None,
-            album_uri: None, artist_uri: None, on_disk: None,
+            album_uri: None, artist_uri: None, on_disk: None, starred: false,
         }];
         let out = render_to_lines(&s).join("\n");
         assert!(out.contains("find> c418"), "the query that produced this branch stays visible:\n{out}");
@@ -5335,6 +5336,7 @@ mod sixel_render_tests {
                 artist: None,
                 artist_uri: None,
                 match_uri: None,
+                starred: false,
             },
             0,
         )
@@ -5446,7 +5448,7 @@ mod sixel_render_tests {
                 artist: None,
                 album_uri: None,
                 artist_uri: None,
-                on_disk: None,
+                on_disk: None, starred: false,
             })
             .collect();
         let mut screen = SixelScreen::default();
@@ -5779,7 +5781,7 @@ mod album_grid_feel_tests {
             artist: None,
             album_uri: None,
             artist_uri: None,
-            on_disk: None,
+            on_disk: None, starred: false,
         }
     }
 

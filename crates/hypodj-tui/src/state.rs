@@ -91,7 +91,7 @@ pub fn parse_browse(pairs: &[(String, String)]) -> Vec<BrowseRow> {
                 is_dir: true,
                 song_count: None,
                 artist: None,
-                album_uri: None, artist_uri: None, on_disk: None,
+                album_uri: None, artist_uri: None, on_disk: None, starred: false,
             }),
             "file" => rows.push(BrowseRow {
                 label: path_tail(v).to_string(),
@@ -99,7 +99,7 @@ pub fn parse_browse(pairs: &[(String, String)]) -> Vec<BrowseRow> {
                 is_dir: false,
                 song_count: None,
                 artist: None,
-                album_uri: None, artist_uri: None, on_disk: None,
+                album_uri: None, artist_uri: None, on_disk: None, starred: false,
             }),
             "playlist" => rows.push(BrowseRow {
                 label: v.clone(),
@@ -107,12 +107,19 @@ pub fn parse_browse(pairs: &[(String, String)]) -> Vec<BrowseRow> {
                 is_dir: false,
                 song_count: None,
                 artist: None,
-                album_uri: None, artist_uri: None, on_disk: None,
+                album_uri: None, artist_uri: None, on_disk: None, starred: false,
             }),
             "Album" | "Genre" => {
                 if let Some(last) = rows.last_mut() {
                     if last.is_dir {
                         last.label = v.clone();
+                    }
+                }
+            }
+            "X-Starred" => {
+                if let Some(last) = rows.last_mut() {
+                    if !last.is_dir {
+                        last.starred = true;
                     }
                 }
             }
@@ -328,6 +335,9 @@ pub struct BrowseRow {
     /// `X-Offline` on album listings; `None` when the daemon did not say. Album dir
     /// rows answer from [`Browse::held`] instead.
     pub on_disk: Option<bool>,
+    /// The daemon marked this SONG row starred (`X-Starred`), so the menu can offer
+    /// "unstar" instead of a static "star" (issue 23).
+    pub starred: bool,
 }
 
 /// Move `sel` by `delta` over `len` rows, landing only on rows `active` accepts: a
@@ -2575,6 +2585,7 @@ impl TuiState {
                 artist: named(row.artist.clone()),
                 artist_uri: row.artist_uri.clone(),
                 match_uri: None,
+                starred: false,
             });
         }
         match self.screen {
@@ -2594,6 +2605,7 @@ impl TuiState {
                     artist: named(it.artist.clone()),
                     artist_uri: it.artist_uri.clone(),
                     match_uri: None,
+                    starred: it.details.iter().any(|(k, _)| k == "X-Starred"),
                 })
             }
             Screen::Albums | Screen::Playlists | Screen::Find => {
@@ -2620,6 +2632,7 @@ impl TuiState {
                     artist: named(row.artist.clone()),
                     artist_uri: row.artist_uri.clone(),
                     match_uri: None,
+                    starred: row.starred,
                 })
             }
         }
@@ -2649,6 +2662,7 @@ impl TuiState {
             artist: named(self.now.artist.clone()),
             artist_uri: self.now.artist_uri.clone(),
             match_uri: self.now.match_uri.clone(),
+            starred: self.now.starred,
         })
     }
 
@@ -2791,6 +2805,7 @@ impl TuiState {
                 self.radio_from_uri(&u, &label)
             }
             MenuAction::Favorite(u) => Some(Intent::Command(format!("playlistadd Starred {u}"))),
+            MenuAction::Unfavorite(u) => Some(Intent::Command(format!("playlistdelete Starred {u}"))),
             MenuAction::RemoveFromQueue(p) => {
                 self.guard_pos(p).map(|p| Intent::Command(format!("delete {p}")))
             }
@@ -3674,12 +3689,24 @@ mod tests {
     /// between held rows, skipping the rest, and a play gesture on an inactive row is
     /// refused in words. Online nothing changes.
     #[test]
+    fn a_browse_song_row_carries_its_starred_mark() {
+        // Issue 23: the menu reads the row's state, so the parse must keep it.
+        let pairs: Vec<(String, String)> = vec![
+            ("file".into(), "song/1".into()), ("X-Starred".into(), "1".into()),
+            ("file".into(), "song/2".into()),
+        ];
+        let rows = parse_browse(&pairs);
+        assert!(rows[0].starred, "the starred song keeps its mark");
+        assert!(!rows[1].starred, "no pair, no mark");
+    }
+
+    #[test]
     fn offline_the_cursor_skips_rows_the_mirror_does_not_hold() {
         let mut s = TuiState::new();
         s.screen = Screen::Albums;
         let row = |uri: &str| BrowseRow {
             label: uri.into(), uri: uri.into(), is_dir: true, song_count: Some(3),
-            artist: None, album_uri: None, artist_uri: None, on_disk: None,
+            artist: None, album_uri: None, artist_uri: None, on_disk: None, starred: false,
         };
         s.albums.apply(
             vec![row("album/a"), row("album/b"), row("album/c"), row("album/d")],
@@ -4446,7 +4473,7 @@ mod tests {
         s.find.drill.rows = vec![crate::state::BrowseRow {
             label: "Sweden".into(), uri: "song/1".into(), is_dir: false, song_count: None,
             artist: None,
-            album_uri: None, artist_uri: None, on_disk: None,
+            album_uri: None, artist_uri: None, on_disk: None, starred: false,
         }];
         // `h` must NOT emit a BrowseBack: the drill sits at depth 0 with an empty
         // stack, so that would re-fetch `lsinfo ""` - the whole artist root.
@@ -4480,8 +4507,8 @@ mod tests {
             FindRow { kind: FindKind::Song, label: "b".into(), uri: "song/2".into(), trailer: String::new(), song_count: None, album_uri: None, artist_uri: None, artist: None, },
         ];
         s.find.drill.rows = vec![
-            crate::state::BrowseRow { label: "x".into(), uri: "song/8".into(), is_dir: false, song_count: None, artist: None, album_uri: None, artist_uri: None, on_disk: None, },
-            crate::state::BrowseRow { label: "y".into(), uri: "song/9".into(), is_dir: false, song_count: None, artist: None, album_uri: None, artist_uri: None, on_disk: None, },
+            crate::state::BrowseRow { label: "x".into(), uri: "song/8".into(), is_dir: false, song_count: None, artist: None, album_uri: None, artist_uri: None, on_disk: None, starred: false, },
+            crate::state::BrowseRow { label: "y".into(), uri: "song/9".into(), is_dir: false, song_count: None, artist: None, album_uri: None, artist_uri: None, on_disk: None, starred: false, },
         ];
         s.find.drilling = true;
         s.handle_key(ch('j'));
@@ -4499,7 +4526,7 @@ mod tests {
         s.screen = Screen::Find;
         s.find.hits.rows = vec![];
         s.find.drill.rows = vec![
-            crate::state::BrowseRow { label: "Sweden".into(), uri: "song/1".into(), is_dir: false, song_count: None, artist: None, album_uri: None, artist_uri: None, on_disk: None, },
+            crate::state::BrowseRow { label: "Sweden".into(), uri: "song/1".into(), is_dir: false, song_count: None, artist: None, album_uri: None, artist_uri: None, on_disk: None, starred: false, },
         ];
         s.find.drilling = true;
         assert_eq!(s.active_rows().iter().map(|r| r.label.clone()).collect::<Vec<_>>(), vec!["Sweden".to_string()]);
@@ -4567,8 +4594,8 @@ mod tests {
         let mut s = TuiState::new();
         s.screen = Screen::Albums;
         s.albums.rows = vec![
-            BrowseRow { label: "one".into(), uri: "song/1".into(), is_dir: false, song_count: None, artist: None, album_uri: None, artist_uri: None, on_disk: None, },
-            BrowseRow { label: "two".into(), uri: "song/2".into(), is_dir: false, song_count: None, artist: None, album_uri: None, artist_uri: None, on_disk: None, },
+            BrowseRow { label: "one".into(), uri: "song/1".into(), is_dir: false, song_count: None, artist: None, album_uri: None, artist_uri: None, on_disk: None, starred: false, },
+            BrowseRow { label: "two".into(), uri: "song/2".into(), is_dir: false, song_count: None, artist: None, album_uri: None, artist_uri: None, on_disk: None, starred: false, },
         ];
         let t0 = Instant::now();
         assert_eq!(
@@ -5121,7 +5148,7 @@ mod tests {
                 song_count: Some(3),
                 artist: None,
                 album_uri: None,
-                artist_uri: None, on_disk: None,
+                artist_uri: None, on_disk: None, starred: false,
             })
             .collect()
     }
@@ -5220,7 +5247,7 @@ mod tests {
             song_count: None,
             artist: None,
             album_uri: None,
-            artist_uri: None, on_disk: None,
+            artist_uri: None, on_disk: None, starred: false,
         }];
         assert!(!b.is_album_grid());
         assert!(!Browse::new("albums/all", "Albums").is_album_grid(), "empty is not a grid");
@@ -5237,8 +5264,8 @@ mod tests {
         s.selected = 2; // the queue cursor sits on song/33 and must not be touched
         s.screen = Screen::Albums;
         s.albums.rows = vec![
-            BrowseRow { label: "Sun Ra".into(), uri: "album/a1".into(), is_dir: true, song_count: None, artist: None, album_uri: None, artist_uri: None, on_disk: None, },
-            BrowseRow { label: "Takuya Nakamura".into(), uri: "album/a2".into(), is_dir: true, song_count: None, artist: None, album_uri: None, artist_uri: None, on_disk: None, },
+            BrowseRow { label: "Sun Ra".into(), uri: "album/a1".into(), is_dir: true, song_count: None, artist: None, album_uri: None, artist_uri: None, on_disk: None, starred: false, },
+            BrowseRow { label: "Takuya Nakamura".into(), uri: "album/a2".into(), is_dir: true, song_count: None, artist: None, album_uri: None, artist_uri: None, on_disk: None, starred: false, },
         ];
         s.albums.selected = 1;
         assert_eq!(
@@ -5256,7 +5283,7 @@ mod tests {
             is_dir: true,
             song_count: None,
             artist: None,
-            album_uri: None, artist_uri: None, on_disk: None,
+            album_uri: None, artist_uri: None, on_disk: None, starred: false,
         });
         s.albums.selected = 2;
         assert_eq!(s.handle_key(ch('s')), None);
@@ -5276,7 +5303,7 @@ mod tests {
             is_dir: false,
             song_count: None,
             artist: None,
-            album_uri: None, artist_uri: None, on_disk: None,
+            album_uri: None, artist_uri: None, on_disk: None, starred: false,
         }];
         assert_eq!(s.handle_key(ch('s')), None);
         assert_eq!(
@@ -5504,7 +5531,7 @@ mod tests {
     }
 
     fn brow(label: &str, uri: &str, is_dir: bool) -> BrowseRow {
-        BrowseRow { label: label.into(), uri: uri.into(), is_dir, song_count: None, artist: None, album_uri: None, artist_uri: None, on_disk: None, }
+        BrowseRow { label: label.into(), uri: uri.into(), is_dir, song_count: None, artist: None, album_uri: None, artist_uri: None, on_disk: None, starred: false, }
     }
 
     #[test]
@@ -5621,13 +5648,13 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(
             rows[0],
-            BrowseRow { label: "X".into(), uri: "album/1".into(), is_dir: true, song_count: None, artist: None, album_uri: None, artist_uri: None, on_disk: None, }
+            BrowseRow { label: "X".into(), uri: "album/1".into(), is_dir: true, song_count: None, artist: None, album_uri: None, artist_uri: None, on_disk: None, starred: false, }
         );
         assert_eq!(
             rows[1],
             // The credit is folded into the label the eye reads AND kept raw: the
             // composed "T - A" is a display string, so "go to artist" needs "A" alone.
-            BrowseRow { label: "T - A".into(), uri: "song/9".into(), is_dir: false, song_count: None, artist: Some("A".into()), album_uri: None, artist_uri: None, on_disk: None, }
+            BrowseRow { label: "T - A".into(), uri: "song/9".into(), is_dir: false, song_count: None, artist: Some("A".into()), album_uri: None, artist_uri: None, on_disk: None, starred: false, }
         );
         assert_eq!(
             rows[2],
@@ -5637,7 +5664,7 @@ mod tests {
                 is_dir: false,
                 song_count: None,
                 artist: None,
-                album_uri: None, artist_uri: None, on_disk: None,
+                album_uri: None, artist_uri: None, on_disk: None, starred: false,
             }
         );
     }
@@ -5866,7 +5893,7 @@ mod tests {
                 is_dir: false,
                 song_count: None,
                 artist: Some("C418".into()),
-                album_uri: Some("album/drill".into()), artist_uri: None, on_disk: None,
+                album_uri: Some("album/drill".into()), artist_uri: None, on_disk: None, starred: false,
             }];
             s
         };
@@ -6010,6 +6037,7 @@ mod tests {
             file: Some("https://stream-relay.ntslive.net/1".into()),
             name: Some("NTS 1".into()),
             match_uri: Some("song/42".into()),
+            starred: false,
             ..NowPlaying::default()
         };
         s.apply_now(now);
