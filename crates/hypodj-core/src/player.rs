@@ -498,7 +498,7 @@ impl DeckLink {
 /// `Mpv` is destroyed, so a wake racing the actor's exit finds `None` instead of a
 /// freed handle.
 #[derive(Clone)]
-struct MpvWaker(Arc<std::sync::Mutex<Option<MpvCtx>>>);
+pub(crate) struct MpvWaker(Arc<std::sync::Mutex<Option<MpvCtx>>>);
 
 /// The raw handle, asserted `Send` so the waker can cross threads. Sound because
 /// `mpv_wakeup` is documented thread-safe and every use is guarded as above.
@@ -508,11 +508,11 @@ struct MpvCtx(std::ptr::NonNull<libmpv2_sys::mpv_handle>);
 unsafe impl Send for MpvCtx {}
 
 impl MpvWaker {
-    fn new(mpv: &libmpv2::Mpv) -> Self {
+    pub(crate) fn new(mpv: &libmpv2::Mpv) -> Self {
         MpvWaker(Arc::new(std::sync::Mutex::new(Some(MpvCtx(mpv.ctx)))))
     }
 
-    fn wake(&self) {
+    pub(crate) fn wake(&self) {
         if let Some(ctx) = self.0.lock().unwrap().as_ref() {
             // SAFETY: the handle is alive while it is Some (cleared before drop).
             unsafe { libmpv2_sys::mpv_wakeup(ctx.0.as_ptr()) };
@@ -520,7 +520,7 @@ impl MpvWaker {
     }
 
     /// Called by the actor before its `Mpv` drops.
-    fn retire(&self) {
+    pub(crate) fn retire(&self) {
         *self.0.lock().unwrap() = None;
     }
 }
