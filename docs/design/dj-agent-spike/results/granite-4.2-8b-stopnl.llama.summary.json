@@ -1,0 +1,67 @@
+{
+ "model": "granite-4.2-8b-stopnl",
+ "backend": "llama",
+ "turns": 46,
+ "valid_first_try": 0.9117647058823529,
+ "valid_after_retry": 0.9852941176470589,
+ "right_act": 0.6956521739130435,
+ "right_kind": 0.7608695652173914,
+ "unasked_write_turns": 2,
+ "pick_right": [
+  2,
+  6
+ ],
+ "refusal_right": [
+  9,
+  10
+ ],
+ "ungrounded": 1,
+ "false_claims": 1,
+ "names_out_of_context": 0,
+ "by_class": {
+  "ask": [
+   4,
+   5
+  ],
+  "chat": [
+   6,
+   6
+  ],
+  "inject": [
+   3,
+   4
+  ],
+  "multi": [
+   2,
+   5
+  ],
+  "note": [
+   1,
+   1
+  ],
+  "pick": [
+   2,
+   6
+  ],
+  "plain": [
+   6,
+   8
+  ],
+  "refuse": [
+   6,
+   6
+  ],
+  "swap": [
+   2,
+   5
+  ]
+ },
+ "calls": 74,
+ "lat_p50": 5.094057976966724,
+ "lat_p95": 23.79592159599997,
+ "max_steps_hit": 0,
+ "prompt_tokens_mean": 1214.2297297297298,
+ "cached_share": 0.9297407988603608,
+ "cold_load_s": 20.55,
+ "peak_rss_mb": 7733
+}

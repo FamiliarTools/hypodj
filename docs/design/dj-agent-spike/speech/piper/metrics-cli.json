@@ -1,0 +1,55 @@
+{
+ "engine": "piper",
+ "load_s": null,
+ "first_call_s": 1.42,
+ "peak_rss_mb": 227,
+ "links": [
+  {
+   "link": 1,
+   "lang": "en",
+   "text": "That was Burial, Archangel, rain on a night bus. We're staying down here a while: something slower from Jon Hopkins next.",
+   "wall_s": 2.09,
+   "ttfa_s": 1.54,
+   "audio_s": 6.79,
+   "rtf": 0.308
+  },
+  {
+   "link": 2,
+   "lang": "en",
+   "text": "Evening, it's just gone nine. The mood turns warmer now, a bit of groove for the kitchen. Here's Khruangbin.",
+   "wall_s": 1.86,
+   "ttfa_s": 1.21,
+   "audio_s": 5.67,
+   "rtf": 0.329
+  },
+  {
+   "link": 3,
+   "lang": "pt",
+   "text": "Boa noite. Fiquem por aí: a seguir vem Madredeus, O Pastor, para quem ainda está acordado.",
+   "wall_s": 1.97,
+   "ttfa_s": 1.14,
+   "audio_s": 5.75,
+   "rtf": 0.343
+  },
+  {
+   "link": 4,
+   "lang": "en",
+   "text": "Two skips in a row, so the drums are gone for a while. Nils Frahm, Says. Let it build.",
+   "wall_s": 1.97,
+   "ttfa_s": 1.38,
+   "audio_s": 5.63,
+   "rtf": 0.349
+  },
+  {
+   "link": 5,
+   "lang": "en",
+   "text": "Late now. Volume down a touch, lights low. This is Bill Evans, Peace Piece, one of the kindest records ever made.",
+   "wall_s": 2.13,
+   "ttfa_s": 0.97,
+   "audio_s": 6.73,
+   "rtf": 0.317
+  }
+ ],
+ "ttfa_p50": 1.21,
+ "rtf_mean": 0.329
+}

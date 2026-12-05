@@ -258,4 +258,4 @@ Each unit's gate, per CLAUDE.md: whole-workspace build and test, `nix build .#hy
 
 ## 10. Spike results
 
-(empty)
+- **Model spike (S1 task set over six models, plus the voice), 2026-12-05:** `dj-agent-spike-models.md`. By the measure the brain is gemma-4-E4B (72% right act, against 50% for granite-4.2-3b on gpud) and the voice is Piper, resident (first audio in 0.19 s, European Portuguese). No model clears S1's 80% bar; every model's main miss is narrating an act instead of taking it.

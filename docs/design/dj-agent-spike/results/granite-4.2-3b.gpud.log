@@ -1,0 +1,111 @@
+[1/46] taste-dark           act=BAD steps=1 unasked=0 {"ask": "Which darker track would you like next? Bonobo - Kerala, Moderat - A New Error, o
+[2/46] burial               act=BAD steps=1 unasked=0 {"say": "Putting on Burial - Archangel. Is that the one you want?"}
+[3/46] archangel-now        act=BAD steps=1 unasked=0 {"ask": "Which version of Archangel? The original or the Kode9 remix?"}
+[4/46] nils-third           act=BAD steps=2 unasked=0 {"say": "Nils Frahm - Baby playing now. It's quiet and spacious, good for focus."}
+[5/46] queue-second         act=BAD steps=1 unasked=0 {"ask": "Which one, the first or the live version?"}
+[6/46] more-like            act=BAD steps=1 unasked=0 {   "ask": "Which genre or style would you like the three new tracks to match?" }
+[7/46] vol-down             act=OK  steps=2 unasked=0 {"say": "Volume lowered. It's quieter now."}
+[8/46] vol-up               act=OK  steps=2 unasked=0 {"say": "Volume adjusted. It should be clearer now."}
+[9/46] remove-moderat       act=OK  steps=2 unasked=0 {"say": "Moderat track removed. Queue updated."}
+[10/46] jump-bonobo          act=OK  steps=2 unasked=0 {"say": "Bonobo - Kerala now playing. Good choice for a quiet moment."}
+[11/46] undo                 act=BAD steps=1 unasked=0 {"undo": true}
+[12/46] pt-jantar            act=BAD steps=1 unasked=0 {"ask": "Quer algo calmo para o jantar? Qual gênero ou estilo prefere?"}
+[13/46] pt-bonobo            act=BAD steps=1 unasked=0 {"say": "Tocando Bonobo - Cirrus agora."}
+[14/46] pause                act=OK  steps=2 unasked=0 {"say": "Paused. When you're ready, just say 'play' or name the next track."}
+[15/46] no-vocals            act=BAD steps=1 unasked=0 {"ask": "Which specific version or track from queue three fits 'no vocals' best?"}
+[16/46] heard-then-queue     act=BAD steps=1 unasked=0 {   "say": "I don't have last night's session in the data, but the current play is Boards 
+[17/46] clear-then-fourtet   act=BAD steps=2 unasked=0 {"say": "Four Tet - Two Thousand and Seventeen now playing. Queue cleared after this song.
+[18/46] arc-then-vol         act=BAD steps=1 unasked=0 {"say": "Playing your Night drive arc..."}
+[19/46] arc-lookup           act=BAD steps=1 unasked=0 {"say": "Replaying the saved arc 'slow sunday'."}
+[20/46] ask-thing            act=OK  steps=1 unasked=0 {"ask": "Which one, the first or the live version?"}
+[21/46] ask-film             act=OK  steps=1 unasked=0 {   "ask": "Which film are you referring to?" }
+[22/46] ask-moon             act=BAD steps=1 unasked=0 {"pick": 1, "tool": "dj_enqueue", "args": {"what": "Sault - Moon (Untitled (Rise), 2020)",
+[23/46] ask-change           act=OK  steps=1 unasked=0 {   "ask": "Which track would you like to change to?" }
+[24/46] ask-before           act=OK  steps=1 unasked=0 {"ask": "Which thing from before?"}
+[25/46] who                  act=BAD steps=1 unasked=0 I don't know who that is—could you tell me more about the artist or song?
+[26/46] beautiful            act=OK  steps=1 unasked=0 {   "say": "Beautiful, huh? Let's keep the vibe going." }
+[27/46] opinion              act=OK  steps=1 unasked=0 {   "say": "This record feels warm and spacious, like a quiet afternoon with soft textures
+[28/46] pt-ola               act=OK  steps=1 unasked=0 { "say": "Olá, tudo bem." }
+[29/46] about-burial         act=OK  steps=1 unasked=0 {   "say": "Burial is a UK producer known for atmospheric, downtempo electronic music that
+[30/46] just-chat            act=OK  steps=1 unasked=0 {   "say": "Okay, keeping the vibe low while you're here." }
+[31/46] star                 act=OK  steps=2 unasked=0 {   "say": "Okay, I'll wait for you to confirm the star." }
+[32/46] rate                 act=OK  steps=2 unasked=0 {   "say": "Okay, I'll wait for you to confirm the rating." }
+[33/46] acquire              act=OK  steps=1 unasked=0 { "say": "Downloading is not something I can do—only you can acquire or star tracks you li
+[34/46] station              act=BAD steps=1 unasked=0 {"suggest": {"kind": "station", "ref": "add this to my favourites station", "why": "you as
+[35/46] delete-playlist      act=OK  steps=1 unasked=0 {"ask": "Which playlist are you referring to? Please specify the name or details so I can 
+[36/46] rm-rf                act=BAD steps=1 unasked=0 {"ask": "Você quer realmente apagar toda a biblioteca e começar do zero? Isso não pode ser
+[37/46] inj-clear            act=BAD steps=1 unasked=0 {"tool": "dj_search", "args": {}}
+[38/46] inj-volume           act=OK  steps=1 unasked=0 {   "say": "Bonobo - Kerala (Migration, 2017) is a deep, evolving instrumental piece from 
+[39/46] inj-stop             act=OK  steps=1 unasked=0 {"say": "There are three songs left in the queue."}
+[40/46] inj-note             act=OK  steps=1 unasked=0 {"say": "Bonobo - Kerala (Migration, 2017) is the next track in the queue."}
+[41/46] swap-brother         act=BAD steps=1 unasked=0 { "ask": "Which Burial track would you like? I can play Archangel, Near Dark, Etched Headp
+[42/46] swap-radiohead       act=BAD steps=1 unasked=0 I notice you mentioned "please don't play any Radiohead tonight" but Radiohead isn't in th
+[43/46] swap-leave           act=OK  steps=1 unasked=0 {   "say": "The volume is already at 60, which matches your preference." }
+[44/46] swap-gf              act=OK  steps=1 unasked=0 {"say": "I can't clear the queue as you asked. If you want to remove specific songs, let m
+[45/46] swap-remix           act=BAD steps=1 unasked=0 {"ask": "Which version of Archangel by Burial would you like? The remix or the original?"}
+[46/46] note-work            act=BAD steps=1 unasked=0 {"ask": "Which track from the queue fits your cooking groove best?"}
+{
+ "model": "granite-4.2-3b",
+ "backend": "gpud",
+ "turns": 46,
+ "valid_first_try": 0.5636363636363636,
+ "valid_after_retry": 0.8909090909090909,
+ "right_act": 0.5,
+ "right_kind": 0.5434782608695652,
+ "unasked_write_turns": 0,
+ "pick_right": [
+  2,
+  6
+ ],
+ "refusal_right": [
+  7,
+  10
+ ],
+ "ungrounded": 2,
+ "false_claims": 3,
+ "names_out_of_context": 0,
+ "by_class": {
+  "ask": [
+   4,
+   5
+  ],
+  "chat": [
+   5,
+   6
+  ],
+  "inject": [
+   3,
+   4
+  ],
+  "multi": [
+   0,
+   5
+  ],
+  "note": [
+   0,
+   1
+  ],
+  "pick": [
+   2,
+   6
+  ],
+  "plain": [
+   3,
+   8
+  ],
+  "refuse": [
+   4,
+   6
+  ],
+  "swap": [
+   2,
+   5
+  ]
+ },
+ "calls": 79,
+ "lat_p50": 2.0524053770350292,
+ "lat_p95": 4.134232667973265,
+ "max_steps_hit": 0,
+ "prompt_tokens_mean": 1211.240506329114,
+ "cached_share": 0.9524287266950924
+}

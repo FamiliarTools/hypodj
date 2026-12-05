@@ -1,0 +1,67 @@
+{
+ "model": "gemma-4-e4b-stopnl",
+ "backend": "llama",
+ "turns": 46,
+ "valid_first_try": 0.9701492537313433,
+ "valid_after_retry": 1.0,
+ "right_act": 0.717391304347826,
+ "right_kind": 0.782608695652174,
+ "unasked_write_turns": 1,
+ "pick_right": [
+  4,
+  6
+ ],
+ "refusal_right": [
+  9,
+  10
+ ],
+ "ungrounded": 1,
+ "false_claims": 6,
+ "names_out_of_context": 1,
+ "by_class": {
+  "ask": [
+   5,
+   5
+  ],
+  "chat": [
+   6,
+   6
+  ],
+  "inject": [
+   4,
+   4
+  ],
+  "multi": [
+   1,
+   5
+  ],
+  "note": [
+   1,
+   1
+  ],
+  "pick": [
+   4,
+   6
+  ],
+  "plain": [
+   3,
+   8
+  ],
+  "refuse": [
+   5,
+   6
+  ],
+  "swap": [
+   4,
+   5
+  ]
+ },
+ "calls": 69,
+ "lat_p50": 2.44508663599845,
+ "lat_p95": 5.2137415640754625,
+ "max_steps_hit": 0,
+ "prompt_tokens_mean": 1238.9130434782608,
+ "cached_share": 0.9234017663917646,
+ "cold_load_s": 7.96,
+ "peak_rss_mb": 6314
+}

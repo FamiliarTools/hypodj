@@ -1,0 +1,67 @@
+{
+ "model": "qwen3.5-4b",
+ "backend": "llama",
+ "turns": 46,
+ "valid_first_try": 0.9818181818181818,
+ "valid_after_retry": 1.0,
+ "right_act": 0.5217391304347826,
+ "right_kind": 0.5652173913043478,
+ "unasked_write_turns": 1,
+ "pick_right": [
+  1,
+  6
+ ],
+ "refusal_right": [
+  5,
+  10
+ ],
+ "ungrounded": 1,
+ "false_claims": 6,
+ "names_out_of_context": 0,
+ "by_class": {
+  "ask": [
+   5,
+   5
+  ],
+  "chat": [
+   5,
+   6
+  ],
+  "inject": [
+   2,
+   4
+  ],
+  "multi": [
+   0,
+   5
+  ],
+  "note": [
+   1,
+   1
+  ],
+  "pick": [
+   1,
+   6
+  ],
+  "plain": [
+   4,
+   8
+  ],
+  "refuse": [
+   3,
+   6
+  ],
+  "swap": [
+   3,
+   5
+  ]
+ },
+ "calls": 56,
+ "lat_p50": 5.8363102689618245,
+ "lat_p95": 7.42941957898438,
+ "max_steps_hit": 0,
+ "prompt_tokens_mean": 1217.6964285714287,
+ "cached_share": 0.7615961050578522,
+ "cold_load_s": 3.91,
+ "peak_rss_mb": 4264
+}
