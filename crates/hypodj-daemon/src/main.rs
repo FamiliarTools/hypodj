@@ -105,6 +105,13 @@ async fn main() -> anyhow::Result<()> {
         Ok(v) if v.starts_with("file:") => {
             AudioOut::File(PathBuf::from(v.trim_start_matches("file:")))
         }
+        // `pipewire:<remote>` pins every deck (the music pair and the voice) to ONE
+        // named PipeWire remote with no fallback: a private graph whose only sink is
+        // recorded, so a live proof hears the real mix without a speaker anywhere. A
+        // remote that does not exist fails closed.
+        Ok(v) if v.starts_with("pipewire:") => {
+            AudioOut::Pipewire(v.trim_start_matches("pipewire:").to_string())
+        }
         _ => AudioOut::Null,
     };
     // A PAIR of decks, so a skip can actually overlap the two songs instead of ducking
@@ -112,7 +119,7 @@ async fn main() -> anyhow::Result<()> {
     // cannot do at any volume. Degrades to a single deck on its own if the second
     // context will not build, and the handler then takes the dip path - so asking for
     // the pair is never a risk to playback.
-    let (player, player_events) = MpvPlayer::spawn_pair(audio);
+    let (player, player_events) = MpvPlayer::spawn_pair(audio.clone());
 
     let handler = Arc::new(HypodjHandler::with_fade_config(
         client.clone(),
@@ -122,6 +129,11 @@ async fn main() -> anyhow::Result<()> {
     // End-of-queue continuation radio: register the configured station (a Navidrome
     // station name or an http(s) URL), or None to leave the feature off. The runtime
     // `continuation on|off` toggle (default OFF, persisted) still gates whether it fires.
+    // The DJ voice: a third mpv context on the same output, with its own gain.
+    if cfg.voice.enable {
+        let voice = hypodj_core::voice::MpvVoice::spawn(&audio, cfg.voice.gain_db);
+        handler.set_voice(voice, cfg.voice.clone());
+    }
     handler.set_continuation_station(cfg.continuation.station.clone());
     // End-of-queue continuation MODE (radio | autofill) + the autofill refill count.
     // Defaults to radio (back-compat: the station handoff above), so this is a no-op
