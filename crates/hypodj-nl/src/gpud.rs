@@ -44,9 +44,13 @@ use crate::llm::{ChatTurn, GenError, LlmBackend};
 pub const MODEL: &str = "granite-4.2-3b";
 /// The protocol version this client speaks in the hello.
 const PROTOCOL: u64 = 1;
-/// The spec's per-part frame limit (1 GiB). A reply of a plan is a few hundred
-/// bytes; the limit only stops a corrupt length from allocating.
-const MAX_PART: usize = 1 << 30;
+/// The most JSON a reply frame may carry (the spec allows 1 GiB per part; this
+/// client does not). A plan reply, `hello` and `status` are a few KB, so 1 MiB is
+/// generous, and it stops a corrupt or hostile length from allocating a gigabyte.
+const MAX_JSON_PART: usize = 1 << 20;
+/// The most binary a reply frame may carry. This client never uses it: it is read
+/// through to a sink (never allocated) and the bound only ends a runaway stream.
+const MAX_BINARY_PART: usize = 16 << 20;
 /// Max tokens one plan may take; the longest plan object is well under this.
 const MAX_TOKENS: u32 = 96;
 /// Ceiling for the whole ask. Measured on bubble-gum (2026-12-01): a warm
@@ -84,18 +88,31 @@ fn write_frame(w: &mut impl Write, j: &Value) -> std::io::Result<()> {
 
 /// Read one frame and return its JSON part; a binary part is read and dropped.
 fn read_frame(r: &mut impl Read) -> std::io::Result<Value> {
+    read_frame_bin(r, false).map(|(j, _)| j)
+}
+
+/// Read one frame: its JSON part and, when `keep`, its binary part (an embedding
+/// reply's f32 LE vectors). Otherwise the binary part is drained and dropped.
+fn read_frame_bin(r: &mut impl Read, keep: bool) -> std::io::Result<(Value, Vec<u8>)> {
     let bad = |m: String| std::io::Error::new(std::io::ErrorKind::InvalidData, m);
     let mut head = [0u8; 8];
     r.read_exact(&mut head)?;
     let jl = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
     let bl = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
-    if jl > MAX_PART || bl > MAX_PART {
-        return Err(bad(format!("frame part over 1 GiB ({jl}, {bl})")));
+    if jl > MAX_JSON_PART || bl > MAX_BINARY_PART {
+        return Err(bad(format!("frame part over the limit ({jl}, {bl})")));
     }
     let mut body = vec![0u8; jl];
     r.read_exact(&mut body)?;
-    std::io::copy(&mut r.take(bl as u64), &mut std::io::sink())?;
-    serde_json::from_slice(&body).map_err(|e| bad(format!("frame JSON: {e}")))
+    let mut bin = Vec::new();
+    if keep {
+        bin.resize(bl, 0);
+        r.read_exact(&mut bin)?;
+    } else {
+        std::io::copy(&mut r.take(bl as u64), &mut std::io::sink())?;
+    }
+    let j = serde_json::from_slice(&body).map_err(|e| bad(format!("frame JSON: {e}")))?;
+    Ok((j, bin))
 }
 
 /// An `error` frame as one line: its kind, and for `busy` the suggested delay.
@@ -109,13 +126,21 @@ fn fail(v: &Value) -> String {
 }
 
 /// The socket path: `$SPIRIVIA_GPU_SOCKET`, else
-/// `$XDG_RUNTIME_DIR/spirivia/gpu.sock` (the spec's default).
-pub fn default_socket() -> PathBuf {
-    if let Some(p) = std::env::var_os("SPIRIVIA_GPU_SOCKET") {
-        return PathBuf::from(p);
+/// `$XDG_RUNTIME_DIR/spirivia/gpu.sock` (the spec's default). `None` when neither
+/// is set to a usable (absolute) path: the client fails closed, with no fallback
+/// to a shared directory such as /tmp where another user could plant a socket.
+pub fn default_socket() -> Option<PathBuf> {
+    socket_from(
+        std::env::var_os("SPIRIVIA_GPU_SOCKET").map(PathBuf::from),
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+    )
+}
+
+fn socket_from(explicit: Option<PathBuf>, runtime_dir: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(p) = explicit.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(p);
     }
-    let run = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    run.join("spirivia/gpu.sock")
+    runtime_dir.filter(|d| d.is_absolute()).map(|d| d.join("spirivia/gpu.sock"))
 }
 
 /// A spirivia-gpud client backend. Holds only the socket path; it connects per
@@ -131,14 +156,15 @@ impl GpudBackend {
         Self { socket, deadline: DEADLINE }
     }
 
-    pub fn from_env() -> Self {
-        Self::new(default_socket())
+    /// `None` when no socket path can be derived from the environment (fail closed).
+    pub fn from_env() -> Option<Self> {
+        default_socket().map(Self::new)
     }
 
     /// `Some` only when the socket exists, so a caller wires the model path only
     /// when gpud is installed and otherwise stays rules-only.
     pub fn open() -> Option<Self> {
-        let b = Self::from_env();
+        let b = Self::from_env()?;
         b.socket.exists().then_some(b)
     }
 
@@ -265,6 +291,82 @@ impl LlmBackend for GpudBackend {
     }
 }
 
+/// The job the meaning search's cost is charged to in gpud's accounting.
+const MEANING_JOB: &str = "hypodj-meaning";
+/// Tokens a query expansion may take: one line of at most a dozen descriptors.
+const EXPAND_TOKENS: u32 = 80;
+/// Texts per `embed_text` request.
+const EMBED_BATCH: usize = 32;
+
+impl GpudBackend {
+    /// One bounded request/response on a fresh connection: hello, `req`, then the
+    /// final `done` frame (JSON and binary), all inside the deadline.
+    fn call(&self, req: &Value) -> Result<(Value, Vec<u8>), String> {
+        let started = Instant::now();
+        let mut s = UnixStream::connect(&self.socket).map_err(|e| format!("gpud {}: {e}", self.socket.display()))?;
+        let left = || -> Result<Duration, String> {
+            match self.deadline.checked_sub(started.elapsed()) {
+                Some(d) if !d.is_zero() => Ok(d),
+                _ => Err(format!("gpud: deadline {:?} passed", self.deadline)),
+            }
+        };
+        let io = |e: std::io::Error| format!("gpud socket after {:?}: {e}", started.elapsed());
+        s.set_write_timeout(Some(left()?)).map_err(|e| e.to_string())?;
+        write_frame(&mut s, &json!({"op": "hello", "version": PROTOCOL})).map_err(io)?;
+        s.set_read_timeout(Some(left()?)).map_err(|e| e.to_string())?;
+        let h = read_frame(&mut s).map_err(io)?;
+        if h["type"] != "hello" || h["version"].as_u64() != Some(PROTOCOL) {
+            return Err(fail(&h));
+        }
+        s.set_write_timeout(Some(left()?)).map_err(|e| e.to_string())?;
+        write_frame(&mut s, req).map_err(io)?;
+        loop {
+            s.set_read_timeout(Some(left()?)).map_err(|e| e.to_string())?;
+            let (r, bin) = read_frame_bin(&mut s, true).map_err(io)?;
+            match r["type"].as_str() {
+                Some("part") => continue,
+                Some("error") => return Err(fail(&r)),
+                Some("done") => return Ok((r, bin)),
+                other => return Err(format!("gpud unexpected frame type {other:?}")),
+            }
+        }
+    }
+}
+
+/// The meaning search's model seam: query expansion on the text model, album and
+/// query vectors on gpud's text embedder. Greedy and seeded like the NL ask, so the
+/// same query spells out the same way.
+impl hypodj_core::meaning::Brain for GpudBackend {
+    fn generate(&self, system: &str, user: &str) -> Result<String, String> {
+        let req = json!({
+            "op": "generate",
+            "job": MEANING_JOB,
+            "model": MODEL,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "max_tokens": EXPAND_TOKENS,
+            "temperature": 0.0,
+            "seed": SEED,
+            "stop": ["\n"],
+        });
+        let (d, _) = self.call(&req)?;
+        d["text"].as_str().map(str::to_string).ok_or_else(|| "gpud done frame without text".to_string())
+    }
+
+    fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+        let mut out = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(EMBED_BATCH) {
+            let (d, bin) = self.call(&json!({"op": "embed_text", "job": MEANING_JOB, "texts": chunk}))?;
+            let dim = d["dim"].as_u64().unwrap_or(0) as usize;
+            if dim == 0 || bin.len() != dim * 4 * chunk.len() {
+                return Err(format!("gpud embed_text: {} bytes for {} texts of dim {dim}", bin.len(), chunk.len()));
+            }
+            let v: Vec<f32> = bin.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            out.extend(v.chunks(dim).map(<[f32]>::to_vec));
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,6 +413,28 @@ mod tests {
             write_frame(&mut s, &reply).unwrap();
             req
         })
+    }
+
+    #[test]
+    fn no_socket_path_without_a_runtime_dir_and_never_tmp() {
+        let rt = |s: &str| Some(PathBuf::from(s));
+        assert_eq!(socket_from(None, None), None);
+        assert_eq!(socket_from(None, rt("relative/run")), None);
+        assert_eq!(socket_from(rt(""), None), None);
+        assert_eq!(socket_from(None, rt("/run/user/1000")), rt("/run/user/1000/spirivia/gpu.sock"));
+        assert_eq!(socket_from(rt("/x/gpu.sock"), rt("/run/user/1000")), rt("/x/gpu.sock"));
+    }
+
+    #[test]
+    fn oversized_frame_parts_are_refused_before_allocating() {
+        let mut head = Vec::new();
+        head.extend_from_slice(&((MAX_JSON_PART as u32) + 1).to_le_bytes());
+        head.extend_from_slice(&0u32.to_le_bytes());
+        assert!(read_frame(&mut head.as_slice()).is_err());
+        let mut head = Vec::new();
+        head.extend_from_slice(&2u32.to_le_bytes());
+        head.extend_from_slice(&((MAX_BINARY_PART as u32) + 1).to_le_bytes());
+        assert!(read_frame(&mut head.as_slice()).is_err());
     }
 
     #[test]

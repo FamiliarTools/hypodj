@@ -87,6 +87,11 @@ pub enum Req {
     /// and stage one routes into an unbounded paging path that a broad query can
     /// keep busy. Isolated, a slow query is a slow query, not a broken player.
     Find(String),
+    /// A `meaning <q>` lookup behind the `/` jump: which albums carry the query in
+    /// their metadata and which are close to what it means. Sent on every edit of
+    /// the `/` line and DEBOUNCED by its worker (only the query standing after a
+    /// quiet pause is asked), because the related half asks the local model.
+    Meaning(String),
     /// `info <uri>` for the row the card is opening on, run on the DEDICATED info
     /// socket for the identical reason `Find` has one: the command socket is strictly
     /// FIFO, so a detail lookup that waits on Navidrome would head-of-line-block every
@@ -192,6 +197,8 @@ pub enum RespKind {
     /// TARGETED at the screen rather than collapsing into a targetless Banner that
     /// the very next keypress wipes.
     Find { query: String, result: Result<FindHits, String> },
+    /// A `meaning` answer, carrying the query it answers for the same echo gate.
+    Meaning { query: String, result: Result<crate::meaning::MeaningHits, String> },
 }
 
 /// The handles the render thread keeps to talk to (and tear down) the workers.
@@ -288,10 +295,34 @@ pub fn spawn(host: &str, port: u16) -> Result<Workers, MpdError> {
     let (info_tx, info_rx) = mpsc::channel::<Req>();
     let (more_tx, more_rx) = mpsc::channel::<Req>();
     let (find_tx, find_rx) = mpsc::channel::<Req>();
+    // `find_tx` carries both library queries and `/` meaning lookups; a router splits
+    // them so a slow model answer never queues in front of a Find (or the reverse).
+    let (find_only_tx, find_only_rx) = mpsc::channel::<Req>();
+    let (meaning_tx, meaning_rx) = mpsc::channel::<String>();
+    thread::spawn(move || {
+        while let Ok(req) = find_rx.recv() {
+            let sent = match req {
+                Req::Meaning(q) => meaning_tx.send(q).is_ok(),
+                Req::Shutdown => {
+                    let _ = find_only_tx.send(Req::Shutdown);
+                    break;
+                }
+                other => find_only_tx.send(other).is_ok(),
+            };
+            if !sent {
+                break;
+            }
+        }
+    });
     {
         let in_tx = in_tx.clone();
         let host = host.to_string();
-        thread::spawn(move || find_worker(find_rx, in_tx, &host, port));
+        thread::spawn(move || find_worker(find_only_rx, in_tx, &host, port));
+    }
+    {
+        let in_tx = in_tx.clone();
+        let host = host.to_string();
+        thread::spawn(move || meaning_worker(meaning_rx, in_tx, &host, port));
     }
     {
         let host = host.to_string();
@@ -834,6 +865,7 @@ fn handle_req(conn: &mut MpdConn, tx: &Sender<Inbound>, cc: &Sender<Req>, epoch:
         Req::Cc { .. } => false,
         // Never reaches the command socket: the render thread routes it to find_tx.
         Req::Find(_) => false,
+        Req::Meaning(_) => false,
         Req::Load(name) => match conn.command(&format!("load {}", quote_arg(&name))) {
             Ok(_) => refresh_after(conn, tx, epoch),
             Err(MpdError::Ack(m)) => {
@@ -1218,6 +1250,39 @@ fn find_worker(rx: Receiver<Req>, tx: Sender<Inbound>, host: &str, port: u16) {
         // checked where the response is folded.
         let kind = RespKind::Find { query, result };
         if tx.send(Inbound::Resp { epoch: u64::MAX, kind }).is_err() {
+            break;
+        }
+    }
+}
+
+/// How long the `/` line must stand still before its meaning is asked. Typing
+/// "interstellar" asks once, not twelve times; a pause shorter than this is a
+/// keystroke gap, not a question.
+const MEANING_QUIET: Duration = Duration::from_millis(450);
+/// The meaning reply can wait on the local model (a cold load is seconds), so its
+/// read waits this long instead of the 5 s command timeout.
+const MEANING_WAIT: Duration = Duration::from_secs(40);
+
+/// The meaning worker: debounce to the latest query, then one short-lived socket per
+/// ask. Never the command socket, for the same reasons as `find_worker`.
+fn meaning_worker(rx: Receiver<String>, tx: Sender<Inbound>, host: &str, port: u16) {
+    while let Ok(mut query) = rx.recv() {
+        // Absorb the rest of the burst: only the query that stood still is asked.
+        loop {
+            match rx.recv_timeout(MEANING_QUIET) {
+                Ok(q) => query = q,
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+        let result = MpdConn::connect(host, port)
+            .map_err(|_| "could not reach the daemon".to_string())
+            .and_then(|mut c| match c.command_waiting(&format!("meaning {}", quote_arg(&query)), MEANING_WAIT) {
+                Ok(pairs) => Ok(crate::meaning::parse(&pairs)),
+                Err(MpdError::Ack(m)) => Err(map_ack_reason(&m)),
+                Err(_) => Err("meaning timed out".to_string()),
+            });
+        if tx.send(Inbound::Resp { epoch: u64::MAX, kind: RespKind::Meaning { query, result } }).is_err() {
             break;
         }
     }

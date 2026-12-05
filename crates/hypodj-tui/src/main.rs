@@ -13,6 +13,7 @@ mod album_color;
 mod art;
 mod find;
 mod keymap;
+mod meaning;
 mod menu;
 mod pump;
 mod sigil;
@@ -421,6 +422,11 @@ fn dispatch(
             Intent::Find(query) => {
                 let _ = find_tx.send(Req::Find(query));
             }
+            // The same dedicated socket family; its router hands it to the debounced
+            // meaning worker. Not a mutation either.
+            Intent::Meaning(query) => {
+                let _ = find_tx.send(Req::Meaning(query));
+            }
             // Its own socket, never the FIFO command socket: a detail lookup that waits
             // on Navidrome must not head-of-line-block the refreshes that keep
             // now-playing alive.
@@ -794,6 +800,13 @@ fn apply_resp(tx: &Sender<Req>, state: &mut TuiState, kind: RespKind) {
         // last one may be allowed to paint. Same guarantee as a generation counter,
         // no new plumbing, and the degenerate case (the same query twice) is
         // harmless because the two answers are identical.
+        // A failed meaning ask leaves the jump literal-only; it says why only through
+        // the absence of related rows, because the `/` line is mid-typing.
+        RespKind::Meaning { query, result } => {
+            if let Ok(hits) = result {
+                state.fold_meaning(query, hits);
+            }
+        }
         RespKind::Find { query, result } => {
             let awaited = matches!(&state.find.phase, crate::find::Phase::Loading(q) if *q == query);
             if !awaited {
@@ -1212,8 +1225,8 @@ fn write_feedback(
         os: Context::os_name(std::fs::read_to_string("/etc/os-release").ok().as_deref(), std::env::consts::OS),
         layout: terminal.size().ok().map(|s| format!("{}x{}", s.width, s.height)),
     };
-    let file = std::env::temp_dir().join(format!("hypodj-feedback-{}.txt", std::process::id()));
-    std::fs::write(&file, feedback::template(&ctx)).map_err(|e| format!("could not write the draft: {e}"))?;
+    let draft = feedback::Draft::create(&feedback::template(&ctx))
+        .map_err(|e| format!("could not write the draft: {e}"))?;
     // Hand the terminal to the editor, then take it back whatever happened.
     let _ = disable_raw_mode();
     let _ = terminal.backend_mut().execute(LeaveAlternateScreen);
@@ -1223,14 +1236,14 @@ fn write_feedback(
         .arg("-c")
         .arg(format!("{editor} \"$1\""))
         .arg("sh")
-        .arg(&file)
+        .arg(draft.path())
         .status();
     let _ = enable_raw_mode();
     let _ = terminal.backend_mut().execute(EnterAlternateScreen);
     let _ = terminal.clear();
     sixels.invalidate();
-    let saved = std::fs::read_to_string(&file);
-    let _ = std::fs::remove_file(&file);
+    let saved = draft.read();
+    drop(draft);
     let saved = match (status, saved) {
         (Ok(s), Ok(t)) if s.success() => t,
         _ => return Err("the editor did not finish; nothing was sent".to_string()),

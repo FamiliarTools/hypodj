@@ -886,6 +886,62 @@ fn hit_style() -> Style {
     Style::default().underline().bold()
 }
 
+/// A searched row's label. A label hit underlines the matched text as it always
+/// did. A row that matched on metadata the label does not show (its genre, label,
+/// album, a track inside it) is underlined whole but not bold: literal, just not
+/// here. A RELATED row (close in meaning, not literally matched) is italic and
+/// never underlined, so "it says so" and "it is like that" never look alike.
+fn search_spans(
+    label: &str,
+    query: &str,
+    base: Style,
+    hit: Style,
+    class: Option<crate::meaning::RowMatch>,
+) -> Vec<Span<'static>> {
+    use crate::meaning::RowMatch;
+    match class {
+        Some(RowMatch::Meta) => vec![Span::styled(label.to_string(), base.underline())],
+        Some(RowMatch::Related(_)) => vec![Span::styled(label.to_string(), base.add_modifier(ratatui::style::Modifier::ITALIC))],
+        _ => match_spans(label, query, base, hit),
+    }
+}
+
+/// The class of row `i` when `classes` describes the list being drawn.
+fn class_at(classes: &[Option<crate::meaning::RowMatch>], len: usize, i: usize) -> Option<crate::meaning::RowMatch> {
+    if classes.len() == len { classes.get(i).copied().flatten() } else { None }
+}
+
+/// The `/` line's right-hand account of what matched: how many rows here say it
+/// literally, how many are only related, and what the query was taken to mean.
+fn search_summary(state: &TuiState) -> Option<String> {
+    use crate::meaning::RowMatch;
+    let q = state.input.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let classes = state.row_classes();
+    let lit = classes.iter().filter(|c| c.is_some_and(RowMatch::literal)).count();
+    let rel = classes.iter().filter(|c| matches!(c, Some(RowMatch::Related(_)))).count();
+    let mut s = format!("{lit} literal");
+    if rel > 0 {
+        s.push_str(&format!(", {rel} related (italic)"));
+    }
+    if let Some(h) = state.meaning_for(&state.input) {
+        // Library-wide: what the daemon found that this list is not showing.
+        let elsewhere = h.rows.len();
+        if lit + rel == 0 && elsewhere > 0 {
+            let first = &h.rows[0];
+            s.push_str(&format!(" - not in this list; library: {} ({})", first.album, first.why));
+        }
+        if let Some(e) = &h.expansion {
+            s.push_str(&format!(" - read as: {e}"));
+        } else if h.related != "ok" && !h.related.is_empty() {
+            s.push_str(&format!(" - related {}", h.related));
+        }
+    }
+    Some(s)
+}
+
 /// The view line: the five view names on the left, the server word on the right
 /// ("server online", "server unreachable", "no network"), because reachability
 /// decides what every other surface can do.
@@ -3904,6 +3960,7 @@ fn render_queue(f: &mut Frame, area: ratatui::layout::Rect, state: &TuiState) {
     f.render_widget(Paragraph::new(Line::from(Span::styled(title, Style::default().quiet()))), head);
     let current = state.now.song;
     let query = state.highlight_query();
+    let classes = state.row_classes();
     let width = area.width as usize;
     let mut items: Vec<ListItem> = state
         .queue
@@ -3938,7 +3995,7 @@ fn render_queue(f: &mut Frame, area: ratatui::layout::Rect, state: &TuiState) {
                 None => label,
             };
             let mut spans = vec![Span::styled(lead.clone(), base)];
-            spans.extend(match_spans(&label, query, base, hit_style()));
+            spans.extend(search_spans(&label, query, base, hit_style(), class_at(&classes, n, i)));
             if let Some(w) = avail {
                 push_column(&mut spans, text_cells(&lead) + text_cells(&label), w, width);
             }
@@ -4043,6 +4100,7 @@ fn render_browse(
     let album_map = if markers { state.queued_by_album() } else { Default::default() };
     let queued_uris = if markers { state.queued_uris() } else { Default::default() };
     let down = state.server_down();
+    let classes = state.row_classes();
     let items: Vec<ListItem> = browse
         .rows
         .iter()
@@ -4062,7 +4120,7 @@ fn render_browse(
                 queued_uris.contains(&r.uri).then(|| "queued".to_string())
             };
             let mut spans = vec![Span::styled("  ", base)];
-            spans.extend(match_spans(&r.label, query, base, hit_style()));
+            spans.extend(search_spans(&r.label, query, base, hit_style(), class_at(&classes, browse.rows.len(), i)));
             // An album row says whether it plays offline, as a right-aligned column.
             // No trailing `/` on directories: that was the filesystem speaking.
             if let Some(words) = album_facts(availability_words(browse, r), queued, width / 2) {
@@ -4649,7 +4707,17 @@ fn render_command(f: &mut Frame, area: ratatui::layout::Rect, state: &TuiState) 
     }
     let line: Line = match state.mode {
         Mode::Command => Line::from(format!("> {}", state.input)),
-        Mode::Search => Line::from(format!("/{}", state.input)),
+        Mode::Search => {
+            let head = format!("/{}", state.input);
+            let mut spans = vec![Span::raw(head.clone())];
+            if let Some(sum) = search_summary(state) {
+                let room = (area.width as usize).saturating_sub(text_cells(&head) + 3);
+                if room > 8 {
+                    spans.push(Span::styled(format!("   {}", ellipsize_cells(&sum, room)), Style::default().quiet()));
+                }
+            }
+            Line::from(spans)
+        }
         // Confirm's detail lives in the popup; keep the bar blank so it never grows.
         Mode::Confirm => Line::from(""),
         Mode::Normal => match &state.status_msg {
@@ -4922,6 +4990,8 @@ fn render_find(f: &mut Frame, area: Rect, state: &TuiState) {
     let start =
         crate::state::scroll_offset(find.selected, find.hits.rows.len(), height, find.offset.get());
     find.offset.set(start);
+    let classes = state.row_classes();
+    let n = find.hits.rows.len();
     let lines: Vec<Line> = find
         .hits
         .rows
@@ -4930,7 +5000,14 @@ fn render_find(f: &mut Frame, area: Rect, state: &TuiState) {
         .skip(start)
         .take(height)
         .map(|(i, row)| {
-            find_row_line(row, (i == find.selected).then(|| sel(state)), stale, inner.width, state.highlight_query())
+            find_row_line(
+                row,
+                (i == find.selected).then(|| sel(state)),
+                stale,
+                inner.width,
+                state.highlight_query(),
+                class_at(&classes, n, i),
+            )
         })
         .collect();
     f.render_widget(Paragraph::new(lines), inner);
@@ -4945,6 +5022,7 @@ fn find_row_line(
     stale: bool,
     width: u16,
     query: &str,
+    class: Option<crate::meaning::RowMatch>,
 ) -> Line<'static> {
     let gutter = format!("{}{} ", row.kind.sigil(), ' ');
     let width = width as usize;
@@ -4960,7 +5038,7 @@ fn find_row_line(
     // matched - the same treatment the browse lists already give a `/` search.
     let hit = style.underline();
     let mut spans = vec![Span::styled(gutter, style)];
-    spans.extend(match_spans(&label, query, style, hit));
+    spans.extend(search_spans(&label, query, style, hit, class));
     spans.push(Span::styled(format!("{}{trailer}", " ".repeat(pad)), style));
     Line::from(spans)
 }

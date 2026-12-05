@@ -105,6 +105,20 @@ pub struct Album {
     /// Whether the current user has starred the album (wire `starred` timestamp,
     /// boolean here, as on `Artist`).
     pub starred: bool,
+    /// The OpenSubsonic descriptive tags beyond the single `genre`: record labels,
+    /// every genre, moods and release types. Carried for the `meaning` search
+    /// ([`crate::meaning`]), which matches on what the library actually says about
+    /// an album. Empty on a plain-Subsonic server and on rows built from song hits.
+    pub tags: AlbumTags,
+}
+
+/// See [`Album::tags`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AlbumTags {
+    pub labels: Vec<String>,
+    pub genres: Vec<String>,
+    pub moods: Vec<String>,
+    pub release_types: Vec<String>,
 }
 
 /// A library track.

@@ -229,10 +229,10 @@ pub const KEYMAP: &[Binding] = &[
     Binding { matchers: &[Code(KeyCode::Enter)], keys: "enter", group: Browse, scope: Scope::Global, act: PlaySel, help: "play the selection" },
     Binding { matchers: &[Char(' ')], keys: "space", group: Browse, scope: Scope::Browse, act: Enqueue, help: "enqueue the selected row" },
     Binding { matchers: &[Char('d'), Code(KeyCode::Delete)], keys: "d / del", group: Browse, scope: Scope::Queue, act: RemoveSel, help: "remove the selected track from the queue" },
-    Binding { matchers: &[Char('l'), Code(KeyCode::Right)], keys: "l / right", group: Browse, scope: Scope::Browse, act: BrowseIn, help: "drill into a directory" },
+    Binding { matchers: &[Char('l'), Char('L'), Code(KeyCode::Right)], keys: "l / L / right", group: Browse, scope: Scope::Browse, act: BrowseIn, help: "drill into a directory" },
     Binding { matchers: &[Char('o')], keys: "o", group: Browse, scope: Scope::Global, act: Menu, help: "context menu for this row (open is item 1)" },
     Binding { matchers: &[Char('O')], keys: "O", group: Browse, scope: Scope::Global, act: MenuCurrent, help: "context menu for the playing track" },
-    Binding { matchers: &[Char('h'), Code(KeyCode::Left), Code(KeyCode::Esc)], keys: "h / left / esc", group: Browse, scope: Scope::Browse, act: BrowseBack, help: "back out one browse level" },
+    Binding { matchers: &[Char('h'), Char('H'), Code(KeyCode::Left), Code(KeyCode::Esc)], keys: "h / H / left / esc", group: Browse, scope: Scope::Browse, act: BrowseBack, help: "back out one browse level" },
     // Favorites.
     Binding { matchers: &[Char('s')], keys: "s", group: Favorites, scope: Scope::Global, act: FavSelected, help: "star the selected row" },
     Binding { matchers: &[Ctrl('s')], keys: "C-s", group: Favorites, scope: Scope::Global, act: FavCurrent, help: "star the playing track" },

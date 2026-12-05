@@ -8490,6 +8490,7 @@ content_type = "audio/flac"
         // How a partly-resident artist chooses what to keep: their RECENT work, which
         // is the "keep me current with them" reading of a standing subscription.
         let al = |id: &str, created: Option<&str>, year: Option<u32>| Album {
+            tags: Default::default(),
             id: crate::model::AlbumId(id.to_string()),
             name: format!("al-{id}"),
             artist: "ar".into(),
@@ -9994,6 +9995,7 @@ content_type = "audio/flac"
 
     fn album(id: &str, song_count: u32, created: Option<&str>) -> Album {
         Album {
+            tags: Default::default(),
             id: AlbumId(id.to_string()),
             name: format!("al-{id}"),
             artist: "ar".into(),

@@ -140,6 +140,10 @@ let
   # opens the real device. Default null so the service never grabs the speakers
   # while mopidy runs.
   audioEnv = "HYPODJ_AUDIO=${cfg.audio}";
+  # HYPODJ_SIMILAR_ON: the opt-in for similar sources that send data off the
+  # machine. Absent unless `similar.listenbrainz` is set, so by default nothing
+  # about the playing song leaves the machine.
+  similarEnv = lib.optional cfg.similar.listenbrainz "HYPODJ_SIMILAR_ON=listenbrainz";
 
   # ---- NixOS systemd.services.hypodj ----
   nixosService = {
@@ -155,7 +159,7 @@ let
 
     serviceConfig = {
       # Foreground long-running process; no sd_notify -> Type=simple (default).
-      Environment = [ audioEnv ];
+      Environment = [ audioEnv ] ++ similarEnv;
       ExecStartPre = execStartPre;
       ExecStart = "${pkgs.runtimeShell} -c ${lib.escapeShellArg execStart}";
 
@@ -219,7 +223,7 @@ let
     };
     Service = {
       # Type=simple (default): foreground process, no sd_notify.
-      Environment = [ audioEnv "RUNTIME_CONFIG=%t/hypodj/config.toml" ];
+      Environment = [ audioEnv "RUNTIME_CONFIG=%t/hypodj/config.toml" ] ++ similarEnv;
       ExecStartPre = execStartPre;
       ExecStart = "${pkgs.runtimeShell} -c ${lib.escapeShellArg execStart}";
       RuntimeDirectory = "hypodj";
@@ -256,6 +260,15 @@ let
   # server itself (`source.library`, `--library`). It only READS audio and only
   # WRITES the features dir, which the daemon re-reads when its mtime moves.
   fcfg = cfg.features;
+  # "3G" / "512M" / "4096K" / "100" as bytes; null for anything else (a decimal,
+  # a percentage, `infinity`), where the size assertions simply do not apply.
+  memBytes = s:
+    let m = builtins.match "([0-9]+)([KMGkmg]?)" s;
+    in if m == null then null
+       else
+         let n = lib.toIntBase10 (builtins.elemAt m 0);
+             u = lib.toLower (builtins.elemAt m 1);
+         in n * (if u == "k" then 1024 else if u == "m" then 1048576 else if u == "g" then 1073741824 else 1);
   lib' = fcfg.source.library;
   isLibrary = lib' != null;
   pullOn = fcfg.pull.url != null;
@@ -284,7 +297,9 @@ let
       [ "--store" storeDir ];
   mirArgs =
     [ "${cfg.package}/bin/hypodj-mir" ] ++ sourceArgs ++ [ "--out" featuresDir
-      "--jobs" (toString fcfg.jobs) ]
+      "--jobs" (toString fcfg.jobs)
+      "--worker-memory" fcfg.workerMemory
+      "--max-track-seconds" (toString fcfg.maxTrackSeconds) ]
     ++ lib.optionals fcfg.models [
       "--models" "${fcfg.modelsPackage}"
       "--tf-python" "${fcfg.tfPython}/bin/python3"
@@ -303,6 +318,12 @@ let
     CPUQuota = fcfg.cpuQuota;
     MemoryHigh = fcfg.memoryHigh;
     MemoryMax = fcfg.memoryMax;
+    # A worker the kernel kills inside this cgroup must cost that one track, not the
+    # whole batch (systemd's default, `stop`, would end the unit).
+    OOMPolicy = "continue";
+  } // lib.optionalAttrs (fcfg.memorySwapMax != null) {
+    MemorySwapMax = fcfg.memorySwapMax;
+  } // {
     # The TF helper sizes its thread pool from the affinity mask; hypodj-mir
     # narrows it per worker, this caps the whole tree.
     Environment = [ "HYPODJ_AUDIO=null" ];
@@ -432,6 +453,21 @@ in
       '';
     };
 
+    similar.listenbrainz = mkOption {
+      type = types.bool;
+      default = false;
+      example = true;
+      description = ''
+        Opt in to ListenBrainz as a "songs like this" source (maps to
+        HYPODJ_SIMILAR_ON=listenbrainz). OFF by default: hypodj is local-first and
+        sends nothing off the machine unless you ask. When on, and only when the
+        Navidrome similar list and the local audio-embedding lookup both come up
+        empty, the MusicBrainz ids of the playing recording and its artist (no
+        account, no listening history) are sent to labs.api.listenbrainz.org over
+        HTTPS, and the answer is cached under the state directory.
+      '';
+    };
+
     searchProvider = {
       enable = mkEnableOption ''
         the GNOME Shell search provider (type "next song", "louder" or an album
@@ -499,6 +535,35 @@ in
           (free cores, MemAvailable) before every track, so this is only the cap.
         '';
       };
+      workerMemory = mkOption {
+        type = types.strMatching "[1-9][0-9]*([.][0-9]+)?[KMGkmg]?";
+        default = "3G";
+        example = "2G";
+        description = ''
+          Hard memory budget per analysis worker (resident set plus swap, e.g.
+          `3G`). hypodj-mir polls each child and kills it, recording a
+          `<id>.fail` so the track is not retried every night, the moment it
+          passes this. It is also what admission assumes per worker. A TF worker
+          The classic extractor measured 0.8 MiB per second of audio (2.9 GiB for an
+          hour); the TF helper 1.1 GiB plus 0.2 MiB per second. 3G takes everything
+          up to `maxTrackSeconds` and fits well under a 5G unit.
+          At least 64M (refused at start). For whole-number sizes it is asserted
+          that this plus 512M of slack fits under `memoryMax`; the batch also admits
+          only as many workers as the unit's cgroup has room for.
+        '';
+      };
+      maxTrackSeconds = mkOption {
+        type = types.ints.positive;
+        default = 2700;
+        description = ''
+          The longest track (seconds) analysed at all; a longer one is recorded as
+          `too_long` and skipped before any extractor loads it. The classic
+          extractor costs about 0.8 MiB per second of audio against
+          `workerMemory`, so raise this and `workerMemory` together (docs/mir.md).
+          The learned heads read at most 7200 s of audio of any track, in evenly
+          spaced segments.
+        '';
+      };
       cpuQuota = mkOption {
         type = types.str;
         default = "200%";
@@ -506,13 +571,19 @@ in
       };
       memoryHigh = mkOption {
         type = types.str;
-        default = "3G";
-        description = "systemd MemoryHigh (reclaim pressure starts here).";
+        default = "4G";
+        description = "systemd MemoryHigh (reclaim pressure starts here). Keep it above `workerMemory`, or a worker is throttled before the batch's own cap can act.";
+      };
+      memorySwapMax = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "1G";
+        description = "systemd MemorySwapMax for the batch. null leaves swap unlimited; set it so a worker the poll catches late cannot push gigabytes to swap.";
       };
       memoryMax = mkOption {
         type = types.str;
-        default = "4G";
-        description = "systemd MemoryMax (hard cap; a TF worker peaks at about 1.4 to 2.1 GiB).";
+        default = "5G";
+        description = "systemd MemoryMax (hard cap on the whole batch tree; at least `workerMemory`, the per-worker cap hypodj-mir itself enforces; it admits only as many workers as fit under this).";
       };
       storeDir = mkOption {
         type = types.nullOr types.str;
@@ -644,6 +715,18 @@ in
   # the shared-state bug (each prunes what the other wrote).
   (mkIf (fcfg.enable || pullOn || fcfg.publish.enable) {
     assertions = [
+      {
+        # Admission honours memory.high too: a worker must fit under it.
+        assertion = !fcfg.enable || memBytes fcfg.workerMemory == null || memBytes fcfg.memoryHigh == null
+          || memBytes fcfg.workerMemory + 536870912 <= memBytes fcfg.memoryHigh;
+        message = "services.hypodj.features: workerMemory (${fcfg.workerMemory}) plus 512M of slack must fit under memoryHigh (${fcfg.memoryHigh}), or no worker could ever start.";
+      }
+      {
+        # The batch process and the page cache of the tracks it reads need room too.
+        assertion = !fcfg.enable || memBytes fcfg.workerMemory == null || memBytes fcfg.memoryMax == null
+          || memBytes fcfg.workerMemory + 536870912 <= memBytes fcfg.memoryMax;
+        message = "services.hypodj.features: workerMemory (${fcfg.workerMemory}) plus 512M of slack must fit under memoryMax (${fcfg.memoryMax}), or no worker could ever start.";
+      }
       {
         assertion = !(fcfg.enable && pullOn);
         message = "services.hypodj.features: enable (the local batch) and pull.url both write ${featuresDir}; set one.";

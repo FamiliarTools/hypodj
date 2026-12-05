@@ -112,20 +112,22 @@ pub fn feedback(mut conn: Option<MpdConn>, words: &[String]) -> bool {
         eprintln!("djc: set $EDITOR (or $VISUAL) to write feedback");
         return false;
     };
-    let file = std::env::temp_dir().join(format!("hypodj-feedback-{}.txt", std::process::id()));
-    if let Err(e) = std::fs::write(&file, feedback::template(&ctx)) {
-        eprintln!("djc: could not write the draft: {e}");
-        return false;
-    }
+    let draft = match feedback::Draft::create(&feedback::template(&ctx)) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("djc: could not write the draft: {e}");
+            return false;
+        }
+    };
     // Run through sh so an EDITOR with arguments (`code --wait`) works, as git does.
     let status = std::process::Command::new("sh")
         .arg("-c")
         .arg(format!("{editor} \"$1\""))
         .arg("sh")
-        .arg(&file)
+        .arg(draft.path())
         .status();
-    let saved = std::fs::read_to_string(&file);
-    let _ = std::fs::remove_file(&file);
+    let saved = draft.read();
+    drop(draft);
     let saved = match (status, saved) {
         (Ok(s), Ok(t)) if s.success() => t,
         _ => {

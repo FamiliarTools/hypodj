@@ -176,6 +176,12 @@ pub enum MpdCommand {
     /// Carries ALL positional args so dispatch can ACK an arity error truthfully;
     /// the parser stays dumb and never silently joins them into a query.
     SearchAll(Vec<String>),
+    /// `meaning <query>` -> the albums whose METADATA carries the query (literal,
+    /// beyond names: genre, label, mood, composer, year, track titles, comments) and
+    /// then the albums close to what it MEANS (related), each tagged `X-Match:
+    /// literal|related` with an `X-Why`. See [`crate::meaning`]. Exactly one
+    /// positional argument, like `searchall`.
+    Meaning(Vec<String>),
     /// `findadd <filter...>` (exact) / `searchadd <filter...>`
     /// (case-insensitive substring) -> the same Subsonic search3 + client-side
     /// tag post-filter as [`MpdCommand::Find`]/[`MpdCommand::Search`], but every
@@ -1742,6 +1748,7 @@ pub fn parse(line: &str) -> MpdCommand {
         // search3 already accepts artist_offset/album_offset that subsonic.rs
         // declines to pass.
         "searchall" => MpdCommand::SearchAll(args.clone()),
+        "meaning" => MpdCommand::Meaning(args.clone()),
         "findadd" => MpdCommand::FindAdd(parse_filter(&args)),
         "searchadd" => MpdCommand::SearchAdd(parse_filter(&args)),
         // count takes the same `TAG VALUE ...` filters as find, optionally

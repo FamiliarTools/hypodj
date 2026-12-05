@@ -1,0 +1,1 @@
+{"$schema":"https://rms.api.bbc.co.uk/docs/swagger.json#/definitions/NetworkResponse","type":"network","id":"bbc_1xtra","coverage":"national","key":"1xtra","short_title":"Radio 1Xtra","long_title":"BBC Radio 1Xtra","default_service_id":"bbc_1xtra","services":[{"type":"service","id":"bbc_1xtra","pid":"p00fzl64","short_title":"Radio 1Xtra"}]}

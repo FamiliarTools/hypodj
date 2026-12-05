@@ -228,6 +228,7 @@ fn albums_of(songs: &[&Song], held: &HashSet<&str>) -> (Vec<Row>, u32) {
             .or_insert_with(|| {
                 (
                     Album {
+                        tags: Default::default(),
                         id: id.clone(),
                         name: s.album.clone().unwrap_or_else(|| "(no album)".to_string()),
                         artist: s.artist.clone().unwrap_or_default(),

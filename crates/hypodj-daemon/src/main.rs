@@ -30,7 +30,11 @@ ARGS:
 
 ENV:
     HYPODJ_AUDIO    \"null\" (default, headless ao=null) or \"device\" (real output)
+    HYPODJ_SIMILAR_ON   opt in to a similar source that sends ids off the machine:
+                        listenbrainz (OFF by default; sends MusicBrainz ids to
+                        labs.api.listenbrainz.org)
     HYPODJ_SIMILAR_OFF  similar sources to skip: navidrome,embedding,listenbrainz
+                        (wins over HYPODJ_SIMILAR_ON)
     RUST_LOG        tracing filter (default: info)
 
 OPTIONS:
@@ -220,6 +224,13 @@ async fn main() -> anyhow::Result<()> {
         // `llm-gpud` builds ask the shared spirivia-gpud worker; it holds the
         // model, so the daemon loads nothing. Wired when its socket exists
         // (socket activation starts the worker on the first ask).
+        // The meaning search asks the same gpud for query expansion and text
+        // embeddings; unwired, it stays literal only.
+        #[cfg(feature = "llm-gpud")]
+        if let Some(b) = hypodj_nl::gpud::GpudBackend::open() {
+            handler.set_meaning_brain(Arc::new(b));
+            tracing::info!("meaning search: spirivia-gpud");
+        }
         #[cfg(feature = "llm-gpud")]
         let model = match hypodj_nl::gpud::GpudBackend::open() {
             Some(b) => {
@@ -227,7 +238,7 @@ async fn main() -> anyhow::Result<()> {
                 Some(Box::new(hypodj_nl::LlmTranslator::new(b)) as Box<dyn Translator>)
             }
             None => {
-                tracing::warn!("spirivia-gpud socket absent; NL stays rules-only");
+                tracing::warn!("spirivia-gpud socket absent (or neither SPIRIVIA_GPU_SOCKET nor XDG_RUNTIME_DIR set); NL stays rules-only");
                 None
             }
         };
@@ -326,18 +337,30 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // THE SIMILAR LADDER (hypodj_core::similar): rung 3 is ListenBrainz, cached per
-    // seed under <state_dir>/listenbrainz. HYPODJ_SIMILAR_OFF switches rungs off
-    // (`navidrome`, `embedding`, `listenbrainz`), e.g. to keep seeds off the network.
+    // seed under <state_dir>/listenbrainz. It is the one rung that sends data off the
+    // machine (a MusicBrainz id per ask), so it is OFF unless HYPODJ_SIMILAR_ON names
+    // it. HYPODJ_SIMILAR_OFF switches rungs off (`navidrome`, `embedding`,
+    // `listenbrainz`) and wins over the opt-in.
     let (off, unknown) =
         hypodj_core::similar::Off::parse(&std::env::var("HYPODJ_SIMILAR_OFF").unwrap_or_default());
     if !unknown.is_empty() {
         tracing::warn!(?unknown, "HYPODJ_SIMILAR_OFF: unknown rung names ignored");
     }
+    let (on, unknown) =
+        hypodj_core::similar::On::parse(&std::env::var("HYPODJ_SIMILAR_ON").unwrap_or_default());
+    if !unknown.is_empty() {
+        tracing::warn!(?unknown, "HYPODJ_SIMILAR_ON: only `listenbrainz` can be opted in; others ignored");
+    }
+    let off = off.with_opt_in(on);
     if off != hypodj_core::similar::Off::default() {
         tracing::info!(?off, "similar rungs switched off");
     }
     handler.set_similar_off(off);
     if !off.listenbrainz {
+        tracing::warn!(
+            "ListenBrainz similar source is ON (HYPODJ_SIMILAR_ON): MusicBrainz ids of the playing \
+             song and artist are sent to labs.api.listenbrainz.org when other sources are empty"
+        );
         handler.set_listenbrainz(Arc::new(hypodj_core::listenbrainz::ListenBrainz::new(
             state_dir.as_ref().map(|d| d.join("listenbrainz")),
         )));

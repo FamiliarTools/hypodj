@@ -3030,6 +3030,10 @@ fn short_reqwest_error(e: &reqwest::Error) -> String {
     }
 }
 
+/// How long a `no-store` cover (the server's placeholder) is reused in memory: long
+/// enough for one chunked `albumart` read, short enough that new art shows promptly.
+const COVER_NOSTORE_TTL: Duration = Duration::from_secs(30);
+
 fn build_cover_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(2))
@@ -3044,6 +3048,12 @@ pub struct HypodjHandler {
     /// The whole-library name index behind the `searchall` typo fallback, filled
     /// and refreshed by [`crate::fuzzy::run`]; empty until the first build lands.
     fuzzy: Arc<crate::fuzzy::Slot>,
+    /// The `meaning` search: its model seam (unset = literal only), its album
+    /// index (rebuilt lazily when the fuzzy index moves; a tokio mutex so one build
+    /// runs at a time) and the memo of what queries meant.
+    meaning_brain: OnceLock<Arc<dyn crate::meaning::Brain>>,
+    meaning_index: tokio::sync::Mutex<Option<Arc<crate::meaning::MeaningIndex>>>,
+    meaning_cache: crate::meaning::MeaningCache,
     player: PlayerHandle,
     state: Arc<Mutex<State>>,
     /// Fired when a subsystem changes, to wake `idle`.
@@ -3073,6 +3083,11 @@ pub struct HypodjHandler {
     /// albumart in many small offset chunks; caching avoids re-fetching the whole
     /// image per chunk. Longer TTL (art rarely changes).
     cover_cache: TtlLru<String, Vec<u8>>,
+    /// Covers the server said NOT to keep (`Cache-Control: no-store`, i.e. Navidrome's
+    /// "no art" placeholder). Held only long enough to serve one client's run of
+    /// `albumart` offset chunks without refetching per chunk, and never written to
+    /// disk, so an album that gains art shows it within [`COVER_NOSTORE_TTL`].
+    cover_nostore: TtlLru<String, Vec<u8>>,
     /// The DISK layer under [`Self::cover_cache`], when one is configured. Same keys,
     /// so a cover fetched by any path is warm for every other path and survives both
     /// the memory cache's TTL and a daemon restart. Unset (`None`) in a raw handler
@@ -3178,6 +3193,10 @@ pub struct HypodjHandler {
     /// unbounded or arm a stale intent. A short std-`Mutex` scope, never across an
     /// `.await`.
     nl_pending: Mutex<HashMap<String, PendingNl>>,
+    /// Held ACQUIRE verbs (a station add from a pasted URL), keyed by an `nl`
+    /// token. Its own registry: only the `nl confirm` wire arm reaches it, never a
+    /// plan, the executor or `run_action_outcome` (see [`crate::acquire`]).
+    acquire: crate::acquire::AcquireDesk,
     /// The witnessed ask behind each DEFERRED plan an `nl confirm` armed, by plan id,
     /// so the journal entry its trigger produces later still carries his words.
     /// In memory only: a plan restored after a restart fires without one, and its
@@ -4211,6 +4230,9 @@ impl HypodjHandler {
         Self {
             client,
             fuzzy: Arc::default(),
+            meaning_brain: OnceLock::new(),
+            meaning_index: tokio::sync::Mutex::new(None),
+            meaning_cache: Default::default(),
             player,
             state: Arc::new(Mutex::new(init_state)),
             changed: Arc::new(Notify::new()),
@@ -4221,6 +4243,7 @@ impl HypodjHandler {
             listings: TtlLru::new(256, Duration::from_secs(60)),
             dir_cache: TtlLru::new(256, Duration::from_secs(60)),
             cover_cache: TtlLru::new(64, Duration::from_secs(600)),
+            cover_nostore: TtlLru::new(16, COVER_NOSTORE_TTL),
             cover_store: std::sync::OnceLock::new(),
             cover_prefetch: tokio::sync::Mutex::new(()),
             cover_prefetch_dirty: std::sync::atomic::AtomicBool::new(false),
@@ -4267,6 +4290,7 @@ impl HypodjHandler {
             plan_immediate: OnceLock::new(),
             translator: OnceLock::new(),
             nl_pending: Mutex::new(HashMap::new()),
+            acquire: crate::acquire::AcquireDesk::new(),
             plan_asks: Mutex::new(HashMap::new()),
             next_nl_token: AtomicU64::new(0),
             nl_token_hasher: RandomState::new(),
@@ -7350,6 +7374,102 @@ impl HypodjHandler {
     /// Register the injected NL translator (rules + optional local model). Called
     /// once by the daemon, same pattern as [`Self::set_plan_timers`]. When never
     /// called, `nl` ACKs [`NlError::NotAvailable`] (degrades gracefully).
+    /// Inject the `meaning` search's local model. Unset, the search is literal only.
+    pub fn set_meaning_brain(&self, brain: Arc<dyn crate::meaning::Brain>) {
+        let _ = self.meaning_brain.set(brain);
+    }
+
+    /// The current meaning index, rebuilt when the fuzzy index it came from was
+    /// replaced, or when the previous build could not embed (the model was down) and
+    /// a model is wired. `None` until the fuzzy index has landed.
+    async fn meaning_index(&self) -> Option<Arc<crate::meaning::MeaningIndex>> {
+        let fuzzy = self.fuzzy.get()?;
+        let brain = self.meaning_brain.get().cloned();
+        let mut slot = self.meaning_index.lock().await;
+        if let Some(ix) = slot.as_ref() {
+            if ix.source == fuzzy.built_at && (ix.has_vectors() || brain.is_none()) {
+                return Some(ix.clone());
+            }
+        }
+        let mut ix = crate::meaning::MeaningIndex::literal_only(&fuzzy);
+        if let Some(b) = brain {
+            let texts: Vec<String> = ix.docs.iter().map(|d| d.text.clone()).collect();
+            let started = std::time::Instant::now();
+            match tokio::task::spawn_blocking(move || b.embed(&texts)).await {
+                Ok(Ok(v)) => {
+                    ix = ix.with_vectors(v);
+                    tracing::info!(albums = ix.docs.len(), embedded = ix.has_vectors(), took = ?started.elapsed(), "meaning index built");
+                }
+                Ok(Err(e)) => tracing::warn!(error = %e, "meaning index: embedding failed; literal only until the model answers"),
+                Err(e) => tracing::warn!(error = %e, "meaning index: embed task failed"),
+            }
+        }
+        let ix = Arc::new(ix);
+        *slot = Some(ix.clone());
+        Some(ix)
+    }
+
+    /// `meaning <query>`: literal metadata hits, then related ones. See
+    /// [`crate::meaning`]. Read-only; never touches the queue or the library.
+    async fn meaning(&self, args: Vec<String>) -> MpdResponse {
+        if args.len() > 1 {
+            return ack(ACK_ERROR_ARG, "meaning", "meaning takes exactly one query argument");
+        }
+        let query = args.into_iter().next().unwrap_or_default();
+        if query.trim().is_empty() {
+            return MpdResponse::ok();
+        }
+        let Some(index) = self.meaning_index().await else {
+            return ack(ACK_ERROR_UNKNOWN, "meaning", "the library index is still building; try again shortly");
+        };
+        let canon = crate::meaning::canonical(&query);
+        let mut related = String::from("ok");
+        let mut meant: Option<Arc<crate::meaning::QueryMeaning>> = None;
+        match self.meaning_brain.get().cloned() {
+            None => related = "off: no local model".into(),
+            Some(_) if !index.has_vectors() => related = "off: the local model did not embed the library".into(),
+            Some(b) => {
+                if let Some(m) = self.meaning_cache.get(&canon) {
+                    meant = Some(m);
+                } else {
+                    let c = canon.clone();
+                    let r = tokio::task::spawn_blocking(move || {
+                        // A failed expansion still leaves the canonical query to embed:
+                        // weaker, but a meaning rather than none.
+                        let exp = b
+                            .generate(crate::meaning::EXPAND_SYSTEM, &c)
+                            .map_err(|e| tracing::warn!(error = %e, "meaning: expansion failed; embedding the query alone"))
+                            .ok()
+                            .and_then(|t| crate::meaning::clean_expansion(&t));
+                        let text = crate::meaning::query_text(&c, exp.as_deref());
+                        let v = b.embed(&[text])?;
+                        let vec = v.into_iter().next().ok_or("no query vector")?;
+                        Ok::<_, String>((exp, vec))
+                    })
+                    .await;
+                    match r {
+                        Ok(Ok((expansion, vec))) => {
+                            let full = expansion.is_some();
+                            let m = Arc::new(crate::meaning::QueryMeaning { expansion, vec });
+                            // Only a fully answered meaning is memoised, so a model
+                            // that was briefly down is asked again next time.
+                            if full {
+                                self.meaning_cache.put(&canon, m.clone());
+                            } else {
+                                related = "degraded: the query was not spelled out".into();
+                            }
+                            meant = Some(m);
+                        }
+                        Ok(Err(e)) => related = format!("off: {e}"),
+                        Err(e) => related = format!("off: {e}"),
+                    }
+                }
+            }
+        }
+        let hits = crate::meaning::rank(&index, &query, meant.as_deref());
+        MpdResponse::Pairs(crate::meaning::render(&hits, &canon, meant.as_deref(), &related))
+    }
+
     pub fn set_translator(&self, translator: Arc<dyn Translator>) {
         let _ = self.translator.set(translator);
     }
@@ -7407,6 +7527,12 @@ impl HypodjHandler {
     /// NEVER arms (that is `nl confirm`, which re-validates against the CURRENT
     /// snapshot).
     async fn nl_translate(&self, req: String, owner: u64) -> MpdResponse {
+        // A URL in the sentence is decisive: the acquire parser reads the RAW
+        // request and answers before any translator or model sees it.
+        let stations = async { self.client.get_internet_radio_stations().await.map_err(|_| ()) };
+        if let Some(resp) = self.acquire.on_translate(&req, owner, || self.mint_nl_token(), stations).await {
+            return resp;
+        }
         let translator = match self.translator.get() {
             Some(t) => t.clone(),
             None => return ack(ACK_ERROR_UNKNOWN, "nl", &NlError::NotAvailable.to_string()),
@@ -7587,6 +7713,11 @@ impl HypodjHandler {
     /// outcome comes back as a `result` pair right after its `plan_id`, so a plain-NL
     /// ask that resolves to nothing reads "added 0 - no matches for X", not "armed".
     async fn nl_confirm(&self, token: &str, owner: u64) -> MpdResponse {
+        // A held acquire verb: the existing `station add`, answered as one `result`.
+        if let Some(held) = self.acquire.take(token, owner) {
+            let resp = self.handle_station(held.station_cmd()).await;
+            return crate::acquire::confirm_reply(&held, resp);
+        }
         // Pop ONLY when the token exists AND belongs to this connection. A confirm
         // from a different owner is treated as "no such token" (indistinguishable,
         // so it leaks nothing about another connection's pending plans).
@@ -7633,6 +7764,7 @@ impl HypodjHandler {
     /// Cancel: drop the token (idempotent OK), but ONLY for the owning connection;
     /// a cancel from another owner is a no-op OK (it never touches the pending map).
     fn nl_cancel(&self, token: &str, owner: u64) -> MpdResponse {
+        self.acquire.cancel(token, owner);
         let mut g = self.nl_pending.lock().unwrap();
         prune_expired_nl(&mut g);
         if matches!(g.get(token), Some(p) if p.owner == owner) {
@@ -7957,7 +8089,7 @@ impl HypodjHandler {
                     // One bounded fetch through the remote cover guards; it also warms
                     // the cover cache under the key `albumart` will ask for.
                     let key = format!("remote/{fav}");
-                    if self.cover_bytes(&key, || self.fetch_remote_cover(&fav)).await.is_some() {
+                    if self.cover_bytes(&key, || self.fetch_remote_cover_kept(&fav)).await.is_some() {
                         let icon = StationIdentity {
                             name: None,
                             image_url: Some(fav),
@@ -11454,12 +11586,20 @@ impl HypodjHandler {
     ///
     /// `fetch` is only awaited on a full miss, and NO lock is held across it (the
     /// cache is internally synchronized and the disk store takes none).
+    ///
+    /// Only bytes the server marked cacheable are kept (see
+    /// [`crate::subsonic::SubsonicClient::cover_art_fetch`]): a `no-store` answer is
+    /// the "no art yet" placeholder under an id that will NOT change when art is
+    /// added, so persisting it would pin the blank cover forever.
     async fn cover_bytes<F, Fut>(&self, key: &str, fetch: F) -> Option<Vec<u8>>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Option<Vec<u8>>>,
+        Fut: std::future::Future<Output = Option<crate::subsonic::CoverArt>>,
     {
         if let Some(b) = self.cover_cache.get(&key.to_string()) {
+            return Some(b);
+        }
+        if let Some(b) = self.cover_nostore.get(&key.to_string()) {
             return Some(b);
         }
         if let Some(store) = self.cover_store.get() {
@@ -11469,7 +11609,12 @@ impl HypodjHandler {
                 return Some(b);
             }
         }
-        let bytes = fetch().await.filter(|b| !b.is_empty())?;
+        let crate::subsonic::CoverArt { bytes, cacheable } =
+            fetch().await.filter(|c| !c.bytes.is_empty())?;
+        if !cacheable {
+            self.cover_nostore.put(key.to_string(), bytes.clone());
+            return Some(bytes);
+        }
         self.cover_cache.put(key.to_string(), bytes.clone());
         if let Some(store) = self.cover_store.get() {
             store.put(key, &bytes);
@@ -11564,7 +11709,7 @@ impl HypodjHandler {
                     // lookup and no network at all.
                     let _ = this
                         .cover_bytes(&key, || async {
-                            this.client.cover_art(&cover_id).await.ok()
+                            this.client.cover_art_fetch(&cover_id).await.ok()
                         })
                         .await;
                 }
@@ -17728,6 +17873,7 @@ impl MpdHandler for HypodjHandler {
             MpdCommand::Find(filters) => self.search_filtered(filters, true).await,
             MpdCommand::Search(filters) => self.search_filtered(filters, false).await,
             MpdCommand::SearchAll(args) => self.search_all(args).await,
+            MpdCommand::Meaning(args) => self.meaning(args).await,
             MpdCommand::FindAdd(filters) => self.find_add(filters, true).await,
             MpdCommand::SearchAdd(filters) => self.find_add(filters, false).await,
             MpdCommand::Count(filters) => self.count(filters).await,
@@ -18598,7 +18744,7 @@ impl HypodjHandler {
         // errored: gracefully ACK no-exist (never panic).
         let key = format!("cover/{cover_id}");
         let Some(bytes) =
-            self.cover_bytes(&key, || async { self.client.cover_art(cover_id).await.ok() }).await
+            self.cover_bytes(&key, || async { self.client.cover_art_fetch(cover_id).await.ok() }).await
         else {
             return ack(ACK_ERROR_NO_EXIST, "albumart", "No file exists");
         };
@@ -18660,7 +18806,7 @@ impl HypodjHandler {
                 let cache_key = format!("cover/{cover_id}");
                 match self
                     .cover_bytes(&cache_key, || async {
-                        self.client.cover_art(&cover_id).await.ok()
+                        self.client.cover_art_fetch(&cover_id).await.ok()
                     })
                     .await
                 {
@@ -18675,7 +18821,7 @@ impl HypodjHandler {
             StreamCoverSource::Remote(cover_url) => {
                 let cache_key = format!("remote/{cover_url}");
                 match self
-                    .cover_bytes(&cache_key, || self.fetch_remote_cover(&cover_url))
+                    .cover_bytes(&cache_key, || self.fetch_remote_cover_kept(&cover_url))
                     .await
                 {
                     Some(b) => b,
@@ -18731,6 +18877,13 @@ impl HypodjHandler {
     /// timeout / empty body. NO spawned task: the fetch lives and dies inside this
     /// request future, bounded by the client's 2.5s timeout, so it can never leak
     /// or wedge the art worker.
+    /// [`Self::fetch_remote_cover`] shaped for [`Self::cover_bytes`]. A third-party
+    /// cover is keyed by its own URL, so it is kept as before.
+    async fn fetch_remote_cover_kept(&self, url: &str) -> Option<crate::subsonic::CoverArt> {
+        let bytes = self.fetch_remote_cover(url).await?;
+        Some(crate::subsonic::CoverArt { bytes, cacheable: true })
+    }
+
     async fn fetch_remote_cover(&self, url: &str) -> Option<Vec<u8>> {
         const MAX_COVER_BYTES: u64 = 2 * 1024 * 1024;
         if !url.starts_with("https://") && !is_loopback_http_url(url) {
@@ -19595,7 +19748,7 @@ fn station_name_count(stations: &[Station], name: &str) -> usize {
 /// or `None` when none carries that name. Backs the P1 station-name carry (task
 /// lq54isr): `add station/<name>` reads BOTH the canonical name (the Stream title) and
 /// the stream URL from one lookup. Pure (no network, no lock) so it is unit-testable.
-fn station_for_name<'a>(stations: &'a [Station], name: &str) -> Option<&'a Station> {
+pub(crate) fn station_for_name<'a>(stations: &'a [Station], name: &str) -> Option<&'a Station> {
     stations.iter().find(|s| s.name.eq_ignore_ascii_case(name))
 }
 
@@ -21603,6 +21756,7 @@ mod tests {
     // list is what recovers it).
     fn radio_test_album(id: &str, artist: &str) -> Album {
         Album {
+            tags: Default::default(),
             id: AlbumId(id.to_string()),
             name: format!("Album {id}"),
             created: None,
@@ -24986,6 +25140,99 @@ mod tests {
         let resp = handler.handle(nl_confirm(&token, 1)).await;
         assert!(matches!(resp, MpdResponse::Ack { .. }));
         assert!(handler.plan_list().is_empty());
+    }
+
+    /// THE AGENT-SURFACE INVARIANT (acquire doc 3.3): a held acquire token cannot
+    /// be executed by any plan. Every `Action` variant, carrying the token and the
+    /// words `nl confirm` in every string slot, runs through `run_action_outcome`;
+    /// the token stays pending and no station write happens. Only the wire confirm
+    /// takes it.
+    #[tokio::test(start_paused = true)]
+    async fn no_plan_can_execute_a_held_acquire_token() {
+        use crate::plan::{ClearScope, CurateFilter, MoveDest, PlayMode, QueueSelector};
+        let Some((h, _e)) = handler_with_null_player() else { return };
+        *h.acquire.stub.lock().unwrap() = Some(Ok(crate::station_resolve::Resolved {
+            stream_url: "https://a.files.bbci.co.uk/x/bbc_1xtra.m3u8".into(),
+            name: "BBC Radio 1Xtra".into(),
+            describe: "HLS, AAC 101k".into(),
+        }));
+        let resp = h
+            .handle(nl_translate("add the radio stream: https://www.bbc.co.uk/sounds/play/live/bbc_1xtra", 1))
+            .await;
+        let echo = pair(&resp, "nl_echo").expect("an echo").to_string();
+        assert!(echo.starts_with("save station \"BBC Radio 1Xtra\""), "{echo}");
+        let token = pair(&resp, "nl_token").expect("a token").to_string();
+        let words = format!("nl confirm {token}");
+        let sels = || {
+            vec![
+                Selector::Query(words.clone()),
+                Selector::Query(token.clone()),
+                Selector::Arc(words.clone()),
+                Selector::Genre(words.clone()),
+                Selector::Station(Some(words.clone())),
+                Selector::Station(None),
+            ]
+        };
+        let qs = QueueSelector::QueryMatch(words.clone());
+        let mut actions = vec![
+            Action::Fade(FadeIntentIr::To { vol: 40, secs: 1.0 }),
+            Action::Stop,
+            Action::Pause,
+            Action::SetVolume(30),
+            Action::Remove { sel: qs.clone() },
+            Action::Move { sel: qs.clone(), dest: MoveDest::Position(1) },
+            Action::Clear { scope: ClearScope::All },
+            Action::Play { sel: qs.clone() },
+            Action::Noop,
+            Action::SetMode { mode: PlayMode::Random, on: true },
+            Action::Allow { filter: Some(CurateFilter::Artist(words.clone())) },
+            Action::Wake { selector: None, count: 1 },
+        ];
+        for s in sels() {
+            actions.push(Action::Enqueue { selector: s.clone(), count: 1 });
+            actions.push(Action::PlayNow { selector: s.clone(), count: 1 });
+            actions.push(Action::Wake { selector: Some(s), count: 1 });
+        }
+        // A new Action variant must be added above: this match fails to compile.
+        for a in &actions {
+            match a {
+                Action::Fade(_)
+                | Action::Stop
+                | Action::Pause
+                | Action::SetVolume(_)
+                | Action::Enqueue { .. }
+                | Action::Wake { .. }
+                | Action::Remove { .. }
+                | Action::Move { .. }
+                | Action::Clear { .. }
+                | Action::Play { .. }
+                | Action::PlayNow { .. }
+                | Action::Noop
+                | Action::SetMode { .. }
+                | Action::Allow { .. } => {}
+            }
+            let _ = h.run_action_outcome(a, &format!("mcp:{token}")).await;
+        }
+        assert!(h.acquire.is_pending(&token), "no plan consumed the held verb");
+        assert_eq!(h.acquire.confirmed(), 0, "zero station writes");
+        // Another connection cannot take it either; the owner can, once.
+        h.handle(nl_confirm(&token, 2)).await;
+        assert_eq!(h.acquire.confirmed(), 0);
+        h.handle(nl_confirm(&token, 1)).await;
+        assert_eq!(h.acquire.confirmed(), 1);
+        assert!(!h.acquire.is_pending(&token));
+    }
+
+    /// A refused URL answers one plain line and mints nothing.
+    #[tokio::test]
+    async fn an_acquire_refusal_is_one_plain_line() {
+        let Some((h, _e)) = handler_with_null_player() else { return };
+        let resp = h.handle(nl_translate("add http://127.0.0.1/live", 1)).await;
+        let MpdResponse::Ack { message, .. } = resp else { panic!("{resp:?}") };
+        assert_eq!(message, "refused: 127.0.0.1 resolves to a local address");
+        let resp = h.handle(nl_translate("get https://youtu.be/oNQ6r1tdzTc", 1)).await;
+        let MpdResponse::Ack { message, .. } = resp else { panic!("{resp:?}") };
+        assert!(message.contains("not available yet"), "{message}");
     }
 
     /// F1: the human confirms EXACTLY what arms. A plan whose fade duration is
@@ -28607,6 +28854,7 @@ mod tests {
             cover_art: None,
         }];
         let albums = vec![Album {
+            tags: Default::default(),
             id: AlbumId("al1".into()),
             name: "Warm".into(),
             artist: "Ron Trent".into(),
@@ -31859,6 +32107,56 @@ mod tests {
         h.bust_star_caches();
     }
 
+    fn kept(b: &[u8]) -> crate::subsonic::CoverArt {
+        crate::subsonic::CoverArt { bytes: b.to_vec(), cacheable: true }
+    }
+
+    #[tokio::test]
+    async fn a_placeholder_is_never_persisted_so_new_art_shows_after_it() {
+        // The 2026-12-03 bug: an album fetched while it had no art got Navidrome's
+        // `no-store` placeholder written to disk under an id that does NOT change
+        // when cover.jpg is added, so it stayed blank forever. Placeholder first,
+        // then the server gains art: the next read (a fresh handler over the same
+        // disk, i.e. a restart, or the same one past the short no-store window)
+        // must return the NEW art, and that art must then be a disk hit.
+        let dir = store_tmpdir("covers-placeholder");
+        let root = dir.join("covers");
+        let open = || {
+            Arc::new(crate::cover_store::CoverStore::open(root.clone(), 8 * 1024 * 1024).unwrap())
+        };
+        let placeholder = crate::subsonic::CoverArt { bytes: b"PLACEHOLDER".to_vec(), cacheable: false };
+        {
+            let Some((h, _rx)) = handler_with_null_player() else { return };
+            h.set_cover_store(open());
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let fetch = || async {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(placeholder.clone())
+            };
+            assert_eq!(h.cover_bytes("cover/mf-a_1", fetch).await.as_deref(), Some(&b"PLACEHOLDER"[..]));
+            // A chunked read of the placeholder does not refetch per chunk.
+            assert_eq!(h.cover_bytes("cover/mf-a_1", fetch).await.as_deref(), Some(&b"PLACEHOLDER"[..]));
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+        assert_eq!(open().get("cover/mf-a_1"), None, "the placeholder never reached disk");
+
+        let Some((h, _rx)) = handler_with_null_player() else { return };
+        h.set_cover_store(open());
+        assert_eq!(
+            h.cover_bytes("cover/mf-a_1", || async { Some(kept(b"REALART")) }).await.as_deref(),
+            Some(&b"REALART"[..]),
+            "the art added on the server is what comes back"
+        );
+        let Some((h2, _rx2)) = handler_with_null_player() else { return };
+        h2.set_cover_store(open());
+        assert_eq!(
+            h2.cover_bytes("cover/mf-a_1", || async { None }).await.as_deref(),
+            Some(&b"REALART"[..]),
+            "and the real art is a disk hit afterwards"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn a_cover_on_disk_is_served_without_touching_the_server() {
         // The whole point of the disk layer: after a restart (or after the memory
@@ -31904,7 +32202,7 @@ mod tests {
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let fetch = || async {
             calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Some(b"FRESH".to_vec())
+            Some(kept(b"FRESH"))
         };
         assert_eq!(h.cover_bytes("cover/c2", fetch).await.as_deref(), Some(&b"FRESH"[..]));
         assert_eq!(h.cover_bytes("cover/c2", fetch).await.as_deref(), Some(&b"FRESH"[..]));
@@ -31926,14 +32224,14 @@ mod tests {
         let covers = crate::cover_store::CoverStore::open(root.clone(), 8 * 1024 * 1024).unwrap();
         h.set_cover_store(Arc::new(covers));
 
-        assert_eq!(h.cover_bytes("cover/c3", || async { Some(Vec::new()) }).await, None);
+        assert_eq!(h.cover_bytes("cover/c3", || async { Some(kept(b"")) }).await, None);
         assert_eq!(h.cover_bytes("cover/c4", || async { None }).await, None);
         let reopened = crate::cover_store::CoverStore::open(root, 8 * 1024 * 1024).unwrap();
         assert_eq!(reopened.get("cover/c3"), None);
         assert_eq!(reopened.get("cover/c4"), None);
         // A later good answer for the same key still lands.
         assert_eq!(
-            h.cover_bytes("cover/c3", || async { Some(b"LATER".to_vec()) }).await.as_deref(),
+            h.cover_bytes("cover/c3", || async { Some(kept(b"LATER")) }).await.as_deref(),
             Some(&b"LATER"[..]),
         );
         let _ = std::fs::remove_dir_all(&dir);

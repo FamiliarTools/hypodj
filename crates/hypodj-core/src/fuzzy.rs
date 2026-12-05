@@ -297,6 +297,18 @@ impl FuzzyIndex {
     pub fn is_empty(&self) -> bool {
         self.len() == (0, 0, 0)
     }
+
+    /// Every indexed album, in build order. The whole-library pass the `meaning`
+    /// index ([`crate::meaning`]) builds its album documents from, so the library is
+    /// fetched once for both indexes.
+    pub fn albums(&self) -> impl Iterator<Item = &Album> {
+        self.albums.entries.iter().map(|e| &e.item)
+    }
+
+    /// Every indexed song, in build order. See [`FuzzyIndex::albums`].
+    pub fn songs(&self) -> impl Iterator<Item = &Song> {
+        self.songs.entries.iter().map(|e| &e.item)
+    }
 }
 
 /// A `searchall` result after the fuzzy pass: the real hits first, then the

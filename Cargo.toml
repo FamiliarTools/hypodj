@@ -22,7 +22,7 @@ members = [
 # One semver for the whole workspace, bumped in exactly one place at release.
 # Member crates inherit via `version.workspace = true`; display-time enrichment
 # (commits-since-tag + short hash) is layered on by hypodj-build-info.
-version = "0.3.0"
+version = "0.3.2"
 edition = "2021"
 rust-version = "1.85"
 # Functional Source License 1.1, MIT future license (LICENSE.md): each release
