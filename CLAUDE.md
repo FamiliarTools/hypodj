@@ -157,35 +157,33 @@ Hard-won from the player/fade work; they apply to all player/state code:
   must emit bounded-time idle traffic; every listener sleeps on accept error
   (EMFILE is saturation, not a transient) and an optional side-channel listener is
   connection-capped so it can never drain the shared fd pool.
-- **Agent-caused effects are bounded by RETRACTABILITY, not by permission.** The
-  MPD socket is unauthenticated (`password` is not a verb) and any local client
-  can arm `plan add trigger immediate action clear all`; there is no gate on that
-  and there never was. What bounds the AGENT is that its only write channel is
-  `plan add ... origin mcp:<sess>`, i.e. the `plan::Action` layer, and every
-  `Action` runs through `run_action_outcome`, which snapshots queue + qids +
-  playhead + transport + volume and records the real `PlanOutcome::render()`.
-  **Never add an `Action` execution path that bypasses `run_action_outcome`, and
-  never surface to an agent an operation the journal cannot retract** - the 12
-  direct Navidrome writes (star, rating, playlist, station) sit outside the
-  `Action` layer and stay outside the agent surface for exactly that reason.
-  Human-facing text is always `PlanOutcome::render`, never `echo::render_dsl` (a
-  partial, non-injective renderer, not an inverse of the parser).
-  Two rules keep the retraction honest, and they are one idea - **an undo may put
-  back only what THIS action alone took away**: (a) an action is not atomic (it
-  awaits the network while every other connection is still being served), so a
-  post-world the action alone does not explain carries NO snapshot
-  (`journal::QueueEffect`) - recorded, attributable, not undoable; (b) a
-  retraction touches only the dimensions the action disturbed - the rows always,
-  the deck only if it moved, the level only if the action moved the level, and
-  then as a RAMP through the one fade slot, never a step.
-  **What this does NOT promise:** it is not a security boundary. Wire verbs,
-  MPRIS and every autonomous loop (EOF advance, autofill, resume, store
-  reconciler, scrobbler) are ungated and unjournaled; the journal is in memory
-  only and dies with the daemon; an undo expires on any world-key drift; it
-  cannot retract a scrobble or the seconds already heard; and the whole claim
-  holds only while the harn persona's tool list is exactly `["mcp:dj"]`, because
-  harn ships `bash` with no OS sandbox and `nc 127.0.0.1 6600` bypasses all of
-  it.
+- **Agent-caused effects are RECORDED, not gated by undo.** Something said is said
+  and something done is done (Guilherme, 2026-12-05): an agent may do and say
+  things that cannot be taken back, exactly as a person can. What is required is
+  that every such effect is recorded and attributable, never that it is
+  undoable. The MPD socket is unauthenticated (`password` is not a verb), so this
+  was never a permission boundary either.
+  **Never add an `Action` execution path that bypasses `run_action_outcome`**: it
+  snapshots queue + qids + playhead + transport + volume and records the real
+  `PlanOutcome::render()` under the act's `origin`, which is what makes an act
+  attributable. An effect outside the `Action` layer (a Navidrome write, a spoken
+  line) that an agent causes must still land in the journal with its origin and
+  its rendered outcome, marked not undoable. Human-facing text is always
+  `PlanOutcome::render`, never `echo::render_dsl` (a partial, non-injective
+  renderer, not an inverse of the parser).
+  Undo is offered where it is honest, and two rules keep it honest, which are one
+  idea - **an undo may put back only what THIS action alone took away**: (a) an
+  action is not atomic (it awaits the network while every other connection is
+  still being served), so a post-world the action alone does not explain carries
+  NO snapshot (`journal::QueueEffect`) - recorded, attributable, not undoable;
+  (b) a retraction touches only the dimensions the action disturbed - the rows
+  always, the deck only if it moved, the level only if the action moved the
+  level, and then as a RAMP through the one fade slot, never a step.
+  **What the record does NOT cover:** wire verbs, MPRIS and the autonomous loops
+  (EOF advance, autofill, resume, store reconciler, scrobbler) are unjournaled,
+  and the journal is in memory only and dies with the daemon. Recording is not a
+  security boundary: harn ships `bash` with no OS sandbox and `nc 127.0.0.1 6600`
+  reaches the daemon directly.
 
 ## Conventions
 
