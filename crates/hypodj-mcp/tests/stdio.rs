@@ -33,6 +33,17 @@ struct Daemon {
     wire: Arc<Mutex<Wire>>,
 }
 
+/// The tests in this file run as threads of one process and all bind loopback ports.
+/// One of them FREES a port so that nothing listens there, and a sibling's fake daemon
+/// binding `127.0.0.1:0` can be handed that very port, which turned "no daemon" into
+/// "a daemon" and failed the Nix build intermittently. Each test holds this for its
+/// whole run; a poisoned lock (a failed sibling) is still a lock.
+static PORTS: Mutex<()> = Mutex::new(());
+
+fn ports() -> std::sync::MutexGuard<'static, ()> {
+    PORTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn spawn_daemon() -> Daemon {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let port = listener.local_addr().expect("addr").port();
@@ -252,6 +263,7 @@ fn log_of(d: &Daemon) -> Vec<String> {
 
 #[test]
 fn the_whole_surface_over_a_real_pipe() {
+    let _ports = ports();
     let d = spawn_daemon();
     let mut s = Server::start(d.port);
     handshake(&mut s);
@@ -372,6 +384,7 @@ fn the_whole_surface_over_a_real_pipe() {
 
 #[test]
 fn nothing_reaches_the_wire_that_should_not() {
+    let _ports = ports();
     let d = spawn_daemon();
     let mut s = Server::start(d.port);
     handshake(&mut s);
@@ -409,6 +422,7 @@ fn nothing_reaches_the_wire_that_should_not() {
 
 #[test]
 fn it_starts_and_keeps_serving_with_no_daemon_and_across_a_daemon_restart() {
+    let _ports = ports();
     // harn spawns this child once and never restarts it, so a server that dies with
     // the daemon is absent for harn's whole run.
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
