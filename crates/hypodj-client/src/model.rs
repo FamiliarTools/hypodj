@@ -492,7 +492,10 @@ pub fn store_badge_glance(line: &str) -> Option<String> {
     let held = short.ends_with(" (held)");
     let head = short.trim_end_matches(" (held)");
     let nums: Vec<&str> = head.split(|c: char| !c.is_ascii_digit()).filter(|t| !t.is_empty()).collect();
-    if head.starts_with("all ") && !held {
+    // A finished mirror says nothing, whatever follows: on a finished mirror the extra
+    // clauses are bookkeeping (songs the size budget left out), not something stopping
+    // it, and reading them as `held` told him a full mirror was stuck.
+    if head.starts_with("all ") {
         return None;
     }
     let tail = if held { " held" } else { "" };
@@ -500,7 +503,6 @@ pub fn store_badge_glance(line: &str) -> Option<String> {
         (Some((have, _)), [_, total, ..]) if have.chars().all(|c| c.is_ascii_digit()) => {
             Some(format!("{have}/{total}{tail}"))
         }
-        _ if head.starts_with("all ") => Some("held".to_string()),
         _ => Some(short),
     }
 }
@@ -1015,7 +1017,9 @@ mod tests {
         assert_eq!(store_badge_glance(line).as_deref(), Some("395/404 held"));
         assert_eq!(store_badge_glance("318 of 347 songs, 3 of 9 GiB").as_deref(), Some("318/347"));
         assert_eq!(store_badge_glance("all 347 songs, 9 of 9 GiB"), None);
-        assert_eq!(store_badge_glance("all 347 songs, 9 of 9 GiB, paused").as_deref(), Some("held"));
+        assert_eq!(store_badge_glance("all 347 songs, 9 of 9 GiB, paused"), None);
+        // The live line on bubble-gum, 2026-12-05: complete, budget-capped, not held.
+        assert_eq!(store_badge_glance("all 410 songs + 8 more on disk, 15.8 GiB, 353 songs left out"), None);
         assert_eq!(store_badge_glance("syncing soon").as_deref(), Some("syncing soon"));
         assert_eq!(store_badge_glance(""), None);
     }
