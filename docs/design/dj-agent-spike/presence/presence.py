@@ -20,7 +20,7 @@ from typing import Optional
 TRACK_MIN = 4
 GPU_S, CPU_S, LOAD_CPU_S, LOAD_WALL_S, EVICT_MIN, RESIDENT_GB = 1.8, 0.075, 4.5, 12, 5, 3.9
 TTS_GPU_S = 3.0          # ASSUMPTION: gpud has no TTS program today; a stub price
-CAP_HOUR, CAP_DAY = 6, 30
+CAP_HOUR, CAP_DAY = 6, 30   # STAND-IN for the gpud guest budget (a gpud dependency; gpud has none today)
 YIELD_MIN = 3            # a human queue edit this recent defers any autonomous act
 
 def hm(t: int) -> str:
@@ -63,7 +63,8 @@ class DiaryEntry:                 # an unspoken line: STRUCTURED facts, no text 
     read: bool = False
 
 @dataclass
-class Ledger:                     # persisted (ledger.json) so a restart cannot reset it
+class GpudSim:                    # NOT agent state: simulates gpud's guest admission (class, budget,
+                                  # keep-warm, eviction). Unbuilt in gpud as of spirivia b432dab.
     gens_auto: dict = field(default_factory=dict)   # hour -> count
     day_auto: int = 0
     gens_total: int = 0
@@ -72,7 +73,9 @@ class Ledger:                     # persisted (ledger.json) so a restart cannot 
     cpu_s: float = 0.0
     last_gen: int = -999
     resident_min: set = field(default_factory=set)
-    def can_auto(self, t): return self.gens_auto.get(t // 60, 0) < CAP_HOUR and self.day_auto < CAP_DAY
+    def admit_batch(self, t):
+        """gpud's answer to a class=batch request from guest hypodj-agent."""
+        return self.gens_auto.get(t // 60, 0) < CAP_HOUR and self.day_auto < CAP_DAY
     def gen(self, t, auto: bool, n=1, extra_gpu=0.0):
         if t - self.last_gen > EVICT_MIN:
             self.loads += 1; self.cpu_s += LOAD_CPU_S
@@ -130,7 +133,7 @@ def validate(step, mandate_reach="tail"):
 class Shape:
     name = "?"; blurb = ""
     def __init__(self):
-        self.w = World(); self.L = Ledger(); self.T = Tally()
+        self.w = World(); self.L = GpudSim(); self.T = Tally()
         self.intent: Optional[Intent] = None; self.on_air_until = -1
         self.att: dict[str, Attachment] = {}; self.diary: list[DiaryEntry] = []
         self.acts: list[Act] = []; self.lines: list[str] = []
@@ -144,8 +147,8 @@ class Shape:
         if not force and t - self.last_human_queue < YIELD_MIN and self.yields:
             self.T.yielded += 1; self.log(t, "dj", f"yields: he edited the queue {t - self.last_human_queue} min ago")
             return None
-        if not self.L.can_auto(t):
-            self.log(t, "dj", "over budget; leaves the tail to autofill"); return None
+        if not self.compiled and not self.L.admit_batch(t):
+            self.log(t, "dj", "gpud refused (batch, guest budget); writes nothing, autofill covers"); return None
         if self.compiled:
             # the intent was compiled to a retrieval policy when he said it; the
             # tail pick is hypodj's deterministic ranking, no model reads a title
@@ -212,7 +215,7 @@ class Shape:
         elif k == "daemon_restart":
             self.w.journal_epoch += 1; self.log(t, "hypodj", "restart: journal is in memory, every earlier undo expires")
         elif k == "agent_restart":
-            self.log(t, "dj", f"restart: reloads intents.toml + ledger.json (intent {'kept' if self.intent and self.intent.active(t) else 'none'}), resyncs from status, replays nothing")
+            self.log(t, "dj", f"restart: reloads intents.toml + diary.jsonl (intent {'kept' if self.intent and self.intent.active(t) else 'none'}), resyncs from status, replays nothing")
         elif k == "hostile_candidate": self.w.hostile = True
 
     def on_attach(self, t, client):
@@ -274,16 +277,16 @@ class B(Shape):
         self.tracks_since_link += 1
         if self.tracks_since_link >= 3:
             self.tracks_since_link = 0
-            if self.L.can_auto(t):
+            if self.L.admit_batch(t):
                 self.L.gen(t, auto=True, n=1, extra_gpu=TTS_GPU_S)
                 self.T.audio_interjections += 1
                 self.log(t, "AIR", "speaks a link over the intro (TTS into mpv's output; heard, irretractable)")
             else:
-                self.log(t, "dj", "over budget; silent link")
+                self.log(t, "dj", "gpud refused (batch); no link")
         if self.w.tail < 3:
             self.auto_act(t, "set_shaping", "on_air")
     def on_skip_burst(self, t):
-        if t < self.on_air_until and self.L.can_auto(t):
+        if t < self.on_air_until and self.L.admit_batch(t):
             self.L.gen(t, auto=True, extra_gpu=TTS_GPU_S); self.T.audio_interjections += 1
             self.log(t, "AIR", "'not feeling it? fair.' over the next intro")
             self.auto_act(t, "skip_burst", "on_air", rows=2, tool="dj_remove")
