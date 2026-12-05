@@ -263,6 +263,11 @@ pub enum MpdCommand {
     /// `sleep [<dur>|off|cancel]` - the convenience sleep timer (a P2 plan
     /// BUILDER). NOT a standard MPD command; a hypodj extension. See [`SleepCmd`].
     Sleep(SleepCmd),
+    /// `voice say <abs path> [origin <o>] [text <t>]` / `voice stop` - the DJ voice,
+    /// spoken over the music on its own deck. NOT a standard MPD command; a hypodj
+    /// extension, absent from the `commands` advertisement like its siblings, with
+    /// `ADVERTISED_MPD_VERSION` untouched. See [`VoiceCmd`].
+    Voice(VoiceCmd),
     /// `winddown [<dur>|off|cancel]` - the convenience wind-down to the non-silence
     /// floor. NOT a standard MPD command; a hypodj extension. See [`WinddownCmd`].
     Winddown(WinddownCmd),
@@ -737,6 +742,42 @@ pub enum KnobDir {
     Up,
     /// Quieter by one detent (or the off-click pause, if already at the floor).
     Down,
+}
+
+/// A parsed `voice` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceCmd {
+    /// Speak the audio file at `path` over the music, recorded under `origin` (the
+    /// wire's own word when absent) with `text` as what was said, when known.
+    Say { path: String, origin: Option<String>, text: Option<String> },
+    /// Cut the voice now.
+    Stop,
+}
+
+/// Parse `voice say <path> [origin <o>] [text <t>]` / `voice stop`. The optional
+/// keywords take one (quoted) argument each, in any order.
+fn parse_voice(args: &[String], line: &str) -> MpdCommand {
+    match args.first().map(|s| s.to_lowercase()).as_deref() {
+        Some("stop") if args.len() == 1 => MpdCommand::Voice(VoiceCmd::Stop),
+        Some("say") if args.len() >= 2 => {
+            let path = args[1].clone();
+            let (mut origin, mut text) = (None, None);
+            let mut rest = args[2..].iter();
+            while let Some(k) = rest.next() {
+                let slot = match k.to_lowercase().as_str() {
+                    "origin" => &mut origin,
+                    "text" => &mut text,
+                    _ => return MpdCommand::Unsupported(line.to_string()),
+                };
+                match rest.next() {
+                    Some(v) if slot.is_none() => *slot = Some(v.clone()),
+                    _ => return MpdCommand::Unsupported(line.to_string()),
+                }
+            }
+            MpdCommand::Voice(VoiceCmd::Say { path, origin, text })
+        }
+        _ => MpdCommand::Unsupported(line.to_string()),
+    }
 }
 
 /// A parsed `sleep` subcommand (the convenience sleep-timer surface).
@@ -1773,6 +1814,7 @@ pub fn parse(line: &str) -> MpdCommand {
         "why" => MpdCommand::Why(arg(0)),
         "nl" => parse_nl(&args, line),
         "sleep" => parse_sleep(&args, line),
+        "voice" => parse_voice(&args, line),
         "winddown" => parse_winddown(&args, line),
         "wake" => parse_wake(&args, line),
         "field" => parse_field(&args, line),
@@ -2602,6 +2644,19 @@ mod parse_tests {
     #[test]
     fn parses_sleep_winddown_wake_verbs() {
         // sleep: status / cancel / durations with m/h suffixes.
+        assert!(matches!(parse("voice stop"), MpdCommand::Voice(VoiceCmd::Stop)));
+        let say = |l: &str| match parse(l) {
+            MpdCommand::Voice(c) => c,
+            other => panic!("{l}: {other:?}"),
+        };
+        assert_eq!(say("voice say /tmp/a.wav"), VoiceCmd::Say { path: "/tmp/a.wav".into(), origin: None, text: None });
+        assert_eq!(
+            say("voice say \"/tmp/a b.wav\" text \"good evening\" origin mcp:s1"),
+            VoiceCmd::Say { path: "/tmp/a b.wav".into(), origin: Some("mcp:s1".into()), text: Some("good evening".into()) }
+        );
+        for bad in ["voice", "voice say", "voice stop now", "voice say /a.wav text", "voice say /a.wav mood x", "voice say /a.wav text a text b"] {
+            assert!(matches!(parse(bad), MpdCommand::Unsupported(_)), "{bad}");
+        }
         assert!(matches!(parse("sleep"), MpdCommand::Sleep(SleepCmd::Status)));
         assert!(matches!(parse("sleep off"), MpdCommand::Sleep(SleepCmd::Cancel)));
         assert!(matches!(parse("sleep cancel"), MpdCommand::Sleep(SleepCmd::Cancel)));

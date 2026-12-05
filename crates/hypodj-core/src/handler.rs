@@ -261,6 +261,10 @@ struct State {
     /// the mid-flight live gain. Invariant: after any baseline commit it equals
     /// `mpv_volume_to_db(target_volume)`. Initialised to the dB of `target_volume`.
     logical_gain_db: f64,
+    /// The music's dip under the DJ voice, while one is outstanding: what it took
+    /// and where it left the level, so the rise after the voice puts back only what
+    /// the dip alone took away (see [`VoiceDuck`]).
+    voice_duck: Option<VoiceDuck>,
     /// Monotonic fade generation. Bumped on every `start_fade`; a fade's report
     /// closure no-ops if `fade_epoch` moved on (a superseded straggler), so late
     /// writes from an aborted fade can never clobber the live gain.
@@ -1424,6 +1428,7 @@ impl Default for State {
             // 100 -> 0 dB; the committed logical target starts in sync too.
             logical_gain_db: 0.0,
             fade_epoch: 0,
+            voice_duck: None,
             mood_epoch: None,
             fading: false,
             pending_pause: false,
@@ -2270,6 +2275,11 @@ enum Terminal {
     /// nothing else is touched. A superseded duck never reaches here, so the sender is
     /// dropped instead and the reconciler re-plans from wherever the gain was left.
     Trough(tokio::sync::oneshot::Sender<()>),
+    /// The music's dip under the DJ voice has landed: hold the level there, clear
+    /// `fading`, and commit NOTHING. The baseline stays the human's (`target_volume`,
+    /// `logical_gain_db` untouched), so `getvol`, the knob and the resume checkpoint
+    /// all keep reading his level, never the dip.
+    Hold,
 }
 
 /// A fade-NATIVE request: the abstract intent plus the (already resolved +
@@ -2288,6 +2298,93 @@ pub struct FadeRequest {
     /// and the off-click pause reads the true quiet baseline. Does NOT touch
     /// `live_gain_db` and does NOT clear `fading` (the envelope still animates).
     pub commit_logical: Option<(f64, u8)>,
+}
+
+/// One spoken line for [`HypodjHandler::speak`].
+#[derive(Debug, Clone)]
+pub struct VoiceLine {
+    /// The first (or only) chunk. Later chunks of a streamed line go through
+    /// [`HypodjHandler::speak_more`].
+    pub audio: crate::voice::VoiceAudio,
+    /// Who spoke: recorded with the line, never tested (`mcp:<sess>`, `wire`, ...).
+    pub origin: String,
+    /// What is said, when the speaker knows it. Recorded verbatim.
+    pub text: Option<String>,
+    /// When to start.
+    pub at: TalkUp,
+}
+
+/// When a line starts. Only [`TalkUp::Now`] is implemented; the playhead form is the
+/// talk-up hook (start the voice so it ends where the vocal comes in) and refuses
+/// until the timing is built.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TalkUp {
+    Now,
+    AtPlayhead(f64),
+}
+
+/// The music's dip under the DJ voice, as it stood when it was installed. The rise
+/// after the voice is allowed only while the world still matches it: the human's
+/// baseline is the one the dip found (his change wins otherwise), and the level is
+/// still the dip's - either the dip's own fade is still the running one, or nothing is
+/// fading and the level sits where the dip left it (a gapless or natural-boundary
+/// change carries the level across, and the rise then still owes it back).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct VoiceDuck {
+    /// The fade epoch the dip was installed under.
+    epoch: u64,
+    /// The live level the dip found: where the rise returns to.
+    pre_db: f64,
+    /// The baseline standing when the dip began.
+    pre_vol: u8,
+    pre_logical: f64,
+    /// Where the dip leaves the level.
+    ducked_db: f64,
+}
+
+/// A voice fade's install condition, run under the slot lock and the state lock.
+type VoiceGuard = Box<dyn FnOnce(&mut State) -> bool + Send>;
+
+/// How close the live level must sit to the dip's to count as "still the dip's".
+const DUCK_MATCH_DB: f64 = 0.5;
+
+/// How long the rise after a naturally ended line waits for someone else's fade to
+/// settle before it gives the level up as no longer its own.
+const VOICE_RELEASE_WAIT: Duration = Duration::from_secs(15);
+
+/// How often the voice watcher re-checks that the music it talks over is still
+/// playing (the explicit transport hooks cut at once; this catches a queue that ran
+/// dry under it).
+const VOICE_WATCH_TICK: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DuckVerdict {
+    /// The rise is owed and may be installed now.
+    Ours,
+    /// Someone else's fade is moving the level; wait for it to settle.
+    Busy,
+    /// The voice is speaking again: the dip still serves it.
+    Keep,
+    /// Nothing is owed (no dip, his level changed, or the level moved elsewhere).
+    Gone,
+}
+
+fn duck_verdict(st: &State, voice_idle: bool) -> DuckVerdict {
+    let Some(d) = st.voice_duck else { return DuckVerdict::Gone };
+    if !voice_idle {
+        return DuckVerdict::Keep;
+    }
+    if st.target_volume != d.pre_vol {
+        return DuckVerdict::Gone;
+    }
+    if st.fading {
+        return if st.fade_epoch == d.epoch { DuckVerdict::Ours } else { DuckVerdict::Busy };
+    }
+    if (st.live_gain_db - d.ducked_db).abs() < DUCK_MATCH_DB {
+        DuckVerdict::Ours
+    } else {
+        DuckVerdict::Gone
+    }
 }
 
 /// The abstract, fade-native fade intents. Kept separate from the MPD
@@ -2341,6 +2438,14 @@ pub enum FadeIntent {
     /// (which reaches silence + stops). The floor is passed in from the live config
     /// at resolve time, never baked into a plan.
     ToFloor,
+    /// The music's dip under the DJ voice: a deliberate ramp DOWN to `target_db`,
+    /// held there ([`Terminal::Hold`], nothing committed). `clamp_dur_up` so a short
+    /// configured dip always lands rather than rejecting.
+    Duck { target_db: f64 },
+    /// The rise after the voice: back to the level the dip took (`target_db`),
+    /// committing `vol` - the baseline that was standing when the dip began, which
+    /// the guard has proven is still the standing one.
+    Unduck { target_db: f64, vol: u8 },
 }
 
 /// The REAL, execute-time outcome of a `plan add`'s immediate action, threaded back
@@ -2697,6 +2802,13 @@ impl FadeIntent {
             FadeIntent::ResumeIn { target_db, vol } => {
                 (FadeTarget::Db(target_db), false, Terminal::SetBaseline(vol), true)
             }
+            // Never ramps UP: a dip below the live level only.
+            FadeIntent::Duck { target_db } => {
+                (FadeTarget::Db(target_db.min(from_db)), false, Terminal::Hold, true)
+            }
+            FadeIntent::Unduck { target_db, vol } => {
+                (FadeTarget::Db(target_db), false, Terminal::SetBaseline(vol), true)
+            }
         }
     }
 }
@@ -2915,6 +3027,14 @@ fn fade_task(
                 }
                 Terminal::Trough(reached) => {
                     let _ = reached.send(());
+                }
+                Terminal::Hold => {
+                    let mut st = state.lock().unwrap();
+                    st.fading = false;
+                    // The baseline was never moved: the knob steps from his level.
+                    st.baseline_committed = true;
+                    drop(st);
+                    changed.notify_waiters();
                 }
             },
             FadeOutcome::SinkError(_) => {
@@ -3170,6 +3290,12 @@ pub struct HypodjHandler {
     /// - deliberate: `resume.toml` already persists queue state and a second on-disk
     /// shadow would diverge from it.
     journal: Journal,
+    /// The DJ voice deck (its own mpv context), when one is attached.
+    voice: OnceLock<crate::voice::VoiceHandle>,
+    /// `[voice]` tunables, normalized at attach.
+    voice_cfg: OnceLock<crate::config::VoiceConfig>,
+    /// Whether a task is already waiting for the current voice session to end.
+    voice_watching: std::sync::atomic::AtomicBool,
     /// Monotonic, NEVER-reused plan id source (mirrors the timer `next_id` idiom),
     /// so a stale cancel/replace can never hit a recycled plan.
     next_plan_id: AtomicU64,
@@ -4285,6 +4411,9 @@ impl HypodjHandler {
             library_match_cache: TtlLru::new(64, Duration::from_secs(3600)),
             plan_pending: Arc::new(Mutex::new(Vec::new())),
             journal: Journal::new(),
+            voice: OnceLock::new(),
+            voice_cfg: OnceLock::new(),
+            voice_watching: std::sync::atomic::AtomicBool::new(false),
             next_plan_id: AtomicU64::new(0),
             plan_timers: OnceLock::new(),
             plan_immediate: OnceLock::new(),
@@ -6553,7 +6682,7 @@ impl HypodjHandler {
             dur,
             commit_logical: None,
         };
-        match self.start_fade_guarded(req, Some(self.mood_volume_suspended.clone())).await {
+        match self.start_fade_guarded(req, Some(self.mood_volume_suspended.clone()), None).await {
             Ok(()) => {
                 witness(format!(
                     "mood volume: ramping {from} -> {to} over {} for {} (a manual setvol wins)",
@@ -10654,7 +10783,7 @@ impl HypodjHandler {
     /// [`FadeError`] (the slot is left empty). The terminal action lives in the
     /// spawned wrapper task, keeping [`run_fade`] pure.
     pub async fn start_fade_spec(&self, req: FadeRequest) -> Result<(), FadeError> {
-        self.start_fade_guarded(req, None).await
+        self.start_fade_guarded(req, None, None).await
     }
 
     /// [`Self::start_fade_spec`] with an install GUARD for a mood-volume ramp: the
@@ -10662,12 +10791,22 @@ impl HypodjHandler {
     /// level that took (or is queued to take) the slot can never be overridden; a
     /// refusal is [`FadeError::Declined`] with nothing disturbed. A guarded install
     /// is tagged as the mood ramp (`State::mood_epoch`).
+    ///
+    /// `voice` is the VOICE-DUCK install condition: read under the slot lock AND the
+    /// state lock, before anything is aborted, so the dip under the DJ voice and the
+    /// rise after it take the slot only when it is theirs to take (see
+    /// [`Self::duck_for_voice`] / [`Self::release_voice_duck`]); `false` is
+    /// [`FadeError::Declined`] with nothing disturbed. A voice fade is a pure LEVEL
+    /// move: it never lands a stopping fade, never settles an overlap (its guard
+    /// declines while either exists) and never touches the continuation warm.
     async fn start_fade_guarded(
         &self,
         req: FadeRequest,
         guard: Option<Arc<Mutex<Option<u8>>>>,
+        voice: Option<VoiceGuard>,
     ) -> Result<(), FadeError> {
         let is_mood = guard.is_some();
+        let is_voice = voice.is_some();
         // A `stop` still fading out is a stop already given: no later fade (a setvol
         // glide, a pause) may supersede it and leave the deck playing. Land it first.
         let stopping = {
@@ -10675,6 +10814,9 @@ impl HypodjHandler {
             st.fading && st.stop_epoch == Some(st.fade_epoch)
         };
         if stopping {
+            if is_voice {
+                return Err(FadeError::Declined);
+            }
             let _pass = self.engine_pass().await;
             self.halt_decks().await;
         }
@@ -10700,7 +10842,9 @@ impl HypodjHandler {
         // first (one deck, at the level the live gain claims), so everything below is
         // correct unchanged. A dip the engine is running is simply superseded: the
         // engine sees its duck aborted and re-plans from wherever this leaves the gain.
-        self.settle_overlap().await;
+        if !is_voice {
+            self.settle_overlap().await;
+        }
 
         let cfg = self.fade_cfg.clone();
         let state_read = self.state.clone();
@@ -10721,6 +10865,11 @@ impl HypodjHandler {
                 move || {
                     if guard.as_ref().is_some_and(|g| g.lock().unwrap().is_some()) {
                         return Err(FadeError::Declined);
+                    }
+                    if let Some(v) = voice {
+                        if !v(&mut state_read.lock().unwrap()) {
+                            return Err(FadeError::Declined);
+                        }
                     }
                     let from_db = state_read.lock().unwrap().live_gain_db;
                     let (target, sub_jnd, terminal, clamp_dur_up) =
@@ -10817,7 +10966,7 @@ impl HypodjHandler {
         //
         // On ANY successful install, drop a parked warm entry first so nothing stale
         // sits behind the current track to auto-advance, then re-evaluate it below.
-        if res.is_ok() {
+        if res.is_ok() && !is_voice {
             let _ = self.player.drop_warm().await;
             if installs_stop {
                 // A fade-OUT drives the deck to a StopRestore stop: the warm must DIE and
@@ -10946,11 +11095,14 @@ impl HypodjHandler {
     /// Seek the HEAD. The player seeks its active deck, which through an overlap is the
     /// leg being left, so the transition settles to one committed deck first.
     pub(crate) async fn seek_head(&self, secs: f64) -> Result<(), PlayerError> {
+        self.cut_voice().await;
         self.settle_transitions().await;
         self.player.seek(secs).await
     }
 
     pub async fn set_pause(&self, want: Option<bool>) -> Result<(), PlayerError> {
+        // A transport gesture cuts the DJ voice first: it never talks into a pause.
+        self.cut_voice().await;
         // Decide from the EFFECTIVE (pending-pause-aware) state, not the raw mpv
         // state: during a pause-out fade mpv is still raw-Playing but the intent is
         // Paused, so a Play/Resume/PlayPause issued in that window must take the
@@ -11015,6 +11167,7 @@ impl HypodjHandler {
     /// `target_volume` already sits at the bottom detent when you off-click, so the
     /// resume ramp climbs back from the bottom - faithful to a real pot.
     async fn knob(&self, dir: KnobDir) -> Result<(), PlayerError> {
+        self.cut_voice().await;
         // A knob turn is a manual level: it suspends mood-volume like `setvol`.
         let level = self.state.lock().unwrap().target_volume;
         *self.mood_volume_suspended.lock().unwrap() = Some(level);
@@ -11288,6 +11441,7 @@ impl HypodjHandler {
     /// baseline gain, then notify. Shared by the MPD `stop` command and MPRIS Stop
     /// (so an MPRIS-initiated stop also refreshes the desktop widget).
     pub async fn stop_playback(&self) {
+        self.cut_voice().await;
         // A stop HOLDS the head and silences the decks: a declaration like any other, so
         // an overlap or a dip in flight is resolved by the engine (both decks stop)
         // rather than left playing into a room that was told everything stopped.
@@ -13744,6 +13898,10 @@ impl HypodjHandler {
     /// would exceed the budget (or cannot be built) it is skipped and the daemon
     /// exits immediately (no mid-fade SIGKILL click).
     pub async fn shutdown_fade(&self, budget: Duration) {
+        // A voice never survives a restart: cut it before the music leaves.
+        if let Some(v) = self.voice.get() {
+            let _ = v.stop().await;
+        }
         let from_db = self.state.lock().unwrap().live_gain_db;
         let Some(sf) = build_shutdown_fade(&self.fade_cfg, from_db, budget) else {
             tracing::info!("shutdown fade skipped (over budget or already silent); exiting");
@@ -15847,6 +16005,11 @@ impl HypodjHandler {
     /// PLAYS, as real MPD does: `PlayerControl::Play` unpauses a paused player, so `next`
     /// while paused starts the next song.
     async fn declare_play(&self, idx: usize, cause: Cause) -> Result<(), String> {
+        // A human jump (next, previous, play N, playid, a plan play) cuts the voice; the
+        // queue's own motion (EOF advance, the gapless handoff) never does.
+        if cause.resyncs_gain() {
+            self.cut_voice().await;
+        }
         // The RAW deck decides, not the reported state: a deck still sounding (a
         // clear or pause fading out) is carried by the engine's own crossfade/dip,
         // which already rises the new source; only a deck that is silent by
@@ -17057,6 +17220,9 @@ impl MpdHandler for HypodjHandler {
                 if let Some((k, v)) = self.play_failure_pairs() {
                     b = b.pair(k, v);
                 }
+                // The DJ voice: always present, so a client can tell "idle" from "this
+                // daemon has no voice layer" by the key alone.
+                b = b.pair("voice", self.voice_state().word());
                 b.build()
             }
 
@@ -17222,6 +17388,7 @@ impl MpdHandler for HypodjHandler {
             MpdCommand::Undo(jid) => self.undo(jid).await,
             MpdCommand::Nl(cmd) => self.handle_nl(cmd).await,
             MpdCommand::Sleep(cmd) => self.handle_sleep(cmd),
+            MpdCommand::Voice(cmd) => self.handle_voice(cmd).await,
             MpdCommand::Winddown(cmd) => self.handle_winddown(cmd),
             MpdCommand::Wake(cmd) => self.handle_wake(cmd),
             MpdCommand::Field(cmd) => self.handle_field(cmd),
@@ -17409,6 +17576,7 @@ impl MpdHandler for HypodjHandler {
                 }
             }
             MpdCommand::Clear => {
+                self.cut_voice().await;
                 // An empty queue with no head, DECLARED: the engine fades the playing
                 // track out (a play landing inside that fade crossfades in from its live
                 // level, which is what makes ncmpcpp's `clear; add; play` seamless) and
@@ -18177,6 +18345,9 @@ impl HypodjHandler {
     /// getvol/status report the in-flight envelope (fading=true) - honest, not the
     /// final u8 until the glide completes.
     async fn glide_to_volume(&self, v: u8) {
+        // A manual level cuts the voice. The cut's rise is installed first and the
+        // glide below supersedes it, so his value is the one that lands.
+        self.cut_voice().await;
         let v = v.min(100);
         // A manual level always wins over mood-volume, and holds until he names a
         // need again.
@@ -19961,6 +20132,298 @@ fn push_song_tags(p: &mut Vec<(String, String)>, s: &Song, now_unix: u64) {
     }
 }
 
+// ── the DJ voice ────────────────────────────────────────────────────────────
+
+impl HypodjHandler {
+    /// Attach the voice deck. Once; a second call is ignored.
+    pub fn set_voice(&self, voice: crate::voice::VoiceHandle, mut cfg: crate::config::VoiceConfig) {
+        cfg.normalize();
+        let _ = self.voice_cfg.set(cfg);
+        let _ = self.voice.set(voice);
+    }
+
+    /// What the voice deck is doing (`Idle` when there is none).
+    pub fn voice_state(&self) -> crate::voice::VoiceState {
+        self.voice.get().map(|v| v.state()).unwrap_or_default()
+    }
+
+    fn voice_cfg(&self) -> crate::config::VoiceConfig {
+        self.voice_cfg.get().cloned().unwrap_or_default()
+    }
+
+    /// Speak a line over the music. The music dips under it (a ramp through the one
+    /// fade slot) and rises back when it ends; a line spoken while another is still
+    /// going queues after it. Returns the journal id of the record.
+    ///
+    /// Refuses when nothing is playing: the voice talks over music, never into
+    /// silence. Every line that is spoken is JOURNALED with its origin and text and is
+    /// not undoable - said is said (the agent-effects rule in CLAUDE.md).
+    pub async fn speak(&self, line: VoiceLine) -> Result<u64, String> {
+        let Some(voice) = self.voice.get().cloned() else {
+            return Err("no voice deck".into());
+        };
+        if let TalkUp::AtPlayhead(_) = line.at {
+            return Err("talk-up timing is not built yet; speak now".into());
+        }
+        if self.reported_play_state() != PlayState::Playing {
+            return Err("nothing is playing; the voice never speaks into silence".into());
+        }
+        voice.say(line.audio).await.map_err(|e| e.to_string())?;
+        // A transport gesture that landed while the chunk was being handed over would
+        // have found nothing to cut; check again so the line cannot outlive it.
+        if self.reported_play_state() != PlayState::Playing {
+            self.cut_voice().await;
+            return Err("playback stopped as the line began".into());
+        }
+        let did = match &line.text {
+            Some(t) => format!("said {}", hypodj_dsl::quote_display(t)),
+            None => "spoke a line (no text given)".to_string(),
+        };
+        let jid = self.journal.push(
+            Instant::now(),
+            &line.origin,
+            "say",
+            did,
+            crate::journal::Why::cause("spoken on air over the music; speech cannot be taken back"),
+            None,
+            self.world_key(),
+        );
+        self.duck_for_voice().await;
+        self.watch_voice(&voice);
+        self.notify_change();
+        Ok(jid)
+    }
+
+    /// Append the next chunk of the line being spoken (a streamed line, sentence by
+    /// sentence). Refused once the line has ended or been cut, so a late chunk of a
+    /// cut line can never start talking again.
+    pub async fn speak_more(&self, audio: crate::voice::VoiceAudio) -> Result<(), String> {
+        let Some(voice) = self.voice.get().cloned() else {
+            return Err("no voice deck".into());
+        };
+        if voice.state() != crate::voice::VoiceState::Speaking {
+            return Err("the line has ended or was cut".into());
+        }
+        voice.say(audio).await.map_err(|e| e.to_string())?;
+        self.watch_voice(&voice);
+        Ok(())
+    }
+
+    /// `voice stop`: cut the voice now; the music rises back.
+    pub async fn voice_stop(&self) {
+        self.cut_voice().await;
+        self.notify_change();
+    }
+
+    /// Cut the voice (if speaking) and give the music back what the dip took, when it
+    /// is still owed. Every transport and level gesture calls this FIRST: the rise it
+    /// installs is then superseded by the gesture's own fade, so a pause ramps out from
+    /// wherever the rise is, a skip lands on the baseline, and a manual level lands on
+    /// his value.
+    pub(crate) async fn cut_voice(&self) {
+        let Some(v) = self.voice.get() else { return };
+        if v.state() == crate::voice::VoiceState::Speaking {
+            let _ = v.stop().await;
+            self.notify_change();
+        }
+        self.release_voice_duck(false).await;
+    }
+
+    /// Dip the music under the voice, if the slot is free to take. A dip never
+    /// supersedes another fade (a wind-down, a pause, a skip dip, a glide all keep the
+    /// level they own), never runs under an overlap, and never dips below
+    /// `[voice].duck_floor_db`.
+    async fn duck_for_voice(&self) {
+        let cfg = self.voice_cfg();
+        let (target_db, logical, vol) = {
+            let st = self.state.lock().unwrap();
+            if st.voice_duck.is_some() || st.fading {
+                return;
+            }
+            let Some(t) = cfg.duck_target(st.live_gain_db) else { return };
+            (t, st.logical_gain_db, st.target_volume)
+        };
+        let voice = self.voice.get().cloned();
+        let player = self.player.clone();
+        let guard: VoiceGuard = Box::new(move |st: &mut State| {
+            let speaking = voice.as_ref().is_some_and(|v| v.state() == crate::voice::VoiceState::Speaking);
+            if !speaking
+                || st.voice_duck.is_some()
+                || st.fading
+                || st.transit.is_some()
+                || st.pending_pause
+                || player.state() != PlayState::Playing
+                || st.target_volume != vol
+                || st.logical_gain_db != logical
+            {
+                return false;
+            }
+            st.voice_duck = Some(VoiceDuck {
+                epoch: st.fade_epoch + 1,
+                pre_db: st.live_gain_db,
+                pre_vol: vol,
+                pre_logical: logical,
+                ducked_db: target_db.min(st.live_gain_db),
+            });
+            true
+        });
+        let dur = self.clamp_fade_dur(Duration::try_from_secs_f64(cfg.duck_down_secs).unwrap_or_default());
+        let req = FadeRequest {
+            intent: FadeIntent::Duck { target_db },
+            dur,
+            commit_logical: Some((logical, vol)),
+        };
+        match self.start_fade_guarded(req, None, Some(guard)).await {
+            Ok(()) | Err(FadeError::Declined) => {}
+            Err(e) => {
+                // The guard recorded a dip that never installed: forget it.
+                let mut st = self.state.lock().unwrap();
+                if st.voice_duck.is_some_and(|d| d.epoch == st.fade_epoch + 1) {
+                    st.voice_duck = None;
+                }
+                tracing::warn!(error = %e, "voice duck refused");
+            }
+        }
+    }
+
+    /// Give the music back what the dip took, if it is still owed (see
+    /// [`VoiceDuck`]). `wait` lets a naturally ended line wait out someone else's
+    /// fade (a natural-boundary crossfade) for up to [`VOICE_RELEASE_WAIT`]; a cut does
+    /// not wait, because the gesture behind it takes the level itself.
+    async fn release_voice_duck(&self, wait: bool) {
+        let deadline = tokio::time::Instant::now() + VOICE_RELEASE_WAIT;
+        let up = self.clamp_fade_dur(Duration::try_from_secs_f64(self.voice_cfg().duck_up_secs).unwrap_or_default());
+        loop {
+            let idle = self.voice_state() == crate::voice::VoiceState::Idle;
+            let (verdict, duck) = {
+                let st = self.state.lock().unwrap();
+                (duck_verdict(&st, idle), st.voice_duck)
+            };
+            let give_up = || {
+                let mut st = self.state.lock().unwrap();
+                if st.voice_duck == duck {
+                    st.voice_duck = None;
+                }
+            };
+            let Some(d) = duck else { return };
+            match verdict {
+                DuckVerdict::Keep => return,
+                DuckVerdict::Gone => {
+                    give_up();
+                    return;
+                }
+                DuckVerdict::Busy => {
+                    if wait && tokio::time::Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    give_up();
+                    return;
+                }
+                DuckVerdict::Ours => {
+                    let voice = self.voice.get().cloned();
+                    let guard: VoiceGuard = Box::new(move |st: &mut State| {
+                        let idle = voice.as_ref().is_none_or(|v| v.state() == crate::voice::VoiceState::Idle);
+                        if st.voice_duck == Some(d) && duck_verdict(st, idle) == DuckVerdict::Ours {
+                            st.voice_duck = None;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    let req = FadeRequest {
+                        intent: FadeIntent::Unduck { target_db: d.pre_db, vol: d.pre_vol },
+                        dur: up,
+                        commit_logical: Some((d.pre_logical, d.pre_vol)),
+                    };
+                    match self.start_fade_guarded(req, None, Some(guard)).await {
+                        Ok(()) => return,
+                        Err(FadeError::Declined) if wait && tokio::time::Instant::now() < deadline => {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        Err(_) => {
+                            give_up();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Follow one speaking session to its end: give the dip back when the voice goes
+    /// idle, and cut the voice if the music under it stops being played (a queue that
+    /// ran dry) - a voice never survives into silence.
+    fn watch_voice(&self, voice: &crate::voice::VoiceHandle) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.voice_watching.swap(true, SeqCst) {
+            return;
+        }
+        let Some(me) = self.self_ref.get().and_then(|w| w.upgrade()) else {
+            self.voice_watching.store(false, SeqCst);
+            tracing::debug!("voice watcher needs the handler's own Arc; the rise waits for the next gesture");
+            return;
+        };
+        let mut rx = voice.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let speaking = *rx.borrow_and_update() == crate::voice::VoiceState::Speaking;
+                if speaking {
+                    if me.reported_play_state() != PlayState::Playing {
+                        me.voice_watching.store(false, SeqCst);
+                        me.cut_voice().await;
+                        return;
+                    }
+                    tokio::select! {
+                        r = rx.changed() => if r.is_err() { break },
+                        _ = tokio::time::sleep(VOICE_WATCH_TICK) => {}
+                    }
+                    continue;
+                }
+                me.voice_watching.store(false, SeqCst);
+                // A new line may have started between the idle edge and the store
+                // above; whoever wins the flag watches it.
+                if me.voice_state() == crate::voice::VoiceState::Speaking {
+                    if me.voice_watching.swap(true, SeqCst) {
+                        return;
+                    }
+                    continue;
+                }
+                me.release_voice_duck(true).await;
+                me.notify_change();
+                return;
+            }
+            me.voice_watching.store(false, SeqCst);
+            me.release_voice_duck(true).await;
+        });
+    }
+
+    async fn handle_voice(&self, cmd: crate::mpd::VoiceCmd) -> MpdResponse {
+        match cmd {
+            crate::mpd::VoiceCmd::Stop => {
+                self.voice_stop().await;
+                MpdResponse::ok()
+            }
+            crate::mpd::VoiceCmd::Say { path, origin, text } => {
+                let p = std::path::PathBuf::from(&path);
+                if !crate::voice::wire_path_ok(&p) {
+                    return ack(ACK_ERROR_NO_EXIST, "voice", "no such file (an absolute path is required)");
+                }
+                let line = VoiceLine {
+                    audio: crate::voice::VoiceAudio::File(p),
+                    origin: origin.unwrap_or_else(|| "wire".to_string()),
+                    text,
+                    at: TalkUp::Now,
+                };
+                match self.speak(line).await {
+                    Ok(jid) => MpdResponse::pairs().pair("jid", jid.to_string()).build(),
+                    Err(e) => ack(ACK_ERROR_UNKNOWN, "voice", &e),
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "transition_witness.rs"]
 mod transition_witness;
@@ -20120,6 +20583,219 @@ mod tests {
         };
         let (player, events) = NullPlayer::spawn();
         Some((HypodjHandler::new(client, player), events))
+    }
+
+    // ── the DJ voice ────────────────────────────────────────────────────────
+
+    /// A playing handler (Arc'd, self-ref set so the voice watcher can run) with a
+    /// headless voice deck. `None` in the certless sandbox.
+    async fn voiced(
+        n: usize,
+    ) -> Option<(Arc<HypodjHandler>, tokio::sync::mpsc::Receiver<PlayerEvent>)> {
+        let (h, ev) = handler_with_null_player()?;
+        let h = Arc::new(h);
+        h.set_self_ref(Arc::downgrade(&h));
+        h.set_voice(crate::voice::NullVoice::spawn(), crate::config::VoiceConfig::default());
+        for _ in 0..n {
+            h.handle(MpdCommand::Add(NTS.to_string())).await;
+        }
+        h.handle(MpdCommand::Play(Some(0))).await;
+        h.settle_fades_for_test().await;
+        assert_eq!(h.reported_play_state(), PlayState::Playing);
+        Some((h, ev))
+    }
+
+    fn secs_of_speech(secs: f64) -> VoiceLine {
+        let n = (secs * 1000.0) as usize;
+        VoiceLine {
+            audio: crate::voice::VoiceAudio::Pcm {
+                rate: 1000,
+                channels: 1,
+                samples: crate::voice::PcmSamples::S16(vec![0; n]),
+            },
+            origin: "test".to_string(),
+            text: Some("good evening".to_string()),
+            at: TalkUp::Now,
+        }
+    }
+
+    fn speaking(h: &HypodjHandler) -> bool {
+        h.voice_state() == crate::voice::VoiceState::Speaking
+    }
+
+    /// The duck is a RAMP down (never a step), holds about 10 dB under for the line
+    /// without committing anything, and rises back only after the line ends - to
+    /// exactly the level it took.
+    #[tokio::test(start_paused = true)]
+    async fn voice_ducks_by_ramp_and_restores_to_the_level_it_took() {
+        let Some((h, _ev)) = voiced(1).await else { return };
+        let pre = h.live_gain_db();
+        h.speak(secs_of_speech(3.0)).await.unwrap();
+        assert!(speaking(&h));
+        // Mid-ramp: somewhere strictly between, so it is a ramp, not a step.
+        pump(25, 4).await;
+        let mid = h.live_gain_db();
+        assert!(mid < pre - 0.5 && mid > pre - 9.5, "ramping down: {mid}");
+        pump(50, 10).await;
+        let low = h.live_gain_db();
+        assert!((low - (pre - 10.0)).abs() < 0.2, "about 10 dB under: {low}");
+        {
+            let st = h.state.lock().unwrap();
+            assert!(!st.fading, "the dip landed and holds");
+            assert_eq!(st.target_volume, 100, "the dip commits nothing");
+            assert_eq!(st.reported_volume(), 100, "getvol keeps reading his level");
+        }
+        // The line runs to 3 s: still dipped at 2.5 s.
+        pump(100, 18).await;
+        assert!(speaking(&h));
+        assert!((h.live_gain_db() - low).abs() < 0.2);
+        // The line ends; the rise is a ramp too (~0.8 s).
+        pump(100, 7).await;
+        assert!(!speaking(&h));
+        pump(100, 3).await;
+        let rising = h.live_gain_db();
+        assert!(rising > low + 0.5 && rising < pre - 0.5, "rising, not stepping: {rising}");
+        pump(100, 12).await;
+        assert!((h.live_gain_db() - pre).abs() < 0.2, "back to where it was: {}", h.live_gain_db());
+        assert_eq!(h.state.lock().unwrap().target_volume, 100);
+        assert!(h.state.lock().unwrap().voice_duck.is_none());
+    }
+
+    /// The cancel matrix: every transport and level gesture, and `voice stop`, cuts a
+    /// speaking voice at once (the null deck is idle when the gesture returns).
+    #[tokio::test(start_paused = true)]
+    async fn every_gesture_cuts_the_voice() {
+        let gestures: Vec<(&str, MpdCommand)> = vec![
+            ("pause", MpdCommand::Pause(Some(true))),
+            ("stop", MpdCommand::Stop),
+            ("next", MpdCommand::Next),
+            ("previous", MpdCommand::Previous),
+            ("play", MpdCommand::Play(Some(1))),
+            ("seek", MpdCommand::SeekCur { secs: 30.0, relative: false }),
+            ("clear", MpdCommand::Clear),
+            ("setvol", MpdCommand::SetVol(40)),
+            ("knob", MpdCommand::Knob(KnobDir::Up)),
+            ("voice stop", MpdCommand::Voice(crate::mpd::VoiceCmd::Stop)),
+        ];
+        for (name, cmd) in gestures {
+            let Some((h, _ev)) = voiced(3).await else { return };
+            if name == "previous" {
+                h.handle(MpdCommand::Play(Some(1))).await;
+                h.settle_fades_for_test().await;
+            }
+            h.speak(secs_of_speech(30.0)).await.unwrap();
+            pump(50, 10).await;
+            assert!(speaking(&h), "{name}: speaking before the gesture");
+            h.handle(cmd).await;
+            assert!(!speaking(&h), "{name}: the voice is cut when the gesture returns");
+            pump(100, 40).await;
+            assert!(!speaking(&h), "{name}: and stays cut");
+            assert!(h.state.lock().unwrap().voice_duck.is_none(), "{name}: no dip left owing");
+        }
+    }
+
+    /// A human level change during the line wins: his value lands, the rise after the
+    /// cut never overrides it.
+    #[tokio::test(start_paused = true)]
+    async fn his_volume_during_the_line_wins() {
+        let Some((h, _ev)) = voiced(1).await else { return };
+        h.state.lock().unwrap().vol_dither_state = 0x0123_4567_89AB_CDEF;
+        h.speak(secs_of_speech(30.0)).await.unwrap();
+        pump(50, 10).await;
+        h.handle(MpdCommand::SetVol(40)).await;
+        pump(100, 30).await;
+        let st = h.state.lock().unwrap();
+        assert!((39..=41).contains(&st.target_volume), "{}", st.target_volume);
+        assert!(
+            (st.live_gain_db - mpv_volume_to_db(st.target_volume as f64)).abs() < 1.0,
+            "the level is his: {} vs {}",
+            st.live_gain_db,
+            st.target_volume
+        );
+    }
+
+    /// A fade someone else starts during the line (a `fade to`, a wind-down) owns the
+    /// level: the voice keeps talking, and when it ends nothing is "restored" over it.
+    #[tokio::test(start_paused = true)]
+    async fn another_fade_during_the_line_keeps_the_level_it_set() {
+        let Some((h, _ev)) = voiced(1).await else { return };
+        h.speak(secs_of_speech(3.0)).await.unwrap();
+        pump(50, 10).await;
+        h.handle(MpdCommand::Fade(FadeArgs { kind: FadeKind::To(50), dur: Some(Duration::from_secs(1)) }))
+            .await;
+        assert!(speaking(&h), "a fade is not a cut");
+        pump(100, 60).await;
+        assert!(!speaking(&h));
+        let st = h.state.lock().unwrap();
+        assert_eq!(st.target_volume, 50);
+        assert!((st.live_gain_db - mpv_volume_to_db(50.0)).abs() < 0.2, "{}", st.live_gain_db);
+        assert!(st.voice_duck.is_none());
+    }
+
+    /// The voice never speaks into silence, and a quiet room is not ducked below the
+    /// floor (a dip is never a mute).
+    #[tokio::test(start_paused = true)]
+    async fn no_voice_into_silence_and_no_duck_to_silence() {
+        let Some((h, _ev)) = voiced(1).await else { return };
+        h.handle(MpdCommand::Stop).await;
+        h.settle_fades_for_test().await;
+        assert!(h.speak(secs_of_speech(1.0)).await.is_err());
+        assert!(!speaking(&h));
+
+        let Some((h, _ev)) = voiced(1).await else { return };
+        // Volume 20 is about -42 dB: a full 10 dB dip would pass the -50 dB floor, so
+        // the dip stops AT the floor.
+        h.handle(MpdCommand::SetVol(20)).await;
+        h.settle_fades_for_test().await;
+        let quiet = h.live_gain_db();
+        h.speak(secs_of_speech(2.0)).await.unwrap();
+        pump(50, 10).await;
+        let ducked = h.live_gain_db();
+        assert!((ducked - crate::config::DEFAULT_VOICE_DUCK_FLOOR_DB).abs() < 0.05, "stops at the floor: {ducked} from {quiet}");
+        // Already under the floor: no dip at all.
+        h.handle(MpdCommand::SetVol(5)).await;
+        h.settle_fades_for_test().await;
+        let very_quiet = h.live_gain_db();
+        h.speak(secs_of_speech(2.0)).await.unwrap();
+        pump(50, 10).await;
+        assert!((h.live_gain_db() - very_quiet).abs() < 0.01, "no dip under the floor");
+    }
+
+    /// Lines queue; a streamed chunk appends while speaking and is refused once the
+    /// line was cut.
+    #[tokio::test(start_paused = true)]
+    async fn streamed_chunks_append_and_a_cut_line_stays_cut() {
+        let Some((h, _ev)) = voiced(1).await else { return };
+        h.speak(secs_of_speech(1.0)).await.unwrap();
+        let chunk = || crate::voice::VoiceAudio::Pcm {
+            rate: 1000,
+            channels: 1,
+            samples: crate::voice::PcmSamples::S16(vec![0; 1000]),
+        };
+        h.speak_more(chunk()).await.unwrap();
+        pump(100, 15).await;
+        assert!(speaking(&h), "the appended chunk is still playing at 1.5 s");
+        pump(100, 10).await;
+        assert!(!speaking(&h));
+        assert!(h.speak_more(chunk()).await.is_err(), "a chunk after the line ended is refused");
+    }
+
+    /// Every spoken line is recorded with its origin and text, and is not undoable.
+    #[tokio::test(start_paused = true)]
+    async fn every_line_is_journaled_not_undoable() {
+        let Some((h, _ev)) = voiced(1).await else { return };
+        let mut line = secs_of_speech(1.0);
+        line.origin = "mcp:s1".into();
+        h.speak(line).await.unwrap();
+        let MpdResponse::Pairs(p) = h.handle(MpdCommand::Journal).await else { panic!("journal") };
+        let get = |k: &str| p.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.clone());
+        assert_eq!(get("jorigin").as_deref(), Some("mcp:s1"));
+        assert_eq!(get("jact").as_deref(), Some("say"));
+        assert!(get(PAIR_JDID).unwrap().contains("good evening"), "{p:?}");
+        assert_eq!(get("jundoable").as_deref(), Some("0"));
+        assert!(matches!(h.handle(MpdCommand::Undo(None)).await, MpdResponse::Ack { .. }), "said is said");
+        let MpdResponse::Pairs(s) = h.handle(MpdCommand::Status).await else { panic!("status") };
+        assert!(s.iter().any(|(k, v)| k == "voice" && v == "speaking"), "{s:?}");
     }
 
     #[tokio::test]
