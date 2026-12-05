@@ -171,7 +171,11 @@ Hard-won from the player/fade work; they apply to all player/state code:
   its rendered outcome, marked not undoable. Human-facing text is always
   `PlanOutcome::render`, never `echo::render_dsl` (a partial, non-injective
   renderer, not an inverse of the parser).
-  Undo is offered where it is honest, and two rules keep it honest, which are one
+  Undo is a corrective act ON REQUEST (`u`), not a property every act must have
+  in advance: only after a mistake has happened can it be derived that the
+  opposite of the previous action should be done, so it is computed then, from
+  the record. It is offered where it is honest, and two rules keep it honest,
+  which are one
   idea - **an undo may put back only what THIS action alone took away**: (a) an
   action is not atomic (it awaits the network while every other connection is
   still being served), so a post-world the action alone does not explain carries
