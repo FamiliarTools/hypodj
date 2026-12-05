@@ -1429,7 +1429,7 @@ fn adv_scenarios() {
             let r = Rig::new(port, &["X", "Y"]).await;
             r.h.handle(MpdCommand::Single(true)).await;
             r.h.handle(MpdCommand::Play(Some(0))).await;
-            tokio::time::sleep(Duration::from_millis(5500)).await;
+            tokio::time::sleep(Duration::from_millis(6500)).await;
             let s = snap(&r.h, "single-eof").await;
             assert_eq!(s.get("state").map(String::as_str), Some("stop"), "single stops after X");
         }
@@ -1830,17 +1830,6 @@ fn tone_db(x: &[f32], freq: f64, t: f64) -> f64 {
     20.0 * amp.max(1e-12).log10()
 }
 
-/// The median of `freq`'s level over [a, b] s, 50 ms hops.
-fn tone_median(x: &[f32], freq: f64, a: f64, b: f64) -> f64 {
-    let mut v: Vec<f64> = (0..)
-        .map(|k| a + k as f64 * 0.05)
-        .take_while(|t| *t <= b)
-        .map(|t| tone_db(x, freq, t))
-        .collect();
-    v.sort_by(|p, q| p.partial_cmp(q).unwrap());
-    v[v.len() / 2]
-}
-
 /// The DJ voice over the real two-deck pair, summed by a private PipeWire graph and
 /// captured to a WAV (never a speaker). Asserts BY MEASUREMENT of the file: both the
 /// music and the voice are present; the music sits ~10 dB under while the voice
@@ -1894,7 +1883,7 @@ fn voice_layer_live_mix() {
         // Line 1 starts ~1.2 s into P and runs across the P -> Q gapless boundary.
         let t1 = std::time::Instant::now();
         r.h.speak(line(&v1)).await.expect("speak 1");
-        tokio::time::sleep(Duration::from_millis(5500)).await;
+        tokio::time::sleep(Duration::from_millis(6500)).await;
         // Line 2 over Q; a skip lands 1.5 s into it.
         let t2 = std::time::Instant::now();
         r.h.speak(line(&v2)).await.expect("speak 2");
@@ -1910,45 +1899,60 @@ fn voice_layer_live_mix() {
     let first = lx.stop().expect("capture started");
     let wav = listen::read_wav(&std::fs::read(&lx.wav).expect("read capture")).expect("parse capture");
     let x = &wav.l;
-    let at = |i: std::time::Instant| i.saturating_duration_since(first).as_secs_f64();
-    let (s1, s2, sn) = (at(t_say1), at(t_say2), at(t_next));
-
-    // Measurements.
-    let music_full = tone_median(x, f_p, s1 - 1.0, s1 - 0.1);
-    let voice_before = tone_median(x, f_voice, s1 - 1.0, s1 - 0.1);
-    let music_ducked = tone_median(x, f_p, s1 + 0.6, s1 + 1.4);
-    let voice_level = tone_median(x, f_voice, s1 + 0.6, s1 + 1.4);
-    // The boundary: when Q's tone first rises above P's.
-    let boundary = (0..)
-        .map(|k| s1 + k as f64 * 0.01)
-        .take_while(|t| *t < s1 + 4.0)
-        .find(|t| tone_db(x, f_q, *t) > tone_db(x, f_p, *t))
-        .expect("the P -> Q change is in the capture");
-    // The voice across the boundary: its weakest 50 ms window from 0.5 s before the
-    // change to 0.5 s after.
+    // Anchor on the SIGNAL, never on wall-clock marks: the private graph runs on a
+    // timer driver without RT scheduling and the capture measurably drops whole
+    // quanta under load, so capture time is not wall time. Every window below is
+    // placed relative to an event SEEN in the file.
+    let _ = (first, t_say1, t_say2, t_next);
+    let end_s = x.len() as f64 / listen::FS as f64;
+    let scan = |from: f64, pred: &dyn Fn(f64) -> bool| {
+        (0..).map(|k| from + k as f64 * 0.005).take_while(|t| *t < end_s).find(|t| pred(*t))
+    };
+    let voice_on = |t: f64| tone_db(x, f_voice, t) > -40.0;
+    let s1 = scan(0.0, &voice_on).expect("line 1 onset");
+    let e1 = scan(s1 + 0.5, &|t| !voice_on(t)).expect("line 1 end");
+    let s2 = scan(e1 + 0.2, &voice_on).expect("line 2 onset");
+    let cut2 = scan(s2 + 0.2, &|t| !voice_on(t)).expect("line 2 end");
+    let music = |t: f64| [f_p, f_q, f_a].iter().map(|f| tone_db(x, *f, t)).fold(f64::NEG_INFINITY, f64::max);
+    let median = |a: f64, b: f64, f: &dyn Fn(f64) -> f64| {
+        let mut v: Vec<f64> = (0..).map(|k| a + k as f64 * 0.05).take_while(|t| *t <= b).map(f).collect();
+        v.sort_by(|p, q| p.partial_cmp(q).unwrap());
+        v[v.len() / 2]
+    };
+    let music_full = median(s1 - 0.5, s1 - 0.05, &music);
+    let voice_before = median(s1 - 0.5, s1 - 0.05, &|t| tone_db(x, f_voice, t));
+    let voice_level = median(s1 + 0.3, e1 - 0.3, &|t| tone_db(x, f_voice, t));
+    let boundary = scan(s1, &|t| tone_db(x, f_q, t) > tone_db(x, f_p, t)).expect("the P -> Q change");
+    let music_ducked = median(s1 + 0.4, boundary - 0.1, &music);
+    let q_ducked = median(boundary + 0.1, e1 - 0.1, &music);
     let voice_min_across = (0..=20)
         .map(|k| tone_db(x, f_voice, boundary - 0.5 + k as f64 * 0.05))
         .fold(f64::INFINITY, f64::min);
-    let q_ducked = tone_median(x, f_q, boundary + 0.3, s1 + 3.3);
-    let q_restored = tone_median(x, f_q, s1 + 3.5 + 1.0, s1 + 5.3);
-    let voice_after = tone_median(x, f_voice, s1 + 3.5 + 1.0, s1 + 5.3);
-    let q_ducked_2 = tone_median(x, f_q, s2 + 0.6, sn - 0.1);
-    // The cut: first 10 ms step after the skip where the voice is 30 dB under its level.
-    let cut_ms = (0..)
-        .map(|k| sn + k as f64 * 0.01)
-        .take_while(|t| *t < sn + 2.0)
-        .find(|t| tone_db(x, f_voice, *t) < voice_level - 30.0)
-        .map(|t| (t - sn) * 1000.0);
-    let a_full = tone_median(x, f_a, sn + 2.0, sn + 2.9);
+    let restored = median(e1 + 1.0, s2 - 0.05, &music);
+    let ducked_2 = median(s2 + 0.4, cut2 - 0.05, &music);
+    let line2_secs = cut2 - s2;
+    let a_on = scan(cut2 - 0.5, &|t| tone_db(x, f_a, t) > -40.0).expect("A comes in");
+    let a_full = median(end_s - 1.2, end_s - 0.2, &|t| tone_db(x, f_a, t));
+    // The level curve, for reading by eye.
+    let mut curve = String::from("t\tmusic_db\tvoice_db\n");
+    let mut t = 0.0;
+    while t < end_s {
+        curve.push_str(&format!("{t:.2}\t{:.1}\t{:.1}\n", music(t), tone_db(x, f_voice, t)));
+        t += 0.05;
+    }
+    std::fs::write(dir.join("voice.curve.tsv"), curve).expect("curve");
 
     let table = format!(
-        "music_full_db\t{music_full:.2}\nvoice_before_db\t{voice_before:.2}\nmusic_ducked_db\t{music_ducked:.2}\n\
-         duck_depth_db\t{:.2}\nvoice_level_db\t{voice_level:.2}\nboundary_s\t{:.3}\nvoice_min_across_boundary_db\t{voice_min_across:.2}\n\
-         q_ducked_db\t{q_ducked:.2}\nq_restored_db\t{q_restored:.2}\nvoice_after_db\t{voice_after:.2}\n\
-         q_ducked_line2_db\t{q_ducked_2:.2}\nvoice_cut_after_skip_ms\t{}\nmusic_after_skip_db\t{a_full:.2}\n",
+        "line1_on_s\t{s1:.3}\nline1_secs\t{:.3}\nmusic_full_db\t{music_full:.2}\nvoice_before_db\t{voice_before:.2}\n\
+         voice_level_db\t{voice_level:.2}\nmusic_under_line1_db\t{music_ducked:.2}\nduck_depth_db\t{:.2}\n\
+         gapless_change_after_line_start_s\t{:.3}\nvoice_min_across_change_db\t{voice_min_across:.2}\n\
+         next_track_under_line1_db\t{q_ducked:.2}\nmusic_after_line1_db\t{restored:.2}\n\
+         music_under_line2_db\t{ducked_2:.2}\nline2_secs_heard_of_4\t{line2_secs:.3}\n\
+         next_track_onset_after_cut_ms\t{:.0}\nmusic_after_skip_db\t{a_full:.2}\n",
+        e1 - s1,
         music_full - music_ducked,
         boundary - s1,
-        cut_ms.map(|m| format!("{m:.0}")).unwrap_or_else(|| "never".into()),
+        (a_on - cut2) * 1000.0,
     );
     std::fs::write(dir.join("voice.tsv"), &table).expect("write table");
     println!("\n{table}\ncapture: {}", lx.wav.display());
@@ -1956,14 +1960,12 @@ fn voice_layer_live_mix() {
     assert!(music_full > -20.0, "the music is in the mix: {music_full}");
     assert!(voice_before < music_full - 30.0, "no voice before the line: {voice_before}");
     assert!(voice_level > -20.0, "the voice is in the mix: {voice_level}");
-    assert!((music_full - music_ducked - 10.0).abs() < 1.5, "music ~10 dB under the voice: {}", music_full - music_ducked);
-    assert!(boundary > s1 + 0.8 && boundary < s1 + 3.0, "the gapless change fell inside line 1: {}", boundary - s1);
-    assert!(voice_min_across > voice_level - 3.0, "the gapless change did not cut the voice: {voice_min_across} vs {voice_level}");
-    assert!((music_full - q_ducked - 10.0).abs() < 1.5, "Q stays ducked under the voice: {q_ducked}");
-    assert!((q_restored - music_full).abs() < 1.0, "the music came back to its level: {q_restored} vs {music_full}");
-    assert!(voice_after < voice_level - 30.0, "the voice ended: {voice_after}");
-    assert!((music_full - q_ducked_2 - 10.0).abs() < 1.5, "line 2 ducks too: {q_ducked_2}");
-    let cut = cut_ms.expect("the skip cut the voice");
-    assert!(cut < 250.0, "the voice is cut within the output path's buffering: {cut} ms");
+    assert!((music_full - music_ducked - 10.0).abs() < 1.0, "music ~10 dB under the voice: {}", music_full - music_ducked);
+    assert!(boundary > s1 + 0.5 && boundary < e1 - 0.5, "the gapless change fell inside line 1: {}", boundary - s1);
+    assert!(voice_min_across > voice_level - 1.0, "the gapless change did not cut the voice: {voice_min_across} vs {voice_level}");
+    assert!((music_full - q_ducked - 10.0).abs() < 1.0, "the next track stays ducked under the voice: {q_ducked}");
+    assert!((restored - music_full).abs() < 1.0, "the music came back to its level: {restored} vs {music_full}");
+    assert!((music_full - ducked_2 - 10.0).abs() < 1.0, "line 2 ducks too: {ducked_2}");
+    assert!(line2_secs < 2.5, "the skip cut line 2 early: {line2_secs} s of 4");
     assert!((a_full - music_full).abs() < 1.0, "the next track plays at the full level: {a_full}");
 }

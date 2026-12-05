@@ -20168,7 +20168,14 @@ impl HypodjHandler {
         if self.reported_play_state() != PlayState::Playing {
             return Err("nothing is playing; the voice never speaks into silence".into());
         }
-        voice.say(line.audio).await.map_err(|e| e.to_string())?;
+        // The dip goes in FIRST, so the music is already moving down as the first
+        // syllable lands (measured: ducking after the hand-over let the voice sound
+        // over full-level music for ~120 ms).
+        self.duck_for_voice(true).await;
+        if let Err(e) = voice.say(line.audio).await {
+            self.release_voice_duck(false).await;
+            return Err(e.to_string());
+        }
         // A transport gesture that landed while the chunk was being handed over would
         // have found nothing to cut; check again so the line cannot outlive it.
         if self.reported_play_state() != PlayState::Playing {
@@ -20188,7 +20195,7 @@ impl HypodjHandler {
             None,
             self.world_key(),
         );
-        self.duck_for_voice().await;
+        self.duck_for_voice(false).await;
         self.watch_voice(&voice);
         self.notify_change();
         Ok(jid)
@@ -20233,7 +20240,10 @@ impl HypodjHandler {
     /// supersedes another fade (a wind-down, a pause, a skip dip, a glide all keep the
     /// level they own), never runs under an overlap, and never dips below
     /// `[voice].duck_floor_db`.
-    async fn duck_for_voice(&self) {
+    ///
+    /// `starting` is the dip installed just BEFORE a line is handed to the deck: the
+    /// voice is not speaking yet, so the guard does not ask it to be.
+    async fn duck_for_voice(&self, starting: bool) {
         let cfg = self.voice_cfg();
         let (target_db, logical, vol) = {
             let st = self.state.lock().unwrap();
@@ -20246,7 +20256,8 @@ impl HypodjHandler {
         let voice = self.voice.get().cloned();
         let player = self.player.clone();
         let guard: VoiceGuard = Box::new(move |st: &mut State| {
-            let speaking = voice.as_ref().is_some_and(|v| v.state() == crate::voice::VoiceState::Speaking);
+            let speaking =
+                starting || voice.as_ref().is_some_and(|v| v.state() == crate::voice::VoiceState::Speaking);
             if !speaking
                 || st.voice_duck.is_some()
                 || st.fading
