@@ -1802,3 +1802,168 @@ fn adv_play_from_stopped_ramped() {
         }
     }));
 }
+
+// ── the DJ voice, measured in the mix ───────────────────────────────────────
+
+/// Tone level (dB re a full-scale sine) of `freq` in the 50 ms window centred `t` s into
+/// the capture, by Goertzel on the left channel.
+fn tone_db(x: &[f32], freq: f64, t: f64) -> f64 {
+    let fs = crate::handler::listen::FS as f64;
+    let n = (0.05 * fs) as usize;
+    let c = (t * fs) as isize - n as isize / 2;
+    if c < 0 || c as usize + n > x.len() {
+        return f64::NEG_INFINITY;
+    }
+    let w = 2.0 * std::f64::consts::PI * freq / fs;
+    let coeff = 2.0 * w.cos();
+    let (mut s1, mut s2) = (0.0f64, 0.0f64);
+    for (i, v) in x[c as usize..c as usize + n].iter().enumerate() {
+        // Hann window: keeps a neighbouring fixture tone out of this bin.
+        let h = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (n - 1) as f64).cos();
+        let s0 = *v as f64 * h + coeff * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+    let p = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+    // A full-scale sine through a Hann window peaks at amplitude n/4.
+    let amp = 2.0 * p.max(1e-30).sqrt() / (n as f64 / 2.0);
+    20.0 * amp.max(1e-12).log10()
+}
+
+/// The median of `freq`'s level over [a, b] s, 50 ms hops.
+fn tone_median(x: &[f32], freq: f64, a: f64, b: f64) -> f64 {
+    let mut v: Vec<f64> = (0..)
+        .map(|k| a + k as f64 * 0.05)
+        .take_while(|t| *t <= b)
+        .map(|t| tone_db(x, freq, t))
+        .collect();
+    v.sort_by(|p, q| p.partial_cmp(q).unwrap());
+    v[v.len() / 2]
+}
+
+/// The DJ voice over the real two-deck pair, summed by a private PipeWire graph and
+/// captured to a WAV (never a speaker). Asserts BY MEASUREMENT of the file: both the
+/// music and the voice are present; the music sits ~10 dB under while the voice
+/// speaks and comes back after; a GAPLESS track change during the voice does not cut
+/// it; and a skip mid-voice cuts it within the output buffer while the music returns.
+#[test]
+#[ignore = "needs a real libmpv runtime and the private PipeWire graph of scripts/private-graph"]
+fn voice_layer_live_mix() {
+    use crate::handler::listen;
+    use crate::voice::{MpvVoice, VoiceAudio};
+    let remote = std::env::var("PIPEWIRE_REMOTE").expect("PIPEWIRE_REMOTE (run scripts/private-graph)");
+    let rt_dir = std::env::var("PIPEWIRE_RUNTIME_DIR").expect("PIPEWIRE_RUNTIME_DIR (run scripts/private-graph)");
+    for (k, v) in [("PIPEWIRE_RUNTIME_DIR", rt_dir.clone()), ("XDG_RUNTIME_DIR", std::env::var("XDG_RUNTIME_DIR").unwrap_or_default())] {
+        assert!(!v.starts_with("/run/user/"), "{k}={v} is the user's session: refusing to play there");
+    }
+    assert!(std::path::Path::new(&rt_dir).join(&remote).exists(), "no private PipeWire socket at {rt_dir}/{remote}");
+    let dir = std::env::var_os("HYPODJ_LISTEN_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("hypodj-voice-listen"));
+    std::fs::create_dir_all(&dir).expect("listen dir");
+
+    // Fixture frequencies: tone i is 220 + 110 i Hz (see serve_tones).
+    let f_of = |id: &str| 220.0 + 110.0 * library().iter().position(|(i, ..)| *i == id).unwrap() as f64;
+    let (f_p, f_q, f_a) = (f_of("P"), f_of("Q"), f_of("A"));
+    let f_voice = 1750.0;
+    let tone_at = |f: f64, secs: f64, name: &str| {
+        let p = dir.join(name);
+        // tone_wav is mono 22.05 kHz s16, the shape a TTS chunk arrives in.
+        std::fs::write(&p, tone_wav(f, secs)).expect("voice fixture");
+        p
+    };
+    let v1 = tone_at(f_voice, 3.5, "voice-1.wav");
+    let v2 = tone_at(f_voice, 4.0, "voice-2.wav");
+
+    let port = serve_tones();
+    let lx = Arc::new(Listen::new(&remote, dir.join("voice.wav")));
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("rt");
+    let (t_say1, t_say2, t_next) = rt.block_on(async {
+        // P (3 s) then Q: consecutive tracks of one album, so the advance is gapless.
+        let r = Rig::with(port, Some(lx.clone()), &["P", "Q", "A"]).await;
+        let voice = MpvVoice::spawn(&crate::player::AudioOut::Pipewire(remote.clone()), 0.0);
+        r.h.set_voice(voice, crate::config::VoiceConfig::default());
+        r.h.handle(MpdCommand::Play(Some(0))).await;
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let line = |p: &PathBuf| VoiceLine {
+            audio: VoiceAudio::File(p.clone()),
+            origin: "witness".into(),
+            text: Some("voice fixture".into()),
+            at: TalkUp::Now,
+        };
+        // Line 1 starts ~1.2 s into P and runs across the P -> Q gapless boundary.
+        let t1 = std::time::Instant::now();
+        r.h.speak(line(&v1)).await.expect("speak 1");
+        tokio::time::sleep(Duration::from_millis(5500)).await;
+        // Line 2 over Q; a skip lands 1.5 s into it.
+        let t2 = std::time::Instant::now();
+        r.h.speak(line(&v2)).await.expect("speak 2");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let tn = std::time::Instant::now();
+        r.h.handle(MpdCommand::Next).await;
+        let status = kv(r.h.handle(MpdCommand::Status).await);
+        assert_eq!(status.get("voice").map(String::as_str), Some("idle"), "status after the skip");
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+        (t1, t2, tn)
+    });
+    rt.shutdown_timeout(Duration::from_secs(2));
+    let first = lx.stop().expect("capture started");
+    let wav = listen::read_wav(&std::fs::read(&lx.wav).expect("read capture")).expect("parse capture");
+    let x = &wav.l;
+    let at = |i: std::time::Instant| i.saturating_duration_since(first).as_secs_f64();
+    let (s1, s2, sn) = (at(t_say1), at(t_say2), at(t_next));
+
+    // Measurements.
+    let music_full = tone_median(x, f_p, s1 - 1.0, s1 - 0.1);
+    let voice_before = tone_median(x, f_voice, s1 - 1.0, s1 - 0.1);
+    let music_ducked = tone_median(x, f_p, s1 + 0.6, s1 + 1.4);
+    let voice_level = tone_median(x, f_voice, s1 + 0.6, s1 + 1.4);
+    // The boundary: when Q's tone first rises above P's.
+    let boundary = (0..)
+        .map(|k| s1 + k as f64 * 0.01)
+        .take_while(|t| *t < s1 + 4.0)
+        .find(|t| tone_db(x, f_q, *t) > tone_db(x, f_p, *t))
+        .expect("the P -> Q change is in the capture");
+    // The voice across the boundary: its weakest 50 ms window from 0.5 s before the
+    // change to 0.5 s after.
+    let voice_min_across = (0..=20)
+        .map(|k| tone_db(x, f_voice, boundary - 0.5 + k as f64 * 0.05))
+        .fold(f64::INFINITY, f64::min);
+    let q_ducked = tone_median(x, f_q, boundary + 0.3, s1 + 3.3);
+    let q_restored = tone_median(x, f_q, s1 + 3.5 + 1.0, s1 + 5.3);
+    let voice_after = tone_median(x, f_voice, s1 + 3.5 + 1.0, s1 + 5.3);
+    let q_ducked_2 = tone_median(x, f_q, s2 + 0.6, sn - 0.1);
+    // The cut: first 10 ms step after the skip where the voice is 30 dB under its level.
+    let cut_ms = (0..)
+        .map(|k| sn + k as f64 * 0.01)
+        .take_while(|t| *t < sn + 2.0)
+        .find(|t| tone_db(x, f_voice, *t) < voice_level - 30.0)
+        .map(|t| (t - sn) * 1000.0);
+    let a_full = tone_median(x, f_a, sn + 2.0, sn + 2.9);
+
+    let table = format!(
+        "music_full_db\t{music_full:.2}\nvoice_before_db\t{voice_before:.2}\nmusic_ducked_db\t{music_ducked:.2}\n\
+         duck_depth_db\t{:.2}\nvoice_level_db\t{voice_level:.2}\nboundary_s\t{:.3}\nvoice_min_across_boundary_db\t{voice_min_across:.2}\n\
+         q_ducked_db\t{q_ducked:.2}\nq_restored_db\t{q_restored:.2}\nvoice_after_db\t{voice_after:.2}\n\
+         q_ducked_line2_db\t{q_ducked_2:.2}\nvoice_cut_after_skip_ms\t{}\nmusic_after_skip_db\t{a_full:.2}\n",
+        music_full - music_ducked,
+        boundary - s1,
+        cut_ms.map(|m| format!("{m:.0}")).unwrap_or_else(|| "never".into()),
+    );
+    std::fs::write(dir.join("voice.tsv"), &table).expect("write table");
+    println!("\n{table}\ncapture: {}", lx.wav.display());
+
+    assert!(music_full > -20.0, "the music is in the mix: {music_full}");
+    assert!(voice_before < music_full - 30.0, "no voice before the line: {voice_before}");
+    assert!(voice_level > -20.0, "the voice is in the mix: {voice_level}");
+    assert!((music_full - music_ducked - 10.0).abs() < 1.5, "music ~10 dB under the voice: {}", music_full - music_ducked);
+    assert!(boundary > s1 + 0.8 && boundary < s1 + 3.0, "the gapless change fell inside line 1: {}", boundary - s1);
+    assert!(voice_min_across > voice_level - 3.0, "the gapless change did not cut the voice: {voice_min_across} vs {voice_level}");
+    assert!((music_full - q_ducked - 10.0).abs() < 1.5, "Q stays ducked under the voice: {q_ducked}");
+    assert!((q_restored - music_full).abs() < 1.0, "the music came back to its level: {q_restored} vs {music_full}");
+    assert!(voice_after < voice_level - 30.0, "the voice ended: {voice_after}");
+    assert!((music_full - q_ducked_2 - 10.0).abs() < 1.5, "line 2 ducks too: {q_ducked_2}");
+    let cut = cut_ms.expect("the skip cut the voice");
+    assert!(cut < 250.0, "the voice is cut within the output path's buffering: {cut} ms");
+    assert!((a_full - music_full).abs() < 1.0, "the next track plays at the full level: {a_full}");
+}
