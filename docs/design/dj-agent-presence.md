@@ -125,7 +125,7 @@ What the timelines show (full output in `results.txt`):
 | respects his channels | yes | no (speaker, by design) | yes | yes |
 | metered GPU cost | high (loads per act) | highest (+ TTS) | highest of the silent ones | about a ninth of A |
 | retractability | journaled tail, epoch-honest | speech irretractable | journaled tail, but unasked | journaled tail, epoch-honest |
-| added type complexity | Intent, Act, Diary, Ledger | + Speech output, TTS, ducking in core | + Mandate::Taste, taste model | A + Policy (a closed struct) |
+| added type complexity | Intent, Act, Diary, InferenceRequest/Admission | + Speech output, TTS, ducking in core | + Mandate::Taste, taste model | A + Policy (a closed struct) |
 
 ## 7. Recommendation
 
