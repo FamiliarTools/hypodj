@@ -10,7 +10,7 @@ generate, a granite load of 4.5 CPU-s and 12 s wall when evicted (idle > 5 min),
 DJ did and said, and a side by side tally of channel touches, spend and
 retractability.
 
-Usage: ./presence.py [--quiet]   (--quiet prints only the table)
+Usage: ./presence.py [-q]   (-q prints only the table)
 """
 from __future__ import annotations
 import json, pathlib, sys
@@ -26,7 +26,7 @@ YIELD_MIN = 3            # a human queue edit this recent defers any autonomous 
 def hm(t: int) -> str:
     return f"{19 + t // 60:02d}:{t % 60:02d}"
 
-# ---------------------------------------------------------------- core types
+# == core types
 # These mirror the Rust types proposed in dj-agent-presence.md section 2.
 
 @dataclass
@@ -97,7 +97,7 @@ class Tally:
     yielded: int = 0
     acts_unattended: int = 0
 
-# ---------------------------------------------------------------- the world
+# == the world
 
 class World:
     """Queue and playhead. hypodj's own autofill tops the tail up at a track
@@ -125,7 +125,7 @@ def validate(step, mandate_reach="tail"):
     """dj-agent.md 3.2 rule 4 for autonomy: only enqueue/remove on the tail."""
     return step.get("tool") in ("dj_enqueue", "dj_remove") and "pick" in step
 
-# ---------------------------------------------------------------- shapes
+# == shapes
 
 class Shape:
     name = "?"; blurb = ""
@@ -316,12 +316,12 @@ class D(A):
             self.L.gen(t, auto=False)
             self.log(t, "dj", "compiles i1 to a policy: arc=mellow, energy<=0.4, no repeats 3 h (1 generate, he is present)")
 
-# ---------------------------------------------------------------- report
+# == report
 
 def main():
     here = pathlib.Path(__file__).parent
     events = [json.loads(l) for l in (here / "evening.jsonl").read_text().splitlines()]
-    quiet = "--quiet" in sys.argv
+    quiet = "-q" in sys.argv
     shapes = [A(), B(), C(), D()]
     for s in shapes:
         s.run(events)
