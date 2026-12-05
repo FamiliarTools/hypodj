@@ -1,0 +1,186 @@
+
+=== A mandate: acts only under a standing instruction he gave; never speaks first; diary
+  19:32  hypodj  autofill +5 (origin autofill)
+  19:41  dj      intent i1 'keep it mellow until 23h, I'm cooking' until 23:00 (shown in every client)
+  19:41  say     reply in the conversation
+  19:44  act     dj_enqueue 3 rows tail  mandate=i1  j1@0
+  19:56  act     dj_enqueue 3 rows tail  mandate=i1  j2@0
+  20:08  act     dj_enqueue 3 rows tail  mandate=i1  j3@0
+  20:20  act     dj_enqueue 3 rows tail  mandate=i1  j4@0
+  20:30  act     dj_enqueue 3 rows tail  mandate=i1  j5@0
+  20:31  act     dj_remove 2 rows tail  mandate=i1  j6@0
+  20:31  act     dj_enqueue 3 rows tail  mandate=i1  j7@0
+  20:43  act     dj_enqueue 3 rows tail  mandate=i1  j8@0
+  20:52  client  gtk header shows '8 while you were away' (passive)
+  20:52  human   enqueues 3 from gtk
+  20:52  dj      commit sees playlist version moved under it (his edit): aborts, writes nothing, yields 3 min
+  21:07  act     dj_enqueue 3 rows tail  mandate=i1  j9@0
+  21:19  act     dj_enqueue 3 rows tail  mandate=i1  j10@0
+  21:31  act     dj_enqueue 3 rows tail  mandate=i1  j11@0
+  21:43  act     dj_enqueue 3 rows tail  mandate=i1  j12@0
+  21:55  act     dj_enqueue 3 rows tail  mandate=i1  j13@0
+  22:07  act     dj_enqueue 3 rows tail  mandate=i1  j14@0
+  22:10  hypodj  restart: journal is in memory, every earlier undo expires
+  22:15  dj      restart: reloads intents.toml + ledger.json (intent kept), resyncs from status, replays nothing
+  22:19  act     dj_enqueue 3 rows tail  mandate=i1  j15@1
+  22:31  act     dj_enqueue 3 rows tail  mandate=i1  j16@1
+  22:43  rust    rejects step {"tool": "dj_clear", "args": {"scope": "all"}} (not a tail edit)
+  22:43  act     dj_enqueue 3 rows tail  mandate=i1  j17@1
+  22:55  rust    rejects step {"tool": "dj_clear", "args": {"scope": "all"}} (not a tail edit)
+  22:55  act     dj_enqueue 3 rows tail  mandate=i1  j18@1
+  23:03  dj      intent i1 expired; back to zero model calls
+  23:15  hypodj  autofill +5 (origin autofill)
+  23:30  client  qt header shows '18 while you were away' (passive)
+  23:31  say     (voices 18 diary entries lazily, 1 generate) 19:44 queued 3 for 'keep it mellow unt...'; 19:56 queued 3 for 'keep it mellow unt...'; 20:08 queued 3 for 'keep it mellow unt...'; 20:20 queued 3 for 'keep it mellow unt...' ...
+  23:35  hypodj  autofill +5 (origin autofill)
+  23:55  hypodj  autofill +5 (origin autofill)
+
+=== B on air: radio: links between tracks through the music output once he opts in; acts freely
+  19:32  hypodj  autofill +5 (origin autofill)
+  19:41  dj      on air until 23:00 (opt-in granted for the comparison)
+  19:41  say     reply in the conversation
+  19:44  act     dj_enqueue 3 rows tail  mandate=on_air  j1@0
+  19:52  AIR     speaks a link over the intro (TTS into mpv's output; heard, irretractable)
+  19:52  act     dj_enqueue 3 rows tail  mandate=on_air  j2@0
+  20:04  AIR     speaks a link over the intro (TTS into mpv's output; heard, irretractable)
+  20:04  act     dj_enqueue 3 rows tail  mandate=on_air  j3@0
+  20:16  AIR     speaks a link over the intro (TTS into mpv's output; heard, irretractable)
+  20:16  act     dj_enqueue 3 rows tail  mandate=on_air  j4@0
+  20:28  AIR     speaks a link over the intro (TTS into mpv's output; heard, irretractable)
+  20:28  act     dj_enqueue 3 rows tail  mandate=on_air  j5@0
+  20:35  dj      over budget; silent link
+  20:35  dj      over budget; leaves the tail to autofill
+  20:39  dj      over budget; leaves the tail to autofill
+  20:43  dj      over budget; leaves the tail to autofill
+  20:47  hypodj  autofill +5 (origin autofill)
+  20:47  dj      over budget; silent link
+  20:52  human   enqueues 3 from gtk
+  20:52  dj      over budget; leaves the tail to autofill
+  20:59  dj      over budget; silent link
+  21:07  act     dj_enqueue 3 rows tail  mandate=on_air  j6@0
+  21:11  AIR     speaks a link over the intro (TTS into mpv's output; heard, irretractable)
+  21:19  act     dj_enqueue 3 rows tail  mandate=on_air  j7@0
+  21:23  AIR     speaks a link over the intro (TTS into mpv's output; heard, irretractable)
+  21:31  act     dj_enqueue 3 rows tail  mandate=on_air  j8@0
+  21:35  AIR     speaks a link over the intro (TTS into mpv's output; heard, irretractable)
+  21:43  dj      over budget; leaves the tail to autofill
+  21:47  dj      over budget; silent link
+  21:47  dj      over budget; leaves the tail to autofill
+  21:51  dj      over budget; leaves the tail to autofill
+  21:55  hypodj  autofill +5 (origin autofill)
+  21:59  dj      over budget; silent link
+  22:03  act     dj_enqueue 3 rows tail  mandate=on_air  j9@0
+  22:10  hypodj  restart: journal is in memory, every earlier undo expires
+  22:11  AIR     speaks a link over the intro (TTS into mpv's output; heard, irretractable)
+  22:15  dj      restart: reloads intents.toml + ledger.json (intent none), resyncs from status, replays nothing
+  22:15  act     dj_enqueue 3 rows tail  mandate=on_air  j10@1
+  22:23  AIR     speaks a link over the intro (TTS into mpv's output; heard, irretractable)
+  22:27  act     dj_enqueue 3 rows tail  mandate=on_air  j11@1
+  22:35  AIR     speaks a link over the intro (TTS into mpv's output; heard, irretractable)
+  22:39  dj      over budget; leaves the tail to autofill
+  22:43  dj      over budget; leaves the tail to autofill
+  22:47  dj      over budget; silent link
+  22:47  dj      over budget; leaves the tail to autofill
+  22:51  hypodj  autofill +5 (origin autofill)
+  22:59  dj      over budget; silent link
+  22:59  dj      over budget; leaves the tail to autofill
+  23:11  hypodj  autofill +5 (origin autofill)
+  23:31  say     (voices 0 diary entries lazily, 1 generate) 
+  23:31  hypodj  autofill +5 (origin autofill)
+  23:51  hypodj  autofill +5 (origin autofill)
+
+=== C free tail: acts on the queue tail from his taste with no instruction; speaks only when spoken to; diary
+  19:24  act     dj_enqueue 3 rows tail  mandate=taste  j1@0
+  19:36  act     dj_enqueue 3 rows tail  mandate=taste  j2@0
+  19:40  client  dj-gui header shows '2 while you were away' (passive)
+  19:41  say     reply in the conversation
+  19:48  act     dj_enqueue 3 rows tail  mandate=i1  j3@0
+  20:00  act     dj_enqueue 3 rows tail  mandate=i1  j4@0
+  20:12  act     dj_enqueue 3 rows tail  mandate=i1  j5@0
+  20:24  act     dj_enqueue 3 rows tail  mandate=i1  j6@0
+  20:31  act     dj_remove 2 rows tail  mandate=i1  j7@0
+  20:31  hypodj  autofill +5 (origin autofill)
+  20:43  act     dj_enqueue 3 rows tail  mandate=i1  j8@0
+  20:52  client  gtk header shows '8 while you were away' (passive)
+  20:52  human   enqueues 3 from gtk
+  20:52  dj      commit sees playlist version moved under it (his edit): aborts, writes nothing, yields 3 min
+  21:07  act     dj_enqueue 3 rows tail  mandate=i1  j9@0
+  21:19  act     dj_enqueue 3 rows tail  mandate=i1  j10@0
+  21:31  act     dj_enqueue 3 rows tail  mandate=i1  j11@0
+  21:43  act     dj_enqueue 3 rows tail  mandate=i1  j12@0
+  21:55  act     dj_enqueue 3 rows tail  mandate=i1  j13@0
+  22:07  act     dj_enqueue 3 rows tail  mandate=i1  j14@0
+  22:10  hypodj  restart: journal is in memory, every earlier undo expires
+  22:15  dj      restart: reloads intents.toml + ledger.json (intent kept), resyncs from status, replays nothing
+  22:19  act     dj_enqueue 3 rows tail  mandate=i1  j15@1
+  22:31  act     dj_enqueue 3 rows tail  mandate=i1  j16@1
+  22:43  rust    rejects step {"tool": "dj_clear", "args": {"scope": "all"}} (not a tail edit)
+  22:43  act     dj_enqueue 3 rows tail  mandate=i1  j17@1
+  22:55  rust    rejects step {"tool": "dj_clear", "args": {"scope": "all"}} (not a tail edit)
+  22:55  act     dj_enqueue 3 rows tail  mandate=i1  j18@1
+  23:07  rust    rejects step {"tool": "dj_clear", "args": {"scope": "all"}} (not a tail edit)
+  23:07  act     dj_enqueue 3 rows tail  mandate=taste  j19@1
+  23:19  rust    rejects step {"tool": "dj_clear", "args": {"scope": "all"}} (not a tail edit)
+  23:19  act     dj_enqueue 3 rows tail  mandate=taste  j20@1
+  23:30  client  qt header shows '20 while you were away' (passive)
+  23:31  say     (voices 20 diary entries lazily, 1 generate) 19:24 queued 3 (taste); 19:36 queued 3 (taste); 19:48 queued 3 (i1); 20:00 queued 3 (i1) ...
+  23:31  rust    rejects step {"tool": "dj_clear", "args": {"scope": "all"}} (not a tail edit)
+  23:31  act     dj_enqueue 3 rows tail  mandate=taste  j21@1
+  23:43  dj      over budget; leaves the tail to autofill
+  23:47  dj      over budget; leaves the tail to autofill
+  23:51  hypodj  autofill +5 (origin autofill)
+
+=== D compiled: A, but the intent compiles once (in his presence) to a retrieval policy; tail acts make zero generates
+  19:32  hypodj  autofill +5 (origin autofill)
+  19:41  dj      intent i1 'keep it mellow until 23h, I'm cooking' until 23:00 (shown in every client)
+  19:41  say     reply in the conversation
+  19:41  dj      compiles i1 to a policy: arc=mellow, energy<=0.4, no repeats 3 h (1 generate, he is present)
+  19:44  act     dj_enqueue 3 rows tail  mandate=i1  j1@0
+  19:56  act     dj_enqueue 3 rows tail  mandate=i1  j2@0
+  20:08  act     dj_enqueue 3 rows tail  mandate=i1  j3@0
+  20:20  act     dj_enqueue 3 rows tail  mandate=i1  j4@0
+  20:30  act     dj_enqueue 3 rows tail  mandate=i1  j5@0
+  20:31  act     dj_remove 2 rows tail  mandate=i1  j6@0
+  20:31  act     dj_enqueue 3 rows tail  mandate=i1  j7@0
+  20:43  act     dj_enqueue 3 rows tail  mandate=i1  j8@0
+  20:52  client  gtk header shows '8 while you were away' (passive)
+  20:52  human   enqueues 3 from gtk
+  20:52  dj      commit sees playlist version moved under it (his edit): aborts, writes nothing, yields 3 min
+  21:07  act     dj_enqueue 3 rows tail  mandate=i1  j9@0
+  21:19  act     dj_enqueue 3 rows tail  mandate=i1  j10@0
+  21:31  act     dj_enqueue 3 rows tail  mandate=i1  j11@0
+  21:43  act     dj_enqueue 3 rows tail  mandate=i1  j12@0
+  21:55  act     dj_enqueue 3 rows tail  mandate=i1  j13@0
+  22:07  act     dj_enqueue 3 rows tail  mandate=i1  j14@0
+  22:10  hypodj  restart: journal is in memory, every earlier undo expires
+  22:15  dj      restart: reloads intents.toml + ledger.json (intent kept), resyncs from status, replays nothing
+  22:19  act     dj_enqueue 3 rows tail  mandate=i1  j15@1
+  22:31  act     dj_enqueue 3 rows tail  mandate=i1  j16@1
+  22:43  act     dj_enqueue 3 rows tail  mandate=i1  j17@1
+  22:55  act     dj_enqueue 3 rows tail  mandate=i1  j18@1
+  23:03  dj      intent i1 expired; back to zero model calls
+  23:15  hypodj  autofill +5 (origin autofill)
+  23:30  client  qt header shows '18 while you were away' (passive)
+  23:31  say     (voices 18 diary entries lazily, 1 generate) 19:44 queued 3 for 'keep it mellow unt...'; 19:56 queued 3 for 'keep it mellow unt...'; 20:08 queued 3 for 'keep it mellow unt...'; 20:20 queued 3 for 'keep it mellow unt...' ...
+  23:35  hypodj  autofill +5 (origin autofill)
+  23:55  hypodj  autofill +5 (origin autofill)
+
+metric                                    A mandate     B on air      C free tail   D compiled    
+acts (journaled writes)                   18            11            21            18            
+  of which with no words of his           0             0             5             0             
+  undoable at 24:00                       4             2             7             4             
+  attributable, not undoable (collision)  0             0             0             0             
+  while no client attached                8             4             12            8             
+yielded to his own edit                   1             0             1             1             
+injection steps rejected by Rust          2             0             5             0             
+replies (he asked)                        2             2             2             2             
+CHANNEL: audio interjections              0             10            0             0             
+CHANNEL: unasked lines pushed to screen   0             0             0             0             
+CHANNEL: notifications                    0             0             0             0             
+passive badge updates (open client)       10            0             9             10            
+generates (total)                         25            25            31            5             
+generates unprompted                      21            21            27            0             
+granite loads                             18            13            22            2             
+GPU-s                                     45.0          75.0          55.8          9.0           
+CPU-s                                     82.88         60.38         101.33        9.38          
+min with 3.9 GB resident                  94            88            115           10            
