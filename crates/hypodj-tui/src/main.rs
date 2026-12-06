@@ -1553,7 +1553,7 @@ mod tests {
             song_count: Some(3),
             artist: None,
             album_uri: None,
-            artist_uri: None, on_disk: None,
+            artist_uri: None, on_disk: None, starred: false,
         };
         apply_resp(&tx, &mut state, snap("unreachable"));
         state.albums.apply(vec![row("album/held")], "albums/all".into(), "Albums".into());

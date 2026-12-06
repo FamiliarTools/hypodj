@@ -92,6 +92,11 @@ pub struct Target {
     /// now-playing menu can star and seed from what the radio is playing even though
     /// `uri` is the stream URL.
     pub match_uri: Option<String>,
+    /// The daemon marked this item starred (`X-Starred`). A STATIC "star" left him
+    /// guessing whether the song was already starred (issue 23), so a starred song
+    /// offers "unstar" in the same slot. Absent means not known to be starred, which
+    /// keeps the plain "star": starring twice is harmless, unstarring a guess is not.
+    pub starred: bool,
 }
 
 /// How "play" is expressed. The queue case is a JUMP, not an enqueue: re-adding a row
@@ -199,6 +204,9 @@ pub enum MenuAction {
     Radio(String),
     /// `playlistadd Starred <uri>`.
     Favorite(String),
+    /// `playlistdelete Starred song/<id>`: the same slot and key as [`MenuAction::Favorite`]
+    /// when the target is already starred. Songs only, as the daemon's unstar is.
+    Unfavorite(String),
     /// `delete <pos>`, guarded against a stale position (see [`Menu`]).
     RemoveFromQueue(usize),
 }
@@ -215,7 +223,7 @@ impl MenuAction {
             MenuAction::GoToAlbum(_) => MenuItem::GoToAlbum,
             MenuAction::GoToArtist(_) => MenuItem::GoToArtist,
             MenuAction::Radio(_) => MenuItem::Radio,
-            MenuAction::Favorite(_) => MenuItem::Favorite,
+            MenuAction::Favorite(_) | MenuAction::Unfavorite(_) => MenuItem::Favorite,
             MenuAction::RemoveFromQueue(_) => MenuItem::RemoveFromQueue,
         }
     }
@@ -226,6 +234,7 @@ impl MenuAction {
         match self {
             MenuAction::Play(PlayHow::LoadPlaylist(_)) => "load into queue".to_string(),
             MenuAction::GoToArtist(ArtistRef::Name(_)) => "go to artist (search)".to_string(),
+            MenuAction::Unfavorite(_) => "unstar (starred)".to_string(),
             other => other.item().label().to_string(),
         }
     }
@@ -432,7 +441,18 @@ pub fn rows_for(t: &Target) -> Vec<MenuRow> {
     match t.kind {
         TargetKind::LibrarySong | TargetKind::Album => {
             if let Some(u) = &uri {
-                v.push(MenuRow::live(MenuAction::Favorite(u.clone())));
+                v.push(match (t.starred, t.kind) {
+                    (false, _) => MenuRow::live(MenuAction::Favorite(u.clone())),
+                    (true, TargetKind::LibrarySong) => {
+                        MenuRow::live(MenuAction::Unfavorite(u.clone()))
+                    }
+                    // The state is still shown; the daemon unstars songs only.
+                    (true, _) => MenuRow {
+                        item: I::Favorite,
+                        label: "starred".to_string(),
+                        avail: Avail::No("an album is unstarred from its songs"),
+                    },
+                });
             }
         }
         TargetKind::Stream => v.push(match &t.match_uri {
@@ -481,6 +501,7 @@ mod tests {
             artist: None,
             artist_uri: None,
             match_uri: None,
+            starred: false,
         }
     }
 
@@ -530,6 +551,27 @@ mod tests {
         assert_eq!(rows[1].avail, Avail::Yes(MenuAction::GoToAlbum("album/7".into())));
         assert_eq!(rows[2].label, "go to artist (search)", "a name is a search, and says so");
         assert_eq!(rows[5].avail, Avail::Yes(MenuAction::RemoveFromQueue(4)));
+    }
+
+    /// Issue 23: the star row says what the song's state is. A static "star" on a song
+    /// that is already starred gave him no way to know, or to take it back.
+    #[test]
+    fn the_star_row_follows_the_song_state() {
+        let mut t = target(TargetKind::LibrarySong, Origin::Queue { pos: 2 }, Some("song/9"));
+        let star = |t: &Target| rows_for(t).into_iter().find(|r| r.item == MenuItem::Favorite).unwrap();
+        let r = star(&t);
+        assert_eq!((r.label.as_str(), r.avail), ("star", Avail::Yes(MenuAction::Favorite("song/9".into()))));
+        t.starred = true;
+        let r = star(&t);
+        assert_eq!(r.label, "unstar (starred)");
+        assert_eq!(r.avail, Avail::Yes(MenuAction::Unfavorite("song/9".into())));
+        assert_eq!(r.item.hotkey(), 's', "the same key stars and unstars");
+        // An album shows its state, and says why it cannot be unstarred here.
+        let mut a = target(TargetKind::Album, Origin::Browse, Some("album/3"));
+        a.starred = true;
+        let r = star(&a);
+        assert_eq!(r.label, "starred");
+        assert_eq!(r.avail, Avail::No("an album is unstarred from its songs"));
     }
 
     #[test]
