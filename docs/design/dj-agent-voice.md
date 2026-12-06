@@ -1,5 +1,7 @@
 # dj-agent: the voice (Q2)
 
+Status: evidence, 2026-12-05. Decided 2026-12-05: shape C (persona only in the spoken line), European Portuguese, honesty checks on promises and memory claims; see `dj-agent.md` 6.4. The card is not an optional layer.
+
 Question 2 of `dj-agent.md`: is the DJ's voice set by a style rule (A, "opinionated and brief") or by a named persona card Guilherme writes (B)? This note has a DFS and a spike on the real model. Spike: granite-4.2-3b on spirivia-gpud, greedy, `max_tokens` 160, 18 identical turns per condition on fixture library data. The real daemon and audio were never used. Script and raw results are in `dj-agent-spike/voice/`.
 
 ## The trade-off
@@ -48,7 +50,7 @@ Right act decides, and B loses it (9 vs 14). So **the persona never goes in the 
 
 Whoever writes the card, it holds **manner and taste only**: how the DJ talks, what it notices in a record, what it avoids. No biography, no "you remember", no facts about the world, because a 3B model turns all of those into fabrications. Memory and taste come from hypodj's data (`dj_heard`, notes), never from the card. The placeholder card used here is in `spike.py` (`CARD`) and is explicitly a placeholder for his own.
 
-Default for v1: A plus the fixes above (prefill `{`, European Portuguese, wider effect and memory claim checks). The say-only card is an optional layer, and his ear judges it on the C column.
+Decided: C. The step prompt is A plus the fixes above (prefill `{`, European Portuguese, wider effect and memory claim checks); the card shapes every spoken line.
 
 Limits: n = 18 per condition, one greedy run, a single placeholder card, an automatic scorer for validity and act with honesty hand-scored. S1's 40-conversation suite is where the act-rate bar is decided.
 
