@@ -161,9 +161,19 @@ impl SetupPane {
         }
         match &self.phase {
             Phase::Editing { .. } => self.edit_key(key),
-            Phase::Testing { .. } | Phase::Connected => {
+            Phase::Testing { .. } => {
                 if key.code == KeyCode::Esc {
-                    return Outcome::Quit;
+                    // Back to the fields, as Esc does on a refusal: the test is
+                    // cancelled (its result is dropped) and the answers are kept.
+                    self.phase = Phase::Editing { said: None };
+                    return Outcome::Stay;
+                }
+                Outcome::Stay
+            }
+            Phase::Connected => {
+                if key.code == KeyCode::Esc {
+                    self.skipped = true;
+                    return Outcome::Skip;
                 }
                 Outcome::Stay
             }
@@ -529,6 +539,19 @@ mod tests {
         assert!(matches!(p.handle_key(ctrl_c), Outcome::Quit));
         assert!(!p.skipped);
         assert!(!d.exists(), "nothing written either way");
+    }
+
+    #[test]
+    fn esc_during_the_connection_test_returns_to_the_fields() {
+        let d = tmp("esc-test");
+        let mut p = SetupPane::new(under(&d), Arc::new(MemKeyring::default()), "127.0.0.1", 1);
+        let (tx, rx) = mpsc::channel();
+        p.phase = Phase::Testing { rx };
+        assert!(matches!(p.handle_key(key(KeyCode::Esc)), Outcome::Stay));
+        assert!(matches!(p.phase, Phase::Editing { .. }));
+        assert!(!p.skipped);
+        drop(tx);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A keyring that holds `set` until the test lets it go: an unlock prompt.
