@@ -1598,6 +1598,7 @@ dependencies = [
  "hypodj-nl",
  "hypodj-style",
  "libc",
+ "serde_json",
 ]
 
 [[package]]

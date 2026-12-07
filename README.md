@@ -245,6 +245,41 @@ resident): `nix build .#nl-model` fetches it, pinned by hash. Every model plan i
 refused unless its words and numbers appear in the request, and is echoed before
 it arms, like any other.
 
+### Run the daemon as a user service, without Nix
+
+On Arch/Omarchy, macOS or any install without the Nix module, `djc` writes and
+manages the per-user service itself: a systemd user unit on Linux
+(`~/.config/systemd/user/hypodj.service`), a launchd agent on macOS
+(`~/Library/LaunchAgents/tech.familiartools.HypoDJ.plist`, the same label the
+packaged installer uses, logging to `~/Library/Logs/hypodj.log`, with its state
+in `~/Library/Application Support/hypodj`). It plays through the real audio device
+(`HYPODJ_AUDIO=device`), restarts on failure, and reads
+`$XDG_CONFIG_HOME/hypodj/config.toml` (Linux) or `~/.config/hypodj/config.toml`
+(macOS), so write that first.
+
+```
+djc service install          # shows what it would write and run; changes nothing
+djc service install --yes    # does it: writes the file, enables and starts it
+djc service status           # installed, whose file, enabled, running, pid, port
+djc service uninstall --yes  # stops, disables and removes it
+```
+
+`--no-start` enables without starting, `--daemon <path>` names the `hypodj`
+binary (default: the one next to `djc`, else `PATH`), and `--json` prints one
+object with `"schema": "hypodj.service.v1"` (every key always present; the
+field list is documented in `crates/hypodj-cli/src/service.rs`). Exit codes: 0
+ok, 1 io error, 2 usage, 3 refused (the file is not djc's), 4 unsupported
+platform, 5 the service manager failed, 6 daemon binary not found.
+
+djc only ever replaces or removes a file it wrote (it carries a
+`djc-service-marker` line). A unit it did not write, such as the one the Nix
+module installs or one a package ships, is refused with exit 3 and left alone. An
+agent an early test build of djc wrote under the lowercase label
+`tech.familiartools.hypodj` is booted out and replaced; one djc did not write
+is left alone.
+On Nix, the NixOS / Home-Manager module above remains the way. The canonical
+unit and plist templates live in `service/`.
+
 ### Where "songs like this" comes from, and what leaves the machine
 
 Radio, autofill and the continuation walk look for similar songs down one

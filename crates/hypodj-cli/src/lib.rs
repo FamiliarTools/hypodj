@@ -9,6 +9,7 @@ mod heard;
 mod journal;
 mod pls;
 mod render;
+mod service;
 mod stations;
 mod store;
 mod support;
@@ -71,6 +72,13 @@ USAGE:
                            (it expires the moment anything else touches the world)
   djc why [<id>]          why the daemon did the newest thing (or entry <id>): the
                            cause, your words and who read them, the evidence used
+  djc service install [--yes] [--no-start] [--daemon <path>] [--json]
+                          run the daemon as your user service (systemd on
+                           Linux, launchd on macOS); without --yes it only shows
+                           what it would write and run. On Nix, use the module
+  djc service status | uninstall [--yes] [--json]
+                          inspect it / stop and remove it (only a service djc
+                           wrote; \"djc service --help\" lists the exit codes)
   djc support [done|undo] what supporting HypoDJ pays for; \"done\" if you already
                            do (it stops asking), \"undo\" forgets that
   djc feedback            write feedback in $EDITOR; your own mail client or
@@ -196,7 +204,7 @@ fn parse_args(raw: Vec<String>) -> Result<Parsed, String> {
             // So keep the argv boundaries the shell already established, verbatim,
             // instead of re-splitting a path into fragments that name nothing.
             // Claimed only as the FIRST phrase word; a later "stations" is NL text.
-            "stations" if words.is_empty() => {
+            "stations" | "service" if words.is_empty() => {
                 words.push(a);
                 words.extend(it.by_ref());
                 break;
@@ -304,6 +312,17 @@ fn run(raw: Vec<String>) -> Result<(), MpdError> {
         let mut conn = MpdConn::connect(&host, port)?;
         if !store::run(&mut conn, &parsed.words[1..])? {
             std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    // `service` manages the daemon as a user service. It needs no daemon, and its
+    // arguments are flags and a path, kept verbatim by parse_args. Route knows no
+    // such verb, so left to the fallthrough it would reach the NL translator.
+    if parsed.words.first().is_some_and(|w| w == "service") {
+        let code = service::run(&parsed.words[1..], parsed.host, parsed.port);
+        if code != 0 {
+            std::process::exit(code);
         }
         return Ok(());
     }

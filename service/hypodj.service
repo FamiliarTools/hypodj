@@ -1,0 +1,22 @@
+# systemd user unit for the HypoDJ daemon. This is the canonical template:
+# `djc service install` puts the daemon binary it resolved in ExecStart, and a
+# package substitutes its own path (for example /usr/bin/hypodj).
+[Unit]
+Description=HypoDJ daemon (MPD server over your OpenSubsonic library)
+Documentation=https://github.com/FamiliarTools/hypodj
+
+[Service]
+# A service install is a listening install: real audio output. The daemon's
+# own default is the silent null output, which is what tests rely on.
+Environment=HYPODJ_AUDIO=device
+ExecStart=@HYPODJ@ %E/hypodj/config.toml
+StateDirectory=hypodj
+RuntimeDirectory=hypodj
+RuntimeDirectoryMode=0700
+TimeoutStopSec=15
+KillSignal=SIGTERM
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
