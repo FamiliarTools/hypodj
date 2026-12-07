@@ -43,6 +43,31 @@ pub const CLIENT_NAME: &str = "hypodj";
 /// client looks for first.
 pub const DEFAULT_MPD_BIND: &str = "127.0.0.1:6600";
 
+/// The MPD bind a front should write so the daemon listens where that front will
+/// wait. `None` means "the default" (`DEFAULT_MPD_BIND`): every front already
+/// waits on the address `hypodj_client::config::resolve` gave it (flags, then
+/// `HYPODJ_HOST`/`HYPODJ_PORT`, then `MPD_HOST`/`MPD_PORT`, then 127.0.0.1:6600).
+/// When that address is loopback and is not the default, pass it so the written
+/// config and the wait cannot disagree. A non-loopback address is left alone:
+/// setup's default bind stays local, and the plan does not silently open the
+/// socket on another machine.
+pub fn mpd_bind_for_front(host: &str, port: u16) -> Option<String> {
+    use std::net::{IpAddr, SocketAddr};
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        let addr = SocketAddr::new(ip, port);
+        let bind = addr.to_string();
+        if bind == DEFAULT_MPD_BIND {
+            return None;
+        }
+        return addr.ip().is_loopback().then_some(bind);
+    }
+    let bind = format!("{host}:{port}");
+    if bind == DEFAULT_MPD_BIND {
+        return None;
+    }
+    host.eq_ignore_ascii_case("localhost").then_some(bind)
+}
+
 /// Is a daemon answering at `host:port`? A short connect, nothing sent.
 pub fn daemon_up(host: &str, port: u16) -> bool {
     use std::net::{TcpStream, ToSocketAddrs};
@@ -73,4 +98,21 @@ pub fn first_run_target(host: &str, port: u16) -> Option<std::path::PathBuf> {
         macos: cfg!(target_os = "macos"),
     })
     .ok()
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mpd_bind_for_front_is_none_at_the_default_and_some_on_another_loopback() {
+        assert_eq!(mpd_bind_for_front("127.0.0.1", 6600), None);
+        assert_eq!(mpd_bind_for_front("127.0.0.1", 6720), Some("127.0.0.1:6720".into()));
+        assert_eq!(mpd_bind_for_front("127.0.0.1", 1), Some("127.0.0.1:1".into()));
+        assert_eq!(mpd_bind_for_front("::1", 6720), Some("[::1]:6720".into()));
+        assert_eq!(mpd_bind_for_front("localhost", 6720), Some("localhost:6720".into()));
+        assert_eq!(mpd_bind_for_front("192.168.1.5", 6600), None);
+        assert_eq!(mpd_bind_for_front("example.invalid", 6720), None);
+    }
 }

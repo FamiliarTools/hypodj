@@ -15,6 +15,7 @@
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
+use hypodj_client::config::{self, Env};
 use hypodj_setup::{plan, ErrorCode, Password, SecretBackend, SetupRequest, StoreChoice, SCHEMA};
 use hypodj_style::{Ansi, Spoken};
 
@@ -39,7 +40,9 @@ OPTIONS:
                         where the password goes (default auto: the OS keyring,
                         else a 0600 file next to the config, and it says so)
   --config PATH         default $XDG_CONFIG_HOME/hypodj/config.toml
-  --mpd-bind ADDR       the daemon's MPD listener (default 127.0.0.1:6600)
+  --mpd-bind ADDR       the daemon's MPD listener (default 127.0.0.1:6600,
+                        or HYPODJ_HOST/HYPODJ_PORT then MPD_HOST/MPD_PORT when
+                        those resolve to a loopback address other than the default)
   --replace             overwrite an existing config
   --yes                 apply the plan
   --json                one JSON object (schema hypodj.setup.v1), no colour
@@ -241,7 +244,11 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         password: Password::new(password),
         store: f.store,
         config_path,
-        mpd_bind: f.mpd_bind.clone(),
+        mpd_bind: f.mpd_bind.clone().or_else(|| {
+            let env = Env { get: &|k| (io.env)(k) };
+            let (host, port) = config::resolve(None, None, &env);
+            hypodj_setup::mpd_bind_for_front(&host, port)
+        }),
         replace: f.replace,
     };
     if !f.json {
@@ -509,5 +516,29 @@ mod tests {
         assert_eq!(j["config_path"], cfg.to_str().unwrap());
         assert!(j["lines"][0].as_str().unwrap().contains("http:// or https://"), "{j}");
         assert!(!d.exists());
+    }
+
+    #[test]
+    fn the_mpd_bind_follows_mpd_port_when_it_is_loopback_and_not_the_default() {
+        let Some(srv) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
+        let d = tmp("mpdport");
+        let cfg = d.join("config.toml");
+        let args = v(&[
+            "--url",
+            &srv.url(),
+            "--user",
+            "alice",
+            "--password-env",
+            "PW",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--json",
+        ]);
+        let env = [("PW", "right"), ("MPD_HOST", "127.0.0.1"), ("MPD_PORT", "6720")];
+        let (code, out, _) = drive(&args, "", &env, &MemKeyring::default());
+        assert_eq!(code, 0, "{out}");
+        let j: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(j["mpd_bind"], "127.0.0.1:6720", "{j}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

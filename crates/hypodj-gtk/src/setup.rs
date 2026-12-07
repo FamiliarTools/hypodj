@@ -30,6 +30,8 @@ struct Setup {
     write: gtk::Button,
     plan: RefCell<Option<Plan>>,
     cfg: PathBuf,
+    host: String,
+    port: u16,
     keyring: Arc<dyn SecretBackend>,
 }
 
@@ -55,7 +57,7 @@ impl Setup {
             password: Password::new(self.password.text().to_string()),
             store: STORES[self.store.selected().min(2) as usize],
             config_path: self.cfg.clone(),
-            mpd_bind: None,
+            mpd_bind: hypodj_setup::mpd_bind_for_front(&self.host, self.port),
             replace: false,
         }
     }
@@ -204,6 +206,8 @@ pub fn present(app: &adw::Application, cfg: PathBuf, host: String, port: u16, th
         write: write.clone(),
         plan: RefCell::new(None),
         cfg,
+        host: host.clone(),
+        port,
         keyring: Arc::new(OsKeyring),
     });
     // Any edit invalidates the echoed plan: Write must answer for what is shown.

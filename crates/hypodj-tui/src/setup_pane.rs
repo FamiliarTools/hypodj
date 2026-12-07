@@ -101,7 +101,7 @@ impl SetupPane {
             password: Password::new(self.fields[PASS].clone()),
             store: self.store,
             config_path: self.config_path.clone(),
-            mpd_bind: None,
+            mpd_bind: hypodj_setup::mpd_bind_for_front(&self.host, self.port),
             replace: false,
         }
     }

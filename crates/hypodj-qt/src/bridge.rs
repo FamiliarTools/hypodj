@@ -400,6 +400,8 @@ impl qobject::Backend {
     fn setup_test(mut self: Pin<&mut Self>, url: &QString, user: &QString, password: &QString, store: i32) {
         let Some(cfg) = self.setup_cfg.clone() else { return };
         let pw = hypodj_setup::Password::new(password.to_string());
+        let env = Env { get: &|k| std::env::var(k).ok() };
+        let (host, port) = config::resolve(None, None, &env);
         let req = hypodj_setup::SetupRequest {
             url: url.to_string(),
             username: user.to_string(),
@@ -407,7 +409,7 @@ impl qobject::Backend {
             store: [hypodj_setup::StoreChoice::Auto, hypodj_setup::StoreChoice::Keyring, hypodj_setup::StoreChoice::File]
                 [store.clamp(0, 2) as usize],
             config_path: cfg.clone(),
-            mpd_bind: None,
+            mpd_bind: hypodj_setup::mpd_bind_for_front(&host, port),
             replace: false,
         };
         {

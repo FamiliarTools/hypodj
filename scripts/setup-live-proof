@@ -1,10 +1,10 @@
 #!/usr/bin/env nix-shell
-#! nix-shell -i bash -p bash coreutils gawk gnugrep
+#! nix-shell -i bash -p bash coreutils gnugrep
 # LIVE, SILENT proof of first-run setup (drill D2): `djc setup` and the dj-gui
 # first-run pane, each against a throwaway local test Navidrome, each followed by a
 # daemon started from the config it wrote, which must then answer `djc status`.
 #
-# The shebang brings the shell tools (awk, stat, grep, nohup, mktemp). The HypoDJ
+# The shebang brings the shell tools (stat, grep, nohup, mktemp). The HypoDJ
 # binaries are NOT among them: they are the ones under test, built in the devshell,
 # and the daemon needs the devshell's libmpv. So run it as the innermost layer, from
 # the repo root, inside the devshell (nix-shell keeps the caller's environment):
@@ -44,12 +44,10 @@ step() { printf '\n== %s\n' "$*"; }
 # away from any real state. The [server] block (and so the keyring lookup) is the
 # one setup wrote, unchanged.
 start_daemon() {
-  # Replace the [mpd] section setup wrote with the test port.
-  awk '/^\[/{skip = ($0 == "[mpd]")} !skip' "$CFG" >"$TMP/daemon.toml"
+  # Keep the [mpd] bind setup wrote (it follows MPD_HOST/MPD_PORT, which this
+  # script exports). Only append the test-only sections that keep the daemon silent.
+  cp "$CFG" "$TMP/daemon.toml"
   cat >>"$TMP/daemon.toml" <<EOF
-
-[mpd]
-bind = "127.0.0.1:$PORT"
 
 [mpris]
 enable = false
@@ -91,6 +89,7 @@ echo "--- written config:"
 cat "$CFG"
 stat -c '%a %n' "$CFG" "$(dirname "$CFG")"
 ! grep -q '^password *=' "$CFG" && echo "no plain password in the config: ok"
+grep -q "bind = \"127.0.0.1:$PORT\"" "$CFG" && echo "config bind follows MPD_PORT: ok"
 
 step "4. djc setup --check"
 "$BIN/djc" setup --check
@@ -119,8 +118,8 @@ EOF
 # script keeps that a single line in the pump script.
 cat >"$TMP/start.sh" <<EOF
 #!/usr/bin/env bash
-awk '/^\[/{skip = (\$0 == "[mpd]")} !skip' "$CFG" >"$TMP/daemon2.toml"
-printf '\n[mpd]\nbind = "127.0.0.1:$PORT"\n\n[mpris]\nenable = false\n\n[store]\nenable = false\n' >>"$TMP/daemon2.toml"
+cp "$CFG" "$TMP/daemon2.toml"
+printf '\n[mpris]\nenable = false\n\n[store]\nenable = false\n' >>"$TMP/daemon2.toml"
 nohup "$BIN/hypodj" "$TMP/daemon2.toml" >"$OUT/daemon-pane.log" 2>&1 &
 echo \$! >"$TMP/daemon2.pid"
 EOF
