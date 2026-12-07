@@ -523,6 +523,7 @@ fn applied_spoken(plan: &Plan) -> Spoken {
         },
     });
     lines.extend(start_hint(&plan.config_path));
+    lines.push(crate::egress::SETUP_LINE.to_string());
     Spoken::new(State::Live, lines)
 }
 
@@ -805,6 +806,10 @@ bind = "127.0.0.1:6600"
         assert_eq!(written, plan.config_text);
         assert!(!written.contains("right"), "the password never lands in the config");
         assert_eq!(applied.spoken().state, State::Live);
+        // The summary ends on the one egress line, and says it once.
+        let said = applied.spoken().lines;
+        assert_eq!(said.last().map(String::as_str), Some(crate::egress::SETUP_LINE));
+        assert_eq!(said.iter().filter(|l| l.contains("djc egress")).count(), 1);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
