@@ -5,7 +5,7 @@
 //! words of the plan, the refusal and the result are `hypodj-setup`'s, verbatim,
 //! so djg says exactly what `djc setup` and dj-gui say. IO runs on std threads.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -29,6 +29,13 @@ struct Setup {
     test: gtk::Button,
     write: gtk::Button,
     plan: RefCell<Option<Plan>>,
+    // The password Test used, kept with the plan: Write must apply that password,
+    // not whatever the field holds now (an edit while Test is running would
+    // otherwise arm a password that was never tested).
+    tested_password: RefCell<Option<Password>>,
+    // Bumped on every field change. A Test result is dropped when this has
+    // moved on since the test was started, so a stale plan cannot come back.
+    edit_gen: Cell<u64>,
     cfg: PathBuf,
     host: String,
     port: u16,
@@ -48,6 +55,15 @@ fn paint(label: &gtk::Label, s: &Spoken) {
     label.set_visible(true);
 }
 
+/// A Test result is kept only when the fields have not changed since Test was pressed.
+fn keep_test_result(started_gen: u64, current_gen: u64) -> bool {
+    started_gen == current_gen
+}
+
+/// Write uses the password that was tested, never the field as it is now.
+fn password_to_apply(tested: &Option<Password>) -> Option<&Password> {
+    tested.as_ref()
+}
 
 impl Setup {
     fn request(&self) -> SetupRequest {
@@ -62,8 +78,20 @@ impl Setup {
         }
     }
 
+    fn rows(&self) -> [&gtk::Widget; 4] {
+        [self.url.upcast_ref(), self.user.upcast_ref(), self.password.upcast_ref(), self.store.upcast_ref()]
+    }
+
+    fn set_rows_sensitive(&self, on: bool) {
+        for w in self.rows() {
+            w.set_sensitive(on);
+        }
+    }
+
     fn test(self: &Rc<Self>) {
         let req = self.request();
+        let started = self.edit_gen.get();
+        let tested = req.password.clone();
         let kr = self.keyring.clone();
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
@@ -71,27 +99,36 @@ impl Setup {
         });
         self.test.set_sensitive(false);
         self.write.set_sensitive(false);
+        self.set_rows_sensitive(false);
         paint(&self.said, &Spoken::new(State::Note, vec!["Testing the connection to the server...".into()]));
         let me = self.clone();
         glib::spawn_future_local(async move {
             let res = rx.recv().await.unwrap_or_else(|_| {
                 Err(SetupError::new(hypodj_setup::ErrorCode::ServerError, "the connection test stopped unexpectedly"))
             });
+            me.set_rows_sensitive(true);
             me.test.set_sensitive(true);
+            if !keep_test_result(started, me.edit_gen.get()) {
+                return;
+            }
             match res {
                 Ok(p) => {
                     paint(&me.said, &p.spoken());
                     me.write.set_sensitive(p.armable());
                     *me.plan.borrow_mut() = Some(p);
+                    *me.tested_password.borrow_mut() = Some(tested);
                 }
-                Err(e) => paint(&me.said, &e.spoken()),
+                Err(e) => {
+                    paint(&me.said, &e.spoken());
+                    me.tested_password.borrow_mut().take();
+                }
             }
         });
     }
 
     fn write(self: &Rc<Self>, host: String, port: u16, then: Rc<dyn Fn()>) {
         let Some(p) = self.plan.borrow().clone() else { return };
-        let pw = Password::new(self.password.text().to_string());
+        let Some(pw) = password_to_apply(&self.tested_password.borrow()).cloned() else { return };
         let kr = self.keyring.clone();
         let (tx, rx) = async_channel::bounded::<Result<Applied, SetupError>>(1);
         std::thread::spawn(move || {
@@ -205,6 +242,8 @@ pub fn present(app: &adw::Application, cfg: PathBuf, host: String, port: u16, th
         test: test.clone(),
         write: write.clone(),
         plan: RefCell::new(None),
+        tested_password: RefCell::new(None),
+        edit_gen: Cell::new(0),
         cfg,
         host: host.clone(),
         port,
@@ -214,14 +253,18 @@ pub fn present(app: &adw::Application, cfg: PathBuf, host: String, port: u16, th
     for e in [s.url.upcast_ref::<gtk::Editable>(), s.user.upcast_ref(), s.password.upcast_ref()] {
         let s2 = s.clone();
         e.connect_changed(move |_| {
+            s2.edit_gen.set(s2.edit_gen.get().saturating_add(1));
             s2.plan.borrow_mut().take();
+            s2.tested_password.borrow_mut().take();
             s2.write.set_sensitive(false);
         });
     }
     {
         let s2 = s.clone();
         s.store.connect_selected_notify(move |_| {
+            s2.edit_gen.set(s2.edit_gen.get().saturating_add(1));
             s2.plan.borrow_mut().take();
+            s2.tested_password.borrow_mut().take();
             s2.write.set_sensitive(false);
         });
     }
@@ -286,4 +329,28 @@ fn screenshot_hook(s: &Rc<Setup>) {
             win.application().map(|a| a.quit());
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stale_test_result_is_dropped_after_an_edit() {
+        assert!(keep_test_result(3, 3));
+        assert!(!keep_test_result(3, 4), "an edit while Test is running must drop the old result");
+        assert!(!keep_test_result(0, 1));
+    }
+
+    #[test]
+    fn write_uses_the_tested_password_not_the_field() {
+        let tested = Password::new("the-tested-one");
+        let held = Some(tested.clone());
+        assert_eq!(password_to_apply(&held).map(Password::expose), Some("the-tested-one"));
+        assert!(password_to_apply(&None).is_none(), "Write does nothing without a tested password");
+        // A later field value is simply not consulted: there is no path from a
+        // fresh string into password_to_apply.
+        let _field = Password::new("typed-after-the-test");
+        assert_eq!(password_to_apply(&held).unwrap().expose(), "the-tested-one");
+    }
 }
