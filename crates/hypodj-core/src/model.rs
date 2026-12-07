@@ -347,6 +347,8 @@ pub struct Playlist {
     /// Populated only by the single-playlist (getPlaylist) fetch; empty from the
     /// list (getPlaylists) fetch.
     pub songs: Vec<Song>,
+    /// When the server last changed it (ISO 8601), when it says.
+    pub changed: Option<String>,
 }
 
 /// A saved internet radio station id (Subsonic station id). Distinct newtype from

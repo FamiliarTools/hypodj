@@ -1226,6 +1226,7 @@ fn map_playlist(p: data::Playlist) -> Playlist {
         name: p.name,
         song_count: i64_to_u32(p.song_count.unwrap_or(0)),
         songs: Vec::new(),
+        changed: p.changed,
     }
 }
 
@@ -1250,6 +1251,7 @@ fn map_playlist_with_songs(p: data::PlaylistWithSongs) -> Playlist {
         song_count: songs.len() as u32,
         name: p.name,
         songs,
+        changed: p.changed,
     }
 }
 

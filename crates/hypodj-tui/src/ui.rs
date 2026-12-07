@@ -4297,7 +4297,7 @@ fn render_list_tile(f: &mut Frame, rect: Rect) {
     f.render_widget(block, rect);
     // Each shelf has a short form for a tile sized down to fill the grid's height;
     // a word is never cut mid-way, the shorter form is used instead.
-    let words = [("on this device", "on device"), ("your arcs", "arcs"), ("your lanes", "lanes"), ("newest, recent", "newest")];
+    let words = [("on this device", "on device"), ("your arcs", "arcs"), ("explore", "explore"), ("your lanes", "lanes"), ("newest, recent", "newest")];
     let width = inner.width as usize;
     let n = (inner.height as usize).min(words.len());
     let top = inner.y + (inner.height - n as u16) / 2;
