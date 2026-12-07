@@ -75,7 +75,7 @@ die() {
   exit "$code"
 }
 
-usage() { sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0"; }
+usage() { sed -n '3,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0"; }
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
