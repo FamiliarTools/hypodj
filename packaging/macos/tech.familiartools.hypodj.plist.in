@@ -15,6 +15,9 @@
   <dict>
     <key>HYPODJ_AUDIO</key>
     <string>device</string>
+    <!-- Resume and the offline store live here (StateDirectory= on Linux). -->
+    <key>STATE_DIRECTORY</key>
+    <string>@HOME@/Library/Application Support/hypodj</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -25,6 +28,8 @@
   </dict>
   <key>ProcessType</key>
   <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>@HOME@/Library/Logs/hypodj.log</string>
   <key>StandardErrorPath</key>
   <string>@HOME@/Library/Logs/hypodj.log</string>
 </dict>

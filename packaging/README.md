@@ -44,7 +44,8 @@ Left out on purpose:
    `.sha256` beside it. The tarball unpacks into one directory of the same name.
 2. **Layout inside**: `bin/`, `lib/` (macOS bundled dylibs only), `share/`
    (completions, icons, service files, `doc/<product>/`), `LICENSE*`,
-   `README.md`. The same tree is what `cp -r bin share ~/.local/` installs.
+   `README.md`. On Linux `cp -r bin share ~/.local/` installs it; on macOS
+   the directory stays whole, because the binaries load `../lib`.
 3. **Daemon as a user service**: systemd `--user` unit on Linux, launchd agent
    labelled `tech.familiartools.<product>` on macOS, `brew services` via the
    formula's `service do` block. Config in `~/.config/<product>/`.
@@ -58,10 +59,26 @@ Left out on purpose:
    runners are free on public repos. Intel runners end in August 2027, after
    which x86_64 builds would need cross-compiling from arm64.
 
+7. **Version stamping**: the version comes from the workspace `Cargo.toml`
+   (one place); stage scripts read it from there, never from CI variables.
+8. **CI-agnostic scripts**: everything under `scripts/` and the stage and test
+   scripts are plain bash (3.2-safe, for macOS) taking paths as arguments, with
+   no GitHub-only variables, so Gitea Actions can call them unchanged. Only
+   the macOS jobs need GitHub's hosted runners; a Gitea-hosted product mirrors
+   there for those jobs.
+
 Reuse is by copying `scripts/` and the job shapes in `package.yml`, then
 swapping the stage and test scripts. If a second product adopts them, move the
-scripts and a `workflow_call` workflow into a shared `FamiliarTools/.github`
-repo. Not before: one user is not a pattern.
+scripts into a shared Familiar Tools repo. Not before: one user is not a
+pattern.
+
+### Flatpak
+
+A likely shared Linux channel for desktop front ends. For HypoDJ it suits the
+GUI (`flatpak/` already packages `djg` as a thin client over the network) but
+not the daemon or the CLI: a long-running audio service and an agent-facing
+command line are awkward behind `flatpak run` and the sandbox. So HypoDJ uses
+Flatpak for the app and the AUR, tarballs and Homebrew for the daemon and CLI.
 
 ## macOS: unsigned now, signed later
 

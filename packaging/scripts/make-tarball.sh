@@ -12,6 +12,10 @@ out=${2:?usage: make-tarball.sh <stage-dir> <out-dir>}
 name=$(basename "$stage")
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
-tar -C "$(dirname "$stage")" -czf "$out/$name.tar.gz" "$name"
+# No AppleDouble (._*) files or extended attributes from macOS tar.
+export COPYFILE_DISABLE=1
+xattrs=()
+tar --version 2>/dev/null | grep -q bsdtar && xattrs=(--no-xattrs)
+tar -C "$(dirname "$stage")" ${xattrs[@]+"${xattrs[@]}"} -czf "$out/$name.tar.gz" "$name"
 ( cd "$out" && { command -v sha256sum >/dev/null && sha256sum "$name.tar.gz" || shasum -a 256 "$name.tar.gz"; } > "$name.tar.gz.sha256" )
 echo "$out/$name.tar.gz"

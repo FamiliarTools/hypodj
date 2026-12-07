@@ -24,9 +24,20 @@ if [ ! -f "$HOME/.config/hypodj/config.toml" ]; then
   exit 0
 fi
 
-mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
-sed -e "s|@PREFIX@|$prefix|g" -e "s|@HOME@|$HOME|g" \
+mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs" \
+  "$HOME/Library/Application Support/hypodj"
+# Escape what sed and XML would read specially in the two paths.
+esc() { printf '%s' "$1" | sed -e 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g' -e 's/[&|\\]/\\&/g'; }
+sed -e "s|@PREFIX@|$(esc "$prefix")|g" -e "s|@HOME@|$(esc "$HOME")|g" \
   "$prefix/share/hypodj/$label.plist.in" > "$plist"
-launchctl bootout "$domain/$label" 2>/dev/null || true
+plutil -lint "$plist" >/dev/null
+if launchctl print "$domain/$label" >/dev/null 2>&1; then
+  launchctl bootout "$domain/$label" 2>/dev/null || true
+  # bootout returns before the agent is gone; bootstrap too early fails.
+  i=0
+  while launchctl print "$domain/$label" >/dev/null 2>&1 && [ $i -lt 50 ]; do
+    sleep 0.2; i=$((i + 1))
+  done
+fi
 launchctl bootstrap "$domain" "$plist"
 echo "Started $label. Logs: ~/Library/Logs/hypodj.log"

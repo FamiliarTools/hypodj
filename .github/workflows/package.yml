@@ -65,14 +65,52 @@ jobs:
       - name: Bundle dylibs
         run: packaging/scripts/macos-bundle-dylibs.sh "$STAGE"
       - name: Test the bundle without Homebrew's mpv
+        # mpv is removed, and dyld logs every library the running daemon loads
+        # (dlopen included); any load from the Homebrew prefix fails the test.
         run: |
+          prefix="$(brew --prefix)"
           brew uninstall --ignore-dependencies mpv
-          packaging/test-hypodj-headless.sh "$STAGE/bin"
+          FORBID_LIB_PREFIX="$prefix/" packaging/test-hypodj-headless.sh "$STAGE/bin"
       - name: Tarball
         run: packaging/scripts/make-tarball.sh "$STAGE" artefacts
       - uses: actions/upload-artifact@v4
         with:
           name: hypodj-${{ matrix.target }}
+          path: artefacts/*
+          if-no-files-found: error
+
+  macos-app:
+    name: macOS app (djq) arm64
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Native deps
+        run: brew install qt
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: djq-aarch64-apple-darwin
+      - name: Build djq
+        run: QMAKE="$(brew --prefix qt)/bin/qmake" MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --locked --release --bin djq
+      - name: HypoDJ.app
+        run: PATH="$(brew --prefix qt)/bin:$PATH" packaging/macos/make-djq-app.sh target/release/djq dist-app
+      - name: Headless launch test (offscreen, no daemon, silent)
+        run: |
+          QT_QPA_PLATFORM=offscreen HYPODJ_AUDIO=null MPD_PORT=1 dist-app/HypoDJ.app/Contents/MacOS/djq > djq.log 2>&1 &
+          pid=$!
+          sleep 8
+          if ! kill -0 "$pid" 2>/dev/null; then echo "djq exited early"; cat djq.log; exit 1; fi
+          kill "$pid"; cat djq.log
+      - name: dmg
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          mkdir -p artefacts
+          ln -s /Applications dist-app/Applications
+          hdiutil create -volname HypoDJ -srcfolder dist-app -ov -format UDZO "artefacts/HypoDJ-$version-aarch64-apple-darwin.dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HypoDJ-app-aarch64-apple-darwin
           path: artefacts/*
           if-no-files-found: error
 
@@ -133,19 +171,23 @@ jobs:
         run: |
           pacman -U --noconfirm /home/builder/pkg/*.pkg.tar.zst
           su builder -c "$GITHUB_WORKSPACE/packaging/test-hypodj-headless.sh /usr/bin"
-          systemd-analyze --user verify /usr/lib/systemd/user/hypodj.service || true
+          systemd-analyze verify --man=no /usr/lib/systemd/user/hypodj.service
 
   homebrew:
     name: Homebrew formula (build from source)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: Local tap with the formula pointed at this branch
+      - name: Local tap with the formula pointed at this checkout
+        # Builds exactly the commit under test (fork PRs too), from a local
+        # branch, so no branch name from the event is ever pasted into Ruby.
         run: |
+          git checkout -q -B package-under-test
           brew tap-new --no-git familiartools/local
           tap="$(brew --repository)/Library/Taps/familiartools/homebrew-local"
-          branch="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
-          sed "s|branch: \"master\"|branch: \"$branch\"|" packaging/homebrew/hypodj.rb > "$tap/Formula/hypodj.rb"
+          sed 's|^  head "https://github.com/FamiliarTools/hypodj.git", branch: "master"$|  head "file://'"$GITHUB_WORKSPACE"'", using: :git, branch: "package-under-test"|' \
+            packaging/homebrew/hypodj.rb > "$tap/Formula/hypodj.rb"
+          grep -q 'package-under-test' "$tap/Formula/hypodj.rb"
       - name: brew install --HEAD
         run: brew install --HEAD --build-from-source familiartools/local/hypodj
       - name: brew test

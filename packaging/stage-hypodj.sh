@@ -6,7 +6,7 @@
 # Prints the stage directory. Layout (same on every platform):
 #   bin/       hypodj djc dj dj-gui dj-mcp
 #   lib/       bundled dylibs (macOS only, added by macos-bundle-dylibs.sh)
-#   share/     completions, unit/agent files, icon, desktop entry
+#   share/     completions, unit/agent files, icon, example config
 #   LICENSE.md README.md
 set -euo pipefail
 target=${1:?target}; rel=${2:?cargo release dir}; out=${3:?out dir}

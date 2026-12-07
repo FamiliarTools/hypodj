@@ -24,6 +24,10 @@ class Hypodj < Formula
     pkgshare.install "packaging/config.toml.example"
   end
 
+  def post_install
+    (var/"hypodj").mkpath
+  end
+
   def caveats
     <<~EOS
       Put your OpenSubsonic server in the config, then start the daemon:
@@ -37,7 +41,8 @@ class Hypodj < Formula
 
   service do
     run [opt_bin/"hypodj", "#{Dir.home}/.config/hypodj/config.toml"]
-    environment_variables HYPODJ_AUDIO: "device"
+    # Resume and the offline store need a state dir (StateDirectory= on Linux).
+    environment_variables HYPODJ_AUDIO: "device", STATE_DIRECTORY: var/"hypodj"
     keep_alive successful_exit: false
     process_type :interactive
     log_path var/"log/hypodj.log"

@@ -25,10 +25,11 @@ Keep the unpacked directory where it is (for example move it to
 `~/Applications/hypodj` before installing the agent): the launchd agent points
 at it. `./bin/hypodj-install-launchd --remove` stops and removes the agent.
 
-## Linux (x86_64, glibc)
+## Linux (x86_64)
 
-Needs libmpv from your distribution (`mpv` on Arch, `libmpv2` on Debian and
-Ubuntu, `mpv-libs` on Fedora).
+Built on Ubuntu 24.04, so it needs glibc 2.39 or newer (Ubuntu 24.04, Debian
+13, Fedora 40, Arch and later) and `libmpv.so.2` from your distribution
+(`mpv` on Arch, `libmpv2` on Debian and Ubuntu, `mpv-libs` on Fedora).
 
 ```sh
 tar -xzf hypodj-<version>-x86_64-unknown-linux-gnu.tar.gz

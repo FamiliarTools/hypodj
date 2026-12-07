@@ -22,8 +22,12 @@ options=('!lto')
 
 pkgver() {
   cd "$pkgname"
-  git describe --long --tags --match 'v*' \
-    | sed 's/^v//;s/\([^-]*\)-\([0-9]*\)-g/\1.r\2.g/'
+  local d
+  if d=$(git describe --long --tags --match 'v*' 2>/dev/null); then
+    printf '%s' "$d" | sed 's/^v//;s/\([^-]*\)-\([0-9]*\)-g/\1.r\2.g/'
+  else
+    printf '0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+  fi
 }
 
 prepare() {

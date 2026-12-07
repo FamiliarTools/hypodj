@@ -4,6 +4,9 @@
 # MPD protocol. HYPODJ_AUDIO=null is forced: nothing ever reaches a speaker.
 #
 #   packaging/test-hypodj-headless.sh <bin-dir>
+#
+# FORBID_LIB_PREFIX=/opt/homebrew/ (macOS): run the daemon under
+# DYLD_PRINT_LIBRARIES and fail if it loads anything from that prefix.
 set -euo pipefail
 bin=${1:?usage: test-hypodj-headless.sh <bin-dir>}
 export HYPODJ_AUDIO=null
@@ -30,17 +33,19 @@ client_name = "hypodj-package-test"
 bind = "127.0.0.1:$port"
 CFG
 
+dyld=""
+[ -n "${FORBID_LIB_PREFIX:-}" ] && dyld=1
 HOME="$work" XDG_STATE_HOME="$work/state" XDG_CONFIG_HOME="$work/config" \
-  RUST_LOG=info "$bin/hypodj" "$work/config.toml" > "$work/daemon.log" 2>&1 &
+  DYLD_PRINT_LIBRARIES=$dyld RUST_LOG=info "$bin/hypodj" "$work/config.toml" > "$work/daemon.log" 2>&1 &
 pid=$!
-trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -rf "$work"' EXIT
 
 greeting=""
 for _ in $(seq 1 60); do
   if ! kill -0 "$pid" 2>/dev/null; then
     echo "daemon exited early:" >&2; cat "$work/daemon.log" >&2; exit 1
   fi
-  if exec 3<>"/dev/tcp/127.0.0.1/$port" 2>/dev/null; then
+  if { exec 3<>"/dev/tcp/127.0.0.1/$port"; } 2>/dev/null; then
     read -r -t 5 greeting <&3 || true
     break
   fi
@@ -55,4 +60,13 @@ read -r -t 5 reply <&3 || true
 [ "$reply" = "OK" ] || { echo "ping got: '$reply'" >&2; cat "$work/daemon.log" >&2; exit 1; }
 printf 'close\n' >&3
 exec 3>&-
+if [ -n "${FORBID_LIB_PREFIX:-}" ]; then
+  if ! grep -q 'dyld' "$work/daemon.log"; then
+    echo "DYLD_PRINT_LIBRARIES produced no output; cannot prove the bundle" >&2; exit 1
+  fi
+  if grep -F "$FORBID_LIB_PREFIX" "$work/daemon.log" >&2; then
+    echo "the daemon loaded libraries from $FORBID_LIB_PREFIX (above)" >&2; exit 1
+  fi
+  echo "no library loaded from $FORBID_LIB_PREFIX"
+fi
 echo "daemon answered MPD ping on 127.0.0.1:$port, silent (HYPODJ_AUDIO=null)"

@@ -25,6 +25,20 @@ dylibbundler -of -cd -b "${args[@]}" -d "$stage/lib" -p @executable_path/../lib/
   -s "$brew_prefix/lib"
 
 shopt -s nullglob
+# dylibbundler can add the same LC_RPATH more than once (one per bundled
+# dependency), and dyld on recent macOS refuses to load a binary with a
+# duplicate LC_RPATH. Keep one of each.
+for f in "$stage"/lib/*.dylib "$stage"/bin/*; do
+  file -b "$f" | grep -q 'Mach-O' || continue
+  otool -l "$f" | awk '/cmd LC_RPATH/{r=1} r&&/ path /{print $2; r=0}' | sort | uniq -c |
+    while read -r n rp; do
+      while [ "$n" -gt 1 ]; do
+        install_name_tool -delete_rpath "$rp" "$f"
+        n=$((n - 1))
+      done
+    done
+done
+
 for f in "$stage"/lib/*.dylib "$stage"/bin/*; do
   file -b "$f" | grep -q 'Mach-O' || continue
   codesign --force --sign - "$f"
@@ -39,6 +53,11 @@ for f in "$stage"/lib/*.dylib "$stage"/bin/*; do
       *) echo "unbundled dependency in $f: $dep" >&2; bad=1 ;;
     esac
   done < <(otool -L "$f" | tail -n +2 | awk '{print $1}' | grep -v "^$(basename "$f")\$" || true)
+done
+for f in "$stage"/lib/*.dylib "$stage"/bin/*; do
+  file -b "$f" | grep -q 'Mach-O' || continue
+  dup=$(otool -l "$f" | awk '/cmd LC_RPATH/{r=1} r&&/ path /{print $2; r=0}' | sort | uniq -d)
+  [ -z "$dup" ] || { echo "duplicate LC_RPATH in $f: $dup" >&2; bad=1; }
 done
 [ "$bad" = 0 ] || exit 1
 echo "bundled $(ls "$stage"/lib | wc -l | tr -d ' ') dylibs into $stage/lib"
