@@ -462,6 +462,32 @@ impl Plan {
     }
 }
 
+/// The `--json` plan object for a request `prepare` refused outright (a malformed
+/// answer: there is no plan). The same field set as [`Plan::json`], with null where
+/// no value was settled, so an agent meets one shape for `mode: "plan"`.
+pub fn refused_json(req: &SetupRequest, e: &SetupError) -> serde_json::Value {
+    let config_path = crate::paths::absolute(&req.config_path);
+    serde_json::json!({
+        "schema": SCHEMA,
+        "mode": "plan",
+        "armed": false,
+        "armable": false,
+        "config_exists": config_path.exists(),
+        "config_path": config_path,
+        "replace": req.replace,
+        "server": { "url": null, "username": null },
+        "url_note": null,
+        "mpd_bind": null,
+        "mpd_note": null,
+        "secret_store": null,
+        "replaces_secret_file": false,
+        "stale_secret": null,
+        "connection": null,
+        "error": error_json(e),
+        "lines": e.spoken().lines,
+    })
+}
+
 fn error_json(e: &SetupError) -> serde_json::Value {
     serde_json::json!({ "code": e.code.as_str(), "exit": e.code.exit_code(), "message": e.message })
 }
@@ -955,5 +981,28 @@ bind = "127.0.0.1:6600"
         assert!(mine.exists());
         assert!(done.spoken().lines.iter().any(|l| l.starts_with("Left ")));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_refused_request_has_the_same_json_fields_as_a_plan() {
+        let Some(srv) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
+        let d = tmpdir("refusedjson");
+        let r = req(&srv.url(), &d, StoreChoice::Auto);
+        let plan = prepare(&r, &MemKeyring::default()).unwrap().json("plan", false);
+        let bad = SetupRequest { url: "ftp://nope".into(), ..r.clone() };
+        let e = prepare(&bad, &MemKeyring::default()).unwrap_err();
+        let j = refused_json(&bad, &e);
+        let keys = |v: &serde_json::Value| {
+            let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            k
+        };
+        assert_eq!(keys(&j), keys(&plan));
+        assert_eq!(keys(&j["server"]), keys(&plan["server"]));
+        assert_eq!(j["mode"], "plan");
+        assert_eq!(j["error"]["code"], "invalid_input");
+        assert_eq!(j["lines"], serde_json::json!(e.spoken().lines));
+        assert!(j["config_path"].as_str().unwrap().ends_with("hypodj/config.toml"));
+        assert!(!j.to_string().contains("right"), "the password never reaches the JSON");
     }
 }

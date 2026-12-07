@@ -251,11 +251,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         Ok(p) => p,
         Err(e) => {
             if f.json {
-                let j = serde_json::json!({
-                    "schema": SCHEMA, "mode": "plan", "armed": false, "armable": false,
-                    "error": { "code": e.code.as_str(), "exit": e.code.exit_code(), "message": e.message },
-                });
-                let _ = writeln!(io.out, "{j}");
+                let _ = writeln!(io.out, "{}", plan::refused_json(&req, &e));
             } else {
                 show(io, &e.spoken());
             }
@@ -495,6 +491,23 @@ mod tests {
         let (code, out, _) = drive(&args, "wrong\n", &[], &MemKeyring::default());
         assert_eq!(code, 12, "{out}");
         assert!(out.contains("refused the username or password"), "{out}");
+        assert!(!d.exists());
+    }
+
+    #[test]
+    fn a_malformed_answer_with_json_is_a_full_plan_object() {
+        let d = tmp("badurl");
+        let cfg = d.join("config.toml");
+        let args = v(&["--url", "ftp://nope", "--user", "alice", "--password-env", "PW", "--config", cfg.to_str().unwrap(), "--json"]);
+        let (code, out, _) = drive(&args, "", &[("PW", "right")], &MemKeyring::default());
+        assert_eq!(code, 2, "{out}");
+        let j: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(j["mode"], "plan");
+        for k in ["config_path", "config_exists", "server", "secret_store", "connection", "lines"] {
+            assert!(j.get(k).is_some(), "missing {k}: {j}");
+        }
+        assert_eq!(j["config_path"], cfg.to_str().unwrap());
+        assert!(j["lines"][0].as_str().unwrap().contains("http:// or https://"), "{j}");
         assert!(!d.exists());
     }
 }
