@@ -68,8 +68,10 @@ for a in "$@"; do [ "$a" != "--json" ] || JSON=1; done
 die() {
   local code="$1"; shift
   if [ "$JSON" = 1 ]; then
-    jq -cn --arg s "$SCHEMA" --argjson c "$code" --arg r "$*" \
-      '{schema:$s, ok:false, error:{code:$c, reason:$r}}'
+    # Built without jq, so a missing jq still yields one JSON object.
+    local r
+    r="$(printf '%s' "$*" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\t\n' '  ')"
+    printf '{"schema":"%s","ok":false,"error":{"code":%s,"reason":"%s"}}\n' "$SCHEMA" "$code" "$r"
   fi
   echo "release-cut: $*" >&2
   exit "$code"
@@ -101,7 +103,8 @@ case "$BUMP" in ""|patch|minor|major) ;; *) die 2 "--bump must be patch, minor o
 [ -z "$NEW" ] || [[ "$NEW" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] \
   || die 2 "version must be X.Y.Z (plain semver, no pre-release): $NEW"
 [ -n "$DATE" ] || DATE="$(date -u +%Y-%m-%d)"
-[[ "$DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || die 2 "--date must be YYYY-MM-DD"
+[[ "$DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && [ "$(date -u -d "$DATE" +%Y-%m-%d 2>/dev/null)" = "$DATE" ] \
+  || die 2 "--date must be a real date YYYY-MM-DD: $DATE"
 
 for tool in git jq awk sed grep mktemp; do
   command -v "$tool" >/dev/null || die 8 "missing tool: $tool"
@@ -159,7 +162,7 @@ else
   BASE="$HEAD_COMMIT"
 fi
 
-CUR="$(git show "$BASE:Cargo.toml" 2>/dev/null | workspace_version)"
+CUR="$(git show "$BASE:Cargo.toml" 2>/dev/null | workspace_version || true)"
 [[ "$CUR" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 8 "cannot read [workspace.package] version from Cargo.toml at $BASE_REF"
 
 if [ -n "$BUMP" ]; then
@@ -174,19 +177,24 @@ TAG="v$NEW"
 
 [ "$(ver_cmp "$NEW" "$CUR")" = 1 ] || die 5 "version $NEW is not greater than the current version $CUR"
 git rev-parse --verify --quiet "refs/tags/$TAG" >/dev/null && die 6 "tag $TAG already exists locally"
+# Release tags known here and, online, on the remote: a tag pushed by someone
+# else counts even though the fetch above does not bring tags in.
+ALL_TAGS="$(git tag -l 'v*')"
 if [ "$OFFLINE" = 0 ]; then
-  remote_tags="$(git ls-remote --tags "$REMOTE" "refs/tags/$TAG" 2>/dev/null)" \
-    || die 8 "git ls-remote $REMOTE failed (use --offline to skip the remote tag check)"
-  [ -z "$remote_tags" ] || die 6 "tag $TAG already exists on $REMOTE"
+  remote_tags="$(git ls-remote --tags --refs "$REMOTE" 'refs/tags/v*' 2>/dev/null)" \
+    || die 8 "git ls-remote $REMOTE failed (use --offline to skip the remote tag checks)"
+  remote_tags="$(printf '%s\n' "$remote_tags" | sed -n 's#^[0-9a-f]*[[:space:]]*refs/tags/##p')"
+  grep -qxF "$TAG" <<<"$remote_tags" && die 6 "tag $TAG already exists on $REMOTE"
+  ALL_TAGS="$(printf '%s\n%s\n' "$ALL_TAGS" "$remote_tags")"
 fi
 
-LATEST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | sed 's/^v//' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n1 || true)"
+LATEST_TAG="$(printf '%s\n' "$ALL_TAGS" | sed -n 's/^v\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n1)"
 if [ -n "$LATEST_TAG" ] && [ "$(ver_cmp "$NEW" "$LATEST_TAG")" != 1 ]; then
   die 5 "version $NEW is not greater than the latest tag v$LATEST_TAG"
 fi
 
 
-PREV_TAG="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$BASE" 2>/dev/null || true)"
+PREV_TAG="$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude 'v*-*' "$BASE" 2>/dev/null || true)"
 if [ -n "$PREV_TAG" ]; then
   [ "$(git rev-parse "$PREV_TAG^{commit}")" != "$BASE" ] || die 7 "nothing to release: $BASE_REF is already $PREV_TAG"
   RANGE="$PREV_TAG..$BASE"
@@ -240,7 +248,7 @@ if [ "$OFFLINE" = 0 ] && [ -n "$GH_SLUG" ] && command -v gh >/dev/null; then
       echo "$oid" >>"$PR_OIDS"
       ttl="$(printf '%s' "$title" | sed -E 's/^[a-z]+(\([^)]*\))?!?: *//')"
       printf '%s\t%s (#%s)\n' "$(classify "$title")" "$ttl" "$num" >>"$ENTRIES"
-    done < <(printf '%s' "$prs" | jq -r 'sort_by(.number) | .[] | [.number, (.mergeCommit.oid // ""), .title] | @tsv')
+    done < <(printf '%s' "$prs" | jq -r 'sort_by(.number) | .[] | "\(.number)\t\(.mergeCommit.oid // "")\t\(.title | gsub("[\t\n\r]"; " "))"')
   else
     say "gh pr list failed; release notes come from git merges only"
   fi
@@ -260,7 +268,9 @@ git_merge_entries() {
     grep -qx "$oid" "$PR_OIDS" && continue
     text=""
     if [[ "$subj" =~ ^Merge\ pull\ request\ \#([0-9]+) ]]; then
-      text="$(printf '%s\n' "$body" | sed -n '/./{p;q}') (#${BASH_REMATCH[1]})"
+      text="$(printf '%s\n' "$body" | sed -n '/./{p;q}')"
+      [ -n "$text" ] || text="$(sed -nE 's/^Merge pull request #[0-9]+ from (.*)$/\1/p' <<<"$subj")"
+      text="$text (#${BASH_REMATCH[1]})"
     elif [[ "$subj" =~ ^Merge\ (remote-tracking\ )?branch(es)?\ \'?($BRANCH|origin/$BRANCH)\'?\ into ]] \
       || [[ "$subj" =~ ^Merge\ ($BRANCH|origin/$BRANCH)\ into ]]; then
       continue
@@ -288,12 +298,32 @@ fi
 awk '!seen[$0]++' "$ENTRIES" >"$ENTRIES.u" && mv "$ENTRIES.u" "$ENTRIES"
 N_ENTRIES="$(wc -l <"$ENTRIES" | tr -d ' ')"
 
+# Hand-written text under [Unreleased] at the base: each line is filed under
+# the `### Section` it sits in ("" for text above any section) and goes first
+# in that section, verbatim. It is the human's word, so it leads.
+HAND="$(mktemp)"
+git show "$BASE:CHANGELOG.md" 2>/dev/null | awk '
+  /^## / { if (inu) exit; if ($0 ~ /^## \[Unreleased\]/) inu = 1; next }
+  !inu { next }
+  /^\[[^]]+\]: / { exit }
+  /^### / { sec = substr($0, 5); sub(/[ \t]+$/, "", sec); next }
+  NF { print sec "\t" $0 }' >"$HAND" || true
+
 section_md() { # $1 = section name
   local lines
-  lines="$(awk -F'\t' -v s="$1" '$1 == s { sub(/^[^\t]*\t/, ""); print "- " $0 }' "$ENTRIES")"
+  lines="$(awk -F'\t' -v s="$1" '$1 == s { sub(/^[^\t]*\t/, ""); print }' "$HAND"
+           awk -F'\t' -v s="$1" '$1 == s { sub(/^[^\t]*\t/, ""); print "- " $0 }' "$ENTRIES")"
   [ -z "$lines" ] || printf '### %s\n\n%s\n\n' "$1" "$lines"
 }
-BODY="$(section_md Added; section_md Changed; section_md Fixed)"
+PREAMBLE="$(awk -F'\t' '$1 == "" { sub(/^\t/, ""); print }' "$HAND")"
+BODY="$(
+  [ -z "$PREAMBLE" ] || printf '%s\n\n' "$PREAMBLE"
+  for sec in Added Changed Deprecated Removed Fixed Security; do section_md "$sec"; done
+  # Any other section a human wrote, in the order written.
+  cut -f1 "$HAND" | awk 'NF && !seen[$0]++' | grep -vxE 'Added|Changed|Deprecated|Removed|Fixed|Security' \
+    | while IFS= read -r sec; do section_md "$sec"; done || true
+)"
+rm -f "$HAND"
 [ -n "$BODY" ] || BODY="No user-facing changes recorded."
 if [ -n "$PREV_TAG" ]; then RANGE_LINE="Changes since $PREV_TAG."; else RANGE_LINE="First tagged release."; fi
 TAG_MESSAGE="$(printf 'HypoDJ %s\n\n%s\n\n%s\n' "$NEW" "$RANGE_LINE" "$BODY")"
@@ -349,8 +379,7 @@ for mi in "$CLONE"/flatpak/*.metainfo.xml; do
   cat "$WORK/metainfo" >"$mi"
 done
 
-# CHANGELOG.md (Keep a Changelog). Anything under [Unreleased] moves into the
-# new release, above the generated entries.
+# CHANGELOG.md (Keep a Changelog).
 CL="$CLONE/CHANGELOG.md"
 if [ ! -f "$CL" ]; then
   cat >"$CL" <<'EOF'
@@ -361,33 +390,26 @@ All notable changes to HypoDJ are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Entries are generated by `scripts/release-cut` from the pull requests and merges
-since the previous tag; anything written under [Unreleased] before a cut is
-carried to the top of that release.
+since the previous tag; anything written under [Unreleased] before a cut leads
+its section in that release.
 
 ## [Unreleased]
 EOF
 fi
-grep -q '^## \[Unreleased\]' "$CL" || printf '\n## [Unreleased]\n' >>"$CL"
 printf '%s\n' "$CHANGELOG_ENTRY" >"$WORK/entry"
+# The [Unreleased] body (already folded into the entry) is replaced by the new
+# entry. Without an [Unreleased] heading, one is made right before the first
+# release heading, so the newest release is always on top. A section ends at
+# any `## ` heading or at the link references.
 awk -v entryfile="$WORK/entry" '
   BEGIN { while ((getline l < entryfile) > 0) entry = entry l "\n" }
-  /^## \[Unreleased\]/ && !seen { print; print ""; seen = 1; inunrel = 1; next }
-  inunrel && (/^## \[/ || /^\[[^]]+\]: /) {
-    printf "%s", entry_with_unreleased(); inunrel = 0; done = 1
-  }
-  inunrel { if ($0 != "" || ucount) { u[++ucount] = $0 }; next }
+  function put() { printf "## [Unreleased]\n\n%s\n", entry; done = 1 }
+  !done && /^## \[Unreleased\]/ { inu = 1; next }
+  inu && (/^## / || /^\[[^]]+\]: /) { put(); inu = 0 }
+  inu { next }
+  !done && (/^## / || /^\[[^]]+\]: /) { put() }
   { print }
-  END { if (inunrel) printf "%s", entry_with_unreleased() }
-  function entry_with_unreleased(   i, out, hdr, rest) {
-    while (ucount > 0 && u[ucount] == "") ucount--
-    if (ucount == 0) return entry "\n"
-    # Put carried-over Unreleased text right under the version heading.
-    hdr = substr(entry, 1, index(entry, "\n"))
-    rest = substr(entry, index(entry, "\n") + 1)
-    out = hdr "\n"
-    for (i = 1; i <= ucount; i++) out = out u[i] "\n"
-    return out rest "\n"
-  }' "$CL" >"$WORK/CHANGELOG.md"
+  END { if (!done) { if (!inu) printf "\n"; put() } }' "$CL" >"$WORK/CHANGELOG.md"
 cat "$WORK/CHANGELOG.md" >"$CL"
 if [ -n "$GH_WEB" ]; then
   # Link references: [Unreleased] compares from the new tag, the new version
@@ -422,8 +444,12 @@ NOTES_PATH=""
 if [ "$ARMED" = 1 ]; then
   [ -z "$(git status --porcelain)" ] || die 3 "working tree changed during the cut"
   [ "$(git rev-parse HEAD)" = "$BASE" ] || die 4 "HEAD moved during the cut"
-  git fetch --quiet "$CLONE" "refs/tags/$TAG:refs/tags/$TAG" || die 8 "cannot copy tag $TAG back"
+  # Objects first (into FETCH_HEAD only), then the branch, then the tag ref,
+  # so a failure leaves either nothing or the commit without a dangling tag.
+  git fetch --quiet --no-tags "$CLONE" "refs/tags/$TAG" || die 8 "cannot copy the release objects back"
   git merge --quiet --ff-only "$RELEASE_COMMIT" || die 8 "cannot fast-forward to the release commit"
+  git update-ref "refs/tags/$TAG" "$(G rev-parse "refs/tags/$TAG")" "" \
+    || die 8 "release commit is in place but tag $TAG could not be created; undo with: git reset --hard $BASE"
   NOTES_DIR="$(git rev-parse --path-format=absolute --git-common-dir)/hypodj-release"
   mkdir -p "$NOTES_DIR"
   NOTES_PATH="$NOTES_DIR/$TAG.md"

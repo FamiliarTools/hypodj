@@ -103,6 +103,7 @@ base="$(git rev-parse HEAD)"
 run 2 "no version refused"
 run 2 "malformed version refused" 1.2
 run 2 "version and --bump together refused" 0.4.0 --bump minor
+run 2 "impossible date refused" 0.4.0 --date 2026-99-99
 
 echo dirty >>Cargo.toml
 run 3 "dirty tree refused" 0.4.0
@@ -134,6 +135,23 @@ git -C "$R" tag -d v0.4.0 >/dev/null
 git tag v0.9.0 HEAD~1
 run 5 "version below the latest tag refused" 0.4.0
 git tag -d v0.9.0 >/dev/null
+git -C "$R" tag v0.9.0 "$base"
+run 5 "version below a tag that exists only on the remote refused" 0.4.0
+git -C "$R" tag -d v0.9.0 >/dev/null
+git rev-parse --verify --quiet refs/tags/v0.9.0 >/dev/null && fail "the tool fetched a remote tag"
+
+empty="$(git commit-tree "$(git mktree </dev/null)" -m empty)"
+run 8 "a ref without Cargo.toml fails as exit 8" 0.4.0 --json --from "$empty"
+jq -e '.ok == false and .error.code == 8' "$T/out" >/dev/null || fail "exit 8 JSON"
+[ "$(wc -l <"$T/out")" = 1 ] || fail "exit 8 printed more than one line"
+ok "exit 8 prints one JSON error object"
+
+mkdir "$T/nojq"
+for t in git sed awk grep mktemp tr date cat; do ln -s "$(command -v "$t")" "$T/nojq/$t"; done
+got=0; (cd "$W" && PATH="$T/nojq" "$BASH" "$TOOL" 0.4.0 --json >"$T/out" 2>/dev/null) || got=$?
+[ "$got" = 8 ] || fail "missing jq: exit $got, want 8"
+jq -e '.ok == false and .error.code == 8 and (.error.reason | test("jq"))' "$T/out" >/dev/null || fail "missing jq JSON"
+ok "missing jq still prints one JSON error object (exit 8)"
 
 run 4 "armed --from needs HEAD at the ref" 0.4.0 --yes --from HEAD~1
 
@@ -210,18 +228,41 @@ run 7 "nothing to release on the tag itself" --bump patch --from HEAD
 # and keeps the newest version on top. Publishing here is the test acting as
 # the human who pushes, so the remote is snapshotted again afterwards.
 git push --quiet origin master v0.4.0
-sed -i 's/^## \[Unreleased\]$/## [Unreleased]\n\n- Hand-written note./' CHANGELOG.md
+sed -i 's/^## \[Unreleased\]$/## [Unreleased]\n\nA hand-written headline.\n\n### Added\n\n- Hand-written note./' CHANGELOG.md
 git commit --quiet -am "changelog: a note"
-git push --quiet origin master
+git checkout --quiet -b topic
+echo four >four && git add four && git commit --quiet -m "four"
+git checkout --quiet master
+git merge --quiet --no-ff -m "Merge pull request #7 from someone/topic" topic
+git branch --quiet -D topic
+git tag v0.4.1-rc1
+git push --quiet origin master v0.4.1-rc1
 refs_before="$(git ls-remote "$R")"
 run 0 "second armed release" 0.4.1 --yes --date 2026-12-08
 heads="$(grep -E '^## \[' CHANGELOG.md | tr '\n' '|')"
 [ "$heads" = "## [Unreleased]|## [0.4.1] - 2026-12-08|## [0.4.0] - 2026-12-07|" ] || { cat CHANGELOG.md; fail "changelog order: $heads"; }
-awk '/^## \[0.4.1\]/ { f = 1; next } /^## \[/ { f = 0 } f && /^- Hand-written note\.$/ { found = 1 } END { exit !found }' CHANGELOG.md \
-  || { cat CHANGELOG.md; fail "Unreleased text not moved into 0.4.1"; }
+entry="$(awk '/^## \[0.4.1\]/ { f = 1; next } /^## / { f = 0 } f' CHANGELOG.md)"
+[ "$(grep -c '^### Added$' <<<"$entry")" = 1 ] || { cat CHANGELOG.md; fail "hand-written ### Added duplicated"; }
+grep -q '^A hand-written headline\.$' <<<"$entry" || { cat CHANGELOG.md; fail "hand-written headline not carried"; }
+[ "$(awk '/^### Added$/ { getline; getline; print; exit }' <<<"$entry")" = "- Hand-written note." ] \
+  || { cat CHANGELOG.md; fail "hand-written note does not lead ### Added"; }
+grep -q '^- someone/topic (#7)$' <<<"$entry" || { cat CHANGELOG.md; fail "empty-body PR merge entry"; }
+grep -q '^Changes since v0.4.0\.$' <<<"$(git tag -l --format='%(contents)' v0.4.1)" || fail "rc tag taken as the previous release"
 [ "$(awk '/^## \[Unreleased\]$/ { f = 1; next } /^## \[/ { f = 0 } f && NF' CHANGELOG.md)" = "" ] || fail "Unreleased not emptied"
 grep -q '^  git push origin master$' "$T/out" || fail "armed run did not print the push commands"
 [ "$(git ls-remote "$R")" = "$refs_before" ] || fail "second release pushed something"
-ok "second release: Unreleased folded in, newest on top, nothing pushed"
+ok "second release: Unreleased folded in, rc tag skipped, newest on top, nothing pushed"
+
+# A CHANGELOG with no [Unreleased] heading and unbracketed release headings:
+# the new release still lands on top and the old one is left whole.
+git push --quiet origin master v0.4.1
+printf '# Changelog\n\n## 0.4.1 - 2026-12-08\n\n- old entry\n' >CHANGELOG.md
+git commit --quiet -am "changelog: rewrite"
+git push --quiet origin master
+run 0 "third armed release" 0.4.2 --yes --date 2026-12-09
+heads="$(grep -E '^## ' CHANGELOG.md | tr '\n' '|')"
+[ "$heads" = "## [Unreleased]|## [0.4.2] - 2026-12-09|## 0.4.1 - 2026-12-08|" ] || { cat CHANGELOG.md; fail "changelog order: $heads"; }
+[ "$(awk '/^## 0.4.1/ { f = 1; next } f && NF' CHANGELOG.md)" = "- old entry" ] || { cat CHANGELOG.md; fail "older release not left whole"; }
+ok "no [Unreleased] heading: new release on top, unbracketed older release intact"
 
 echo "all $pass checks passed"

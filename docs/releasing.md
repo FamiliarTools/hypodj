@@ -14,7 +14,9 @@ pushes either.
    ```
 
 2. Optional: write anything the generated notes cannot know (a headline, an
-   upgrade note) under `## [Unreleased]` in `CHANGELOG.md`, and commit it.
+   upgrade note) under `## [Unreleased]` in `CHANGELOG.md`, and commit it. Text
+   above any `###` section opens the release entry; lines under `### Added` (or
+   any other section) lead that section, ahead of the generated entries.
 
 3. Look first. A dry run is the default and changes nothing:
 
@@ -52,12 +54,15 @@ optionally, `gh` on `PATH`.
 ## What it does
 
 - Refuses unless the working tree is clean (untracked files included), you are on
-  `master`, and `master` equals `origin/master` after a fetch. `--from <ref>`
+  `master`, and `master` equals `origin/master` after a fetch (the fetch updates
+  only `origin/master`, never tags). `--from <ref>`
   replaces the branch checks for testing; an armed run then needs `HEAD` at that
   ref.
 - Refuses a version that is not greater than the workspace version and the
-  latest `vX.Y.Z` tag, a tag that already exists locally or on the remote, and a
-  cut with no commits since the previous tag.
+  latest `vX.Y.Z` tag (local or, when online, on the remote), a tag that already
+  exists locally or on the remote, and a cut with no commits since the previous
+  release tag. Pre-release tags such as `v0.4.0-rc1` never count as the previous
+  release.
 - Bumps the version everywhere the repository carries it outside `packaging/`:
   - `Cargo.toml` `[workspace.package] version`, the one place every crate
     inherits from; `flake.nix` and `nix/*.nix` read it from there, and
@@ -75,7 +80,8 @@ optionally, `gh` on `PATH`.
   Entries are grouped into Added, Changed and Fixed by a simple title rule.
   The result goes into `CHANGELOG.md` ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
   the file is created if absent, anything under `[Unreleased]` moves into the
-  new entry, and compare links are kept at the bottom) and into the tag message.
+  new entry, the new entry always lands above older releases, and compare links
+  are kept at the bottom) and into the tag message.
 - Commits `Release vX.Y.Z` and creates the annotated tag, always in a throwaway
   clone. A dry run deletes the clone; an armed run fast-forwards your branch onto
   the release commit, copies the tag back, writes the notes to
