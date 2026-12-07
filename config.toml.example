@@ -27,7 +27,7 @@ password_source = "keyring"
 #
 # 2. A file holding only the password (mode 0600). A relative path is relative
 #    to this file's directory.
-# password_file = "password"
+# password_file = "config.password"
 #
 # 3. The password itself, in this file (keep the file 0600).
 # password = "your-password"

@@ -9,8 +9,14 @@ use std::path::{Path, PathBuf};
 
 /// The config's file name inside the hypodj config directory.
 pub const CONFIG_FILE: &str = "config.toml";
-/// The 0600 password file's name, next to the config, for the file store.
-pub const PASSWORD_FILE: &str = "password";
+/// The 0600 password file for the file store: next to the config, named after the
+/// config's stem (`config.toml` -> `config.password`), so a config written into a
+/// shared directory never claims a generic name like `password` that something
+/// else may own, and two configs in one directory never share a secret.
+pub fn password_file_for(config_path: &Path) -> PathBuf {
+    let stem = config_path.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("hypodj");
+    config_path.parent().unwrap_or(Path::new("/")).join(format!("{stem}.password"))
+}
 
 /// The config path for a platform, from an environment lookup (a closure so tests
 /// never read the real process environment). `None` only when no variable is
@@ -67,6 +73,12 @@ mod tests {
         assert_eq!(config_path_for(true, &e), Some(PathBuf::from("/Users/u/.config/hypodj/config.toml")));
         let e = env_of(&[("XDG_CONFIG_HOME", "/x/cfg")]);
         assert_eq!(config_path_for(true, &e), None);
+    }
+
+    #[test]
+    fn the_password_file_is_named_after_the_config() {
+        assert_eq!(password_file_for(Path::new("/c/hypodj/config.toml")), PathBuf::from("/c/hypodj/config.password"));
+        assert_eq!(password_file_for(Path::new("/home/u/notes/hypodj.toml")), PathBuf::from("/home/u/notes/hypodj.password"));
     }
 
     #[test]

@@ -421,7 +421,7 @@ mod tests {
             let account = format!("alice@{}", srv.url());
             assert_eq!(kr_a.stored(&account), kr_b.stored(&account), "{store}: the same keyring entry");
             if store == "file" {
-                let pw = |d: &Path| std::fs::read(d.join("hypodj/password")).unwrap();
+                let pw = |d: &Path| std::fs::read(d.join("hypodj/config.password")).unwrap();
                 assert_eq!(pw(&a), pw(&b));
                 assert_eq!(kr_a.stored(&account), None);
             } else {

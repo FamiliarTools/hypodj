@@ -7,7 +7,7 @@ use hypodj_style::{Spoken, State};
 use serde::Serialize;
 
 use crate::error::{ErrorCode, SetupError};
-use crate::paths::PASSWORD_FILE;
+use crate::paths::password_file_for;
 use crate::probe::{test_connection, ConnectionReport};
 use crate::secret::{keyring_account, resolve_password, write_private, Password, SecretBackend, SecretRef, KEYRING_SERVICE};
 use crate::{CLIENT_NAME, DEFAULT_MPD_BIND, SCHEMA};
@@ -86,6 +86,10 @@ pub struct Plan {
     /// Set when the MPD bind is reachable from other machines.
     pub mpd_note: Option<String>,
     pub store: StorePlan,
+    /// The file store's file already exists and is the replaced config's own
+    /// password file, so apply overwrites it (and the echo says so). Any other
+    /// existing file there is a blocker: setup never replaces a file it did not write.
+    pub replaces_secret_file: bool,
     pub connection: Option<ConnectionReport>,
     /// The first reason this plan cannot be applied. `None` = armable.
     pub blocker: Option<SetupError>,
@@ -182,6 +186,14 @@ fn describe_existing(path: &Path) -> String {
     }
 }
 
+/// The `password_file` the config at `path` names, resolved as the daemon resolves
+/// it (relative to the config's directory). `None` when it names none.
+fn existing_password_file(path: &Path) -> Option<PathBuf> {
+    let t = std::fs::read_to_string(path).ok()?.parse::<toml::Table>().ok()?;
+    let f = PathBuf::from(t.get("server")?.as_table()?.get("password_file")?.as_str()?);
+    Some(if f.is_absolute() { f } else { path.parent().unwrap_or(Path::new("/")).join(f) })
+}
+
 fn toml_str(s: &str) -> String {
     toml::Value::String(s.to_string()).to_string()
 }
@@ -241,7 +253,6 @@ pub fn prepare(req: &SetupRequest, keyring: &dyn SecretBackend) -> Result<Plan, 
     }
     let (mpd_bind, mpd_note) = validate_bind(req.mpd_bind.as_deref())?;
     let config_path = crate::paths::absolute(&req.config_path);
-    let config_dir = config_path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/"));
 
     let config_exists = config_path.exists();
     let mut blocker = (config_exists && !req.replace).then(|| {
@@ -257,7 +268,7 @@ pub fn prepare(req: &SetupRequest, keyring: &dyn SecretBackend) -> Result<Plan, 
 
     let account = keyring_account(&username, &url);
     let keyring_plan = || StorePlan::Keyring { label: keyring.label(), service: KEYRING_SERVICE.into(), account: account.clone() };
-    let file_path = config_dir.join(PASSWORD_FILE);
+    let file_path = password_file_for(&config_path);
     let store = match req.store {
         StoreChoice::File => StorePlan::File { path: file_path, reason: None },
         StoreChoice::Keyring => match keyring.probe(&account) {
@@ -277,6 +288,28 @@ pub fn prepare(req: &SetupRequest, keyring: &dyn SecretBackend) -> Result<Plan, 
             Err(why) => StorePlan::File { path: file_path, reason: Some(format!("no usable OS keyring: {why}")) },
         },
     };
+
+    // Never replace a file setup did not write: the file store's file may only be
+    // overwritten when it is the password file of the config being replaced.
+    let old_secret = (config_exists && req.replace).then(|| existing_password_file(&config_path)).flatten();
+    let mut replaces_secret_file = false;
+    if let StorePlan::File { path, .. } = &store {
+        if path.symlink_metadata().is_ok() {
+            if old_secret.as_deref() == Some(path.as_path()) {
+                replaces_secret_file = true;
+            } else {
+                blocker.get_or_insert_with(|| {
+                    SetupError::new(
+                        ErrorCode::SecretStore,
+                        format!(
+                            "{} already exists and is not the password file of a config being replaced; setup never overwrites a file it did not write. Move it away, or keep the password in the OS keyring (--store keyring)",
+                            path.display()
+                        ),
+                    )
+                });
+            }
+        }
+    }
 
     let connection = match test_connection(&url, &username, &req.password) {
         Ok(r) => Some(r),
@@ -299,6 +332,7 @@ pub fn prepare(req: &SetupRequest, keyring: &dyn SecretBackend) -> Result<Plan, 
         mpd_bind,
         mpd_note,
         store,
+        replaces_secret_file,
         connection,
         blocker,
         config_text,
@@ -315,10 +349,13 @@ impl Plan {
             StorePlan::Keyring { label, service, account } => {
                 format!("keep the password in {label}, service \"{service}\", account \"{account}\"")
             }
-            StorePlan::File { path, reason } => match reason {
-                Some(r) => format!("keep the password in {} (mode 0600), because there is {r}", path.display()),
-                None => format!("keep the password in {} (mode 0600)", path.display()),
-            },
+            StorePlan::File { path, reason } => {
+                let what = if self.replaces_secret_file { "replacing the old config's password file, " } else { "" };
+                match reason {
+                    Some(r) => format!("keep the password in {} ({what}mode 0600), because there is {r}", path.display()),
+                    None => format!("keep the password in {} ({what}mode 0600)", path.display()),
+                }
+            }
         }
     }
 
@@ -380,6 +417,7 @@ impl Plan {
             "mpd_bind": self.mpd_bind,
             "mpd_note": self.mpd_note,
             "secret_store": self.store,
+            "replaces_secret_file": self.replaces_secret_file,
             "connection": self.connection,
             "error": self.blocker.as_ref().map(error_json),
             "lines": spoken.lines,
@@ -451,6 +489,17 @@ pub fn apply(plan: &Plan, password: &Password, keyring: &dyn SecretBackend) -> R
                 plan.config_path.display()
             ),
         ));
+    }
+    if let StorePlan::File { path, .. } = &plan.store {
+        if !plan.replaces_secret_file && path.symlink_metadata().is_ok() {
+            return Err(SetupError::new(
+                ErrorCode::SecretStore,
+                format!(
+                    "{} appeared after the plan was made; setup never overwrites a file it did not write. Nothing was written",
+                    path.display()
+                ),
+            ));
+        }
     }
     match &plan.store {
         StorePlan::Keyring { label, account, .. } => keyring.set(account, password).map_err(|why| {
@@ -706,7 +755,7 @@ bind = "127.0.0.1:6600"
         let line = plan.spoken().lines.join("\n");
         assert!(line.contains("because there is no usable OS keyring: no keyring service is reachable"), "{line}");
         apply(&plan, &r.password, &kr).unwrap();
-        let pw = d.join("hypodj").join("password");
+        let pw = d.join("hypodj").join("config.password");
         assert_eq!(std::fs::read_to_string(&pw).unwrap(), "right");
         #[cfg(unix)]
         {
@@ -759,7 +808,7 @@ bind = "127.0.0.1:6600"
         let keys: Vec<&str> = j.as_object().unwrap().keys().map(String::as_str).collect();
         for k in [
             "schema", "mode", "armed", "armable", "config_path", "config_exists", "replace", "server",
-            "url_note", "mpd_bind", "mpd_note", "secret_store", "connection", "error", "lines",
+            "url_note", "mpd_bind", "mpd_note", "secret_store", "replaces_secret_file", "connection", "error", "lines",
         ] {
             assert!(keys.contains(&k), "missing {k}");
         }
@@ -782,5 +831,40 @@ bind = "127.0.0.1:6600"
         assert_eq!(validate_bind(None).unwrap(), ("127.0.0.1:6600".into(), None));
         assert!(validate_bind(Some("0.0.0.0:6600")).unwrap().1.unwrap().contains("no password"));
         assert_eq!(validate_bind(Some("localhost")).unwrap_err().code, ErrorCode::InvalidInput);
+    }
+
+    /// `djc setup --config ~/notes/hypodj.toml --store file --yes` must never
+    /// replace a file it did not write: the secret is named after the config, and
+    /// an existing file there blocks the plan unless the replaced config named it.
+    #[test]
+    fn the_file_store_never_replaces_a_file_it_did_not_write() {
+        let Some(srv) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
+        let d = tmpdir("notes");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("password"), "my notes").unwrap();
+        let kr = MemKeyring::default();
+        let r = SetupRequest { config_path: d.join("hypodj.toml"), ..req(&srv.url(), &d, StoreChoice::File) };
+        let plan = prepare(&r, &kr).unwrap();
+        assert!(plan.armable(), "{:?}", plan.blocker);
+        assert_eq!(plan.store, StorePlan::File { path: d.join("hypodj.password"), reason: None });
+        apply(&plan, &r.password, &kr).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("password")).unwrap(), "my notes", "an unrelated file is untouched");
+
+        // A stranger at the derived name blocks the plan, in a sentence naming it.
+        let r2 = SetupRequest { config_path: d.join("other.toml"), ..r.clone() };
+        std::fs::write(d.join("other.password"), "not ours").unwrap();
+        let p2 = prepare(&r2, &kr).unwrap();
+        let b = p2.blocker.clone().unwrap();
+        assert_eq!(b.code, ErrorCode::SecretStore);
+        assert!(b.message.contains("other.password") && b.message.contains("did not write"), "{}", b.message);
+        assert_eq!(std::fs::read_to_string(d.join("other.password")).unwrap(), "not ours");
+
+        // Replacing the config whose own password file it is: allowed, and said.
+        let rep = prepare(&SetupRequest { replace: true, ..r.clone() }, &kr).unwrap();
+        assert!(rep.armable(), "{:?}", rep.blocker);
+        assert!(rep.replaces_secret_file);
+        assert!(rep.spoken().lines.iter().any(|l| l.contains("replacing the old config's password file")), "{:?}", rep.spoken().lines);
+        assert_eq!(rep.json("plan", false)["replaces_secret_file"], true);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

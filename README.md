@@ -247,12 +247,13 @@ exists (`--replace` overwrites it), 4 secret store, 5 write failed, 6 no config,
 13 not a Subsonic server, 14 server too old, 15 token sign-in unsupported, 16 other
 server error.
 
-Setup writes `~/.config/hypodj/config.toml` (`$XDG_CONFIG_HOME/hypodj/config.toml`
-when set), mode 0600, the path the packaged service reads. The password goes into
+Setup writes `~/.config/hypodj/config.toml` (on Linux `$XDG_CONFIG_HOME/hypodj/config.toml`
+when set; macOS always uses `~/.config`, like the launchd agent), mode 0600, the path the packaged service reads. The password goes into
 the OS keyring (Secret Service on Linux, the Keychain on macOS) under service
 `hypodj`, account `<username>@<server url>`, and the config says
 `password_source = "keyring"`. With no keyring reachable (a headless box) it goes
-into a 0600 `password` file next to the config instead, and setup says so. A plain
+into a 0600 file next to the config, named after it (`config.password`), instead,
+and setup says so; it never overwrites a file there that it did not write. A plain
 `password = "..."` keeps working unchanged. See `config.toml.example`. Then start
 the daemon: the first time, `djc service install --yes` installs and starts it as
 your user service (systemd on Linux, launchd on macOS); a daemon that already runs
