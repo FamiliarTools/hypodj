@@ -1,9 +1,13 @@
-#!/usr/bin/env bash
+#!/usr/bin/env nix-shell
+#! nix-shell -i bash -p bash coreutils gnugrep xorg-server
 # Headless, SILENT proof of the djg and djq first-run setup dialogs: each one fills
 # its fields from the test server, presses Test, and (second shot) Write, then
 # renders its own window to a PNG. Nothing reaches the user's screen: a private
 # Xvfb picked with -displayfd (refuses :0), no Wayland, the private bus and keyring
 # of scripts/private-keyring, a non-6600 port with no daemon on it.
+# The shebang brings the tools (Xvfb, timeout, grep); djg and djq are the bins under
+# test, built in the devshell, so run it inside the devshell (nix-shell keeps the
+# caller's environment):
 #
 #   scripts/test-navidrome.sh run --library synthetic -- \
 #     scripts/private-keyring scripts/gui-setup-proof <bin-dir> <outdir>

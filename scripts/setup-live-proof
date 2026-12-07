@@ -1,10 +1,13 @@
-#!/usr/bin/env bash
+#!/usr/bin/env nix-shell
+#! nix-shell -i bash -p bash coreutils gawk gnugrep
 # LIVE, SILENT proof of first-run setup (drill D2): `djc setup` and the dj-gui
 # first-run pane, each against a throwaway local test Navidrome, each followed by a
 # daemon started from the config it wrote, which must then answer `djc status`.
 #
-# Run it as the innermost layer, from the repo root, inside the devshell (it needs
-# the built bins and libmpv):
+# The shebang brings the shell tools (awk, stat, grep, nohup, mktemp). The HypoDJ
+# binaries are NOT among them: they are the ones under test, built in the devshell,
+# and the daemon needs the devshell's libmpv. So run it as the innermost layer, from
+# the repo root, inside the devshell (nix-shell keeps the caller's environment):
 #
 #   scripts/test-navidrome.sh run --library synthetic -- \
 #     scripts/private-keyring scripts/setup-live-proof <target-dir>/debug [outdir]
