@@ -220,7 +220,13 @@ stored password and every refusal are the same whichever surface you used.
 
 - `dj` / `dj-gui`: with no daemon answering and no config yet, HypoDJ opens on a
   first-run pane (server, user, password, where to keep it). After the yes it
-  waits for the daemon and opens the jukebox when it answers.
+  waits for the daemon and opens the jukebox when it answers; Esc skips setup
+  and opens the jukebox anyway. "No config yet" means none anywhere the daemon
+  could read one: the default path, `./hypodj.toml`, the Nix module's
+  `$XDG_RUNTIME_DIR/hypodj/config.toml`, and the path named by any installed
+  hypodj user unit or launchd agent. When that cannot be told (a unit that takes
+  its path from a variable, a drop-in, a system unit), it is not a first run, so a
+  stopped or restarting daemon never turns into a setup screen.
 - `djc setup`: asks on the terminal for whatever flags you did not give.
 
 For a script or an AI agent, flags alone, never a prompt:

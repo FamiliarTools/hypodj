@@ -18,6 +18,7 @@
 //! [`secret::resolve_password`] is the one function the daemon calls at startup.
 
 pub mod error;
+pub mod firstrun;
 pub mod paths;
 pub mod plan;
 pub mod probe;
@@ -53,14 +54,23 @@ pub fn daemon_up(host: &str, port: u16) -> bool {
 }
 
 /// When a front should open on first-run setup, the config path it would write:
-/// no daemon answering at `host:port` AND no config at the default path. A config
-/// that exists while the daemon is down is a different problem (the daemon is
-/// stopped or failing), which a setup screen must not paper over. Every front uses
-/// this one rule, so they all open on setup in exactly the same situation.
+/// no daemon answering at `host:port` AND no config the daemon or an installed
+/// service could be reading ([`firstrun::decide`]: the default path, the Nix
+/// module's runtime config, `./hypodj.toml`, and the path every installed hypodj
+/// unit or launchd agent names). A config that exists while the daemon is down is
+/// a different problem (stopped, restarting, failing), which a setup screen must
+/// not paper over; when the rule cannot tell, it is not a first run and the front
+/// opens the ordinary disconnected jukebox. Every front uses this one rule.
 pub fn first_run_target(host: &str, port: u16) -> Option<std::path::PathBuf> {
     if daemon_up(host, port) {
         return None;
     }
-    let path = paths::default_config_path_from_env()?;
-    (!path.exists()).then_some(path)
+    let env = |k: &str| std::env::var(k).ok();
+    firstrun::decide(&firstrun::Host {
+        env: &env,
+        cwd: std::env::current_dir().ok(),
+        root: std::path::PathBuf::from("/"),
+        macos: cfg!(target_os = "macos"),
+    })
+    .ok()
 }

@@ -100,7 +100,7 @@ fn run() -> Result<(), MpdError> {
     let (host, port) = config::resolve(None, None, &env);
     // First run: no daemon answering AND no config for one to read. Ask for the
     // server here (the same core as `djc setup`), then wait for the daemon and carry
-    // on into the jukebox. Quitting the pane quits HypoDJ.
+    // on into the jukebox. Esc skips to the jukebox; Ctrl-C quits HypoDJ.
     if let Some(cfg) = setup_pane::first_run_target(&host, port) {
         let mut terminal = setup_terminal().map_err(|e| MpdError::Io(e.to_string()))?;
         let res = first_run(&mut terminal, &env, cfg, &host, port);
@@ -194,8 +194,10 @@ fn first_run(
         if event::poll(POLL).map_err(io)? {
             if let Event::Key(key) = event::read().map_err(io)? {
                 if key.kind == event::KeyEventKind::Press || key.kind == event::KeyEventKind::Repeat {
-                    if let setup_pane::Outcome::Quit = pane.handle_key(key) {
-                        return Ok(false);
+                    match pane.handle_key(key) {
+                        setup_pane::Outcome::Quit => return Ok(false),
+                        setup_pane::Outcome::Skip => return Ok(true),
+                        setup_pane::Outcome::Stay => {}
                     }
                 }
             }

@@ -316,7 +316,7 @@ pub fn run(args: &[String]) -> Result<(), MpdError> {
     if let Some(cfg) = super::setup_pane::first_run_target(&host, port) {
         let mut pane = super::setup_pane::SetupPane::new(cfg, std::sync::Arc::new(hypodj_setup::OsKeyring), &host, port);
         let (used, quit) = pump_setup(&mut pane, &steps, &outdir, &mut log, start)?;
-        if quit || !pane.connected() {
+        if quit || !(pane.connected() || pane.skipped) {
             return Ok(());
         }
         steps.drain(..used);
@@ -466,9 +466,17 @@ fn pump_setup(
                     label.clone()
                 };
                 for k in keys {
-                    if let super::setup_pane::Outcome::Quit = pane.handle_key(*k) {
-                        dump(n, &label, pane, String::new())?;
-                        return Ok((n, true));
+                    match pane.handle_key(*k) {
+                        super::setup_pane::Outcome::Quit => {
+                            dump(n, &label, pane, String::new())?;
+                            return Ok((n, true));
+                        }
+                        // Skipped: the rest of the script drives the jukebox.
+                        super::setup_pane::Outcome::Skip => {
+                            dump(n, &label, pane, String::new())?;
+                            return Ok((n, false));
+                        }
+                        super::setup_pane::Outcome::Stay => {}
                     }
                 }
                 dump(n, &label, pane, String::new())?;

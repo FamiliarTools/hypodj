@@ -40,6 +40,9 @@ pub enum Phase {
 pub enum Outcome {
     Stay,
     Quit,
+    /// Setup dismissed: open the ordinary (disconnected) jukebox instead. Setup is
+    /// an offer, never a gate, so a misjudged first run costs one key.
+    Skip,
 }
 
 pub struct SetupPane {
@@ -53,6 +56,8 @@ pub struct SetupPane {
     pub port: u16,
     pub bg: TermBg,
     pub truecolor: bool,
+    /// Esc on the fields: the person chose the jukebox over setup.
+    pub skipped: bool,
 }
 
 impl SetupPane {
@@ -68,6 +73,7 @@ impl SetupPane {
             port,
             bg: TermBg::dark_default(),
             truecolor: false,
+            skipped: false,
         }
     }
 
@@ -178,7 +184,10 @@ impl SetupPane {
     fn edit_key(&mut self, key: KeyEvent) -> Outcome {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Esc => return Outcome::Quit,
+            KeyCode::Esc => {
+                self.skipped = true;
+                return Outcome::Skip;
+            }
             KeyCode::Tab | KeyCode::Down => self.focus = (self.focus + 1) % 4,
             KeyCode::BackTab | KeyCode::Up => self.focus = (self.focus + 3) % 4,
             KeyCode::Enter => {
@@ -272,7 +281,7 @@ impl SetupPane {
                     lines.push(Line::default());
                 }
                 lines.push(Line::from(Span::styled(
-                    "Tab next field   Enter test the connection   Esc quit",
+                    "Tab next field   Enter test the connection   Esc skip setup, open HypoDJ   Ctrl-C quit",
                     quiet,
                 )));
             }
@@ -480,5 +489,20 @@ mod tests {
         let shown = frame(&p);
         assert!(shown.contains("Waiting for hypodj on 127.0.0.1:1"), "{shown}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn esc_dismisses_setup_into_the_jukebox_and_ctrl_c_quits() {
+        let d = tmp("skip");
+        let mut p = SetupPane::new(under(&d), Arc::new(MemKeyring::default()), "127.0.0.1", 1);
+        p.handle_key(key(KeyCode::Char('x')));
+        assert!(matches!(p.handle_key(key(KeyCode::Esc)), Outcome::Skip));
+        assert!(p.skipped);
+        assert!(frame(&p).contains("Esc skip setup, open HypoDJ"));
+        let mut p = SetupPane::new(under(&d), Arc::new(MemKeyring::default()), "127.0.0.1", 1);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(matches!(p.handle_key(ctrl_c), Outcome::Quit));
+        assert!(!p.skipped);
+        assert!(!d.exists(), "nothing written either way");
     }
 }

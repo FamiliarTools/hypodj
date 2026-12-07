@@ -1,5 +1,6 @@
 //! The first-run window: shown instead of the player when no daemon is answering
-//! and there is no config yet (`hypodj_setup::first_run_target`, the rule every
+//! and there is no config anywhere the daemon could read one
+//! (`hypodj_setup::first_run_target`, the rule every
 //! front shares). Stock libadwaita rows ask for the server, user and password; the
 //! words of the plan, the refusal and the result are `hypodj-setup`'s, verbatim,
 //! so djg says exactly what `djc setup` and dj-gui say. IO runs on std threads.
