@@ -1,6 +1,6 @@
 # AUR packaging and Omarchy menu entries
 
-Prepared only. Nothing here has been built, published, pushed or proposed.
+Nothing here is published. `hypodj-git` is built with `makepkg`, checked with `namcap`, installed and tested headless in an Arch container by `.github/workflows/package.yml` on every packaging change. The listing will be in Guilherme's name. `spirivia-git` is untested.
 
 ## Files
 
@@ -24,7 +24,8 @@ Ship `hypodj-git` as one lean package (daemon plus the terminal clients). Add `h
 7. hypodj: aws-lc (rustls) may need `cmake` and `clang` at build time, which are in `makedepends` as a precaution. No `target-cpu` flags are set in the repo, so none are used. The shipped example config (`subsonity.toml.example`) is dev-oriented and carries the old name; consider a proper `config.toml.example`. `dj-gui`'s desktop entry uses `Terminal=true`.
 8. The `songrec` optdepend is AUR-only, and `claude-code` is an optional dependency name that may differ on Arch.
 9. Menu patch icons are Nerd Font glyphs I picked, and the entries sit under Install > Service (there is no Music category). Omarchy may prefer a different place or its own install script; its AGENTS.md asks for command metadata only for new `bin/` commands, which this patch does not add.
-10. Never built. Run `makepkg -si` in a clean Arch chroot (`extra-x86_64-build`) and `namcap` before publishing.
+10. CI builds `hypodj-git` in a clean `archlinux:base-devel` container with `makepkg` and `namcap`. Before the first publish, also run `extra-x86_64-build` (devtools clean chroot), which is what AUR users' helpers approximate.
+11. Omarchy: `dj-gui`'s desktop entry uses `Terminal=true`, which Omarchy's launcher opens in its terminal. For Omarchy's own TUI window class, `omarchy-tui-install HypoDJ dj-gui tile /usr/share/icons/hicolor/scalable/apps/hypodj.svg` makes a launcher that opens through `xdg-terminal-exec --app-id=TUI.tile`.
 
 ## Publish steps (Guilherme)
 
