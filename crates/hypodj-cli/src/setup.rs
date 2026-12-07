@@ -377,6 +377,24 @@ mod tests {
     use hypodj_setup::secret::MemKeyring;
     use hypodj_setup::testing::{FakeServer, Mode};
 
+    /// Setup writes the config where `djc service`'s unit or agent reads it: one
+    /// rule, `hypodj_setup::paths::config_path_for`, which service can adopt.
+    #[test]
+    fn setup_and_djc_service_agree_on_the_config_path() {
+        use crate::service::{config_path, Platform};
+        let envs: [&[(&str, &str)]; 2] = [&[("HOME", "/home/u")], &[("HOME", "/home/u"), ("XDG_CONFIG_HOME", "/x/cfg")]];
+        for pairs in envs {
+            let get = |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
+            for (p, macos) in [(Platform::Systemd, false), (Platform::Launchd, true)] {
+                assert_eq!(
+                    config_path(p, &get).ok(),
+                    hypodj_setup::paths::config_path_for(macos, &get),
+                    "{p:?} with {pairs:?}"
+                );
+            }
+        }
+    }
+
     fn v(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
     }

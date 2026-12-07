@@ -1,6 +1,9 @@
-//! Where the config lives. One rule on Linux and macOS alike, matching the packaged
-//! service units: `$XDG_CONFIG_HOME/hypodj/config.toml`, else
-//! `$HOME/.config/hypodj/config.toml` (the launchd agent reads the latter on macOS).
+//! Where the config lives, matching the service that will read it: on Linux the
+//! systemd unit's `%E/hypodj/config.toml` (`$XDG_CONFIG_HOME`, else `~/.config`);
+//! on macOS always `~/.config/hypodj/config.toml`, the path the launchd agents
+//! (`djc service`, Homebrew) hard-code, so `$XDG_CONFIG_HOME` is ignored there.
+//! [`config_path_for`] is the one function for this rule; `djc service`'s
+//! `config_path` agrees with it (a test in hypodj-cli pins that) and can adopt it.
 
 use std::path::{Path, PathBuf};
 
@@ -9,19 +12,22 @@ pub const CONFIG_FILE: &str = "config.toml";
 /// The 0600 password file's name, next to the config, for the file store.
 pub const PASSWORD_FILE: &str = "password";
 
-/// The default config path, from an environment lookup (a closure so tests never
-/// read the real process environment). `None` only when neither variable is usable.
-/// A relative or blank `XDG_CONFIG_HOME` is ignored, as the XDG spec requires.
-pub fn default_config_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    let base = env("XDG_CONFIG_HOME")
-        .filter(|v| Path::new(v).is_absolute())
-        .map(PathBuf::from)
-        .or_else(|| {
-            env("HOME")
-                .filter(|v| Path::new(v).is_absolute())
-                .map(|h| PathBuf::from(h).join(".config"))
-        })?;
+/// The config path for a platform, from an environment lookup (a closure so tests
+/// never read the real process environment). `None` only when no variable is
+/// usable. A relative or blank `XDG_CONFIG_HOME` is ignored, as the XDG spec requires.
+pub fn config_path_for(macos: bool, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let home = || env("HOME").filter(|v| Path::new(v).is_absolute()).map(|h| PathBuf::from(h).join(".config"));
+    let base = if macos {
+        home()?
+    } else {
+        env("XDG_CONFIG_HOME").filter(|v| Path::new(v).is_absolute()).map(PathBuf::from).or_else(home)?
+    };
     Some(base.join("hypodj").join(CONFIG_FILE))
+}
+
+/// The default config path on this platform (see [`config_path_for`]).
+pub fn default_config_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    config_path_for(cfg!(target_os = "macos"), env)
 }
 
 /// The default config path from the real process environment.
@@ -50,9 +56,17 @@ mod tests {
     #[test]
     fn xdg_config_home_wins_then_home_dot_config() {
         let e = env_of(&[("XDG_CONFIG_HOME", "/x/cfg"), ("HOME", "/home/u")]);
-        assert_eq!(default_config_path(&e), Some(PathBuf::from("/x/cfg/hypodj/config.toml")));
+        assert_eq!(config_path_for(false, &e), Some(PathBuf::from("/x/cfg/hypodj/config.toml")));
         let e = env_of(&[("HOME", "/home/u")]);
-        assert_eq!(default_config_path(&e), Some(PathBuf::from("/home/u/.config/hypodj/config.toml")));
+        assert_eq!(config_path_for(false, &e), Some(PathBuf::from("/home/u/.config/hypodj/config.toml")));
+    }
+
+    #[test]
+    fn macos_ignores_xdg_config_home_like_the_launchd_agent() {
+        let e = env_of(&[("XDG_CONFIG_HOME", "/x/cfg"), ("HOME", "/Users/u")]);
+        assert_eq!(config_path_for(true, &e), Some(PathBuf::from("/Users/u/.config/hypodj/config.toml")));
+        let e = env_of(&[("XDG_CONFIG_HOME", "/x/cfg")]);
+        assert_eq!(config_path_for(true, &e), None);
     }
 
     #[test]
