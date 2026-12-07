@@ -189,6 +189,21 @@ Hard-won from the player/fade work; they apply to all player/state code:
   security boundary: harn ships `bash` with no OS sandbox and `nc 127.0.0.1 6600`
   reaches the daemon directly.
 
+- **Nothing leaves the machine unasked (egress).** Every outbound path is in the
+  catalogue (`hypodj_setup::egress::CATALOGUE`) and in `docs/design/egress.md`,
+  classed `your-server` (the configured music server: never gated),
+  `user-directed` (the person typed or clicked the destination: listed, not gated)
+  or `third-party` (gated, OFF by default). A third-party call passes the gate
+  first (`HypodjHandler::egress_gate` in the daemon, `egress::gate` in a client)
+  and makes NO connection when it is off; the refusal is
+  `egress::refusal_sentence`, never a new sentence. Switching goes through
+  `egress::switch_at` only (echo before arm; `djc egress enable` without `--yes`
+  changes nothing). A new HTTP client, raw socket, or spawn of a networked tool
+  fails `crates/hypodj-setup/tests/egress_guard.rs` until it is catalogued and,
+  if third-party, gated. Unit tests never read the real consent file: a test
+  handler starts with every third-party path off and turns one on with
+  `egress_on`.
+
 ## Conventions
 
 - Match the surrounding code style and doc-comment density.

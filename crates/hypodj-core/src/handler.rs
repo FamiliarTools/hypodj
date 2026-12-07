@@ -10129,6 +10129,7 @@ impl HypodjHandler {
         // identify on reaches a playing stream without a restart.
         if let Err(r) = self.egress_gate(hypodj_setup::egress::IDENTIFY) {
             if let Some(id) = auto {
+                tracing::debug!("auto-identify: skipped, identify is off (egress); nothing captured or sent");
                 self.rearm_auto_identify_after_skip(id);
             }
             return IdentifyOutcome::Off(r.sentence);

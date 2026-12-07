@@ -25,7 +25,7 @@ building an HTTP client or spawning a networked tool without being listed.
 
 | id | class | what triggers it | destination (owner) | what leaves | default before | default now | where you enable it | when off |
 |---|---|---|---|---|---|---|---|---|
-| `listenbrainz` | third-party | the similar ladder (radio, "more like this") when Navidrome and the local embeddings found nothing | `labs.api.listenbrainz.org` (MetaBrainz Foundation) | the MusicBrainz recording id of the seed song and its artist id; your IP address | off (`HYPODJ_SIMILAR_ON=listenbrainz` opted in) | off; `HYPODJ_SIMILAR_ON=listenbrainz` still honoured as "on (from environment)", `HYPODJ_SIMILAR_OFF=listenbrainz` still forces off | `djc egress enable listenbrainz`, dj-gui Egress pane, djg/djq Privacy page | the rung is skipped, the ladder falls to genre/random; no connection |
+| `listenbrainz` | third-party | the similar ladder (radio, "more like this") when Navidrome and the local embeddings found nothing | `labs.api.listenbrainz.org` (MetaBrainz Foundation) | the MusicBrainz recording id of the seed song and its artist id; your IP address | off (`HYPODJ_SIMILAR_ON=listenbrainz` opted in) | off; `HYPODJ_SIMILAR_ON=listenbrainz` still honoured as "on (from environment)", `HYPODJ_SIMILAR_OFF=listenbrainz` still forces off | `djc egress enable listenbrainz`, dj-gui `E` page, djg/djq "What leaves this machine" page | the rung is skipped, the ladder falls to genre/random; no connection |
 | `identify` | third-party | `identify`, `mark` on a stream, and auto-identify on a stream with no title (every 300 s by default) | `amp.shazam.com` (Apple, through the `songrec` tool); recognised cover from `*.mzstatic.com` (Apple) | an audio fingerprint of 12 seconds of the playing stream, songrec's request fields (a random request id, the time and a time zone); your IP address. After a hit, the cover image request | auto ON (`[recognize] auto` defaulted true) | off; an explicit `[recognize] auto = true` is honoured as "on (from config)" | `djc egress enable identify`, panes as above | `identify` ACKs with the refusal sentence; auto-identify does not capture or spawn songrec |
 | `claude` | third-party | a plain-words ask the built-in rules do not understand (djc, dj-gui DJ View), or `--nl-translator claude` | Anthropic, through the local `claude` CLI and its own login | your words, the queue length and whether something plays, up to 20 matching library labels (artist, album, track names) and your genre list | on whenever `claude` was on PATH | off | `djc egress enable claude`, dj-gui (asked once, in the DJ View, at the moment it would be needed), panes as above | the daemon's own rules answer; a miss prints the refusal sentence; `claude` is never spawned for a plan |
 | `stations` | third-party | `stations suggest [lane]` | `all.api.radio-browser.info` (Radio Browser community), `www.nts.live` (NTS Radio), `musicbrainz.org` (MetaBrainz Foundation), and a header-only probe of each candidate stream host | the lane tags (genre words), an artist name for the MusicBrainz lane lookup; your IP address | on | off | `djc egress enable stations`, panes as above | `stations suggest` ACKs with the refusal sentence; no connection |
@@ -123,10 +123,21 @@ says so.
 - `djc egress enable <id>`: echoes what leaves, to whom and when, and changes
   nothing (exit 3) unless `--yes` is given. `djc egress disable <id>` needs no
   `--yes` and still echoes.
-- dj-gui: the Egress pane (menu, `Privacy: what leaves`), the same rows and the
-  same echo, confirmed with `y`. The DJ View asks for `claude` once, at the moment
-  a plain-words ask would need it.
-- djg and djq: a page listing the same rows and the same echo with a confirm
-  button.
+- dj-gui: the page `What leaves this machine` (`E`, or `:egress`): the same rows,
+  numbered; a digit switches one, an enable shows the same echo and waits for
+  `y`. The DJ View asks for `claude` once per run, at the moment a plain-words ask
+  would need it, and afterwards answers with the refusal sentence.
+- djg and djq: the same page from the menu, a switch per third-party row, the
+  same echo, and the two choices `Turn it on` / `Keep it off`.
+- `djc setup` ends its summary on one line: "Nothing leaves your machine except to
+  your music server until you turn something on: djc egress."
+
+## Pictures handed to the desktop
+
+A recognised cover or a station picture is also handed to the desktop's media
+controls as MPRIS `mpris:artUrl`, which the desktop shell may fetch itself. Such a
+URL only exists after `identify` or `station-identity` produced it while on;
+turning the path off stops the daemon fetching it (the `albumart` path refuses
+it), but a desktop that cached the URL may still show it until the next track.
 
 All of them render the words the core produces; none composes its own.
