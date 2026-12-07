@@ -8,7 +8,7 @@ url='https://github.com/FamiliarTools/hypodj'
 # Functional Source License 1.1, MIT Future License: source-available, converts
 # to MIT two years after each release. Not an SPDX id on the Arch list, so LicenseRef-.
 license=('LicenseRef-FSL-1.1-MIT')
-depends=('mpv' 'gcc-libs' 'glibc' 'hicolor-icon-theme')
+depends=('mpv' 'libgcc' 'glibc' 'hicolor-icon-theme')
 makedepends=('git' 'cargo' 'pkgconf' 'cmake' 'clang')
 install=hypodj.install
 optdepends=('ffmpeg: tape recording and now-playing recognition'

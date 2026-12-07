@@ -218,7 +218,9 @@ jobs:
         run: |
           cd /home/builder/pkg
           # namcap always exits 0; errors (" E: ") fail the job, warnings show.
-          namcap PKGBUILD ./*.pkg.tar.zst | tee namcap.log
+          # The split -debug package is left out: its build-id links point into
+          # the main package by design, which namcap reports as errors.
+          namcap PKGBUILD $(ls ./*.pkg.tar.zst | grep -v -- '-debug-') | tee namcap.log
           ! grep -q ' E: ' namcap.log
       - name: Install and headless test
         run: |
