@@ -580,11 +580,14 @@ pub fn resolve_daemon(
 
 // ---------------------------------------------------------------- rendering
 
-/// One argument for a systemd command line: `%` doubled (specifiers), `$` doubled
-/// (environment expansion), and quoted when it holds whitespace, a quote or a
-/// backslash.
-fn systemd_arg(s: &str) -> String {
-    let s = s.replace('%', "%%").replace('$', "$$");
+/// The program of a systemd command line: `%` doubled (specifiers apply
+/// everywhere), and quoted when it holds whitespace, a quote or a backslash.
+/// `$` is left alone: systemd expands `$VAR` only in the ARGUMENTS, never in the
+/// program path, where `$$` would stay literal and name a file that does not
+/// exist (`systemd-analyze verify`, systemd 260: `bin$HOME/hypodj` verifies,
+/// `bin$$HOME/hypodj` is "not executable"). Only the program is filled in here.
+fn systemd_program(s: &str) -> String {
+    let s = s.replace('%', "%%");
     if s.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\' || c == '\'') {
         format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
     } else {
@@ -598,7 +601,7 @@ fn xml_escape(s: &str) -> String {
 
 /// The systemd user unit for `daemon`, marked as djc's.
 pub fn render_unit(daemon: &Path) -> String {
-    let body = UNIT_TEMPLATE.replace("@HYPODJ@", &systemd_arg(&daemon.display().to_string()));
+    let body = UNIT_TEMPLATE.replace("@HYPODJ@", &systemd_program(&daemon.display().to_string()));
     format!(
         "# {MARKER}: written by `djc service install`; `djc service uninstall` removes it.\n{body}"
     )
@@ -641,7 +644,7 @@ pub fn daemon_in(p: Platform, content: &str) -> Option<String> {
             } else {
                 line.split_whitespace().next()?.to_string()
             };
-            Some(arg.replace("%%", "%").replace("$$", "$"))
+            Some(arg.replace("%%", "%"))
         }
         Platform::Launchd => {
             let after = content.split("<key>ProgramArguments</key>").nth(1)?;

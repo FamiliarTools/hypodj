@@ -256,8 +256,9 @@ fn unit_quotes_awkward_paths_and_reads_them_back() {
     let u = render_unit(Path::new("/opt/My Apps/hypodj"));
     assert!(u.contains("ExecStart=\"/opt/My Apps/hypodj\" %E/hypodj/config.toml"), "{u}");
     assert!(render_unit(Path::new("/x/100%/h")).contains("ExecStart=/x/100%%/h "));
-    // systemd expands $VAR and ${VAR} in ExecStart=; doubled, they stay literal.
-    assert!(render_unit(Path::new("/m/$HOME/${X}/h")).contains("ExecStart=/m/$$HOME/$${X}/h "));
+    // systemd never expands $VAR in the program path, so `$` stays single there
+    // (doubled, it would name a file that does not exist).
+    assert!(render_unit(Path::new("/m/$HOME/${X}/h")).contains("ExecStart=/m/$HOME/${X}/h "));
 }
 
 #[test]
