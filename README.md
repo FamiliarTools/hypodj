@@ -279,7 +279,8 @@ on:
 | `crates/hypodj-tui` | `dj-gui` (product name HypoDJ) |
 | `crates/hypodj-search` | `dj-search-provider`, the GNOME Shell search provider |
 
-Building, testing, and deploying are covered in [CLAUDE.md](CLAUDE.md).
+Building, testing, and deploying are covered in [CLAUDE.md](CLAUDE.md); cutting a
+tagged release is [docs/releasing.md](docs/releasing.md).
 
 ## License
 
