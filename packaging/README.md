@@ -49,7 +49,8 @@ Left out on purpose:
 3. **Daemon as a user service**: systemd `--user` unit on Linux, launchd agent
    labelled `tech.familiartools.<product>` on macOS, `brew services` via the
    formula's `service do` block. Config in `~/.config/<product>/`.
-4. **Package names**: AUR `<product>-git` until tags are regular, then
+4. **Package names**: AUR listings are in Guilherme's name. `<product>-git`
+   until tags are regular, then
    `<product>` (source) and optionally `<product>-bin` (from the tarball).
    Homebrew: one tap, `FamiliarTools/homebrew-tap`, formula `<product>`, and a
    cask `<product>-app` once there is a signed `.app`.
@@ -87,10 +88,27 @@ notarised. Gatekeeper quarantines anything downloaded by a browser, so users
 run `xattr -dr com.apple.quarantine <dir>` once (in `INSTALL.md`). Homebrew
 builds from source, so the formula is not affected.
 
-Signed and notarised builds need an Apple Developer Program membership (99 USD
-a year). With one, CI adds: a Developer ID Application certificate as a base64
-secret imported into a temporary keychain, `codesign --options runtime
---timestamp` over every binary and bundled dylib, then `xcrun notarytool submit
---wait` with an App Store Connect API key (three more secrets). Tarballs cannot
-be stapled; a `.dmg` or `.pkg` can, and the `djq` `.app` should ship as a
-stapled `.dmg`.
+Signing switches on by itself once the Apple Developer Program membership
+exists and these six repository secrets are set; until then
+`scripts/macos-sign-notarize.sh` prints that it skipped and changes nothing:
+
+| Secret | What |
+| --- | --- |
+| `MACOS_CERT_P12_BASE64` | Developer ID Application certificate and key, exported as .p12, base64 |
+| `MACOS_CERT_PASSWORD` | the .p12 password |
+| `MACOS_SIGN_IDENTITY` | `Developer ID Application: <Name> (<TEAMID>)` |
+| `NOTARY_KEY_P8_BASE64` | App Store Connect API key (.p8), base64 |
+| `NOTARY_KEY_ID` | its key id |
+| `NOTARY_ISSUER_ID` | its issuer id |
+
+The script imports the certificate into a throwaway keychain, signs every
+dylib then every executable with the hardened runtime and a timestamp,
+notarises with `notarytool --wait`, and staples the `.app` and `.dmg`.
+Tarballs cannot be stapled; Gatekeeper checks them online on first run. The
+secrets reach only the signing steps, never the build. The `xattr` step in
+`INSTALL.md` goes once signed builds ship.
+
+## Selling
+
+HypoDJ is sold pay what you want (from EUR 29, plus EUR 4 a month) through
+Polar. Packages carry no licence-key check: playback never depends on one.

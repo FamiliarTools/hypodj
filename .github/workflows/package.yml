@@ -71,6 +71,16 @@ jobs:
           prefix="$(brew --prefix)"
           brew uninstall --ignore-dependencies mpv
           FORBID_LIB_PREFIX="$prefix/" packaging/test-hypodj-headless.sh "$STAGE/bin"
+      - name: Sign and notarise (only when the Apple secrets exist)
+        # Secrets reach this one step only, never the build.
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: packaging/scripts/macos-sign-notarize.sh "$STAGE"
       - name: Tarball
         run: packaging/scripts/make-tarball.sh "$STAGE" artefacts
       - uses: actions/upload-artifact@v4
@@ -105,12 +115,30 @@ jobs:
           sleep 8
           if ! kill -0 "$pid" 2>/dev/null; then echo "djq exited early"; cat djq.log; exit 1; fi
           kill "$pid"; cat djq.log
+      - name: Sign and notarise the app (only when the Apple secrets exist)
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: packaging/scripts/macos-sign-notarize.sh dist-app/HypoDJ.app
       - name: dmg
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           mkdir -p artefacts
           ln -s /Applications dist-app/Applications
           hdiutil create -volname HypoDJ -srcfolder dist-app -ov -format UDZO "artefacts/HypoDJ-$version-aarch64-apple-darwin.dmg"
+      - name: Sign and notarise the dmg (only when the Apple secrets exist)
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: packaging/scripts/macos-sign-notarize.sh artefacts/*.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: HypoDJ-app-aarch64-apple-darwin
