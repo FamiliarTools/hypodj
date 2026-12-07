@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- launchd user agent for the HypoDJ daemon. This is the canonical template:
+     `djc service install` fills in @HYPODJ@ (the daemon binary), @CONFIG@ (the
+     config file) and @LOG@ (the log file), all absolute, and writes it to
+     ~/Library/LaunchAgents. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>tech.familiartools.hypodj</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@HYPODJ@</string>
+    <string>@CONFIG@</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HYPODJ_AUDIO</key>
+    <string>device</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>StandardErrorPath</key>
+  <string>@LOG@</string>
+</dict>
+</plist>

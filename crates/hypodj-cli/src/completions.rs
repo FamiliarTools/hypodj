@@ -58,6 +58,11 @@ pub const CLI_VERBS: &[VerbSpec] = &[
         help: "why the daemon did the newest thing: cause, your words, evidence",
     },
     VerbSpec {
+        word: "service",
+        args: &["install", "status", "uninstall"],
+        help: "run the daemon as your user service: install, status, uninstall",
+    },
+    VerbSpec {
         word: "support",
         args: &["done", "undo"],
         help: "support HypoDJ: the links, or say you already do",

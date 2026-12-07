@@ -48,8 +48,10 @@ hypodj-build-info = { path = "../hypodj-build-info" }
 hypodj-build-info = { path = "../hypodj-build-info" }
 hypodj-client = { path = "../hypodj-client" }
 hypodj-style = { path = "../hypodj-style" }
+# `djc service --json`: the stable hypodj.service.v1 object.
+serde_json = "1"
+# `djc service` on macOS: the launchd domain is gui/<uid>.
+libc = "0.2"
 hypodj-nl = { path = "../hypodj-nl", optional = true, default-features = false, features = ["cc"] }
 
 [dev-dependencies]
-# The broken-pipe test builds a pipe whose read end is already closed.
-libc = "0.2"
