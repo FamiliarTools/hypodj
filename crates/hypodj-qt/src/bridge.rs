@@ -209,6 +209,15 @@ pub struct BackendRust {
 }
 
 /// The setup pane's JSON from a spoken reply.
+/// The plan and password for one apply, taking the plan so it cannot run twice.
+fn take_for_write(
+    plan: &mut Option<hypodj_setup::Plan>,
+    pw: &Option<hypodj_setup::Password>,
+) -> Option<(hypodj_setup::Plan, hypodj_setup::Password)> {
+    let pw = pw.clone()?;
+    Some((plan.take()?, pw))
+}
+
 fn setup_json(cfg: &std::path::Path, s: &hypodj_style::Spoken, armable: bool, busy: bool, done: bool) -> Value {
     let state = match s.state {
         hypodj_style::State::Echo => "echo",
@@ -422,10 +431,14 @@ impl qobject::Backend {
         });
     }
 
-    fn setup_write(self: Pin<&mut Self>) {
-        let (Some(cfg), Some(plan), Some(pw)) = (self.setup_cfg.clone(), self.setup_plan.clone(), self.setup_pw.clone()) else {
-            return;
-        };
+    fn setup_write(mut self: Pin<&mut Self>) {
+        let Some(cfg) = self.setup_cfg.clone() else { return };
+        // The plan is taken, not copied: a second Write (a double click) finds none
+        // and does nothing, so one yes is one apply and one daemon wait.
+        let pw = self.setup_pw.clone();
+        let Some((plan, pw)) = take_for_write(&mut self.as_mut().rust_mut().setup_plan, &pw) else { return };
+        let writing = hypodj_style::Spoken::new(hypodj_style::State::Note, vec!["Storing the password and writing the config...".into()]);
+        self.as_mut().set_setup(q(&setup_json(&cfg, &writing, false, true, false).to_string()));
         let env = Env { get: &|k| std::env::var(k).ok() };
         let (host, port) = config::resolve(None, None, &env);
         let qt = self.qt_thread();
@@ -721,6 +734,25 @@ impl qobject::Backend {
 mod tests {
     use super::*;
     use hypodj_client::model::now_playing;
+
+    #[test]
+    fn a_second_write_finds_no_plan() {
+        let Some(srv) = hypodj_setup::testing::FakeServer::start(hypodj_setup::testing::Mode::Navidrome, "alice", "right") else { return };
+        let req = hypodj_setup::SetupRequest {
+            url: srv.url(),
+            username: "alice".into(),
+            password: hypodj_setup::Password::new("right"),
+            store: hypodj_setup::StoreChoice::Keyring,
+            config_path: std::env::temp_dir().join(format!("djq-twice-{}/config.toml", std::process::id())),
+            mpd_bind: None,
+            replace: false,
+        };
+        let mut plan = Some(hypodj_setup::plan::prepare(&req, &hypodj_setup::secret::MemKeyring::default()).unwrap());
+        let pw = Some(req.password.clone());
+        assert!(take_for_write(&mut plan, &pw).is_some());
+        assert!(take_for_write(&mut plan, &pw).is_none(), "the double click does nothing");
+        assert!(take_for_write(&mut None, &pw).is_none());
+    }
 
     fn p(items: &[(&str, &str)]) -> Vec<(String, String)> {
         items.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
