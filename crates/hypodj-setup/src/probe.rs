@@ -127,6 +127,12 @@ fn looks_like_tls(detail: &str) -> bool {
         .any(|k| d.contains(k))
 }
 
+/// The HTTP client would not start: a problem on THIS machine, never a bad
+/// certificate on the server, so it gets its own local code (not `Tls`).
+fn client_unavailable(detail: &str) -> SetupError {
+    SetupError::new(ErrorCode::LocalFailure, format!("this machine cannot start the HTTPS client for the connection test ({detail})"))
+}
+
 /// Run the connection test. `url` must already be validated (http/https, no
 /// trailing slash). Blocking; call it off a UI thread.
 pub fn test_connection(url: &str, username: &str, password: &Password) -> Result<ConnectionReport, SetupError> {
@@ -137,7 +143,7 @@ pub fn test_connection(url: &str, username: &str, password: &Password) -> Result
         // root does not redirect, so refuse rather than follow.
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| SetupError::new(ErrorCode::Tls, format!("cannot start the HTTPS client on this machine ({})", chain(&e))))?;
+        .map_err(|e| client_unavailable(&chain(&e)))?;
 
     let call = |endpoint: &str| -> Result<(u16, String), SetupError> {
         let s = salt();
@@ -275,6 +281,15 @@ fn check_status(url: &str, r: &serde_json::Map<String, Value>, api_version: &str
 mod tests {
     use super::*;
     use crate::testing::{FakeServer, Mode};
+
+    #[test]
+    fn a_client_that_will_not_start_is_local_not_tls() {
+        let e = client_unavailable("no native root certificates");
+        assert_eq!(e.code, ErrorCode::LocalFailure);
+        assert_eq!(e.code.exit_code(), 8);
+        assert_ne!(e.code, ErrorCode::Tls);
+        assert!(e.message.contains("this machine"), "{}", e.message);
+    }
 
     #[test]
     fn token_is_md5_of_password_then_salt() {

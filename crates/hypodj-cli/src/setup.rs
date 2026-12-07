@@ -9,7 +9,7 @@
 //! Exit codes (stable; `hypodj_setup::ErrorCode::exit_code` is the table):
 //! 0 ok, 1 internal, 2 usage or invalid input, 3 config exists, 4 secret store,
 //! 5 write failed, 6 no config (--check), 7 password unresolved (--check),
-//! 10 unreachable, 11 TLS, 12 auth failed, 13 not Subsonic, 14 too old,
+//! 8 local failure (the HTTP client cannot start here), 10 unreachable, 11 TLS, 12 auth failed, 13 not Subsonic, 14 too old,
 //! 15 token auth unsupported, 16 other server error.
 
 use std::io::{BufRead, Write};
@@ -47,8 +47,8 @@ OPTIONS:
 
 EXIT CODES:
   0 ok   2 usage or invalid input   3 config exists   4 secret store
-  5 write failed   6 no config   7 password unresolved   10 unreachable
-  11 TLS   12 auth failed   13 not Subsonic   14 too old
+  5 write failed   6 no config   7 password unresolved   8 local failure
+  10 unreachable   11 TLS   12 auth failed   13 not Subsonic   14 too old
   15 token sign-in unsupported   16 other server error
 ";
 

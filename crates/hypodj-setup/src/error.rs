@@ -22,6 +22,9 @@ pub enum ErrorCode {
     NoConfig,
     /// `--check` found a config but could not resolve its password.
     PasswordUnresolved,
+    /// This machine cannot run the connection test at all (the HTTP client does
+    /// not start: no TLS roots, no resources). Local, not the server's fault.
+    LocalFailure,
     /// Nothing answered at the URL (DNS, refused, timeout).
     Unreachable,
     /// Something answered but the TLS handshake or certificate was refused.
@@ -47,6 +50,7 @@ impl ErrorCode {
             ErrorCode::WriteFailed => "write_failed",
             ErrorCode::NoConfig => "no_config",
             ErrorCode::PasswordUnresolved => "password_unresolved",
+            ErrorCode::LocalFailure => "local_failure",
             ErrorCode::Unreachable => "unreachable",
             ErrorCode::Tls => "tls",
             ErrorCode::AuthFailed => "auth_failed",
@@ -68,6 +72,7 @@ impl ErrorCode {
             ErrorCode::WriteFailed => 5,
             ErrorCode::NoConfig => 6,
             ErrorCode::PasswordUnresolved => 7,
+            ErrorCode::LocalFailure => 8,
             ErrorCode::Unreachable => 10,
             ErrorCode::Tls => 11,
             ErrorCode::AuthFailed => 12,
@@ -79,13 +84,14 @@ impl ErrorCode {
     }
 
     /// Every code, for the documentation table and its test.
-    pub const ALL: [ErrorCode; 13] = [
+    pub const ALL: [ErrorCode; 14] = [
         ErrorCode::InvalidInput,
         ErrorCode::ConfigExists,
         ErrorCode::SecretStore,
         ErrorCode::WriteFailed,
         ErrorCode::NoConfig,
         ErrorCode::PasswordUnresolved,
+        ErrorCode::LocalFailure,
         ErrorCode::Unreachable,
         ErrorCode::Tls,
         ErrorCode::AuthFailed,

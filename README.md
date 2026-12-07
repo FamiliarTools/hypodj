@@ -243,7 +243,8 @@ reads the password from the environment instead; it is never accepted as an
 argument. `--json` prints one object with `"schema": "hypodj.setup.v1"`, and the
 exit code says what went wrong: 0 ok, 2 usage or invalid input, 3 a config already
 exists (`--replace` overwrites it), 4 secret store, 5 write failed, 6 no config,
-7 password unresolved, 10 unreachable, 11 TLS, 12 wrong username or password,
+7 password unresolved, 8 local failure (this machine cannot start the HTTP
+client), 10 unreachable, 11 TLS, 12 wrong username or password,
 13 not a Subsonic server, 14 server too old, 15 token sign-in unsupported, 16 other
 server error.
 
