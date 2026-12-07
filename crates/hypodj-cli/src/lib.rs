@@ -88,7 +88,7 @@ USAGE:
                            you turn one on
   djc egress enable <id> [--yes] | disable <id>
                           show what would leave, to whom and when; --yes turns
-                           it on ("djc egress --help" lists ids and exit codes)
+                           it on (\"djc egress --help\" lists ids and exit codes)
   djc support [done|undo] what supporting HypoDJ pays for; \"done\" if you already
                            do (it stops asking), \"undo\" forgets that
   djc feedback            write feedback in $EDITOR; your own mail client or

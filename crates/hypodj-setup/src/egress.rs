@@ -117,7 +117,7 @@ pub const CATALOGUE: &[PathInfo] = &[
     PathInfo {
         id: LISTENBRAINZ,
         class: Class::ThirdParty,
-        name: "ListenBrainz similar picks",
+        name: "similar picks from ListenBrainz",
         trigger: "when radio or \"more like this\" finds nothing similar in your library or its sound",
         destinations: &["labs.api.listenbrainz.org"],
         owner: "MetaBrainz Foundation",
@@ -127,7 +127,7 @@ pub const CATALOGUE: &[PathInfo] = &[
     PathInfo {
         id: IDENTIFY,
         class: Class::ThirdParty,
-        name: "Identify what a stream plays",
+        name: "naming what a stream plays",
         trigger: "when you ask to identify or mark a stream, and automatically every 5 minutes on a stream with no title",
         destinations: &["amp.shazam.com", "mzstatic.com"],
         owner: "Apple, through the songrec tool",
@@ -137,9 +137,9 @@ pub const CATALOGUE: &[PathInfo] = &[
     PathInfo {
         id: CLAUDE,
         class: Class::ThirdParty,
-        name: "Claude Code planner",
+        name: "the Claude Code planner",
         trigger: "when the built-in rules do not understand what you asked in plain words",
-        destinations: &["the claude command and its Anthropic account"],
+        destinations: &["api.anthropic.com, through the claude command"],
         owner: "Anthropic",
         data: "your words, the queue length, whether something is playing, up to 20 matching artist, album and track names from your library, and your genre list",
         runs_in: RunsIn::Client,
@@ -147,7 +147,7 @@ pub const CATALOGUE: &[PathInfo] = &[
     PathInfo {
         id: STATIONS,
         class: Class::ThirdParty,
-        name: "Station suggestions",
+        name: "station suggestions",
         trigger: "when you ask for station suggestions",
         destinations: &["all.api.radio-browser.info", "www.nts.live", "musicbrainz.org", "each suggested station's stream host"],
         owner: "Radio Browser, NTS Radio, MetaBrainz Foundation and the stations",
@@ -157,7 +157,7 @@ pub const CATALOGUE: &[PathInfo] = &[
     PathInfo {
         id: STATION_IDENTITY,
         class: Class::ThirdParty,
-        name: "Station names and pictures",
+        name: "station names and pictures",
         trigger: "when a radio stream starts and your config does not already name and picture it",
         destinations: &["www.nts.live", "the saved station's homepage"],
         owner: "NTS Radio and the station",
@@ -167,7 +167,7 @@ pub const CATALOGUE: &[PathInfo] = &[
     PathInfo {
         id: "server",
         class: Class::YourServer,
-        name: "Your music server",
+        name: "your music server",
         trigger: "whenever you browse, search, play, star or scrobble, and for the offline store",
         destinations: &["your [server] url"],
         owner: "you",
@@ -177,7 +177,7 @@ pub const CATALOGUE: &[PathInfo] = &[
     PathInfo {
         id: "streams",
         class: Class::UserDirected,
-        name: "Radio streams you play",
+        name: "radio streams you play",
         trigger: "when you play a stream you added or chose",
         destinations: &["that stream's host"],
         owner: "the station",
@@ -187,7 +187,7 @@ pub const CATALOGUE: &[PathInfo] = &[
     PathInfo {
         id: "pasted-url",
         class: Class::UserDirected,
-        name: "A URL you paste",
+        name: "a URL you paste",
         trigger: "when you paste a URL into a sentence to play or save it",
         destinations: &["the host you pasted, and at most 3 redirects"],
         owner: "that site",
@@ -197,7 +197,7 @@ pub const CATALOGUE: &[PathInfo] = &[
     PathInfo {
         id: "stream-logo",
         class: Class::UserDirected,
-        name: "Stream logos you configured",
+        name: "stream logos you configured",
         trigger: "when a [[stream]] entry in your config names an https logo",
         destinations: &["the host you wrote"],
         owner: "that site",
@@ -217,7 +217,7 @@ pub const CATALOGUE: &[PathInfo] = &[
     PathInfo {
         id: "links",
         class: Class::UserDirected,
-        name: "Support and feedback links",
+        name: "support and feedback links",
         trigger: "when you choose a support or feedback link",
         destinations: &["your browser or mail client"],
         owner: "you",
@@ -515,7 +515,8 @@ impl std::error::Error for Refusal {}
 pub fn refusal_sentence(id: &str) -> String {
     match info(id) {
         Some(p) => format!(
-            "{} is off, so nothing was sent to {}. To turn it on: djc egress enable {}",
+            "{} ({}) is off, so nothing was sent to {}. To turn it on: djc egress enable {}",
+            p.id,
             p.name,
             p.owner,
             p.id
@@ -557,8 +558,8 @@ impl SwitchError {
                 format!("{id} is not a path HypoDJ can switch; the ones that can be switched are: {}", ids.join(", "))
             }
             SwitchError::NotGated(p) => match p.class {
-                Class::YourServer => format!("{} is your music server: it is the product, and is never switched off here", p.name),
-                _ => format!("{} goes only where you send it, so there is nothing to switch", p.name),
+                Class::YourServer => format!("{} is your music server: it is the product, and is never switched off here", p.id),
+                _ => format!("{} ({}) goes only where you send it, so there is nothing to switch", p.id, p.name),
             },
             SwitchError::Io(e) => format!("the consent file could not be saved: {e}"),
         }
@@ -582,7 +583,7 @@ pub fn echo(p: &PathInfo, enable: bool) -> Spoken {
         Spoken::new(
             State::Echo,
             vec![
-                format!("Turn on {}?", p.name),
+                format!("Turn on {} ({})?", p.id, p.name),
                 format!("What leaves: {}.", p.data),
                 format!("To: {}.", p.to_whom()),
                 format!("When: {}.", p.trigger),
@@ -592,7 +593,7 @@ pub fn echo(p: &PathInfo, enable: bool) -> Spoken {
         Spoken::new(
             State::Echo,
             vec![
-                format!("Turn off {}.", p.name),
+                format!("Turn off {} ({}).", p.id, p.name),
                 format!("Nothing more goes to {}.", p.to_whom()),
             ],
         )
@@ -607,9 +608,9 @@ pub fn not_armed_line(id: &str) -> String {
 /// The line after a switch landed.
 pub fn armed(p: &PathInfo, enabled: bool) -> Spoken {
     if enabled {
-        Spoken::new(State::Armed, vec![format!("{} is on. It sends to {} {}.", p.name, p.to_whom(), p.trigger)])
+        Spoken::new(State::Armed, vec![format!("{} is on: it sends to {} {}.", p.id, p.to_whom(), p.trigger)])
     } else {
-        Spoken::new(State::Armed, vec![format!("{} is off. Nothing goes to {}.", p.name, p.owner)])
+        Spoken::new(State::Armed, vec![format!("{} is off. Nothing goes to {}.", p.id, p.owner)])
     }
 }
 
@@ -883,6 +884,26 @@ fn state_word_of(on: bool, source: &str) -> String {
     }
 }
 
+/// The status a front shows: the running daemon's own view when it answered the
+/// `egress` command (it includes the opt-ins it started with), else the file alone.
+pub fn status_preferring(daemon: Option<Vec<(String, String)>>, gk: &Gatekeeper) -> Status {
+    daemon.and_then(|p| Status::from_pairs(&p)).unwrap_or_else(|| gk.status("file"))
+}
+
+/// The words of the two choices under an enable echo, for a surface with buttons or
+/// keys. Shared so djg, djq and dj-gui say the same thing.
+pub const CHOICE_ON: &str = "Turn it on";
+pub const CHOICE_OFF: &str = "Keep it off";
+
+/// The heading every surface gives the egress list.
+pub const TITLE: &str = "What leaves this machine";
+
+/// The surface names written into the consent file's `by`.
+pub const BY_DJC: &str = "djc";
+pub const BY_DJ_GUI: &str = "dj-gui";
+pub const BY_DJG: &str = "djg";
+pub const BY_DJQ: &str = "djq";
+
 /// The one line `djc setup` and the first-run surfaces print about egress.
 pub const SETUP_LINE: &str =
     "Nothing leaves your machine except to your music server until you turn something on: djc egress.";
@@ -942,7 +963,7 @@ mod tests {
     fn refusal_sentence_names_the_path_and_the_command() {
         assert_eq!(
             refusal_sentence(IDENTIFY),
-            "Identify what a stream plays is off, so nothing was sent to Apple, through the songrec tool. \
+            "identify (naming what a stream plays) is off, so nothing was sent to Apple, through the songrec tool. \
              To turn it on: djc egress enable identify"
         );
     }

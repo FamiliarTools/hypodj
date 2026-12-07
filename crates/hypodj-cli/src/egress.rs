@@ -63,7 +63,7 @@ pub const EXIT_NOT_ARMED: i32 = 3;
 pub const EXIT_FILE: i32 = 4;
 
 /// The surface name written into the consent file.
-pub const SURFACE: &str = "djc";
+pub const SURFACE: &str = egress::BY_DJC;
 
 #[derive(Debug, Default, PartialEq)]
 struct Flags {
@@ -173,7 +173,7 @@ fn usage(io: &mut Io, why: &str) -> i32 {
 
 /// The status this front shows: the daemon's when it answers, else the file's.
 pub fn current_status(io: &Io) -> Status {
-    (io.daemon)().and_then(|p| Status::from_pairs(&p)).unwrap_or_else(|| io.gatekeeper.status("file"))
+    egress::status_preferring((io.daemon)(), &io.gatekeeper)
 }
 
 fn status(io: &mut Io, json: bool) -> i32 {
