@@ -36,6 +36,7 @@ cc = ["llm"]
 
 [dependencies]
 hypodj-core = { path = "../hypodj-core" }
+hypodj-setup = { path = "../hypodj-setup" }
 # Civil-time math for WallClock (wake) resolution: reuse the same chrono the core
 # IR carries. FixedOffset only; no new zone crate.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

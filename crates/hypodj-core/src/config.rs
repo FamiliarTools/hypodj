@@ -28,7 +28,8 @@ pub struct Config {
     #[serde(default)]
     pub continuation: ContinuationConfig,
     /// Auto-identify (songrec) config for no-ICY streams. Optional; with no
-    /// `[recognize]` section the defaults apply (auto ON, interval 300s).
+    /// `[recognize]` section the defaults apply (auto follows the `identify` egress
+    /// consent, which is OFF until turned on; interval 300s).
     #[serde(default)]
     pub recognize: RecognizeConfig,
     /// Offline audio store config. Optional; with no `[store]` section the store
@@ -785,12 +786,14 @@ impl StoreConfig {
 /// so it never hammers the Shazam endpoint.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RecognizeConfig {
-    /// Master on/off for auto-identify. Default TRUE (the feature exists to fix the
-    /// bare-URL now-playing complaint; the backoff + interval floor + single-flight
-    /// make the default safe). Set `false` to disable auto-identify entirely (the
-    /// manual `identify` verb is unaffected).
-    #[serde(default = "d_recognize_auto")]
-    pub auto: bool,
+    /// Auto-identify. Recognition sends an audio fingerprint to Shazam, so it runs
+    /// only while the third-party path `identify` is turned on (`djc egress enable
+    /// identify`; docs/design/egress.md). Unset (the default): auto-identify runs
+    /// whenever `identify` is on. `false`: never automatically, only on an ask.
+    /// `true` written out loud is an OLD explicit opt-in, honoured as "on (from
+    /// config)" until the consent file says otherwise.
+    #[serde(default)]
+    pub auto: Option<bool>,
     /// The re-identify cadence, seconds: on a long-running stream the airing track
     /// changes with no boundary signal, so a hit schedules the next attempt this far
     /// out. Floor-clamped to `RECOGNIZE_MIN_INTERVAL_SECS` at load so no config typo
@@ -804,7 +807,6 @@ pub struct RecognizeConfig {
     pub interval_secs: u64,
 }
 
-pub const DEFAULT_RECOGNIZE_AUTO: bool = true;
 pub const DEFAULT_RECOGNIZE_INTERVAL_SECS: u64 = 300;
 
 /// The hard floor on the auto-identify interval, seconds. Comfortably above the 40s
@@ -812,9 +814,6 @@ pub const DEFAULT_RECOGNIZE_INTERVAL_SECS: u64 = 300;
 /// `interval_secs = 1` cannot make the cadence collide with an in-flight attempt.
 pub const RECOGNIZE_MIN_INTERVAL_SECS: u64 = 60;
 
-fn d_recognize_auto() -> bool {
-    DEFAULT_RECOGNIZE_AUTO
-}
 fn d_recognize_interval_secs() -> u64 {
     DEFAULT_RECOGNIZE_INTERVAL_SECS
 }
@@ -822,7 +821,7 @@ fn d_recognize_interval_secs() -> u64 {
 impl Default for RecognizeConfig {
     fn default() -> Self {
         Self {
-            auto: DEFAULT_RECOGNIZE_AUTO,
+            auto: None,
             interval_secs: DEFAULT_RECOGNIZE_INTERVAL_SECS,
         }
     }
@@ -1962,7 +1961,8 @@ logo = "relative/d.png"
 
     #[test]
     fn recognize_section_defaults_on_and_clamps_interval() {
-        // No [recognize] section -> defaults: auto ON, interval 300s.
+        // No [recognize] section -> defaults: auto unset (follows the identify
+        // consent, off until turned on), interval 300s.
         let cfg = Config::from_str(
             r#"
             [server]
@@ -1972,7 +1972,7 @@ logo = "relative/d.png"
         "#,
         )
         .unwrap();
-        assert!(cfg.recognize.auto, "auto-identify defaults ON");
+        assert_eq!(cfg.recognize.auto, None, "auto-identify is no explicit opt-in by default");
         assert_eq!(cfg.recognize.interval_secs, DEFAULT_RECOGNIZE_INTERVAL_SECS);
 
         // auto can be turned off, and a sub-floor interval clamps to the 60s floor at
@@ -1989,7 +1989,7 @@ logo = "relative/d.png"
         "#,
         )
         .unwrap();
-        assert!(!cfg.recognize.auto, "auto = false disables the feature");
+        assert_eq!(cfg.recognize.auto, Some(false), "auto = false disables the feature");
         assert_eq!(
             cfg.recognize.interval_secs, RECOGNIZE_MIN_INTERVAL_SECS,
             "interval_secs floor-clamped to 60"

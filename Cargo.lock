@@ -1793,6 +1793,7 @@ version = "0.3.2"
 dependencies = [
  "chrono",
  "hypodj-core",
+ "hypodj-setup",
  "llama-cpp-2",
  "schemars",
  "serde",

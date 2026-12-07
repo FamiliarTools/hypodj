@@ -372,6 +372,10 @@ pub fn run_claude(
     is_playing: bool,
     ctx: &LibraryContext,
 ) -> Result<RawPlan, String> {
+    // THE EGRESS CHOKE POINT for Claude Code (docs/design/egress.md): this is the one
+    // place a plan request is spawned to `claude`, which sends the words and library
+    // labels to Anthropic. Off means `claude` is never started.
+    hypodj_setup::egress::gate(hypodj_setup::egress::CLAUDE).map_err(|r| r.sentence)?;
     let prompt = build_prompt(utterance, queue_len, is_playing, ctx);
     let (model, budget) = cc_limits(
         std::env::var("HYPODJ_CC_MODEL").ok().as_deref(),

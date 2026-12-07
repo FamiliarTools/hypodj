@@ -151,10 +151,11 @@ pub trait Fetch: Send + Sync {
 }
 
 /// The real fetcher.
-pub struct Http(reqwest::Client);
+pub struct Http(reqwest::Client, hypodj_setup::egress::Gatekeeper);
 
 impl Http {
-    pub fn new() -> Self {
+    /// The real fetcher, gated by `egress` (docs/design/egress.md).
+    pub fn new(egress: hypodj_setup::egress::Gatekeeper) -> Self {
         let c = reqwest::Client::builder()
             .user_agent(user_agent())
             .timeout(REQUEST_TIMEOUT)
@@ -165,13 +166,7 @@ impl Http {
             .https_only(true)
             .build()
             .unwrap_or_default();
-        Http(c)
-    }
-}
-
-impl Default for Http {
-    fn default() -> Self {
-        Self::new()
+        Http(c, egress)
     }
 }
 
@@ -181,6 +176,8 @@ pub const MAX_BODY_BYTES: usize = 2 << 20;
 
 impl Fetch for Http {
     async fn get(&self, url: &str) -> Result<(u16, String), String> {
+        // THE EGRESS GATE (docs/design/egress.md): no connection unless turned on.
+        self.1.gate(hypodj_setup::egress::LISTENBRAINZ).map_err(|r| r.sentence)?;
         let mut r = self.0.get(url).send().await.map_err(|e| e.without_url().to_string())?;
         let status = r.status().as_u16();
         if r.content_length().is_some_and(|n| n > MAX_BODY_BYTES as u64) {
@@ -231,8 +228,8 @@ pub struct ListenBrainz<F: Fetch = Http> {
 impl ListenBrainz<Http> {
     /// The production client; `cache_dir` is `<state_dir>/listenbrainz` (created on
     /// first write), `None` for no persistence.
-    pub fn new(cache_dir: Option<PathBuf>) -> Self {
-        Self::with_fetch(Http::new(), BASE.to_string(), cache_dir)
+    pub fn new(cache_dir: Option<PathBuf>, egress: hypodj_setup::egress::Gatekeeper) -> Self {
+        Self::with_fetch(Http::new(egress), BASE.to_string(), cache_dir)
     }
 }
 

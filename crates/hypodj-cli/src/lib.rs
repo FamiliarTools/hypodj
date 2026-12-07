@@ -5,6 +5,7 @@
 
 mod arc;
 mod completions;
+pub mod egress;
 mod heard;
 mod journal;
 mod pls;
@@ -82,6 +83,12 @@ USAGE:
   djc service status | uninstall [--yes] [--json]
                           inspect it / stop and remove it (only a service djc
                            wrote; \"djc service --help\" lists the exit codes)
+  djc egress [--json]     what may leave this machine: every path, on or off,
+                           and where it goes. Third-party paths are off until
+                           you turn one on
+  djc egress enable <id> [--yes] | disable <id>
+                          show what would leave, to whom and when; --yes turns
+                           it on ("djc egress --help" lists ids and exit codes)
   djc support [done|undo] what supporting HypoDJ pays for; \"done\" if you already
                            do (it stops asking), \"undo\" forgets that
   djc feedback            write feedback in $EDITOR; your own mail client or
@@ -94,9 +101,11 @@ OPTIONS:
   --port <p>    daemon port (default 6600, the daemon's default bind; a dev
                 daemon on another port: HYPODJ_PORT)
   --nl-translator <auto|rules|daemon|claude|cc>
-                pin the NL path (default auto = Claude Code when available,
-                else daemon nl; rules/daemon force daemon nl, claude/cc prefer
-                Claude Code). Probes: rules. Also HYPODJ_NL_TRANSLATOR.
+                pin the NL path (default auto = the daemon's rules first, then
+                Claude Code when it is installed AND turned on with
+                `djc egress enable claude`; rules/daemon force daemon nl,
+                claude/cc prefer Claude Code). Probes: rules. Also
+                HYPODJ_NL_TRANSLATOR.
                 May appear before or after the phrase.
   -h, --help    this help
   -V, --version print version and exit
@@ -156,6 +165,11 @@ pub fn main_as(prog: &str) {
     // and must work with no daemon at all: it is how the first daemon gets a config.
     if raw.first().is_some_and(|a| a == "setup") {
         std::process::exit(setup::main(&raw[1..]));
+    }
+    // `egress` owns its flags, JSON and exit codes too, and works with no daemon: the
+    // switches are a file every surface shares (`hypodj_setup::egress`).
+    if raw.first().is_some_and(|a| a == "egress") {
+        std::process::exit(egress::main(&raw[1..]));
     }
     match run(raw) {
         Ok(()) => {}
@@ -588,12 +602,14 @@ fn nl_handshake(
         // Claude only emits actions, so handed "what's offline" it can only say
         // "do nothing" (or fail) - the daemon's question grammar must come first.
         // An explicit `claude` pin still goes to Claude Code FIRST (bar questions).
-        if pin == nl::NlTranslatorPin::Claude
-            && !hypodj_nl::daemon_first(phrase)
-            && hypodj_nl::cc::cc_available()
-            && cc_nl_handshake(conn, phrase)?
-        {
-            return Ok(());
+        if pin == nl::NlTranslatorPin::Claude && !hypodj_nl::daemon_first(phrase) && hypodj_nl::cc::cc_available() {
+            // THE EGRESS GATE: Claude Code is a third party. Off, the pin falls back to
+            // the daemon and says why, once.
+            match hypodj_setup::egress::gate(hypodj_setup::egress::CLAUDE) {
+                Err(r) => print_refusal_note(&r.sentence),
+                Ok(()) if cc_nl_handshake(conn, phrase)? => return Ok(()),
+                Ok(()) => {}
+            }
         }
     }
     let pairs = match nl::ask(conn, phrase) {
@@ -607,6 +623,13 @@ fn nl_handshake(
                 && nl::is_rules_miss(&msg)
                 && hypodj_nl::cc::cc_available() =>
         {
+            // THE EGRESS GATE: with Claude Code off, the daemon's miss is the answer,
+            // followed by the one sentence that says how to let Claude try.
+            if let Err(r) = hypodj_setup::egress::gate(hypodj_setup::egress::CLAUDE) {
+                println!("{}", render::render_refusal(&msg, stdout_ansi()));
+                print_refusal_note(&r.sentence);
+                return Ok(());
+            }
             if !cc_nl_handshake(conn, phrase)? {
                 println!("{}", render::render_refusal(&msg, stdout_ansi()));
             }
@@ -1003,6 +1026,13 @@ fn stdout_ansi() -> hypodj_style::Ansi {
         no.as_deref(),
         ct.as_deref(),
     )
+}
+
+/// Print an egress refusal sentence as a note line.
+#[cfg(feature = "cc")]
+fn print_refusal_note(sentence: &str) {
+    let note = hypodj_style::Spoken::new(hypodj_style::State::Note, vec![sentence.to_string()]);
+    println!("{}", stdout_ansi().render(&note));
 }
 
 /// Print utterances. The last line stays on the same row as the answer.

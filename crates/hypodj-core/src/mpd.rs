@@ -308,6 +308,12 @@ pub enum MpdCommand {
     /// current track. Read-only. A hypodj extension, absent from `commands` like its
     /// siblings. See [`crate::features`].
     Features,
+    /// `egress` - what the RUNNING daemon may send off the machine: every catalogued
+    /// path, its class, on or off and why (the consent file plus the opt-ins this
+    /// process started with). Read-only; switching is `djc egress enable|disable`,
+    /// which writes the consent file the daemon re-reads at every gate. A hypodj
+    /// extension. See [`hypodj_setup::egress`].
+    Egress,
 
     /// `mark` / `mark this` / `mark previous` - the MARK GESTURE: record what is
     /// playing, and star it when it is owned.
@@ -1820,6 +1826,7 @@ pub fn parse(line: &str) -> MpdCommand {
         "field" => parse_field(&args, line),
         "identify" => MpdCommand::Identify,
         "features" => MpdCommand::Features,
+        "egress" => MpdCommand::Egress,
         "mark" => parse_mark(&args, line),
         "heard" => parse_heard(&args, line),
         "arc" => parse_arc(&args, line),
@@ -2056,6 +2063,7 @@ mod parse_tests {
         // Unsupported, so dispatch cannot forget the on-demand recognition path.
         assert!(matches!(parse("identify"), MpdCommand::Identify));
         assert!(matches!(parse("features"), MpdCommand::Features));
+        assert!(matches!(parse("egress"), MpdCommand::Egress));
     }
 
     #[test]

@@ -17,7 +17,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
 
 use hypodj_style::{Spoken, State};
 
@@ -382,7 +381,7 @@ impl Source {
 }
 
 /// The opt-ins and opt-outs that predate the consent file, as the running process
-/// knows them. The daemon fills this at startup ([`set_legacy`]); a client has none.
+/// knows them. The daemon fills this at startup (its [`Gatekeeper`]); a client has none.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Legacy {
     /// An explicit old opt-in: honoured, reported with its source.
@@ -445,16 +444,55 @@ fn decide_one(p: &'static PathInfo, consent: &Result<Consent, String>, legacy: &
 // ---------------------------------------------------------------------------
 // The gate
 
-static LEGACY: RwLock<Option<Legacy>> = RwLock::new(None);
-
-/// Record the running process's old opt-ins (the daemon, once, at startup).
-pub fn set_legacy(legacy: Legacy) {
-    *LEGACY.write().unwrap_or_else(|e| e.into_inner()) = Some(legacy);
+/// What a process checks against: the consent file it reads and the old opt-ins it
+/// started with. The daemon builds one at startup (with its environment and config
+/// opt-ins); a client uses [`Gatekeeper::from_env`] (no old opt-ins). Cheap to clone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Gatekeeper {
+    pub file: Option<PathBuf>,
+    pub legacy: Legacy,
 }
 
-/// The running process's old opt-ins (empty in a client).
-pub fn legacy() -> Legacy {
-    LEGACY.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+impl Gatekeeper {
+    /// The consent file the environment names, no old opt-ins.
+    pub fn from_env() -> Self {
+        Gatekeeper { file: file_from_env(), legacy: Legacy::default() }
+    }
+
+    /// A gatekeeper on an explicit file.
+    pub fn at(file: impl Into<PathBuf>) -> Self {
+        Gatekeeper { file: Some(file.into()), legacy: Legacy::default() }
+    }
+
+    /// Whether third-party path `id` may make a connection right now. Reads the
+    /// consent file on every call, so a switch applies at once. Not-gated classes
+    /// always pass; an unknown id is refused (a typo must never leak).
+    pub fn gate(&self, id: &str) -> Result<(), Refusal> {
+        let refuse = || Err(Refusal { id: id.to_string(), sentence: refusal_sentence(id) });
+        let Some(p) = info(id) else { return refuse() };
+        if !p.gated() {
+            return Ok(());
+        }
+        if decide_one(p, &self.load(), &self.legacy).on {
+            Ok(())
+        } else {
+            refuse()
+        }
+    }
+
+    /// The status this gatekeeper would enforce.
+    pub fn status(&self, origin: &str) -> Status {
+        let consent = self.load();
+        let rows = decide(&consent, &self.legacy).iter().map(Row::from_decision).collect();
+        Status { origin: origin.to_string(), file: self.file.clone(), error: consent.err(), rows }
+    }
+
+    fn load(&self) -> Result<Consent, String> {
+        match &self.file {
+            Some(f) => load(f),
+            None => Err("no config directory (set HOME or HYPODJ_EGRESS_DIR)".to_string()),
+        }
+    }
 }
 
 /// A third-party path that is off. Its [`Display`](std::fmt::Display) is the one
@@ -486,35 +524,15 @@ pub fn refusal_sentence(id: &str) -> String {
     }
 }
 
-/// Whether third-party path `id` may make a connection right now. Reads the consent
-/// file at `file` and the process's [`legacy`] opt-ins. Not-gated classes always
-/// pass; an unknown id is refused (a typo must never leak).
+/// [`Gatekeeper::gate`] on an explicit file, no old opt-ins.
 pub fn gate_at(file: Option<&Path>, id: &str) -> Result<(), Refusal> {
-    let refuse = || Err(Refusal { id: id.to_string(), sentence: refusal_sentence(id) });
-    let Some(p) = info(id) else { return refuse() };
-    if !p.gated() {
-        return Ok(());
-    }
-    let consent = match file {
-        Some(f) => load(f),
-        None => Err("no config directory".to_string()),
-    };
-    if decide_one(p, &consent, &legacy()).on {
-        Ok(())
-    } else {
-        refuse()
-    }
+    Gatekeeper { file: file.map(Path::to_path_buf), legacy: Legacy::default() }.gate(id)
 }
 
-/// [`gate_at`] on the consent file the environment names. THE check every
-/// third-party call passes first.
+/// THE check a client's third-party call passes first: [`Gatekeeper::from_env`].
+/// The daemon checks through its own [`Gatekeeper`], which carries its old opt-ins.
 pub fn gate(id: &str) -> Result<(), Refusal> {
-    gate_at(file_from_env().as_deref(), id)
-}
-
-/// Whether `id` is allowed now (a [`gate`] that only answers yes or no).
-pub fn allowed(id: &str) -> bool {
-    gate(id).is_ok()
+    Gatekeeper::from_env().gate(id)
 }
 
 // ---------------------------------------------------------------------------
@@ -710,22 +728,12 @@ impl Row {
 
 /// The status from the file at `file` and the given legacy opt-ins.
 pub fn status_at(file: Option<&Path>, legacy: &Legacy, origin: &str) -> Status {
-    let consent = match file {
-        Some(f) => load(f),
-        None => Err("no config directory".to_string()),
-    };
-    let rows = decide(&consent, legacy).iter().map(Row::from_decision).collect();
-    Status { origin: origin.to_string(), file: file.map(Path::to_path_buf), error: consent.err(), rows }
+    Gatekeeper { file: file.map(Path::to_path_buf), legacy: legacy.clone() }.status(origin)
 }
 
 /// The status a client computes alone (no daemon): the file, no legacy.
 pub fn status_from_file() -> Status {
-    status_at(file_from_env().as_deref(), &Legacy::default(), "file")
-}
-
-/// The status the running process computes: the file plus its [`legacy`].
-pub fn status_here(origin: &str) -> Status {
-    status_at(file_from_env().as_deref(), &legacy(), origin)
+    Gatekeeper::from_env().status("file")
 }
 
 impl Status {
