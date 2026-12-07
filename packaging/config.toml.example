@@ -1,0 +1,16 @@
+# HypoDJ daemon configuration.
+#
+# Copy to ~/.config/hypodj/config.toml, fill in your OpenSubsonic server
+# (Navidrome, Gonic, Airsonic...), and keep the file private (chmod 600): it
+# holds your password.
+
+[server]
+url = "https://music.example.com"
+username = "your-username"
+password = "your-password"
+client_name = "hypodj"
+
+[mpd]
+# The MPD-protocol listener. djc, dj, dj-gui and any MPD client connect here.
+# 6600 is the MPD default and what the HypoDJ clients look for.
+bind = "127.0.0.1:6600"

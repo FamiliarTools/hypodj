@@ -1,0 +1,260 @@
+# Build and test the HypoDJ packages: macOS (arm64 + x86_64) and Linux x86_64
+# tarballs, the AUR PKGBUILD in an Arch container, and the Homebrew formula.
+#
+# Builds artefacts only. It never creates a tag or release, and never publishes
+# to the AUR or a tap. Every test is headless and silent (HYPODJ_AUDIO=null).
+name: package
+
+on:
+  pull_request:
+    paths:
+      - "packaging/**"
+      - ".github/workflows/package.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  HYPODJ_AUDIO: "null"
+  BINS: "--bin hypodj --bin djc --bin dj --bin dj-gui --bin dj-mcp"
+
+jobs:
+  macos:
+    name: macOS ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            arch: x86_64
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Native deps
+        run: brew install mpv dylibbundler pkgconf
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build
+        # libmpv2-sys links a bare -lmpv with no search path; point the linker
+        # at Homebrew's lib dir. The deployment target matches the Homebrew
+        # bottles that get bundled, which are built for macOS 15.
+        run: |
+          echo "LIBRARY_PATH=$(brew --prefix)/lib" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
+          LIBRARY_PATH="$(brew --prefix)/lib" MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --locked --release $BINS
+      - name: Unit tests (hypodj-core, offline, null audio)
+        run: cargo test --locked --release -p hypodj-core
+      - name: Stage
+        run: echo "STAGE=$(packaging/stage-hypodj.sh ${{ matrix.target }} target/release dist-stage)" >> "$GITHUB_ENV"
+      - name: Bundle dylibs
+        run: packaging/scripts/macos-bundle-dylibs.sh "$STAGE"
+      - name: Test the bundle without Homebrew's mpv
+        # mpv is removed, and dyld logs every library the running daemon loads
+        # (dlopen included); any load from the Homebrew prefix fails the test.
+        run: |
+          prefix="$(brew --prefix)"
+          brew uninstall --ignore-dependencies mpv
+          FORBID_LIB_PREFIX="$prefix/" packaging/test-hypodj-headless.sh "$STAGE/bin"
+      - name: Sign and notarise (manual runs of master, when the Apple secrets exist)
+        # Secrets reach this one step only, never the build, and never a PR run.
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          ENTITLEMENTS: packaging/macos/entitlements.plist
+        run: packaging/scripts/macos-sign-notarize.sh "$STAGE"
+      - name: Test what ships (after any signing; dyld logging is off under hardened runtime)
+        run: PORT=16601 packaging/test-hypodj-headless.sh "$STAGE/bin"
+      - name: Tarball
+        run: packaging/scripts/make-tarball.sh "$STAGE" artefacts
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hypodj-${{ matrix.target }}
+          path: artefacts/*
+          if-no-files-found: error
+
+  macos-app:
+    name: macOS app (djq) arm64
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Native deps
+        # Only the Qt modules djq uses, plus qttools for macdeployqt.
+        run: brew install qtbase qtdeclarative qttools
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: djq-aarch64-apple-darwin
+      - name: Build djq
+        run: QMAKE="$(brew --prefix qtbase)/bin/qmake" MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --locked --release --bin djq
+      - name: HypoDJ.app
+        run: PATH="$(brew --prefix qttools)/bin:$(brew --prefix)/bin:$PATH" packaging/macos/make-djq-app.sh target/release/djq dist-app
+      - name: Launch test without Homebrew's Qt (no daemon, silent)
+        # The runner's own window server; djq carries no audio (no libmpv) and
+        # points at a port nothing listens on. Qt is uninstalled first and dyld
+        # logs every load, so anything still taken from Homebrew fails.
+        run: |
+          prefix="$(brew --prefix)"
+          brew uninstall --ignore-dependencies qttools qtdeclarative qtbase
+          DYLD_PRINT_LIBRARIES=1 HYPODJ_AUDIO=null MPD_HOST=127.0.0.1 MPD_PORT=1 \
+            dist-app/HypoDJ.app/Contents/MacOS/djq > djq.log 2>&1 &
+          pid=$!
+          sleep 8
+          if ! kill -0 "$pid" 2>/dev/null; then echo "djq exited early"; cat djq.log; exit 1; fi
+          kill "$pid"; wait "$pid" 2>/dev/null || true
+          grep -q dyld djq.log || { echo "no dyld output; cannot prove the bundle"; exit 1; }
+          if grep -F "$prefix/" djq.log; then echo "djq loaded libraries from Homebrew (above)"; exit 1; fi
+          echo "no library loaded from $prefix/"
+      - name: Sign and notarise the app (manual runs of master, when the Apple secrets exist)
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          ENTITLEMENTS: packaging/macos/entitlements.plist
+        run: packaging/scripts/macos-sign-notarize.sh dist-app/HypoDJ.app
+      - name: Launch test of what ships
+        run: |
+          HYPODJ_AUDIO=null MPD_HOST=127.0.0.1 MPD_PORT=1 dist-app/HypoDJ.app/Contents/MacOS/djq > djq2.log 2>&1 &
+          pid=$!
+          sleep 8
+          if ! kill -0 "$pid" 2>/dev/null; then echo "djq exited early"; cat djq2.log; exit 1; fi
+          kill "$pid"; wait "$pid" 2>/dev/null || true
+      - name: dmg
+        run: |
+          version=$(packaging/scripts/workspace-version.sh Cargo.toml)
+          mkdir -p artefacts
+          ln -s /Applications dist-app/Applications
+          hdiutil create -volname HypoDJ -srcfolder dist-app -ov -format UDZO "artefacts/HypoDJ-$version-aarch64-apple-darwin.dmg"
+      - name: Sign and notarise the dmg (manual runs of master, when the Apple secrets exist)
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: packaging/scripts/macos-sign-notarize.sh artefacts/*.dmg
+      - name: Checksum (after any signing, which rewrites the dmg)
+        run: cd artefacts && shasum -a 256 *.dmg > "$(ls *.dmg).sha256" && cat ./*.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: HypoDJ-app-aarch64-apple-darwin
+          path: artefacts/*
+          if-no-files-found: error
+
+  linux:
+    name: Linux x86_64 tarball
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Native deps
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libmpv-dev pkg-config ffmpeg
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build
+        run: cargo build --locked --release $BINS
+      - name: Unit tests (hypodj-core, offline, null audio)
+        run: cargo test --locked --release -p hypodj-core
+      - name: Stage
+        run: echo "STAGE=$(packaging/stage-hypodj.sh x86_64-unknown-linux-gnu target/release dist-stage)" >> "$GITHUB_ENV"
+      - name: Headless test
+        run: packaging/test-hypodj-headless.sh "$STAGE/bin"
+      - name: Tarball
+        run: packaging/scripts/make-tarball.sh "$STAGE" artefacts
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hypodj-x86_64-unknown-linux-gnu
+          path: artefacts/*
+          if-no-files-found: error
+
+  aur:
+    name: AUR PKGBUILD (Arch container)
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    steps:
+      - name: Arch deps
+        run: pacman -Syu --noconfirm --needed git rust mpv cmake clang namcap
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: .SRCINFO matches the PKGBUILD
+        run: |
+          useradd -m srcinfo
+          cp packaging/aur/hypodj/PKGBUILD packaging/aur/hypodj/hypodj.install /home/srcinfo/
+          chown -R srcinfo /home/srcinfo
+          su srcinfo -c "cd /home/srcinfo && makepkg --printsrcinfo" > srcinfo.new
+          diff -u packaging/aur/hypodj/.SRCINFO srcinfo.new
+      - name: makepkg from this commit
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          useradd -m builder
+          work=/home/builder/pkg
+          mkdir -p "$work"
+          cp packaging/aur/hypodj/PKGBUILD packaging/aur/hypodj/hypodj.install "$work/"
+          # Build this checkout, not upstream master.
+          sed -i "s|^source=.*|source=(\"\$pkgname::git+file://$GITHUB_WORKSPACE#commit=$GITHUB_SHA\")|" "$work/PKGBUILD"
+          chown -R builder "$work"
+          chmod -R a+rX "$GITHUB_WORKSPACE"
+          su builder -c "git config --global --add safe.directory '*' && cd $work && makepkg --noconfirm --nodeps"
+      - name: namcap
+        run: |
+          cd /home/builder/pkg
+          # namcap always exits 0; errors (" E: ") fail the job, warnings show.
+          # The split -debug package is left out: its build-id links point into
+          # the main package by design, which namcap reports as errors.
+          namcap PKGBUILD $(ls ./*.pkg.tar.zst | grep -v -- '-debug-') | tee namcap.log
+          ! grep -q ' E: ' namcap.log
+      - name: Install and headless test
+        run: |
+          pacman -U --noconfirm /home/builder/pkg/*.pkg.tar.zst
+          su builder -c "$GITHUB_WORKSPACE/packaging/test-hypodj-headless.sh /usr/bin"
+          systemd-analyze verify --man=no /usr/lib/systemd/user/hypodj.service
+
+  homebrew:
+    name: Homebrew formula (build from source)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Local tap with the formula pointed at this checkout
+        # Builds exactly the commit under test (fork PRs too), from a local
+        # branch, so no branch name from the event is ever pasted into Ruby.
+        run: |
+          git checkout -q -B package-under-test
+          brew tap-new --no-git familiartools/local
+          tap="$(brew --repository)/Library/Taps/familiartools/homebrew-local"
+          sed 's|^  head "https://github.com/FamiliarTools/hypodj.git", branch: "master"$|  head "file://'"$GITHUB_WORKSPACE"'", using: :git, branch: "package-under-test"|' \
+            packaging/homebrew/hypodj.rb > "$tap/Formula/hypodj.rb"
+          grep -q 'package-under-test' "$tap/Formula/hypodj.rb"
+      - name: brew install --HEAD
+        run: brew install --HEAD --build-from-source familiartools/local/hypodj
+      - name: brew test
+        run: brew test familiartools/local/hypodj
+      - name: Headless test of the installed formula
+        run: packaging/test-hypodj-headless.sh "$(brew --prefix)/bin"

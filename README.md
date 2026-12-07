@@ -203,6 +203,13 @@ A local `logo` is the only file the cover path ever reads, and only while a
 `[[stream]]` entry declares it (2 MiB cap). Honest gaps are listed in
 `crates/hypodj-core/src/station_identity.rs`.
 
+## Install without Nix
+
+macOS (tarball, Homebrew, `HypoDJ.app`), Arch and Omarchy (AUR) and other Linux
+(tarball), with checksums, updates and uninstall for each:
+[packaging/INSTALL.md](packaging/INSTALL.md). Nothing is published to a store
+yet, and the macOS builds are not notarised yet; that file says so per channel.
+
 ## First run: connect your music server
 
 HypoDJ needs one thing from you: the address of your OpenSubsonic server

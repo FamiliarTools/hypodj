@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Wrap the djq binary (Qt 6 / QML) into HypoDJ.app, bundle Qt with
+# macdeployqt, sign ad hoc, and check nothing points outside the bundle.
+#
+#   packaging/macos/make-djq-app.sh <djq-binary> <out-dir>
+#
+# djq is a thin client: it talks MPD to a hypodj daemon (from the tarball or
+# Homebrew) and carries no libmpv.
+set -euo pipefail
+djq=${1:?usage: make-djq-app.sh <djq-binary> <out-dir>}
+out=${2:?usage: make-djq-app.sh <djq-binary> <out-dir>}
+root=$(cd "$(dirname "$0")/../.." && pwd)
+version=$("$root/packaging/scripts/workspace-version.sh" "$root/Cargo.toml")
+app="$out/HypoDJ.app"
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+install -m755 "$djq" "$app/Contents/MacOS/djq"
+cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>HypoDJ</string>
+  <key>CFBundleDisplayName</key><string>HypoDJ</string>
+  <key>CFBundleIdentifier</key><string>tech.familiartools.HypoDJ</string>
+  <key>CFBundleExecutable</key><string>djq</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$version</string>
+  <key>LSMinimumSystemVersion</key><string>15.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
+
+# Homebrew splits Qt into one keg per module, linked together under
+# $(brew --prefix)/lib; -libpath lets macdeployqt resolve @rpath across them.
+libpath=()
+command -v brew >/dev/null && libpath=(-libpath="$(brew --prefix)/lib")
+macdeployqt "$app" -qmldir="$root/crates/hypodj-qt/qml" -always-overwrite ${libpath[@]+"${libpath[@]}"}
+# Drop any search path that leads outside the bundle (the build's Homebrew
+# lib dir, for example); the bundle's own @executable_path ones stay.
+while IFS= read -r f; do
+  file -b "$f" | grep -q 'Mach-O' || continue
+  otool -l "$f" | awk '/cmd LC_RPATH/{r=1} r&&/ path /{print $2; r=0}' | while read -r rp; do
+    case "$rp" in @executable_path/*|@loader_path/*) ;; *) install_name_tool -delete_rpath "$rp" "$f" ;; esac
+  done
+done < <(find "$app" -type f)
+codesign --force --deep --sign - "$app"
+
+bad=0
+while IFS= read -r f; do
+  file -b "$f" | grep -q 'Mach-O' || continue
+  id=$(otool -D "$f" | tail -n +2)
+  while read -r dep; do
+    [ "$dep" = "$id" ] && continue
+    case "$dep" in
+      /usr/lib/*|/System/*|@executable_path/*|@loader_path/*|@rpath/*) ;;
+      *) echo "unbundled dependency in $f: $dep" >&2; bad=1 ;;
+    esac
+  done < <(otool -L "$f" | tail -n +2 | awk '{print $1}')
+  while read -r rp; do
+    case "$rp" in @executable_path/*|@loader_path/*) ;; *) echo "search path outside the bundle in $f: $rp" >&2; bad=1 ;; esac
+  done < <(otool -l "$f" | awk '/cmd LC_RPATH/{r=1} r&&/ path /{print $2; r=0}')
+done < <(find "$app" -type f)
+[ "$bad" = 0 ] || exit 1
+echo "$app"
