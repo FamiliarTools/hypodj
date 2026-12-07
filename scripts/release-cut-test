@@ -268,4 +268,41 @@ heads="$(grep -E '^## ' CHANGELOG.md | tr '\n' '|')"
 [ "$(awk '/^## 0.4.1/ { f = 1; next } f && NF' CHANGELOG.md)" = "- old entry" ] || { cat CHANGELOG.md; fail "older release not left whole"; }
 ok "no [Unreleased] heading: new release on top, unbracketed older release intact"
 
+# Hand-written [Unreleased] text keeps its inner blank lines; only leading
+# and trailing blank lines are trimmed.
+git push --quiet origin master v0.4.2
+sed -i 's/^## \[Unreleased\]$/## [Unreleased]\n\n\nPara one.\n\nPara two.\n\n\n### Changed\n\n\nAn intro line.\n\n- an item\n\n/' CHANGELOG.md
+git commit --quiet -am "changelog: paragraphs"
+git push --quiet origin master
+run 0 "fourth armed release" 0.4.3 --yes --date 2026-12-10
+entry="$(awk '/^## \[0.4.3\]/ { f = 1; next } /^## / { f = 0 } f' CHANGELOG.md)"
+want="$(printf '\nPara one.\n\nPara two.\n\n### Changed\n\nAn intro line.\n\n- an item\n- changelog: paragraphs\n')"
+[ "$(printf '%s\n' "$entry" | sed -n '1,11p')" = "$want" ] || { printf '%s\n' "$entry" | cat -A; fail "hand-written blank lines not kept"; }
+ok "hand-written blank lines kept inside sections, trimmed at the edges"
+
+# Every failure is a documented exit code with one JSON error object, even
+# where the command has no explicit check.
+git push --quiet origin master v0.4.3
+nd="$(git rev-parse --path-format=absolute --git-common-dir)/hypodj-release"
+rm -rf "$nd" && touch "$nd"
+echo five >five && git add five && git commit --quiet -m "five"
+git push --quiet origin master
+run 8 "notes file that cannot be written fails as exit 8" 0.4.4 --yes --json --date 2026-12-11
+jq -e '.ok == false and .error.code == 8 and (.error.reason | test("notes file"))' "$T/out" >/dev/null || { cat "$T/out"; fail "notes failure JSON"; }
+[ "$(wc -l <"$T/out")" = 1 ] || fail "notes failure printed more than one line"
+ok "notes failure prints one JSON error object"
+rm -f "$nd"
+git push --quiet origin master v0.4.4
+
+git rm --quiet CHANGELOG.md && mkdir CHANGELOG.md && echo x >CHANGELOG.md/x && git add CHANGELOG.md
+git commit --quiet -m "changelog: now a directory"
+git push --quiet origin master
+head_before="$(git rev-parse HEAD)"
+run 8 "an unchecked failure (CHANGELOG.md is a directory) fails as exit 8" 0.4.5 --json
+jq -e '.ok == false and .error.code == 8 and (.error.reason | test("unexpected failure"))' "$T/out" >/dev/null || { cat "$T/out"; fail "unchecked failure JSON"; }
+[ "$(wc -l <"$T/out")" = 1 ] || fail "unchecked failure printed more than one line"
+[ "$(git rev-parse HEAD)" = "$head_before" ] && [ -z "$(git status --porcelain)" ] || fail "failed dry run changed the repository"
+[ -z "$(ls -A "$TMPDIR")" ] || fail "failed run left its clone behind"
+ok "unchecked failure prints one JSON error object and leaves nothing behind"
+
 echo "all $pass checks passed"

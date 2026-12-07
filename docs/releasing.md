@@ -16,7 +16,8 @@ pushes either.
 2. Optional: write anything the generated notes cannot know (a headline, an
    upgrade note) under `## [Unreleased]` in `CHANGELOG.md`, and commit it. Text
    above any `###` section opens the release entry; lines under `### Added` (or
-   any other section) lead that section, ahead of the generated entries.
+   any other section) lead that section, ahead of the generated entries. Blank
+   lines inside your text are kept; leading and trailing ones are trimmed.
 
 3. Look first. A dry run is the default and changes nothing:
 
@@ -123,7 +124,7 @@ optionally, `gh` on `PATH`.
 | 5 | version not greater than the current version or the latest tag |
 | 6 | tag already exists, locally or on the remote |
 | 7 | nothing to release since the previous tag |
-| 8 | environment or git failure |
+| 8 | environment or git failure, and any other unexpected failure (always with one JSON error object under `--json`) |
 
 `--json` (schema `hypodj.release-cut/1`) prints, on success,
 `{schema, ok: true, mode, version: {from, to}, tag, previous_tag, base: {ref,
@@ -154,4 +155,4 @@ script prints these steps after every run, as text only:
 `scripts/release-cut-test` builds a throwaway repository with a fake workspace
 and a bare temp remote, then checks every refusal, a dry run, two armed
 releases, the bumped files, the changelog, the annotated tag, and that the remote
-gained no refs. It is offline and takes under a second.
+gained no refs. It is offline and takes a few seconds.

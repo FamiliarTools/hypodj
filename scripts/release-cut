@@ -37,7 +37,8 @@
 #   5  version is not greater than the current version or the latest tag
 #   6  tag already exists (locally or on the remote)
 #   7  nothing to release: no commits since the previous tag
-#   8  environment or git failure (missing tool, unreadable Cargo.toml, ...)
+#   8  environment or git failure (missing tool, unreadable Cargo.toml, ...),
+#      and any other unexpected failure
 #
 # JSON (schema "hypodj.release-cut/1"), success:
 #   {schema, ok:true, mode:"dry-run"|"armed", version:{from,to}, tag,
@@ -69,6 +70,7 @@ say() { echo "$*" >&2; }
 for a in "$@"; do [ "$a" != "--json" ] || JSON=1; done
 
 die() {
+  trap - ERR
   local code="$1"; shift
   if [ "$JSON" = 1 ]; then
     # Built without jq, so a missing jq still yields one JSON object.
@@ -79,6 +81,19 @@ die() {
   echo "release-cut: $*" >&2
   exit "$code"
 }
+
+# Every failure maps to a documented exit code. Anything not caught by an
+# explicit `|| die` lands here as exit 8 with one JSON error object. errtrace
+# carries the trap into functions and subshells; a subshell only exits with
+# the status, and its parent (the failed substitution or pipeline) reports it,
+# so exactly one JSON object is printed.
+on_err() {
+  local st="$1" cmd="$2"
+  [ "$BASHPID" = "$$" ] || exit "$st"
+  die 8 "unexpected failure (status $st): $cmd"
+}
+set -E
+trap 'on_err "$?" "$BASH_COMMAND"' ERR
 
 usage() { sed -n '3,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0"; }
 
@@ -310,15 +325,23 @@ git show "$BASE:CHANGELOG.md" 2>/dev/null | awk '
   !inu { next }
   /^\[[^]]+\]: / { exit }
   /^### / { sec = substr($0, 5); sub(/[ \t]+$/, "", sec); next }
-  NF { print sec "\t" $0 }' >"$HAND" || true
+  { print sec "\t" (NF ? $0 : "") }' >"$HAND" || true
+
+# Lines of one hand-written section ("" for the preamble) as written: blank
+# lines inside are kept, leading and trailing ones are trimmed.
+hand_md() {
+  awk -F'\t' -v s="$1" '$1 == s { sub(/^[^\t]*\t/, ""); l[++n] = $0 }
+    END { a = 1; while (a <= n && l[a] == "") a++; b = n; while (b >= a && l[b] == "") b--
+          for (i = a; i <= b; i++) print l[i] }' "$HAND"
+}
 
 section_md() { # $1 = section name
   local lines
-  lines="$(awk -F'\t' -v s="$1" '$1 == s { sub(/^[^\t]*\t/, ""); print }' "$HAND"
+  lines="$(hand_md "$1"
            awk -F'\t' -v s="$1" '$1 == s { sub(/^[^\t]*\t/, ""); print "- " $0 }' "$ENTRIES")"
   [ -z "$lines" ] || printf '### %s\n\n%s\n\n' "$1" "$lines"
 }
-PREAMBLE="$(awk -F'\t' '$1 == "" { sub(/^\t/, ""); print }' "$HAND")"
+PREAMBLE="$(hand_md "")"
 BODY="$(
   [ -z "$PREAMBLE" ] || printf '%s\n\n' "$PREAMBLE"
   for sec in Added Changed Deprecated Removed Fixed Security; do section_md "$sec"; done
@@ -339,7 +362,7 @@ CLONE="$WORK/repo"
 say "cutting $TAG from $BASE_REF (${BASE:0:12}) in a throwaway clone"
 git clone --quiet --shared --no-checkout "$TOP" "$CLONE" || die 8 "cannot clone into $CLONE"
 G() { git -C "$CLONE" "$@"; }
-G remote remove origin
+G remote remove origin || die 8 "cannot detach the clone from its origin"
 G checkout --quiet --detach "$BASE" || die 8 "cannot check out $BASE in the clone"
 # Carry this repository's identity and signing settings into the clone.
 for key in user.name user.email user.signingkey commit.gpgsign tag.gpgsign gpg.format gpg.program; do
@@ -434,10 +457,11 @@ if [ -n "$GH_WEB" ]; then
   cat "$WORK/CHANGELOG.md" >"$CL"
 fi
 
-G add -A
-mapfile -t FILES < <(G diff --cached --name-only)
+G add -A || die 8 "cannot stage the release changes in the clone"
+FILES_LIST="$(G diff --cached --name-only)" || die 8 "cannot list the release changes"
+mapfile -t FILES <<<"$FILES_LIST"
 G commit --quiet -m "Release $TAG" -m "$RANGE_LINE See CHANGELOG.md." || die 8 "release commit failed in the clone"
-printf '%s\n' "$TAG_MESSAGE" >"$WORK/tag-message"
+printf '%s\n' "$TAG_MESSAGE" >"$WORK/tag-message" || die 8 "cannot write the tag message"
 G tag -a "$TAG" -F "$WORK/tag-message" || die 8 "tag $TAG failed in the clone"
 RELEASE_COMMIT="$(G rev-parse HEAD)"
 DIFF_STAT="$(G diff --stat "$BASE" "$RELEASE_COMMIT")"
@@ -454,9 +478,9 @@ if [ "$ARMED" = 1 ]; then
   git update-ref "refs/tags/$TAG" "$(G rev-parse "refs/tags/$TAG")" "" \
     || die 8 "release commit is in place but tag $TAG could not be created; undo with: git reset --hard $BASE"
   NOTES_DIR="$(git rev-parse --path-format=absolute --git-common-dir)/hypodj-release"
-  mkdir -p "$NOTES_DIR"
   NOTES_PATH="$NOTES_DIR/$TAG.md"
-  cp "$WORK/tag-message" "$NOTES_PATH"
+  { mkdir -p "$NOTES_DIR" && cp "$WORK/tag-message" "$NOTES_PATH"; } 2>/dev/null \
+    || die 8 "release commit and tag $TAG are in place, but the notes file $NOTES_PATH could not be written"
 fi
 
 PUSH_BRANCH="$BRANCH"
@@ -511,7 +535,7 @@ else
   printf '  %s\n' "${FILES[@]}"
   echo
   echo "Diff stat:"
-  printf '%s\n' "$DIFF_STAT" | sed 's/^/  /' 
+  printf '%s\n' "$DIFF_STAT" | sed 's/^/  /'
   echo
   echo "CHANGELOG.md entry:"
   printf '%s\n' "$CHANGELOG_ENTRY" | sed 's/^/  | /'
