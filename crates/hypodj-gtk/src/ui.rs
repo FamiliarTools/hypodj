@@ -114,6 +114,7 @@ fn open_player(app: &adw::Application, host: String, port: u16) {
     }
     wire_search(&ui);
     crate::support::install(&ui, app);
+    crate::egress::install(&ui, app);
     ui.window.present();
     screenshot_hook(&ui);
 }
@@ -330,6 +331,9 @@ fn build(app: &adw::Application, tx: Sender<Req>) -> App {
     let asking = gio::Menu::new();
     asking.append(Some(hypodj_client::support::copy::gui::MENU_SUPPORT), Some("app.support"));
     asking.append(Some(hypodj_client::support::copy::gui::MENU_FEEDBACK), Some("app.feedback"));
+    // What may leave this machine (docs/design/egress.md): the same list and switches
+    // as `djc egress`, dj-gui and djq.
+    asking.append(Some(hypodj_setup::egress::TITLE), Some("app.egress"));
     primary.append_section(None, &asking);
     standard.append(Some("_Keyboard Shortcuts"), Some("win.show-help-overlay"));
     standard.append(Some("_About HypoDJ"), Some("app.about"));

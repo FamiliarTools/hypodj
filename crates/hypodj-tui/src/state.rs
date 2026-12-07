@@ -547,6 +547,10 @@ impl Browse {
     }
 }
 
+/// The Egress page's key line (chrome: which keys do what; the words of the paths
+/// are the core's).
+pub const EGRESS_KEYS: &str = "1-9 switch that path (an enable shows what leaves first, then y)   E or Esc close";
+
 /// Which read-back the full-frame overlay is currently showing. One overlay, two
 /// contents: a ledger and a journal are the same shape (many rows, read at leisure,
 /// dismissed by their own letter), and a second popup with its own scroll state and
@@ -568,6 +572,10 @@ pub enum Panel {
     /// The finished feedback draft, read in full before the hand-off: `m` mail, `g`
     /// GitHub issue, anything else discards. Nothing is sent from here.
     Feedback,
+    /// What may leave this machine (`E`, or `:egress`): every path from the shared
+    /// egress core. A digit switches a third-party path; an enable shows the core's
+    /// echo first and waits for `y`.
+    Egress,
 }
 
 impl Panel {
@@ -580,6 +588,7 @@ impl Panel {
             Panel::Arcs => "Arcs",
             Panel::Support => "Support HypoDJ",
             Panel::Feedback => "Feedback draft",
+            Panel::Egress => hypodj_setup::egress::TITLE,
         }
     }
 
@@ -593,6 +602,7 @@ impl Panel {
             Panel::Support => 'S',
             // Any key but `m`/`g` discards; Esc is the one the title names.
             Panel::Feedback => '\u{1b}',
+            Panel::Egress => 'E',
         }
     }
 }
@@ -643,6 +653,13 @@ pub enum Intent {
     Supporter(bool),
     /// Hand a URL to the person's own browser or mail client (`xdg-open`).
     OpenUrl(String),
+    /// Read the egress status (the daemon's view when it answers, else the consent
+    /// file) and open the Egress page with `note` lines on top.
+    EgressOpen(Vec<String>),
+    /// Record an egress switch through the shared core (by `dj-gui`). An enable only
+    /// ever comes from a `y` on the echo. `retry` is the DJ View ask that needed it:
+    /// once on, that phrase goes to Claude Code.
+    EgressSwitch { id: String, enable: bool, retry: Option<String> },
     /// Leave the session.
     Quit,
 }
@@ -1159,6 +1176,15 @@ pub struct TuiState {
     /// Which read-back [`Self::heard_lines`] currently holds, which decides the
     /// overlay's title and the letter that closes it.
     pub panel: Panel,
+    /// The Egress page's digit targets: (path id, on now), in row order.
+    pub egress_targets: Vec<(String, bool)>,
+    /// The enable echo on screen, waiting for `y`: (path id, the DJ ask to retry).
+    pub egress_ask: Option<(String, Option<String>)>,
+    /// Paths a DJ View ask already asked about this run (asked once, never again).
+    pub egress_asked: std::collections::HashSet<String>,
+    /// The consent file this front reads and writes (the environment's; a test
+    /// points it at a throwaway one).
+    pub egress_gk: hypodj_setup::egress::Gatekeeper,
     /// In the Arcs panel: what `arc play` takes for the row keyed `1`..=`9` (a saved
     /// arc's name, or a recent session's number), in key order.
     pub arc_targets: Vec<String>,
@@ -1311,6 +1337,10 @@ impl Default for TuiState {
             card_uri: None,
             card_more: Vec::new(),
             panel: Panel::Marks,
+            egress_targets: Vec::new(),
+            egress_ask: None,
+            egress_asked: std::collections::HashSet::new(),
+            egress_gk: hypodj_setup::egress::Gatekeeper::from_env(),
             arc_targets: Vec::new(),
             undo_offer: None,
             term_bg: crate::album_color::TermBg::dark_default(),
@@ -1728,6 +1758,11 @@ impl TuiState {
         if self.heard_open && self.panel == Panel::Feedback {
             return self.key_feedback(key);
         }
+        if self.heard_open && self.panel == Panel::Egress {
+            if let Some(out) = self.key_egress(key) {
+                return out;
+            }
+        }
         if self.heard_open && self.panel == Panel::Support {
             if let Some(out) = self.key_support(key) {
                 return out;
@@ -2069,6 +2104,7 @@ impl TuiState {
                 self.open_support();
                 None
             }
+            Act::Egress => Some(Intent::EgressOpen(Vec::new())),
             Act::Quit => Some(Intent::Quit),
         }
     }
@@ -2090,6 +2126,92 @@ impl TuiState {
         self.heard_open = false;
         self.heard.reset();
         Some(Some(out))
+    }
+
+    /// Open the Egress page from a status. `note` lines (an echo, an armed line, a
+    /// refusal) go on top; then the core's status lines, each switchable row keyed
+    /// by a digit. Every word is the core's; this only numbers the rows.
+    pub fn open_egress(&mut self, status: &hypodj_setup::egress::Status, note: Vec<String>) {
+        let mut lines = note;
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        let all = status.lines();
+        let mut targets = Vec::new();
+        // lines() is: headline, [error], one line per row, hint. Number the gated rows.
+        let first_row = all.len() - 1 - status.rows.len();
+        for (i, l) in all.iter().enumerate() {
+            let row = i.checked_sub(first_row).and_then(|r| status.rows.get(r)).filter(|_| i < all.len() - 1);
+            match row {
+                Some(r) if r.gated => {
+                    targets.push((r.id.clone(), r.on));
+                    lines.push(format!("{}  {l}", targets.len()));
+                }
+                Some(_) => lines.push(format!("   {l}")),
+                None => lines.push(l.clone()),
+            }
+        }
+        lines.push(EGRESS_KEYS.to_string());
+        self.egress_ask = None;
+        self.open_panel(Panel::Egress, lines);
+        self.egress_targets = targets;
+    }
+
+    /// Show the core's enable echo for `id` on the Egress page and wait for `y`.
+    /// `retry` is the DJ View phrase that needed it.
+    pub fn ask_egress(&mut self, id: &str, retry: Option<String>) {
+        let Ok(p) = hypodj_setup::egress::switchable(id) else { return };
+        let mut lines = hypodj_setup::egress::echo(p, true).lines;
+        lines.push(String::new());
+        lines.push(format!("y  {}", hypodj_setup::egress::CHOICE_ON));
+        lines.push(format!("any other key  {}", hypodj_setup::egress::CHOICE_OFF));
+        self.open_panel(Panel::Egress, lines);
+        self.egress_targets.clear();
+        self.egress_ask = Some((id.to_string(), retry));
+    }
+
+    /// A DJ View ask needed a third-party path that is off. The first time this run,
+    /// the page asks (the echo, then `y`); after that, and never before, the refusal
+    /// sentence is the whole answer.
+    pub fn egress_needed(&mut self, id: &str, phrase: String) {
+        if self.egress_asked.insert(id.to_string()) {
+            self.ask_egress(id, Some(phrase));
+        } else {
+            let sentence = hypodj_setup::egress::refusal_sentence(id);
+            if self.screen == Screen::Dj {
+                self.push_dj_log(sentence.clone());
+            }
+            self.set_status(sentence);
+        }
+    }
+
+    /// The Egress page's own keys. `Some(out)` when the key was one of them.
+    fn key_egress(&mut self, key: KeyEvent) -> Option<Option<Intent>> {
+        if let Some((id, retry)) = self.egress_ask.take() {
+            // The echo is up: only `y` arms; any other key keeps it off and closes.
+            self.heard_open = false;
+            self.heard.reset();
+            if key.modifiers.is_empty() && key.code == KeyCode::Char('y') {
+                return Some(Some(Intent::EgressSwitch { id, enable: true, retry }));
+            }
+            let sentence = hypodj_setup::egress::refusal_sentence(&id);
+            if retry.is_some() && self.screen == Screen::Dj {
+                self.push_dj_log(sentence.clone());
+            }
+            self.set_status(sentence);
+            return Some(None);
+        }
+        if !key.modifiers.is_empty() {
+            return None;
+        }
+        let KeyCode::Char(c @ '1'..='9') = key.code else { return None };
+        let (id, on) = self.egress_targets.get((c as usize) - ('1' as usize))?.clone();
+        if on {
+            // Reducing egress never waits for a yes.
+            return Some(Some(Intent::EgressSwitch { id, enable: false, retry: None }));
+        }
+        self.ask_egress(&id, None);
+        Some(None)
     }
 
     /// The draft panel: `m` mail, `g` GitHub issue, scroll keys scroll, anything else
@@ -3223,6 +3345,11 @@ impl TuiState {
                 self.input.clear();
                 self.open_support();
                 return None;
+            }
+            [w] if w == "egress" => {
+                self.mode = Mode::Normal;
+                self.input.clear();
+                return Some(Intent::EgressOpen(Vec::new()));
             }
             [w] if w == "feedback" => {
                 self.mode = Mode::Normal;

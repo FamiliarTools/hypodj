@@ -44,6 +44,9 @@ pub mod qobject {
         /// The first-run setup pane as JSON: `{config, state, lines, armable, busy,
         /// done}`; empty when setup is not needed. Every word is hypodj-setup's.
         #[qproperty(QString, setup)]
+        /// The egress page as JSON (hypodj_app::egress::Page::to_json): every word
+        /// is hypodj-setup's. Empty until `egressOpen`.
+        #[qproperty(QString, egress)]
         /// The person said they support (honour system).
         #[qproperty(bool, supporter)]
         /// The one unasked mention is on screen.
@@ -151,6 +154,22 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "hideMention"]
         fn hide_mention(self: Pin<&mut Backend>);
+        /// Open (or re-read) the egress page.
+        #[qinvokable]
+        #[cxx_name = "egressOpen"]
+        fn egress_open(self: Pin<&mut Backend>);
+        /// A switch was flipped: ON shows the echo and writes nothing; OFF applies.
+        #[qinvokable]
+        #[cxx_name = "egressToggle"]
+        fn egress_toggle(self: Pin<&mut Backend>, id: &QString, on: bool);
+        /// The yes under an enable echo.
+        #[qinvokable]
+        #[cxx_name = "egressConfirm"]
+        fn egress_confirm(self: Pin<&mut Backend>);
+        /// The no under an enable echo: nothing changes.
+        #[qinvokable]
+        #[cxx_name = "egressCancel"]
+        fn egress_cancel(self: Pin<&mut Backend>);
     }
 
     impl cxx_qt::Threading for Backend {}
@@ -184,6 +203,9 @@ pub struct BackendRust {
     reply: QString,
     words: QString,
     setup: QString,
+    egress: QString,
+    /// The egress page state (hypodj_app::egress, shared with djg).
+    egress_page: Option<hypodj_app::egress::Page>,
     supporter: bool,
     mention: bool,
     tx: Option<Sender<Req>>,
@@ -310,7 +332,7 @@ pub fn now_json(now: &NowPlaying, queue: &[QueueItem]) -> Value {
 /// Every support and feedback word QML shows, from the one copy module.
 pub fn words_json() -> Value {
     json!({
-        "menuSupport": gui::MENU_SUPPORT, "menuFeedback": gui::MENU_FEEDBACK,
+        "menuSupport": gui::MENU_SUPPORT, "menuEgress": hypodj_setup::egress::TITLE, "menuFeedback": gui::MENU_FEEDBACK,
         "intro": gui::PAGE_INTRO, "payOnce": gui::PAY_ONCE, "payOnceUrl": gui::PAY_ONCE_URL,
         "monthly": gui::MONTHLY, "monthlyUrl": gui::MONTHLY_URL, "vendor": gui::VENDOR_NOTE,
         "supporterIntro": gui::SUPPORTER_INTRO, "portal": gui::PORTAL, "portalWhere": gui::PORTAL_WHERE,
@@ -548,6 +570,44 @@ impl qobject::Backend {
 
     fn open_url(&self, url: &QString) -> bool {
         app_support::open_uri(&url.to_string())
+    }
+
+    fn egress_publish(mut self: Pin<&mut Self>) {
+        let j = self.egress_page.as_ref().map(|p| p.to_json().to_string()).unwrap_or_default();
+        self.as_mut().set_egress(q(&j));
+    }
+
+    fn egress_open(mut self: Pin<&mut Self>) {
+        let env = Env { get: &|k| std::env::var(k).ok() };
+        let (host, port) = config::resolve(None, None, &env);
+        let page = hypodj_app::egress::Page::open(
+            hypodj_setup::egress::Gatekeeper::from_env(),
+            hypodj_setup::egress::BY_DJQ,
+            hypodj_app::egress::daemon_view(host, port),
+        );
+        self.as_mut().rust_mut().egress_page = Some(page);
+        self.egress_publish();
+    }
+
+    fn egress_toggle(mut self: Pin<&mut Self>, id: &QString, on: bool) {
+        if let Some(p) = self.as_mut().rust_mut().egress_page.as_mut() {
+            p.toggle(&id.to_string(), on);
+        }
+        self.egress_publish();
+    }
+
+    fn egress_confirm(mut self: Pin<&mut Self>) {
+        if let Some(p) = self.as_mut().rust_mut().egress_page.as_mut() {
+            p.confirm();
+        }
+        self.egress_publish();
+    }
+
+    fn egress_cancel(mut self: Pin<&mut Self>) {
+        if let Some(p) = self.as_mut().rust_mut().egress_page.as_mut() {
+            p.cancel();
+        }
+        self.egress_publish();
     }
 
     fn mark_supporter(mut self: Pin<&mut Self>) {

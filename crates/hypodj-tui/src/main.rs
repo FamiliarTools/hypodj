@@ -538,6 +538,14 @@ fn dispatch(
                     is_playing: state.now.state.as_deref() == Some("play"),
                 });
             }
+            // The Egress page: the file's view at once (no daemon needed), then the
+            // daemon's own view when it answers. Shared with the headless pump.
+            Intent::EgressOpen(note) => {
+                let st = state.egress_gk.status("file");
+                state.open_egress(&st, note.clone());
+                let _ = tx.send(Req::Egress { note });
+            }
+            Intent::EgressSwitch { id, enable, retry } => egress_switch(tx, cc_tx, state, &id, enable, retry),
             // The interactive loop runs these itself (`run_local`): they need the
             // terminal or the support file, which the headless pump never touches.
             Intent::Feedback | Intent::Supporter(_) | Intent::OpenUrl(_) => {}
@@ -546,6 +554,54 @@ fn dispatch(
     }
     if sent_mutation {
         request_refresh(tx, state);
+    }
+}
+
+/// Record one egress switch through the shared core, as `dj-gui`. The SAME
+/// `switch_at` `djc egress` calls, so the two surfaces write the same file.
+fn egress_switch(
+    tx: &Sender<Req>,
+    cc_tx: &Sender<Req>,
+    state: &mut TuiState,
+    id: &str,
+    enable: bool,
+    retry: Option<String>,
+) {
+    use hypodj_setup::egress;
+    let gk = state.egress_gk.clone();
+    let done = match gk.file.as_deref() {
+        Some(f) => egress::switch_at(f, id, enable, egress::BY_DJ_GUI),
+        None => Err(egress::SwitchError::Io("no config directory (set HOME or HYPODJ_EGRESS_DIR)".into())),
+    };
+    let done = match done {
+        Ok(d) => d,
+        Err(e) => {
+            state.set_status(e.sentence());
+            return;
+        }
+    };
+    let armed = egress::armed(done.path, done.enabled).lines;
+    match retry.filter(|_| done.enabled) {
+        // The DJ View ask that needed it goes on to Claude Code now.
+        Some(phrase) => {
+            for l in &armed {
+                if state.screen == Screen::Dj {
+                    state.push_dj_log(l.clone());
+                }
+            }
+            state.set_status(armed.join(" "));
+            let _ = cc_tx.send(Req::Cc {
+                phrase,
+                queue_len: state.queue.len(),
+                is_playing: state.now.state.as_deref() == Some("play"),
+            });
+        }
+        None => {
+            let mut note = if done.enabled { Vec::new() } else { egress::echo(done.path, false).lines };
+            note.extend(armed);
+            state.open_egress(&gk.status("file"), note.clone());
+            let _ = tx.send(Req::Egress { note });
+        }
     }
 }
 
@@ -827,6 +883,10 @@ fn apply_inbound(tx: &Sender<Req>, state: &mut TuiState, msg: Inbound) {
             // A discrete line (result summary / miss / error).
             state.push_dj_log(line);
         }
+        Inbound::EgressNeeded { id, phrase } => {
+            state.dj_phase = None;
+            state.egress_needed(&id, phrase);
+        }
         Inbound::CcConfirm(pending) => {
             // The settled, validated plan: drive the standard confirm popup. Arming
             // on `y` runs the direct `plan add <dsl>` on the command worker.
@@ -943,6 +1003,13 @@ fn apply_resp(tx: &Sender<Req>, state: &mut TuiState, kind: RespKind) {
             // ARRIVAL for the same reason: a panel that stood empty around an answer
             // still in flight reads as a broken key.
             state.open_journal(lines);
+        }
+        RespKind::Egress { status, note } => {
+            // The daemon's view replaces the file's, but only while the page is still
+            // up and not showing an echo that waits for `y`.
+            if state.heard_open && state.panel == state::Panel::Egress && state.egress_ask.is_none() {
+                state.open_egress(&status, note);
+            }
         }
         RespKind::KnobUnknown(line) => {
             // Graceful knob -> setvol fallback: an OLD daemon ACKs `unknown command
@@ -1476,6 +1543,175 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use state::Pending;
+
+    // ── egress: the page, the once-only ask, and parity with djc ─────────────
+
+    fn egress_tmp(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("dj-gui-egress-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d.join(hypodj_setup::egress::FILE)
+    }
+
+    fn press(state: &mut TuiState, tx: &mpsc::Sender<Req>, cc: &mpsc::Sender<Req>, c: char) {
+        let k = crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Char(c), crossterm::event::KeyModifiers::NONE);
+        let mut k = k;
+        if c.is_ascii_uppercase() {
+            k.modifiers = crossterm::event::KeyModifiers::SHIFT;
+        }
+        if let Some(i) = state.handle_key(k) {
+            let (f, a, b) = (mpsc::channel().0, mpsc::channel().0, mpsc::channel().0);
+            dispatch(tx, cc, &f, &a, &b, state, vec![i]);
+        }
+    }
+
+    fn gui_state(file: &std::path::Path) -> TuiState {
+        let mut s = TuiState::new();
+        s.egress_gk = hypodj_setup::egress::Gatekeeper::at(file);
+        s
+    }
+
+    #[test]
+    fn egress_page_lists_every_path_off_and_an_enable_waits_for_y() {
+        let file = egress_tmp("page");
+        let (tx, rx) = mpsc::channel::<Req>();
+        let (cc, _cc_rx) = mpsc::channel::<Req>();
+        let mut st = gui_state(&file);
+        press(&mut st, &tx, &cc, 'E');
+        assert!(st.heard_open && st.panel == state::Panel::Egress);
+        assert!(matches!(rx.try_recv(), Ok(Req::Egress { .. })), "the daemon's view is asked for");
+        // The page is the core's words, numbered: every core status line is on it.
+        let core = st.egress_gk.status("file").lines();
+        for l in &core {
+            assert!(st.heard_lines.iter().any(|x| x.ends_with(l.as_str())), "missing core line {l:?}");
+        }
+        assert_eq!(st.egress_targets.len(), hypodj_setup::egress::gated_ids().count());
+        assert!(st.egress_targets.iter().all(|(_, on)| !on));
+        // `1` (listenbrainz, off) shows the echo and changes nothing.
+        press(&mut st, &tx, &cc, '1');
+        assert!(st.egress_ask.is_some());
+        let echo = hypodj_setup::egress::echo(hypodj_setup::egress::info("listenbrainz").unwrap(), true).lines;
+        assert_eq!(&st.heard_lines[..echo.len()], &echo[..]);
+        assert!(!file.exists());
+        // Any key but `y` keeps it off.
+        press(&mut st, &tx, &cc, 'n');
+        assert!(!file.exists());
+        assert!(hypodj_setup::egress::gate_at(Some(&file), "listenbrainz").is_err());
+        // `E`, `1`, `y` turns it on; the page comes back with the row on.
+        press(&mut st, &tx, &cc, 'E');
+        press(&mut st, &tx, &cc, '1');
+        press(&mut st, &tx, &cc, 'y');
+        assert!(hypodj_setup::egress::gate_at(Some(&file), "listenbrainz").is_ok());
+        assert_eq!(hypodj_setup::egress::load(&file).unwrap().entries["listenbrainz"].by, "dj-gui");
+        assert_eq!(st.egress_targets[0], ("listenbrainz".to_string(), true));
+        // `1` again turns it off at once (no yes for less egress).
+        press(&mut st, &tx, &cc, '1');
+        assert!(hypodj_setup::egress::gate_at(Some(&file), "listenbrainz").is_err());
+    }
+
+    #[test]
+    fn a_dj_ask_that_needs_claude_asks_once_then_only_refuses() {
+        let file = egress_tmp("ask");
+        let (tx, _rx) = mpsc::channel::<Req>();
+        let (cc, cc_rx) = mpsc::channel::<Req>();
+        let mut st = gui_state(&file);
+        st.screen = Screen::Dj;
+        apply_inbound(&tx, &mut st, Inbound::EgressNeeded { id: "claude".into(), phrase: "something mellow".into() });
+        assert!(st.egress_ask.is_some(), "the first need asks");
+        assert!(st.heard_lines.iter().any(|l| l.contains("Anthropic")));
+        press(&mut st, &tx, &cc, 'n');
+        assert!(!file.exists());
+        assert!(cc_rx.try_recv().is_err(), "declined: nothing goes to Claude Code");
+        // The second need this run does not ask again: the refusal sentence is the answer.
+        apply_inbound(&tx, &mut st, Inbound::EgressNeeded { id: "claude".into(), phrase: "again".into() });
+        assert!(st.egress_ask.is_none() && !st.heard_open);
+        let sentence = hypodj_setup::egress::refusal_sentence("claude");
+        assert!(st.dj_log.iter().any(|l| l.contains(&sentence)), "{:?}", st.dj_log);
+        // A fresh run asks once more; `y` arms and the ask goes on to Claude Code.
+        let mut st = gui_state(&file);
+        st.screen = Screen::Dj;
+        apply_inbound(&tx, &mut st, Inbound::EgressNeeded { id: "claude".into(), phrase: "something mellow".into() });
+        press(&mut st, &tx, &cc, 'y');
+        assert!(hypodj_setup::egress::gate_at(Some(&file), "claude").is_ok());
+        match cc_rx.try_recv() {
+            Ok(Req::Cc { phrase, .. }) => assert_eq!(phrase, "something mellow"),
+            _ => panic!("the ask that needed it goes on to Claude Code"),
+        }
+    }
+
+    /// PARITY: the same enable/disable sequence through `djc egress` and through the
+    /// dj-gui keys writes the same consent file (byte for byte once the surface name
+    /// in `by` is set aside) and the same `djc egress --json`.
+    #[test]
+    fn djc_and_dj_gui_write_the_same_consent() {
+        std::env::set_var(hypodj_setup::egress::NOW_ENV, "2026-12-07T12:00:00Z");
+        let (a, b) = (egress_tmp("parity-djc"), egress_tmp("parity-gui"));
+        let djc = |args: &[&str]| -> (i32, String) {
+            let mut out = Vec::new();
+            let none = || None;
+            let code = {
+                let mut io = hypodj_cli::egress::Io {
+                    out: &mut out,
+                    ansi: hypodj_style::Ansi::off(),
+                    daemon: &none,
+                    gatekeeper: hypodj_setup::egress::Gatekeeper::at(&a),
+                };
+                hypodj_cli::egress::run(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &mut io)
+            };
+            (code, String::from_utf8(out).unwrap())
+        };
+        // djc: echo without --yes, then arm two, then drop one.
+        assert_eq!(djc(&["enable", "listenbrainz"]).0, 3);
+        assert_eq!(djc(&["enable", "listenbrainz", "--yes"]).0, 0);
+        assert_eq!(djc(&["enable", "stations", "--yes"]).0, 0);
+        assert_eq!(djc(&["disable", "listenbrainz"]).0, 0);
+        // dj-gui: the same sequence by keys (`1` listenbrainz, `4` stations).
+        let (tx, _rx) = mpsc::channel::<Req>();
+        let (cc, _cc_rx) = mpsc::channel::<Req>();
+        let mut st = gui_state(&b);
+        for k in ['E', '1', 'n', 'E', '1', 'y', '4', 'y', '1'] {
+            press(&mut st, &tx, &cc, k);
+        }
+        let fa = std::fs::read_to_string(&a).unwrap();
+        let fb = std::fs::read_to_string(&b).unwrap();
+        assert!(fb.contains("by = \"dj-gui\"") && fa.contains("by = \"djc\""));
+        assert_eq!(fb.replace("by = \"dj-gui\"", "by = \"djc\""), fa, "consent files differ");
+        let json = |f: &std::path::Path| {
+            let mut j = hypodj_setup::egress::Gatekeeper::at(f).status("file").to_json();
+            j["file"] = serde_json::Value::Null;
+            for p in j["paths"].as_array_mut().unwrap() {
+                if p["by"] == "dj-gui" {
+                    p["by"] = "djc".into();
+                }
+            }
+            j
+        };
+        assert_eq!(json(&a), json(&b));
+        // And `djc egress --json` itself reads the dj-gui file the same way.
+        let (code, out) = {
+            let mut out = Vec::new();
+            let none = || None;
+            let code = {
+                let mut io = hypodj_cli::egress::Io {
+                    out: &mut out,
+                    ansi: hypodj_style::Ansi::off(),
+                    daemon: &none,
+                    gatekeeper: hypodj_setup::egress::Gatekeeper::at(&b),
+                };
+                hypodj_cli::egress::run(&["--json".to_string()], &mut io)
+            };
+            (code, String::from_utf8(out).unwrap())
+        };
+        assert_eq!(code, 0);
+        let mut got: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        got["file"] = serde_json::Value::Null;
+        for p in got["paths"].as_array_mut().unwrap() {
+            if p["by"] == "dj-gui" {
+                p["by"] = "djc".into();
+            }
+        }
+        assert_eq!(got, json(&a));
+    }
 
     /// A drilled album is titled by its NAME, never its opaque uri. Reported from a
     /// live screenshot whose Albums pane header read "album/0R99v..." over Junjo's

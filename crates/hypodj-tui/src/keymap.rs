@@ -92,6 +92,8 @@ pub enum Act {
     HelpToggle,
     /// Open the Support page (what paying is for, the two links, feedback).
     Support,
+    /// Open the Egress page: what may leave this machine, and the switches.
+    Egress,
     Quit,
 }
 
@@ -255,6 +257,9 @@ pub const KEYMAP: &[Binding] = &[
     Binding { matchers: &[Char('q')], keys: "q", group: General, scope: Scope::Global, act: Quit, help: "quit" },
     // About. `S` also works from inside this help (`?` then `S`), and `:support` too.
     Binding { matchers: &[Char('S')], keys: "S", group: About, scope: Scope::Global, act: Support, help: "Support HypoDJ: pay, or send feedback" },
+    // `E` (or `:egress`): every outbound path, on or off; a digit switches one, an
+    // enable shows what leaves first and waits for `y`.
+    Binding { matchers: &[Char('E')], keys: "E", group: About, scope: Scope::Global, act: Egress, help: "what leaves this machine: the egress switches" },
 ];
 
 /// What the `?` help is ABOUT: the view (or the info card) it was opened from. The
