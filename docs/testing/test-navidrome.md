@@ -13,8 +13,10 @@ scripts/test-navidrome.sh stop                       # kill it and delete everyt
 nix run .#test-navidrome -- run -- <command...>      # the same, tools pinned by the flake
 ```
 
-Navidrome comes from nixpkgs (the script is a `nix-shell` script; the flake app
-pins it to the flake's nixpkgs), so no container daemon is needed.
+Navidrome comes from nixpkgs, so no container daemon is needed: the script is a
+`nix-shell` script (channel nixpkgs, Navidrome 0.64.2 when written) and the flake
+app pins it to the flake's nixpkgs (Navidrome 0.62.0). The settings below were
+checked against both versions' `conf/configuration.go`.
 
 ## What it serves
 
@@ -60,7 +62,9 @@ are single-quoted literals, so it can be sourced, or read with `grep`/`cut`:
 | `TEST_NAVIDROME_TRACKS` | tracks the scan saw |
 | `TEST_NAVIDROME_DIR`, `TEST_NAVIDROME_PID`, `TEST_NAVIDROME_ENV` | for teardown |
 
-The port is free and random unless `TEST_NAVIDROME_PORT` names one. `stop`,
+The port is free and random unless `TEST_NAVIDROME_PORT` names one. The state
+dir is made under `/tmp` (`TEST_NAVIDROME_TMPDIR` overrides; not `$TMPDIR`,
+which nix-shell deletes on exit). `stop`,
 `status` and `api` act on the last `start` (a pointer in `$XDG_RUNTIME_DIR`), or
 on the env file given as an argument or in `TEST_NAVIDROME_ENV`.
 
@@ -70,13 +74,19 @@ Append your own sections to the server block; keep audio null, MPRIS off, the
 store off and the port away from 6600:
 
 ```
-scripts/test-navidrome.sh run -- bash -c '
-  t=$(mktemp -d); cp "$TEST_NAVIDROME_HYPODJ_SERVER" "$t/config.toml"
-  printf "[mpd]\nbind = \"127.0.0.1:6731\"\n[mpris]\nenable = false\n[store]\nenable = false\n" >>"$t/config.toml"
-  env -i PATH="$PATH" HOME="$t" HYPODJ_AUDIO=null STATE_DIRECTORY="$t" hypodj "$t/config.toml" &
-  sleep 3; MPD_PORT=6731 djc status; MPD_PORT=6731 djc search falcon
-  kill %1; wait; rm -rf "$t"'
+# journey.sh, run as: scripts/test-navidrome.sh run -- ./journey.sh
+t=$(mktemp -d); trap 'kill $pid; wait; rm -rf "$t"' EXIT
+(umask 077 && cp "$TEST_NAVIDROME_HYPODJ_SERVER" "$t/config.toml")
+printf '[mpd]\nbind = "127.0.0.1:6741"\n[mpris]\nenable = false\n[store]\nenable = false\n' >>"$t/config.toml"
+env -i PATH="$PATH" HOME="$t" HYPODJ_AUDIO=null STATE_DIRECTORY="$t" hypodj "$t/config.toml" &
+pid=$!; sleep 3
+djc --port 6741 status                     # "nothing playing"
+# queue the first album over MPD (lsinfo albums/all, then add "album/<id>")
+djc --port 6741 play; djc --port 6741 queue; djc --port 6741 next
 ```
+
+hypodj's own reports (now playing, scrobbles) reach only this Navidrome: the
+proof run shows them in its `getNowPlaying`, and they vanish with it at `stop`.
 
 ## Uses
 
