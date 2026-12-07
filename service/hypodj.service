@@ -1,6 +1,6 @@
 # systemd user unit for the HypoDJ daemon. This is the canonical template:
-# `djc service install` fills in @HYPODJ@ with the daemon binary it resolved,
-# and a package substitutes its own path (for example /usr/bin/hypodj).
+# `djc service install` puts the daemon binary it resolved in ExecStart, and a
+# package substitutes its own path (for example /usr/bin/hypodj).
 [Unit]
 Description=HypoDJ daemon (MPD server over your OpenSubsonic library)
 Documentation=https://github.com/FamiliarTools/hypodj

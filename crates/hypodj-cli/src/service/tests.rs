@@ -194,8 +194,8 @@ fn unit_golden() {
     let want = "\
 # djc-service-marker: written by `djc service install`; `djc service uninstall` removes it.
 # systemd user unit for the HypoDJ daemon. This is the canonical template:
-# `djc service install` fills in @HYPODJ@ with the daemon binary it resolved,
-# and a package substitutes its own path (for example /usr/bin/hypodj).
+# `djc service install` puts the daemon binary it resolved in ExecStart, and a
+# package substitutes its own path (for example /usr/bin/hypodj).
 [Unit]
 Description=HypoDJ daemon (MPD server over your OpenSubsonic library)
 Documentation=https://github.com/FamiliarTools/hypodj
@@ -240,9 +240,8 @@ fn plist_golden() {
     let want = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- launchd user agent for the HypoDJ daemon. This is the canonical template:
-     `djc service install` fills in @HYPODJ@ (the daemon binary), @CONFIG@ (the
-     config file) and @LOG@ (the log file), all absolute, and writes it to
-     ~/Library/LaunchAgents. -->
+     `djc service install` fills in the daemon binary, the config file and the
+     log file, all absolute, and writes it to ~/Library/LaunchAgents. -->
 <!-- djc-service-marker: written by `djc service install`; `djc service uninstall` removes it. -->
 <plist version="1.0">
 <dict>
@@ -706,4 +705,15 @@ fn exit_codes_are_the_documented_ones() {
     for line in ["0 ok", "1 io error", "2 usage", "3 refused", "4 unsupported", "5 the service manager failed", "6 daemon binary not found"] {
         assert!(USAGE.replace('\n', " ").contains(line), "{line}");
     }
+}
+
+#[test]
+fn placeholders_appear_only_where_they_are_filled() {
+    // A placeholder named in a comment would be rewritten along with the real one.
+    assert_eq!(UNIT_TEMPLATE.matches("@HYPODJ@").count(), 1);
+    for p in ["@HYPODJ@", "@CONFIG@", "@LOG@"] {
+        assert_eq!(PLIST_TEMPLATE.matches(p).count(), 1, "{p}");
+    }
+    assert!(!render_unit(Path::new("/b")).contains('@'));
+    assert!(!render_plist(Path::new("/b"), Path::new("/c"), Path::new("/l")).contains('@'));
 }
