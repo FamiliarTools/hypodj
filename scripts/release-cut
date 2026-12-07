@@ -1,0 +1,535 @@
+#!/usr/bin/env nix-shell
+#! nix-shell -i bash -p bash coreutils git gnused gawk gnugrep jq gh
+# RELEASE CUT: bump the workspace version, write the release notes, make the
+# "Release vX.Y.Z" commit and the annotated tag vX.Y.Z. It NEVER pushes.
+#
+# Dry run is the default (echo before arm): the whole cut happens in a throwaway
+# clone under mktemp, the result is printed, and the clone is deleted. Only
+# `--yes` arms it, and even then the cut is built in the same throwaway clone
+# by the same code; the armed run differs only in its last step, which
+# fast-forwards the local branch onto the release commit and copies the tag
+# into this repository. Pushing is left to a human or agent: the run ends by
+# printing the exact `git push` commands.
+#
+# Usage:
+#   scripts/release-cut <X.Y.Z> [options]
+#   scripts/release-cut --bump patch|minor|major [options]
+#
+# Options:
+#   --dry-run        do everything in a throwaway clone, change nothing (default)
+#   --yes            arm it: leave the release commit and tag in this repository
+#   --from <ref>     cut from <ref> instead of an up-to-date master (testing);
+#                    HEAD must be at <ref> for an armed run
+#   --remote <name>  remote to check against and to push to (default: origin)
+#   --branch <name>  release branch (default: master)
+#   --offline        no network: no fetch, no ls-remote, no GitHub API; the
+#                    up-to-date check uses the last fetched remote-tracking ref
+#   --date <Y-M-D>   release date for the changelog (default: today, UTC)
+#   --json           print one JSON object on stdout (schema below); human
+#                    progress goes to stderr
+#   -h, --help       this text
+#
+# Exit codes (stable):
+#   0  success (dry run printed, or armed run left commit and tag locally)
+#   2  usage error (bad flag, malformed version, missing argument)
+#   3  working tree is not clean
+#   4  not on an up-to-date release branch (or HEAD is not at --from <ref>)
+#   5  version is not greater than the current version or the latest tag
+#   6  tag already exists (locally or on the remote)
+#   7  nothing to release: no commits since the previous tag
+#   8  environment or git failure (missing tool, unreadable Cargo.toml, ...)
+#
+# JSON (schema "hypodj.release-cut/1"), success:
+#   {schema, ok:true, mode:"dry-run"|"armed", version:{from,to}, tag,
+#    previous_tag, base:{ref,commit}, commit, files_changed:[...],
+#    changelog_path, notes_path, notes_source:"github+git"|"git", entries,
+#    diff_stat, changelog_entry, tag_message, pushed:false,
+#    push_commands:[...], next_steps:[...]}
+#   `commit` is the release commit (in a dry run it existed only in the
+#   deleted clone); `notes_path` is null in a dry run.
+# failure:
+#   {schema, ok:false, error:{code, reason}}
+set -euo pipefail
+# A wrapper may export LD_LIBRARY_PATH from another nixpkgs; never let it reach
+# the nix-built tools this runs.
+unset LD_LIBRARY_PATH
+
+SCHEMA="hypodj.release-cut/1"
+JSON=0
+ARMED=0
+FROM=""
+REMOTE="origin"
+BRANCH="master"
+OFFLINE=0
+DATE=""
+NEW=""
+BUMP=""
+
+say() { echo "$*" >&2; }
+for a in "$@"; do [ "$a" != "--json" ] || JSON=1; done
+
+die() {
+  local code="$1"; shift
+  if [ "$JSON" = 1 ]; then
+    # Built without jq, so a missing jq still yields one JSON object.
+    local r
+    r="$(printf '%s' "$*" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\t\n' '  ')"
+    printf '{"schema":"%s","ok":false,"error":{"code":%s,"reason":"%s"}}\n' "$SCHEMA" "$code" "$r"
+  fi
+  echo "release-cut: $*" >&2
+  exit "$code"
+}
+
+usage() { sed -n '3,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0"; }
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dry-run) ARMED=0 ;;
+    --yes) ARMED=1 ;;
+    --json) JSON=1 ;;
+    --offline) OFFLINE=1 ;;
+    --from) [ "$#" -ge 2 ] || die 2 "--from needs a ref"; FROM="$2"; shift ;;
+    --remote) [ "$#" -ge 2 ] || die 2 "--remote needs a name"; REMOTE="$2"; shift ;;
+    --branch) [ "$#" -ge 2 ] || die 2 "--branch needs a name"; BRANCH="$2"; shift ;;
+    --date) [ "$#" -ge 2 ] || die 2 "--date needs YYYY-MM-DD"; DATE="$2"; shift ;;
+    --bump) [ "$#" -ge 2 ] || die 2 "--bump needs patch, minor or major"; BUMP="$2"; shift ;;
+    -h|--help) usage; exit 0 ;;
+    -*) die 2 "unknown option: $1" ;;
+    *) [ -z "$NEW" ] || die 2 "more than one version given"; NEW="${1#v}" ;;
+  esac
+  shift
+done
+
+[ -n "$NEW" ] && [ -n "$BUMP" ] && die 2 "give a version or --bump, not both"
+[ -z "$NEW" ] && [ -z "$BUMP" ] && die 2 "give a version X.Y.Z or --bump patch|minor|major"
+case "$BUMP" in ""|patch|minor|major) ;; *) die 2 "--bump must be patch, minor or major" ;; esac
+[ -z "$NEW" ] || [[ "$NEW" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] \
+  || die 2 "version must be X.Y.Z (plain semver, no pre-release): $NEW"
+[ -n "$DATE" ] || DATE="$(date -u +%Y-%m-%d)"
+[[ "$DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && [ "$(date -u -d "$DATE" +%Y-%m-%d 2>/dev/null)" = "$DATE" ] \
+  || die 2 "--date must be a real date YYYY-MM-DD: $DATE"
+
+for tool in git jq awk sed grep mktemp; do
+  command -v "$tool" >/dev/null || die 8 "missing tool: $tool"
+done
+
+TOP="$(git rev-parse --show-toplevel 2>/dev/null)" || die 8 "not inside a git repository"
+cd "$TOP"
+
+# ---------------------------------------------------------------- semver
+# ver_cmp A B prints -1, 0 or 1.
+ver_cmp() {
+  local IFS=.
+  local -a a=($1) b=($2)
+  local i
+  for i in 0 1 2; do
+    if (( 10#${a[$i]} > 10#${b[$i]} )); then echo 1; return; fi
+    if (( 10#${a[$i]} < 10#${b[$i]} )); then echo -1; return; fi
+  done
+  echo 0
+}
+
+# Read [workspace.package] version from a Cargo.toml on stdin.
+workspace_version() {
+  awk '
+    /^\[/ { inpkg = ($0 == "[workspace.package]") ; next }
+    inpkg && /^version[ \t]*=/ {
+      v = $0; sub(/^version[ \t]*=[ \t]*"/, "", v); sub(/".*$/, "", v); print v; exit
+    }'
+}
+
+# ---------------------------------------------------------------- base checks
+[ -z "$(git status --porcelain)" ] || die 3 "working tree is not clean (commit or remove the changes first)"
+
+HEAD_COMMIT="$(git rev-parse HEAD)"
+if [ -n "$FROM" ]; then
+  BASE_REF="$FROM"
+  BASE="$(git rev-parse --verify --quiet "$FROM^{commit}")" || die 2 "--from: unknown ref $FROM"
+  if [ "$ARMED" = 1 ] && [ "$BASE" != "$HEAD_COMMIT" ]; then
+    die 4 "armed run with --from $FROM needs HEAD at that ref (HEAD is ${HEAD_COMMIT:0:12})"
+  fi
+else
+  BASE_REF="$BRANCH"
+  CUR_BRANCH="$(git symbolic-ref --quiet --short HEAD || true)"
+  [ "$CUR_BRANCH" = "$BRANCH" ] || die 4 "not on $BRANCH (on ${CUR_BRANCH:-a detached HEAD}); use --from <ref> to test elsewhere"
+  if [ "$OFFLINE" = 0 ]; then
+    git fetch --quiet --no-tags "$REMOTE" "+refs/heads/$BRANCH:refs/remotes/$REMOTE/$BRANCH" \
+      || die 8 "git fetch $REMOTE $BRANCH failed (use --offline to compare against the last fetch)"
+  else
+    say "offline: comparing against the last fetched $REMOTE/$BRANCH"
+  fi
+  UPSTREAM="$(git rev-parse --verify --quiet "refs/remotes/$REMOTE/$BRANCH")" \
+    || die 4 "no remote-tracking ref $REMOTE/$BRANCH"
+  [ "$HEAD_COMMIT" = "$UPSTREAM" ] \
+    || die 4 "$BRANCH is not up to date with $REMOTE/$BRANCH (HEAD ${HEAD_COMMIT:0:12}, $REMOTE ${UPSTREAM:0:12})"
+  BASE="$HEAD_COMMIT"
+fi
+
+CUR="$(git show "$BASE:Cargo.toml" 2>/dev/null | workspace_version || true)"
+[[ "$CUR" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 8 "cannot read [workspace.package] version from Cargo.toml at $BASE_REF"
+
+if [ -n "$BUMP" ]; then
+  IFS=. read -r MA MI PA <<<"$CUR"
+  case "$BUMP" in
+    patch) NEW="$MA.$MI.$((PA + 1))" ;;
+    minor) NEW="$MA.$((MI + 1)).0" ;;
+    major) NEW="$((MA + 1)).0.0" ;;
+  esac
+fi
+TAG="v$NEW"
+
+[ "$(ver_cmp "$NEW" "$CUR")" = 1 ] || die 5 "version $NEW is not greater than the current version $CUR"
+git rev-parse --verify --quiet "refs/tags/$TAG" >/dev/null && die 6 "tag $TAG already exists locally"
+# Release tags known here and, online, on the remote: a tag pushed by someone
+# else counts even though the fetch above does not bring tags in.
+ALL_TAGS="$(git tag -l 'v*')"
+if [ "$OFFLINE" = 0 ]; then
+  remote_tags="$(git ls-remote --tags --refs "$REMOTE" 'refs/tags/v*' 2>/dev/null)" \
+    || die 8 "git ls-remote $REMOTE failed (use --offline to skip the remote tag checks)"
+  remote_tags="$(printf '%s\n' "$remote_tags" | sed -n 's#^[0-9a-f]*[[:space:]]*refs/tags/##p')"
+  grep -qxF "$TAG" <<<"$remote_tags" && die 6 "tag $TAG already exists on $REMOTE"
+  ALL_TAGS="$(printf '%s\n%s\n' "$ALL_TAGS" "$remote_tags")"
+fi
+
+LATEST_TAG="$(printf '%s\n' "$ALL_TAGS" | sed -n 's/^v\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n1)"
+if [ -n "$LATEST_TAG" ] && [ "$(ver_cmp "$NEW" "$LATEST_TAG")" != 1 ]; then
+  die 5 "version $NEW is not greater than the latest tag v$LATEST_TAG"
+fi
+
+
+PREV_TAG="$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude 'v*-*' "$BASE" 2>/dev/null || true)"
+if [ -n "$PREV_TAG" ]; then
+  [ "$(git rev-parse "$PREV_TAG^{commit}")" != "$BASE" ] || die 7 "nothing to release: $BASE_REF is already $PREV_TAG"
+  RANGE="$PREV_TAG..$BASE"
+  SINCE="$(git log -1 --format=%cI "$PREV_TAG^{commit}")"
+else
+  RANGE="$BASE"
+  SINCE=""
+fi
+
+# GitHub https URL of the remote, if it is on GitHub (for gh and changelog links).
+REMOTE_URL="$(git remote get-url "$REMOTE" 2>/dev/null || true)"
+GH_SLUG="$(printf '%s' "$REMOTE_URL" | sed -nE 's#^(git@github\.com:|ssh://git@github\.com/|https://github\.com/)([^/]+/[^/]+)$#\2#p' | sed 's/\.git$//')"
+GH_WEB=""
+[ -z "$GH_SLUG" ] || GH_WEB="https://github.com/$GH_SLUG"
+
+# ---------------------------------------------------------------- notes
+# Each entry is "<section>\t<text>"; section is Added, Changed or Fixed.
+classify() {
+  local t="${1,,}"
+  case "$t" in
+    fix\(*|fix:*|bug*|revert*) echo Fixed; return ;;
+    feat\(*|feat:*|add\ *|adds\ *|new\ *|introduce*) echo Added; return ;;
+  esac
+  if [[ "$t" =~ (^|[^a-z])(fix|fixes|fixed|bug|crash|regression)([^a-z]|$) ]]; then echo Fixed; return; fi
+  echo Changed
+}
+
+ENTRIES="$(mktemp)"
+PR_OIDS="$(mktemp)"
+WORK=""
+cleanup() {
+  rm -f "$ENTRIES" "$PR_OIDS"
+  [ -z "$WORK" ] || rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+NOTES_SOURCE="git"
+if [ "$OFFLINE" = 0 ] && [ -n "$GH_SLUG" ] && command -v gh >/dev/null; then
+  search="base:$BRANCH"
+  [ -z "$SINCE" ] || search="$search merged:>$SINCE"
+  if prs="$(gh pr list --repo "$GH_SLUG" --state merged --search "$search" --limit 1000 \
+        --json number,title,mergeCommit 2>/dev/null)"; then
+    NOTES_SOURCE="github+git"
+    # Keep only PRs whose merge commit is in the release range: the date search
+    # is a pre-filter, ancestry is the truth.
+    while IFS=$'\t' read -r num oid title; do
+      [ -n "$oid" ] || continue
+      git cat-file -e "$oid^{commit}" 2>/dev/null || continue
+      git merge-base --is-ancestor "$oid" "$BASE" || continue
+      if [ -n "$PREV_TAG" ] && git merge-base --is-ancestor "$oid" "$PREV_TAG"; then continue; fi
+      echo "$oid" >>"$PR_OIDS"
+      ttl="$(printf '%s' "$title" | sed -E 's/^[a-z]+(\([^)]*\))?!?: *//')"
+      printf '%s\t%s (#%s)\n' "$(classify "$title")" "$ttl" "$num" >>"$ENTRIES"
+    done < <(printf '%s' "$prs" | jq -r 'sort_by(.number) | .[] | "\(.number)\t\(.mergeCommit.oid // "")\t\(.title | gsub("[\t\n\r]"; " "))"')
+  else
+    say "gh pr list failed; release notes come from git merges only"
+  fi
+fi
+
+# Merges on the first-parent line that are not PR merges already listed.
+# "Merge pull request #N from x" takes its title from the body; "Merge wNN:
+# text" keeps the text; a bare branch merge takes the headline of the oldest
+# commit it brought in; merging the release branch INTO a topic branch is not a
+# change and is skipped.
+git_merge_entries() {
+  git log --reverse --merges --first-parent --format='%H%x1f%s%x1f%b%x1e' $RANGE | while IFS= read -r -d $'\x1e' rec; do
+    rec="${rec#$'\n'}"
+    oid="${rec%%$'\x1f'*}"; rest="${rec#*$'\x1f'}"
+    subj="${rest%%$'\x1f'*}"; body="${rest#*$'\x1f'}"
+    [ -n "$oid" ] || continue
+    grep -qx "$oid" "$PR_OIDS" && continue
+    text=""
+    if [[ "$subj" =~ ^Merge\ pull\ request\ \#([0-9]+) ]]; then
+      text="$(printf '%s\n' "$body" | sed -n '/./{p;q}')"
+      [ -n "$text" ] || text="$(sed -nE 's/^Merge pull request #[0-9]+ from (.*)$/\1/p' <<<"$subj")"
+      text="$text (#${BASH_REMATCH[1]})"
+    elif [[ "$subj" =~ ^Merge\ (remote-tracking\ )?branch(es)?\ \'?($BRANCH|origin/$BRANCH)\'?\ into ]] \
+      || [[ "$subj" =~ ^Merge\ ($BRANCH|origin/$BRANCH)\ into ]]; then
+      continue
+    elif [[ "$subj" =~ ^Merge\ [^:\']+:\ *(.+)$ ]]; then
+      text="${BASH_REMATCH[1]}"
+    else
+      # A bare branch merge says nothing about the change: use the oldest
+      # commit the merge brought in as its headline.
+      text="$(git log --no-merges --reverse --format=%s "$oid^1..$oid" | sed -n 1p)"
+      more="$(git rev-list --no-merges --count "$oid^1..$oid")"
+      [ -n "$text" ] || continue
+      [ "$more" -le 1 ] || text="$text (and $((more - 1)) more)"
+    fi
+    printf '%s\t%s\n' "$(classify "$text")" "$text"
+  done
+}
+git_merge_entries >>"$ENTRIES"
+if [ ! -s "$ENTRIES" ]; then
+  # A history with no merges at all: fall back to first-parent subjects.
+  git log --reverse --no-merges --first-parent --format='%s' $RANGE | while IFS= read -r s; do
+    case "$s" in "Release v"*) continue ;; esac
+    printf '%s\t%s\n' "$(classify "$s")" "$s"
+  done >>"$ENTRIES"
+fi
+awk '!seen[$0]++' "$ENTRIES" >"$ENTRIES.u" && mv "$ENTRIES.u" "$ENTRIES"
+N_ENTRIES="$(wc -l <"$ENTRIES" | tr -d ' ')"
+
+# Hand-written text under [Unreleased] at the base: each line is filed under
+# the `### Section` it sits in ("" for text above any section) and goes first
+# in that section, verbatim. It is the human's word, so it leads.
+HAND="$(mktemp)"
+git show "$BASE:CHANGELOG.md" 2>/dev/null | awk '
+  /^## / { if (inu) exit; if ($0 ~ /^## \[Unreleased\]/) inu = 1; next }
+  !inu { next }
+  /^\[[^]]+\]: / { exit }
+  /^### / { sec = substr($0, 5); sub(/[ \t]+$/, "", sec); next }
+  NF { print sec "\t" $0 }' >"$HAND" || true
+
+section_md() { # $1 = section name
+  local lines
+  lines="$(awk -F'\t' -v s="$1" '$1 == s { sub(/^[^\t]*\t/, ""); print }' "$HAND"
+           awk -F'\t' -v s="$1" '$1 == s { sub(/^[^\t]*\t/, ""); print "- " $0 }' "$ENTRIES")"
+  [ -z "$lines" ] || printf '### %s\n\n%s\n\n' "$1" "$lines"
+}
+PREAMBLE="$(awk -F'\t' '$1 == "" { sub(/^\t/, ""); print }' "$HAND")"
+BODY="$(
+  [ -z "$PREAMBLE" ] || printf '%s\n\n' "$PREAMBLE"
+  for sec in Added Changed Deprecated Removed Fixed Security; do section_md "$sec"; done
+  # Any other section a human wrote, in the order written.
+  cut -f1 "$HAND" | awk 'NF && !seen[$0]++' | grep -vxE 'Added|Changed|Deprecated|Removed|Fixed|Security' \
+    | while IFS= read -r sec; do section_md "$sec"; done || true
+)"
+rm -f "$HAND"
+[ -n "$BODY" ] || BODY="No user-facing changes recorded."
+if [ -n "$PREV_TAG" ]; then RANGE_LINE="Changes since $PREV_TAG."; else RANGE_LINE="First tagged release."; fi
+TAG_MESSAGE="$(printf 'HypoDJ %s\n\n%s\n\n%s\n' "$NEW" "$RANGE_LINE" "$BODY")"
+CHANGELOG_ENTRY="$(printf '## [%s] - %s\n\n%s\n' "$NEW" "$DATE" "$BODY")"
+
+# ---------------------------------------------------------------- the cut
+# Always in a throwaway clone, for the dry run and the armed run alike.
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/hypodj-release-cut.XXXXXX")"
+CLONE="$WORK/repo"
+say "cutting $TAG from $BASE_REF (${BASE:0:12}) in a throwaway clone"
+git clone --quiet --shared --no-checkout "$TOP" "$CLONE" || die 8 "cannot clone into $CLONE"
+G() { git -C "$CLONE" "$@"; }
+G remote remove origin
+G checkout --quiet --detach "$BASE" || die 8 "cannot check out $BASE in the clone"
+# Carry this repository's identity and signing settings into the clone.
+for key in user.name user.email user.signingkey commit.gpgsign tag.gpgsign gpg.format gpg.program; do
+  if val="$(git config --get "$key")"; then G config "$key" "$val"; fi
+done
+
+# Cargo.toml: [workspace.package] version only.
+awk -v old="$CUR" -v new="$NEW" '
+  /^\[/ { inpkg = ($0 == "[workspace.package]") }
+  inpkg && !done && $0 ~ "^version[ \t]*=[ \t]*\"" old "\"" { sub(old, new); done = 1 }
+  { print }' "$CLONE/Cargo.toml" >"$WORK/Cargo.toml"
+cat "$WORK/Cargo.toml" >"$CLONE/Cargo.toml"
+
+# Cargo.lock: workspace members only, the offline equivalent of
+# `cargo update -w`. A [[package]] without a `source` line is a path package,
+# i.e. a workspace member; only those at the old version move.
+if [ -f "$CLONE/Cargo.lock" ]; then
+  awk -v old="$CUR" -v new="$NEW" '
+    function flush(   i) {
+      for (i = 1; i <= n; i++) {
+        if (!hassrc && buf[i] == "version = \"" old "\"") buf[i] = "version = \"" new "\""
+        print buf[i]
+      }
+      n = 0; hassrc = 0
+    }
+    /^\[\[package\]\]$/ { flush() }
+    /^source = / { hassrc = 1 }
+    { buf[++n] = $0 }
+    END { flush() }' "$CLONE/Cargo.lock" >"$WORK/Cargo.lock"
+  cat "$WORK/Cargo.lock" >"$CLONE/Cargo.lock"
+fi
+
+# AppStream metainfo (flatpak/): a new <release> on top of <releases>.
+for mi in "$CLONE"/flatpak/*.metainfo.xml; do
+  [ -f "$mi" ] || continue
+  grep -q "<release version=\"$NEW\"" "$mi" && continue
+  grep -q '<releases>' "$mi" || continue
+  awk -v line="    <release version=\"$NEW\" date=\"$DATE\"/>" '
+    { print } /<releases>/ && !done { print line; done = 1 }' "$mi" >"$WORK/metainfo"
+  cat "$WORK/metainfo" >"$mi"
+done
+
+# CHANGELOG.md (Keep a Changelog).
+CL="$CLONE/CHANGELOG.md"
+if [ ! -f "$CL" ]; then
+  cat >"$CL" <<'EOF'
+# Changelog
+
+All notable changes to HypoDJ are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+Entries are generated by `scripts/release-cut` from the pull requests and merges
+since the previous tag; anything written under [Unreleased] before a cut leads
+its section in that release.
+
+## [Unreleased]
+EOF
+fi
+printf '%s\n' "$CHANGELOG_ENTRY" >"$WORK/entry"
+# The [Unreleased] body (already folded into the entry) is replaced by the new
+# entry. Without an [Unreleased] heading, one is made right before the first
+# release heading, so the newest release is always on top. A section ends at
+# any `## ` heading or at the link references.
+awk -v entryfile="$WORK/entry" '
+  BEGIN { while ((getline l < entryfile) > 0) entry = entry l "\n" }
+  function put() { printf "## [Unreleased]\n\n%s\n", entry; done = 1 }
+  !done && /^## \[Unreleased\]/ { inu = 1; next }
+  inu && (/^## / || /^\[[^]]+\]: /) { put(); inu = 0 }
+  inu { next }
+  !done && (/^## / || /^\[[^]]+\]: /) { put() }
+  { print }
+  END { if (!done) { if (!inu) printf "\n"; put() } }' "$CL" >"$WORK/CHANGELOG.md"
+cat "$WORK/CHANGELOG.md" >"$CL"
+if [ -n "$GH_WEB" ]; then
+  # Link references: [Unreleased] compares from the new tag, the new version
+  # sits right under it, older links stay below.
+  if [ -n "$PREV_TAG" ]; then link="[$NEW]: $GH_WEB/compare/$PREV_TAG...$TAG"
+  else link="[$NEW]: $GH_WEB/releases/tag/$TAG"; fi
+  awk -v unrel="[Unreleased]: $GH_WEB/compare/$TAG...HEAD" -v link="$link" '
+    /^\[Unreleased\]: / { next }
+    { l[++n] = $0; if (!first && $0 ~ /^\[[0-9][^]]*\]: /) first = n }
+    END {
+      if (first) {
+        for (i = 1; i <= n; i++) { if (i == first) { print unrel; print link } print l[i] }
+      } else {
+        while (n > 0 && l[n] == "") n--
+        for (i = 1; i <= n; i++) print l[i]
+        print ""; print unrel; print link
+      }
+    }' "$CL" >"$WORK/CHANGELOG.md"
+  cat "$WORK/CHANGELOG.md" >"$CL"
+fi
+
+G add -A
+mapfile -t FILES < <(G diff --cached --name-only)
+G commit --quiet -m "Release $TAG" -m "$RANGE_LINE See CHANGELOG.md." || die 8 "release commit failed in the clone"
+printf '%s\n' "$TAG_MESSAGE" >"$WORK/tag-message"
+G tag -a "$TAG" -F "$WORK/tag-message" || die 8 "tag $TAG failed in the clone"
+RELEASE_COMMIT="$(G rev-parse HEAD)"
+DIFF_STAT="$(G diff --stat "$BASE" "$RELEASE_COMMIT")"
+
+# ---------------------------------------------------------------- arm
+NOTES_PATH=""
+if [ "$ARMED" = 1 ]; then
+  [ -z "$(git status --porcelain)" ] || die 3 "working tree changed during the cut"
+  [ "$(git rev-parse HEAD)" = "$BASE" ] || die 4 "HEAD moved during the cut"
+  # Objects first (into FETCH_HEAD only), then the branch, then the tag ref,
+  # so a failure leaves either nothing or the commit without a dangling tag.
+  git fetch --quiet --no-tags "$CLONE" "refs/tags/$TAG" || die 8 "cannot copy the release objects back"
+  git merge --quiet --ff-only "$RELEASE_COMMIT" || die 8 "cannot fast-forward to the release commit"
+  git update-ref "refs/tags/$TAG" "$(G rev-parse "refs/tags/$TAG")" "" \
+    || die 8 "release commit is in place but tag $TAG could not be created; undo with: git reset --hard $BASE"
+  NOTES_DIR="$(git rev-parse --path-format=absolute --git-common-dir)/hypodj-release"
+  mkdir -p "$NOTES_DIR"
+  NOTES_PATH="$NOTES_DIR/$TAG.md"
+  cp "$WORK/tag-message" "$NOTES_PATH"
+fi
+
+PUSH_BRANCH="$BRANCH"
+if [ -n "$FROM" ]; then
+  PUSH_BRANCH="$(git symbolic-ref --quiet --short HEAD || echo "")"
+fi
+PUSH=()
+if [ -n "$PUSH_BRANCH" ]; then PUSH+=("git push $REMOTE $PUSH_BRANCH"); fi
+PUSH+=("git push $REMOTE $TAG")
+
+SRC_URL="${GH_WEB:-https://github.com/FamiliarTools/hypodj}/archive/refs/tags/$TAG.tar.gz"
+NEXT=(
+  "Review the release commit and the tag: git show $TAG"
+  "Push the branch first, then the tag: $(printf '%s; ' "${PUSH[@]}" | sed 's/; $//')"
+  "AUR hypodj-git: nothing to edit; its pkgver() reads git describe and becomes $NEW.r0.g<hash> once the tag is pushed"
+  "AUR stable package (packaging/aur): set pkgver=$NEW and pkgrel=1, point source at $SRC_URL, run updpkgsums and makepkg --printsrcinfo > .SRCINFO"
+  "Homebrew formula (packaging/homebrew/hypodj.rb): add url \"$SRC_URL\" and its sha256 (curl -sL <url> | sha256sum), keep head"
+  "Release artefacts (packaging workflow): build from the tag so tarballs are named hypodj-$NEW-<target-triple>"
+)
+
+# ---------------------------------------------------------------- report
+if [ "$JSON" = 1 ]; then
+  files_json="$(jq -cn '$ARGS.positional' --args "${FILES[@]}")"
+  push_json="$(jq -cn '$ARGS.positional' --args "${PUSH[@]}")"
+  next_json="$(jq -cn '$ARGS.positional' --args "${NEXT[@]}")"
+  jq -cn \
+    --arg schema "$SCHEMA" \
+    --arg mode "$([ "$ARMED" = 1 ] && echo armed || echo dry-run)" \
+    --arg from "$CUR" --arg to "$NEW" --arg tag "$TAG" --arg prev "$PREV_TAG" \
+    --arg base_ref "$BASE_REF" --arg base "$BASE" --arg commit "$RELEASE_COMMIT" \
+    --arg notes_path "$NOTES_PATH" --arg notes_source "$NOTES_SOURCE" \
+    --argjson entries "$N_ENTRIES" --arg diff_stat "$DIFF_STAT" \
+    --arg changelog_entry "$CHANGELOG_ENTRY" --arg tag_message "$TAG_MESSAGE" \
+    --argjson files "$files_json" --argjson push "$push_json" --argjson next "$next_json" \
+    '{schema:$schema, ok:true, mode:$mode, version:{from:$from, to:$to}, tag:$tag,
+      previous_tag:(if $prev == "" then null else $prev end),
+      base:{ref:$base_ref, commit:$base}, commit:$commit,
+      files_changed:$files, changelog_path:"CHANGELOG.md",
+      notes_path:(if $notes_path == "" then null else $notes_path end),
+      notes_source:$notes_source, entries:$entries, diff_stat:$diff_stat,
+      changelog_entry:$changelog_entry, tag_message:$tag_message, pushed:false,
+      push_commands:$push, next_steps:$next}'
+else
+  if [ "$ARMED" = 1 ]; then
+    echo "Release $TAG cut: commit ${RELEASE_COMMIT:0:12} and annotated tag $TAG are in this repository (not pushed)."
+  else
+    echo "DRY RUN: release $TAG ($CUR -> $NEW) from $BASE_REF (${BASE:0:12}). Nothing in this repository changed."
+  fi
+  echo
+  echo "Previous tag: ${PREV_TAG:-none}; notes from: $NOTES_SOURCE ($N_ENTRIES entries)"
+  echo "Files changed:"
+  printf '  %s\n' "${FILES[@]}"
+  echo
+  echo "Diff stat:"
+  printf '%s\n' "$DIFF_STAT" | sed 's/^/  /' 
+  echo
+  echo "CHANGELOG.md entry:"
+  printf '%s\n' "$CHANGELOG_ENTRY" | sed 's/^/  | /'
+
+  echo
+  echo "Tag message ($TAG):"
+  printf '%s\n' "$TAG_MESSAGE" | sed 's/^/  | /'
+
+  [ -z "$NOTES_PATH" ] || { echo; echo "Notes file: $NOTES_PATH"; }
+  echo
+  if [ "$ARMED" = 1 ]; then
+    echo "Nothing was pushed. To publish, run:"
+  else
+    echo "An armed run (--yes) would end with these push commands (nothing is ever pushed by this tool):"
+  fi
+  printf '  %s\n' "${PUSH[@]}"
+  echo
+  echo "Next steps for packaging (text only; this tool edits nothing under packaging/):"
+  printf '  - %s\n' "${NEXT[@]:2}"
+fi
+exit 0
