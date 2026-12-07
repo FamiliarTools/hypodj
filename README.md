@@ -241,8 +241,10 @@ the OS keyring (Secret Service on Linux, the Keychain on macOS) under service
 `password_source = "keyring"`. With no keyring reachable (a headless box) it goes
 into a 0600 `password` file next to the config instead, and setup says so. A plain
 `password = "..."` keeps working unchanged. See `config.toml.example`. Then start
-the daemon: `systemctl --user restart hypodj` (packaged Linux),
-`launchctl kickstart -k gui/$(id -u)/tech.familiartools.hypodj` (macOS), or
+the daemon: the first time, `djc service install --yes` installs and starts it as
+your user service (systemd on Linux, launchd on macOS); a daemon that already runs
+reads the new config after `systemctl --user restart hypodj.service` (Linux) or
+`launchctl kickstart -k gui/$(id -u)/tech.familiartools.HypoDJ` (macOS); or run
 `hypodj` by hand.
 
 ## Install and run (Nix)

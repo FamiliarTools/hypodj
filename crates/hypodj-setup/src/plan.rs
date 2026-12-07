@@ -393,15 +393,19 @@ fn error_json(e: &SetupError) -> serde_json::Value {
 
 
 /// How to start the daemon on this platform, for the line after a successful apply.
+/// `djc service install` writes and starts the user service the first time; it
+/// leaves a service that already runs alone when only the config changed, so that
+/// case gets its own restart line. The launchd label is `djc service`'s.
 pub fn start_hint(config_path: &Path) -> Vec<String> {
-    let svc = if cfg!(target_os = "macos") {
-        "launchctl kickstart -k gui/$(id -u)/tech.familiartools.hypodj"
+    let restart = if cfg!(target_os = "macos") {
+        "launchctl kickstart -k gui/$(id -u)/tech.familiartools.HypoDJ"
     } else {
-        "systemctl --user restart hypodj"
+        "systemctl --user restart hypodj.service"
     };
     vec![
-        "Next: start hypodj with it (a running hypodj restarts to read it):".into(),
-        format!("  {svc}"),
+        "Next: start hypodj with it.".into(),
+        "  first time, as your user service: djc service install --yes".into(),
+        format!("  already running: {restart}"),
         format!("  or by hand: hypodj {}", config_path.display()),
     ]
 }
