@@ -132,12 +132,34 @@ says so.
 - `djc setup` ends its summary on one line: "Nothing leaves your machine except to
   your music server until you turn something on: djc egress."
 
+All of them render the words the core produces; none composes its own.
+
 ## Pictures handed to the desktop
 
 A recognised cover or a station picture is also handed to the desktop's media
-controls as MPRIS `mpris:artUrl`, which the desktop shell may fetch itself. Such a
-URL only exists after `identify` or `station-identity` produced it while on;
-turning the path off stops the daemon fetching it (the `albumart` path refuses
-it), but a desktop that cached the URL may still show it until the next track.
+controls as MPRIS `mpris:artUrl`, which the desktop shell fetches itself. The
+daemon hands over such a URL only while its path (`identify` or
+`station-identity`) is on, the same rule the `albumart` path follows; a `[[stream]]`
+logo you configured is always handed over. A desktop that already cached a picture
+may keep showing it until the next track.
 
-All of them render the words the core produces; none composes its own.
+## When a switch applies
+
+The daemon reads the consent file at every gate, so `listenbrainz`, `identify`,
+`stations` and `claude` follow a switch at the next call. `station-identity` is
+decided when a stream starts: a switch applies from the next stream (a running NTS
+live loop stops at its next show boundary once it is turned off).
+
+An unreadable consent file turns every third-party path off, old opt-ins
+included (fail closed), and the message says how to repair it: fix the file, or
+delete it.
+
+## One file, two processes
+
+The daemon and the clients find the file the same way (`HYPODJ_EGRESS_DIR`, else
+next to the default `config.toml`), so a user service and the person's shell agree
+by default. Where they do not (a daemon under another account, as the NixOS
+system-service flavour with `DynamicUser`, or a different `XDG_CONFIG_HOME`),
+`djc egress` shows the daemon's own `file`, and `enable` or `disable` exits 5 with a
+sentence saying the switch does not reach the daemon.
+

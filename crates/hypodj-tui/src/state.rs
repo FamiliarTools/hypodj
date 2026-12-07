@@ -549,7 +549,7 @@ impl Browse {
 
 /// The Egress page's key line (chrome: which keys do what; the words of the paths
 /// are the core's).
-pub const EGRESS_KEYS: &str = "1-9 switch that path (an enable shows what leaves first, then y)   E or Esc close";
+pub const EGRESS_KEYS: &str = "1-9 switch that path (an enable shows what leaves first, then y; j/k scroll)   E or Esc close";
 
 /// Which read-back the full-frame overlay is currently showing. One overlay, two
 /// contents: a ledger and a journal are the same shape (many rows, read at leisure,
@@ -2187,6 +2187,13 @@ impl TuiState {
 
     /// The Egress page's own keys. `Some(out)` when the key was one of them.
     fn key_egress(&mut self, key: KeyEvent) -> Option<Option<Intent>> {
+        if self.egress_ask.is_some()
+            && matches!(key.code, KeyCode::Char('j' | 'k') | KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown)
+        {
+            // Scrolling reads the echo; it neither arms nor declines.
+            self.heard.on_key(key.code);
+            return Some(None);
+        }
         if let Some((id, retry)) = self.egress_ask.take() {
             // The echo is up: only `y` arms; any other key keeps it off and closes.
             self.heard_open = false;

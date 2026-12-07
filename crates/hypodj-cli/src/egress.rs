@@ -9,7 +9,8 @@
 //!
 //! Exit codes (stable): 0 ok, 2 usage (unknown option or id, a path that is never
 //! switched), 3 not armed (`enable` without `--yes`), 4 the consent file could not
-//! be read or written.
+//! be read or written, 5 the switch was saved but the running daemon reads a
+//! different consent file.
 
 use std::io::Write;
 
@@ -54,13 +55,14 @@ FILES:
 
 EXIT CODES:
   0 ok   2 usage   3 not armed (enable without --yes)   4 consent file unreadable
-  or not writable
+  or not writable   5 saved, but the running daemon reads a different consent file
 ";
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_NOT_ARMED: i32 = 3;
 pub const EXIT_FILE: i32 = 4;
+pub const EXIT_DAEMON_ELSEWHERE: i32 = 5;
 
 /// The surface name written into the consent file.
 pub const SURFACE: &str = egress::BY_DJC;
@@ -236,18 +238,29 @@ fn switch(io: &mut Io, id: &str, enable: bool, yes: bool, json: bool) -> i32 {
             } else {
                 let _ = writeln!(io.out, "{}", io.ansi.render(&echo));
                 let _ = writeln!(io.out, "{}", io.ansi.render(&armed));
-                // A daemon started with an old environment opt-out still refuses: say so.
-                if let Some(st) = (io.daemon)().and_then(|p| Status::from_pairs(&p)) {
-                    if let Some(r) = st.rows.iter().find(|r| r.id == p.id && r.on != enable) {
-                        let note = hypodj_style::Spoken::new(
-                            hypodj_style::State::Note,
-                            vec![format!("The running daemon still reports {} {}.", r.id, r.state)],
-                        );
-                        let _ = writeln!(io.out, "{}", io.ansi.render(&note));
-                    }
+            }
+            // The running daemon must read the file just written, or the switch does
+            // not reach it: say so, and exit non-zero so an agent cannot miss it.
+            let mut code = EXIT_OK;
+            if let Some(st) = (io.daemon)().and_then(|p| Status::from_pairs(&p)) {
+                let mut notes = Vec::new();
+                if st.file.is_some() && st.file != io.gatekeeper.file {
+                    notes.push(format!(
+                        "The running daemon reads {}, not this file: the switch does not reach it. \
+                         Run djc with the daemon's HYPODJ_EGRESS_DIR, or give the daemon this one.",
+                        st.file.as_ref().map(|f| f.display().to_string()).unwrap_or_default()
+                    ));
+                    code = EXIT_DAEMON_ELSEWHERE;
+                } else if let Some(r) = st.rows.iter().find(|r| r.id == p.id && r.on != enable) {
+                    // A daemon started with an old environment opt-out still refuses.
+                    notes.push(format!("The running daemon still reports {} {}.", r.id, r.state));
+                }
+                if !notes.is_empty() && !json {
+                    let note = hypodj_style::Spoken::new(hypodj_style::State::Note, notes);
+                    let _ = writeln!(io.out, "{}", io.ansi.render(&note));
                 }
             }
-            EXIT_OK
+            code
         }
         Err(e) => {
             if json {
@@ -348,6 +361,22 @@ mod tests {
         }
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("on (from config)"), "{out}");
+    }
+
+    #[test]
+    fn a_daemon_on_another_file_is_exit_5() {
+        let f = tmp("elsewhere");
+        let other = tmp("elsewhere-daemon");
+        let pairs = egress::status_at(Some(&other), &egress::Legacy::default(), "daemon").to_pairs();
+        let daemon = move || Some(pairs.clone());
+        let mut out = Vec::new();
+        let code = {
+            let mut io = Io { out: &mut out, ansi: Ansi::off(), daemon: &daemon, gatekeeper: egress::Gatekeeper::at(&f) };
+            run(&["enable".into(), "claude".into(), "--yes".into()], &mut io)
+        };
+        assert_eq!(code, EXIT_DAEMON_ELSEWHERE);
+        assert!(String::from_utf8(out).unwrap().contains("does not reach it"));
+        assert!(egress::gate_at(Some(&f), "claude").is_ok(), "the switch itself was saved");
     }
 
     #[test]

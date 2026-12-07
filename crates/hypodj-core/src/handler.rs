@@ -10251,6 +10251,14 @@ impl HypodjHandler {
                 self.rearm_auto_identify_after_attempt(qid, AttemptOutcome::ContentMiss, None);
                 return IdentifyOutcome::NoMatch;
             }
+            // Identify was turned off between the gate above and the spawn: a skip,
+            // not a miss (no ledger row, no backoff).
+            Err(crate::recognize::RecognizeError::Off(sentence)) => {
+                if let Some(id) = auto {
+                    self.rearm_auto_identify_after_skip(id);
+                }
+                return IdentifyOutcome::Off(sentence);
+            }
             Err(e) => {
                 // TRANSPORT failure (capture, network, rate-limit, timeout, or an
                 // unclassifiable outcome): the PATH is broken, so keep the full
@@ -18362,7 +18370,13 @@ impl HypodjHandler {
         // `cover_art_url` is sync, so this is not a lock-across-await.
         let cover_url = if is_stream {
             stream_cover_source(&st, qid).and_then(|src| match src {
-                StreamCoverSource::Remote(u) => Some(u),
+                // THE EGRESS GATE for the desktop: the shell fetches `mpris:artUrl`
+                // itself, so a third-party picture is handed over only while its path
+                // is on (the same rule as the `albumart` path).
+                StreamCoverSource::Remote(u) => match self.remote_cover_path_in(&st, &u) {
+                    Some(id) if self.egress_gate(id).is_err() => None,
+                    _ => Some(u),
+                },
                 StreamCoverSource::File(p) => Some(format!("file://{}", p.display())),
                 StreamCoverSource::Library { cover_id, .. } => {
                     self.client.cover_art_url(&cover_id).ok().map(|u| u.to_string())
@@ -19190,13 +19204,20 @@ impl HypodjHandler {
     /// The egress path a remote cover url belongs to, or `None` when it is a
     /// user-directed `[[stream]]` logo url (never gated).
     fn remote_cover_path(&self, url: &str) -> Option<&'static str> {
+        let st = self.state.lock().unwrap();
+        self.remote_cover_path_in(&st, url)
+    }
+
+    /// [`Self::remote_cover_path`] with the state lock already held (lock order:
+    /// state, then the short `stream_configs` lock, which never takes state).
+    fn remote_cover_path_in(&self, st: &State, url: &str) -> Option<&'static str> {
         let configured = self.stream_configs.lock().unwrap().iter().any(|e| {
             matches!(e.parsed_logo(), Some(crate::config::StreamLogo::Url(u)) if u == url)
         });
         if configured {
             return None;
         }
-        let recognised = self.state.lock().unwrap().recognized_cover.as_ref().is_some_and(|(_, u)| u == url);
+        let recognised = st.recognized_cover.as_ref().is_some_and(|(_, u)| u == url);
         Some(if recognised { hypodj_setup::egress::IDENTIFY } else { hypodj_setup::egress::STATION_IDENTITY })
     }
 
@@ -28174,6 +28195,7 @@ mod tests {
         let qid = h.enqueue_stream_for_test(NTS).await;
         h.play_for_test(0).await;
         h.state.lock().unwrap().station_identity = Some((QueueId(qid), nts_identity()));
+        egress_on(&h, &[hypodj_setup::egress::STATION_IDENTITY]);
 
         let item = h.current_item().expect("a current item");
         let meta = item.stream_meta.expect("station identity folded into the overlay");
@@ -28255,6 +28277,18 @@ mod tests {
         assert!(matches!(h.handle(MpdCommand::AlbumArt(NTS.into(), 0)).await, MpdResponse::Ack { .. }));
         egress_on(&h, &[hypodj_setup::egress::IDENTIFY]);
         assert!(matches!(h.handle(MpdCommand::AlbumArt(NTS.into(), 0)).await, MpdResponse::Binary { .. }));
+    }
+
+    #[tokio::test]
+    async fn egress_off_recognised_cover_is_not_handed_to_mpris() {
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let qid = h.enqueue_stream_for_test(NTS).await;
+        h.play_for_test(0).await;
+        let url = "https://is1.example/mpris.jpg".to_string();
+        h.set_recognized_cover(QueueId(qid), url.clone());
+        assert_eq!(h.current_item().and_then(|c| c.cover_url), None, "off: the desktop must not be handed it");
+        egress_on(&h, &[hypodj_setup::egress::IDENTIFY]);
+        assert_eq!(h.current_item().and_then(|c| c.cover_url), Some(url));
     }
 
     #[tokio::test]

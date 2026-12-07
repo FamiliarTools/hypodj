@@ -158,8 +158,8 @@ pub const CATALOGUE: &[PathInfo] = &[
         id: STATION_IDENTITY,
         class: Class::ThirdParty,
         name: "station names and pictures",
-        trigger: "when a radio stream starts and your config does not already name and picture it",
-        destinations: &["www.nts.live", "the saved station's homepage"],
+        trigger: "when a radio stream starts (a switch applies from the next stream) and your config does not already name and picture it",
+        destinations: &["www.nts.live", "media.ntslive.co.uk", "the saved station's homepage"],
         owner: "NTS Radio and the station",
         data: "which NTS channel or mixtape is playing, the station homepage you saved, and your IP address",
         runs_in: RunsIn::Daemon,
@@ -335,7 +335,12 @@ fn toml_key(s: &str) -> String {
 /// an unreadable one is `Err`, and counts as everything off.
 pub fn load(file: &Path) -> Result<Consent, String> {
     match std::fs::read_to_string(file) {
-        Ok(t) => Consent::parse(&t).map_err(|e| format!("{} is not readable as consent ({e})", file.display())),
+        Ok(t) => Consent::parse(&t).map_err(|e| {
+            format!(
+                "{} is not readable as consent ({e}); fix it, or delete it to start again with every third-party path off",
+                file.display()
+            )
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Consent::default()),
         Err(e) => Err(format!("{} could not be read ({e})", file.display())),
     }
