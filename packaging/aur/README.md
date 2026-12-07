@@ -33,20 +33,18 @@ would ship something very old. Order from here: `hypodj-git`, then a tagged
 
 ## Open questions
 
-1. Maintainer name and email in the PKGBUILD header (placeholder
-   `FILL-IN-EMAIL`, pending Guilherme).
-2. aws-lc (rustls) may need `cmake` and `clang` at build time; both are in
+1. aws-lc (rustls) may need `cmake` and `clang` at build time; both are in
    `makedepends`. No `target-cpu` flags are set in the repo.
-3. The `songrec` optdepend is AUR-only, and `claude-code` may be named
+2. The `songrec` optdepend is AUR-only, and `claude-code` may be named
    differently on Arch.
-4. Menu patch: the icon is a Nerd Font glyph picked here, and the entry sits
+3. Menu patch: the icon is a Nerd Font glyph picked here, and the entry sits
    under Install > Service (there is no Music category). Omarchy may prefer
    another place; its AGENTS.md asks for command metadata only for new `bin/`
    commands, which this patch does not add.
-5. CI builds in a clean `archlinux:base-devel` container. Before the first
+4. CI builds in a clean `archlinux:base-devel` container. Before the first
    publish, also run `extra-x86_64-build` (devtools clean chroot), which is
    what AUR helpers approximate.
-6. Omarchy: `dj-gui`'s desktop entry uses `Terminal=true`, which Omarchy's
+5. Omarchy: `dj-gui`'s desktop entry uses `Terminal=true`, which Omarchy's
    launcher opens in its terminal. For Omarchy's own TUI window class,
    `omarchy-tui-install HypoDJ dj-gui tile /usr/share/icons/hicolor/scalable/apps/hypodj.svg`
    makes a launcher that opens through `xdg-terminal-exec --app-id=TUI.tile`.
