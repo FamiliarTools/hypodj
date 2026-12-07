@@ -1,4 +1,4 @@
-# Maintainer: Guilherme Fontes <FILL-IN-EMAIL>
+# Maintainer: Guilherme Fontes <dev@gui.wf>
 pkgname=hypodj-git
 pkgver=0.2.0.r350.g520fee7
 pkgrel=1
