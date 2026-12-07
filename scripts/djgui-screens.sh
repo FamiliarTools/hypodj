@@ -12,6 +12,8 @@
 #
 # Usage: scripts/djgui-screens.sh <dj-gui-binary> <hypodj-daemon-binary> [outdir]
 # (outdir defaults to the repo's Screenshots/).
+# TEST_NAVIDROME_ENV=<envfile> takes the server from scripts/test-navidrome.sh instead
+# (e.g. scripts/test-navidrome.sh run -- scripts/djgui-screens.sh ...).
 # ONLY="a b" re-takes just those shots. ALBUM="album/<id>" picks the starting album.
 set -euo pipefail
 
@@ -35,6 +37,11 @@ trap "exit 1" INT TERM
 . "$(dirname "$0")/screens-fonts.sh"
 
 SRC=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypodj/config.toml
+# TEST_NAVIDROME_ENV (scripts/test-navidrome.sh) serves the shots from the local
+# test library instead of the runtime config's server.
+if [ -n "${TEST_NAVIDROME_ENV:-}" ]; then
+  SRC=$(grep '^TEST_NAVIDROME_HYPODJ_SERVER=' "$TEST_NAVIDROME_ENV" | cut -d= -f2- | tr -d "'")
+fi
 awk '/^\[/{keep = ($0 == "[server]")} keep' "$SRC" >"$TMP/config.toml"
 cat >>"$TMP/config.toml" <<EOF
 

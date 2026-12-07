@@ -134,6 +134,19 @@
           program = "${self.packages.${system}.dj-sense}/bin/dj-sense";
         };
         apps.default = self.apps.${system}.dj;
+        # A throwaway local Navidrome with a small Creative Commons library, for
+        # screenshots, journeys and CI (docs/testing/test-navidrome.md). The same
+        # script as scripts/test-navidrome.sh, with its tools pinned by this flake.
+        apps.test-navidrome = {
+          type = "app";
+          program = "${pkgs.writeShellApplication {
+            name = "test-navidrome";
+            runtimeInputs = [ pkgs.navidrome pkgs.ffmpeg-headless pkgs.curl pkgs.coreutils pkgs.gnugrep pkgs.gawk pkgs.findutils ]
+              ++ pkgs.lib.optional pkgs.stdenv.isLinux pkgs.util-linux;
+            runtimeEnv.TEST_NAVIDROME_ASSETS = "${./scripts/test-library}";
+            text = builtins.readFile ./scripts/test-navidrome.sh;
+          }}/bin/test-navidrome";
+        };
 
         devShells.default = pkgs.mkShell {
           # Rust toolchain + pkg-config + the audio system lib (libmpv).

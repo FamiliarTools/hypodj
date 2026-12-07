@@ -1,0 +1,113 @@
+# Test Navidrome: a local library for screenshots, journeys and CI
+
+Screenshots, usability journeys and CI must never touch a real music server or
+scrobble to one. `scripts/test-navidrome.sh` starts a throwaway Navidrome on
+127.0.0.1 with a small Creative Commons library, and tears it down completely.
+
+```
+scripts/test-navidrome.sh run -- <command...>        # start, run, always tear down
+envf=$(scripts/test-navidrome.sh start)              # background; prints the env file
+scripts/test-navidrome.sh status                     # pid alive and ping ok
+scripts/test-navidrome.sh api getAlbumList2 type=newest
+scripts/test-navidrome.sh stop                       # kill it and delete everything
+nix run .#test-navidrome -- run -- <command...>      # the same, tools pinned by the flake
+```
+
+Navidrome comes from nixpkgs (the script is a `nix-shell` script; the flake app
+pins it to the flake's nixpkgs), so no container daemon is needed.
+
+## What it serves
+
+By default (`--library auto`) the Creative Commons library: 11 tracks by three
+artists on three releases, CC BY 3.0, from archive.org netlabels (about 72 MB):
+
+| Artist | Album | Tracks |
+|---|---|---|
+| Nicolas Falcon | Nicolas Falcon (2011) | 7 |
+| Alexandr Katar | Click EP (2008) | 3 |
+| Growsound | Wet Highway (2010) | 1 |
+
+Every file is pinned by URL and sha256 in `scripts/test-library/manifest.tsv`,
+downloaded once into `~/.cache/hypodj-test-library` (outside the repo; override
+with `HYPODJ_TEST_LIBRARY_CACHE`) and verified on every start. The audio is
+copied untouched; only the tags are rewritten from the manifest, and each
+release's artwork becomes its `cover.*`. `scripts/test-library/ATTRIBUTION` is
+copied into the library as `ATTRIBUTION.txt`. No audio is committed to git.
+
+When the download fails (no network, archive.org down, a digest mismatch), the
+script serves the synthetic library instead and says so: 12 generated sine tones
+over three artists ("Synthetic Sine Ensemble", "Synthetic Tone Collective",
+"Synthetic Drone Unit") with gradient covers, made by ffmpeg in a second. Force
+either with `--library cc` (fail rather than fall back) or `--library synthetic`
+(never touch the network), or `TEST_NAVIDROME_LIBRARY`. The env file's
+`TEST_NAVIDROME_LIBRARY` records which one was served.
+
+Good search terms: `falcon`, `click`, `highway` (cc) or `synthetic`, `tone`
+(synthetic).
+
+## The env file
+
+`start` prints its path; `run` exports it into the command's environment. Values
+are single-quoted literals, so it can be sourced, or read with `grep`/`cut`:
+
+| Variable | Meaning |
+|---|---|
+| `TEST_NAVIDROME_URL` | `http://127.0.0.1:<port>` |
+| `TEST_NAVIDROME_USER` | `admin` |
+| `TEST_NAVIDROME_PASSWORD_FILE` | 0600 file holding the generated password |
+| `TEST_NAVIDROME_HYPODJ_SERVER` | 0600 TOML with the `[server]` block for a hypodj config |
+| `TEST_NAVIDROME_LIBRARY` | `cc` or `synthetic` |
+| `TEST_NAVIDROME_TRACKS` | tracks the scan saw |
+| `TEST_NAVIDROME_DIR`, `TEST_NAVIDROME_PID`, `TEST_NAVIDROME_ENV` | for teardown |
+
+The port is free and random unless `TEST_NAVIDROME_PORT` names one. `stop`,
+`status` and `api` act on the last `start` (a pointer in `$XDG_RUNTIME_DIR`), or
+on the env file given as an argument or in `TEST_NAVIDROME_ENV`.
+
+## A silent hypodj against it
+
+Append your own sections to the server block; keep audio null, MPRIS off, the
+store off and the port away from 6600:
+
+```
+scripts/test-navidrome.sh run -- bash -c '
+  t=$(mktemp -d); cp "$TEST_NAVIDROME_HYPODJ_SERVER" "$t/config.toml"
+  printf "[mpd]\nbind = \"127.0.0.1:6731\"\n[mpris]\nenable = false\n[store]\nenable = false\n" >>"$t/config.toml"
+  env -i PATH="$PATH" HOME="$t" HYPODJ_AUDIO=null STATE_DIRECTORY="$t" hypodj "$t/config.toml" &
+  sleep 3; MPD_PORT=6731 djc status; MPD_PORT=6731 djc search falcon
+  kill %1; wait; rm -rf "$t"'
+```
+
+## Uses
+
+- **Screenshots.** `scripts/djgui-screens.sh` takes its server from the env file
+  when `TEST_NAVIDROME_ENV` is set (it exports itself under `run`):
+  `scripts/test-navidrome.sh run -- scripts/djgui-screens.sh <dj-gui> <hypodj>`.
+  The Deck, Albums and Find views then show real covers, titles and durations
+  that anyone may publish with the attribution.
+- **Usability journeys** (`usability/`): start once, point the journey's
+  throwaway daemon at `TEST_NAVIDROME_HYPODJ_SERVER`, stop at the end.
+- **CI**: `nix run .#test-navidrome -- run --library synthetic -- <test>` needs no
+  network beyond the nix store and no secrets. Use `--library auto` where a
+  download is allowed and the runner caches `~/.cache/hypodj-test-library`.
+
+## Safety guarantees
+
+- **Localhost only.** Navidrome binds `127.0.0.1` (`ND_ADDRESS`); nothing listens
+  on another interface.
+- **Nothing phones out.** `ND_ENABLEEXTERNALSERVICES=false` (Navidrome 0.62's
+  master switch: Insights, Last.fm, Deezer, ListenBrainz, agents, the online login
+  background) plus each of those switched off explicitly, and Gravatar, external
+  M3U album art, sharing, plugins, jukebox and Prometheus off; artist and cover
+  art come from local files only. Navidrome runs under `env -i`, so no token,
+  proxy or API key from the caller's environment reaches it. The only outbound
+  traffic is the script's own download of the pinned files from archive.org.
+- **No scrobble reaches anyone.** hypodj's scrobbles go to this Navidrome, which
+  has no Last.fm or ListenBrainz link and no way to forward them; they die with
+  its database at `stop`.
+- **Throwaway credentials.** The admin password is 24 random bytes generated at
+  start, written to a 0600 file and never printed or passed on a command line;
+  it is deleted with everything else.
+- **Nothing left behind.** Database, cache, music folder, logs and password live
+  in one `mktemp -d` dir that `stop` (and `run`, always) deletes along with the
+  pointer file. Only the download cache persists, by design.
