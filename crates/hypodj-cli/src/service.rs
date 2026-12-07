@@ -989,10 +989,14 @@ pub fn install(ctx: &Ctx, r: &mut dyn Runner, opts: &Opts) -> Report {
     rep.owned = Some(true);
     let after = query(ctx, r, &path);
     fill_state(&mut rep, &after);
-    rep.message = format!(
-        "installed{}.{config_note}",
-        if start { " and started" } else { " and enabled; it starts at your next login" }
-    );
+    rep.message = if !start {
+        format!("installed and enabled; it starts at your next login.{config_note}")
+    } else if rep.config_exists {
+        "installed and started.".into()
+    } else {
+        // The manager accepted the start, but the daemon exits without its config.
+        format!("installed and enabled.{config_note}")
+    };
     rep
 }
 
@@ -1046,7 +1050,10 @@ pub fn uninstall(ctx: &Ctx, r: &mut dyn Runner, opts: &Opts) -> Report {
     rep.enabled = Some(false);
     rep.active = Some(false);
     rep.pid = None;
-    rep.message = "stopped, disabled and removed.".into();
+    rep.message = match ctx.platform {
+        Platform::Systemd => "stopped, disabled and removed.".into(),
+        Platform::Launchd => "stopped and removed.".into(),
+    };
     rep
 }
 
