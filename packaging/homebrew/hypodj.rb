@@ -18,8 +18,9 @@ class Hypodj < Formula
     bins = %w[hypodj djc dj dj-gui dj-mcp]
     system "cargo", "build", "--locked", "--release", *bins.flat_map { |b| ["--bin", b] }
     bins.each { |b| bin.install "target/release/#{b}" }
-    generate_completions_from_executable(bin/"djc", "--completions", shells: [:fish], shell_parameter_format: :none)
-    (fish_completion/"dj.fish").write Utils.safe_popen_read(bin/"dj", "--completions", "fish")
+    %w[djc dj].each do |b|
+      (fish_completion/"#{b}.fish").write Utils.safe_popen_read(bin/b, "--completions", "fish")
+    end
     pkgshare.install "packaging/config.toml.example"
   end
 

@@ -51,7 +51,13 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - name: Build
-        run: cargo build --locked --release $BINS
+        # libmpv2-sys links a bare -lmpv with no search path; point the linker
+        # at Homebrew's lib dir. The deployment target matches the Homebrew
+        # bottles that get bundled, which are built for macOS 15.
+        run: |
+          echo "LIBRARY_PATH=$(brew --prefix)/lib" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
+          LIBRARY_PATH="$(brew --prefix)/lib" MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --locked --release $BINS
       - name: Unit tests (hypodj-core, offline, null audio)
         run: cargo test --locked --release -p hypodj-core
       - name: Stage
