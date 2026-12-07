@@ -1,0 +1,133 @@
+//! The stable failure vocabulary: one code string and one exit code per way setup
+//! can fail. An agent branches on these, so they never change meaning; a new way to
+//! fail gets a new code.
+
+use serde::Serialize;
+
+/// Why setup (or `--check`) did not arm. The `as_str` form is the JSON `error.code`
+/// and the exit code is the process status `djc setup` ends with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// A flag or an answer is malformed (bad URL, empty user, bad bind address).
+    InvalidInput,
+    /// A config is already there and `--replace` was not given.
+    ConfigExists,
+    /// The chosen secret store cannot hold the password (no keyring reachable,
+    /// keyring locked, the password file cannot be written).
+    SecretStore,
+    /// The config file (or its directory) could not be written.
+    WriteFailed,
+    /// `--check` found no config to check.
+    NoConfig,
+    /// `--check` found a config but could not resolve its password.
+    PasswordUnresolved,
+    /// Nothing answered at the URL (DNS, refused, timeout).
+    Unreachable,
+    /// Something answered but the TLS handshake or certificate was refused.
+    Tls,
+    /// The server is a Subsonic server and rejected the username or password.
+    AuthFailed,
+    /// Something answered, but not as a Subsonic server.
+    NotSubsonic,
+    /// The server's Subsonic API predates token authentication (1.13.0).
+    TooOld,
+    /// The server does not accept salted-token sign-in for this account.
+    AuthUnsupported,
+    /// The server answered as Subsonic but failed in a way none of the above names.
+    ServerError,
+}
+
+impl ErrorCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ErrorCode::InvalidInput => "invalid_input",
+            ErrorCode::ConfigExists => "config_exists",
+            ErrorCode::SecretStore => "secret_store",
+            ErrorCode::WriteFailed => "write_failed",
+            ErrorCode::NoConfig => "no_config",
+            ErrorCode::PasswordUnresolved => "password_unresolved",
+            ErrorCode::Unreachable => "unreachable",
+            ErrorCode::Tls => "tls",
+            ErrorCode::AuthFailed => "auth_failed",
+            ErrorCode::NotSubsonic => "not_subsonic",
+            ErrorCode::TooOld => "too_old",
+            ErrorCode::AuthUnsupported => "auth_unsupported",
+            ErrorCode::ServerError => "server_error",
+        }
+    }
+
+    /// The process exit status. 0 is success, 1 is an unexpected internal failure,
+    /// 2 is a usage error the CLI parser raises before this crate is reached.
+    /// Local refusals are 3..=9, server-side ones 10..=19.
+    pub fn exit_code(self) -> i32 {
+        match self {
+            ErrorCode::InvalidInput => 2,
+            ErrorCode::ConfigExists => 3,
+            ErrorCode::SecretStore => 4,
+            ErrorCode::WriteFailed => 5,
+            ErrorCode::NoConfig => 6,
+            ErrorCode::PasswordUnresolved => 7,
+            ErrorCode::Unreachable => 10,
+            ErrorCode::Tls => 11,
+            ErrorCode::AuthFailed => 12,
+            ErrorCode::NotSubsonic => 13,
+            ErrorCode::TooOld => 14,
+            ErrorCode::AuthUnsupported => 15,
+            ErrorCode::ServerError => 16,
+        }
+    }
+
+    /// Every code, for the documentation table and its test.
+    pub const ALL: [ErrorCode; 13] = [
+        ErrorCode::InvalidInput,
+        ErrorCode::ConfigExists,
+        ErrorCode::SecretStore,
+        ErrorCode::WriteFailed,
+        ErrorCode::NoConfig,
+        ErrorCode::PasswordUnresolved,
+        ErrorCode::Unreachable,
+        ErrorCode::Tls,
+        ErrorCode::AuthFailed,
+        ErrorCode::NotSubsonic,
+        ErrorCode::TooOld,
+        ErrorCode::AuthUnsupported,
+        ErrorCode::ServerError,
+    ];
+}
+
+/// A refusal: the stable code plus the one human sentence every front shows verbatim.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct SetupError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl SetupError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self { code, message: message.into() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_and_exit_statuses_are_distinct_and_never_collide_with_success_or_usage() {
+        let mut names = std::collections::HashSet::new();
+        let mut exits = std::collections::HashSet::new();
+        for c in ErrorCode::ALL {
+            assert!(names.insert(c.as_str()), "duplicate code {}", c.as_str());
+            // invalid_input deliberately shares 2 with the parser's usage error: both
+            // mean "what you typed is wrong", and an agent treats them the same.
+            if c != ErrorCode::InvalidInput {
+                assert!(exits.insert(c.exit_code()), "duplicate exit {}", c.exit_code());
+                assert!(c.exit_code() > 2);
+            }
+            // The serde name and as_str agree, so JSON and text never disagree.
+            assert_eq!(serde_json::to_value(c).unwrap(), serde_json::json!(c.as_str()));
+        }
+    }
+}

@@ -18,6 +18,10 @@ schemars = { version = "0.8", optional = true }
 # The ONE implementation of `plan add` DSL value quoting. Zero deps, no libmpv, so
 # an out-of-process producer of a `plan add` line quotes identically to the echo.
 hypodj-dsl = { path = "../hypodj-dsl" }
+# The server password's resolution (plain, password_file, OS keyring) and its
+# refusal sentences: the SAME code `djc setup --check` runs, so the daemon and
+# setup can never disagree on where a password lives. libmpv-free by contract.
+hypodj-setup = { path = "../hypodj-setup" }
 tokio.workspace = true
 serde.workspace = true
 toml.workspace = true

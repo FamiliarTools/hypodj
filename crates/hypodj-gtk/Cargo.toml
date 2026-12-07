@@ -15,6 +15,8 @@ path = "src/main.rs"
 [dependencies]
 hypodj-client = { path = "../hypodj-client" }
 hypodj-app = { path = "../hypodj-app" }
+# The first-run window: the onboarding core shared with djc, dj-gui and djq.
+hypodj-setup = { path = "../hypodj-setup" }
 hypodj-style = { path = "../hypodj-style" }
 gtk = { package = "gtk4", version = "0.11", features = ["v4_16"] }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_6"] }

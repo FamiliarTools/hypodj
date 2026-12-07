@@ -78,6 +78,18 @@ pub fn activate(app: &adw::Application) {
     gtk::Window::set_default_icon_name("hypodj");
     let env = Env { get: &|k| std::env::var(k).ok() };
     let (host, port) = config::resolve(None, None, &env);
+    // First run (no daemon, no config): the setup window, then the player once the
+    // daemon answers. The same rule and core as `djc setup` and dj-gui.
+    if let Some(cfg) = hypodj_setup::first_run_target(&host, port) {
+        let app2 = app.clone();
+        let (h, p) = (host.clone(), port);
+        crate::setup::present(app, cfg, host, port, move || open_player(&app2, h.clone(), p));
+        return;
+    }
+    open_player(app, host, port);
+}
+
+fn open_player(app: &adw::Application, host: String, port: u16) {
     let (out_tx, out_rx) = async_channel::unbounded::<Msg>();
     let handles = worker::spawn(host, port, out_tx);
 

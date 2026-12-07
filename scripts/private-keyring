@@ -1,0 +1,47 @@
+#!/usr/bin/env nix-shell
+#! nix-shell -i bash -p bash coreutils dbus gnome-keyring
+# PRIVATE KEYRING: run one command inside a throwaway D-Bus session whose only
+# Secret Service is a throwaway gnome-keyring-daemon, unlocked with a password
+# generated here and never printed. The real keyring is unreachable by
+# construction: isolation is an allowlist (`env -i`, private HOME, XDG dirs and
+# runtime dir, the private session bus), so a leaked variable fails closed instead
+# of reaching the user's session bus. Everything is torn down on exit.
+#
+# Usage: scripts/private-keyring <command> [args...]
+#   The command sees DBUS_SESSION_BUS_ADDRESS (private), HOME / XDG_* (private),
+#   HYPODJ_PRIVATE_KEYRING=1, plus PATH, NIX_PATH, CARGO_HOME, RUSTC_WRAPPER,
+#   CARGO_TARGET_DIR and any HYPODJ_* / MPD_* variable set by the caller. No
+#   DISPLAY, no WAYLAND_DISPLAY.
+#   HYPODJ_KEYRING=none starts the same private session WITHOUT a Secret Service,
+#   to prove the "no keyring" fallback.
+set -euo pipefail
+[ "$#" -ge 1 ] || { echo "usage: $0 <command> [args...]" >&2; exit 2; }
+priv="$(mktemp -d /tmp/hypodj-keyring.XXXXXX)"
+mkdir -p "$priv/run" "$priv/home" "$priv/config" "$priv/data" "$priv/cache"
+chmod 700 "$priv" "$priv/run"
+trap 'rm -rf "$priv"' EXIT
+
+keep=(PATH="$PATH" HOME="$priv/home" XDG_RUNTIME_DIR="$priv/run"
+  XDG_CONFIG_HOME="$priv/config" XDG_DATA_HOME="$priv/data" XDG_CACHE_HOME="$priv/cache"
+  HYPODJ_PRIVATE_KEYRING=1 HYPODJ_KEYRING="${HYPODJ_KEYRING:-gnome}" PRIV="$priv")
+for v in NIX_PATH CARGO_HOME RUSTC_WRAPPER CARGO_TARGET_DIR SCCACHE_DIR RUST_LOG; do
+  [ -n "${!v:-}" ] && keep+=("$v=${!v}")
+done
+while IFS='=' read -r k _; do
+  case "$k" in HYPODJ_KEYRING) ;; HYPODJ_* | MPD_*) keep+=("$k=${!k}") ;; esac
+done < <(env)
+
+# Inside the private bus: start and unlock the throwaway keyring, run the command,
+# stop the keyring. dbus-run-session ends the bus (and its activated services).
+inner='
+set -euo pipefail
+if [ "$HYPODJ_KEYRING" != none ]; then
+  pw=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d " \n")
+  # --unlock reads the new login keyring password from stdin; it creates the
+  # keyring under the private XDG_DATA_HOME on first use.
+  printf %s "$pw" | gnome-keyring-daemon --unlock --components=secrets --daemonize >/dev/null
+  unset pw
+fi
+"$@"
+'
+exec env -i "${keep[@]}" dbus-run-session -- bash -c "$inner" private-keyring "$@"

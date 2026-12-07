@@ -36,6 +36,8 @@ hypodj-client = { path = "../hypodj-client" }
 # The offline row rules (server_down / row_active / queue_on_disk) shared with djg and
 # djq. GUI-free: it depends only on hypodj-client.
 hypodj-app = { path = "../hypodj-app" }
+# The first-run pane: the onboarding core shared with `djc setup`, djg and djq.
+hypodj-setup = { path = "../hypodj-setup" }
 hypodj-style = { path = "../hypodj-style", features = ["ratatui"] }
 hypodj-nl = { path = "../hypodj-nl", optional = true, default-features = false, features = ["cc"] }
 ratatui.workspace = true
@@ -47,3 +49,9 @@ thiserror.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 # poll(2) for the single-threaded, deadline-bounded OSC 11 stdin read (album_color).
 libc = "0.2"
+
+[dev-dependencies]
+# The parity test drives `djc setup` and this pane against the same fake server
+# and in-memory keyring, and asserts the same config and secret.
+hypodj-setup = { path = "../hypodj-setup", features = ["testing"] }
+hypodj-cli = { path = "../hypodj-cli" }

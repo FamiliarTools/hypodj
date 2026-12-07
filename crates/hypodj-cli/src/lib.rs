@@ -10,6 +10,7 @@ mod journal;
 mod pls;
 mod render;
 mod service;
+pub mod setup;
 mod stations;
 mod store;
 mod support;
@@ -27,6 +28,8 @@ djc - hypodj jukebox
 USAGE:
   djc                     show the now-playing card
   djc now | status        show the now-playing card
+  djc setup               connect hypodj to your music server (first run;
+                           djc setup --help for the flags an agent uses)
   djc queue               list the queue
   djc play | pause | stop playback control
   djc next | prev         skip / go back (also \"next song\", \"skip this\")
@@ -148,6 +151,11 @@ pub fn main_as(prog: &str) {
             }
         }
         return;
+    }
+    // `setup` owns its own flags (--url, --user, ...), its JSON and its exit codes,
+    // and must work with no daemon at all: it is how the first daemon gets a config.
+    if raw.first().is_some_and(|a| a == "setup") {
+        std::process::exit(setup::main(&raw[1..]));
     }
     match run(raw) {
         Ok(()) => {}

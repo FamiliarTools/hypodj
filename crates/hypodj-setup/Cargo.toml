@@ -1,0 +1,44 @@
+[package]
+name = "hypodj-setup"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# The ONE onboarding core: validate what a new user typed, test the server, plan
+# what will be written, store the password, write the config. Every front (djc,
+# dj-gui, djg, djq) calls this crate, so the resulting config.toml, the keyring
+# entry, the connection test and every refusal sentence are identical across them.
+# The daemon (hypodj-core) uses only `secret::resolve_password` from here.
+#
+# NEVER depends on hypodj-core (which hard-links libmpv): the client bins must stay
+# libmpv-free. Blocking by design (reqwest's blocking client, no async in the API),
+# because every caller is either a plain CLI or a GUI worker thread.
+[dependencies]
+hypodj-style = { path = "../hypodj-style" }
+serde = { workspace = true }
+serde_json = "1"
+toml = { workspace = true }
+thiserror = { workspace = true }
+url = { workspace = true }
+# The same reqwest 0.13 + rustls the daemon already resolves (zero new TLS stack);
+# `blocking` adds only the sync facade over the tokio client it already pulls.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "blocking"] }
+# Subsonic token auth: md5(password + salt). Both already in Cargo.lock.
+md-5 = "0.10"
+getrandom = "0.3"
+# The OS keyring: Secret Service on Linux (pure-Rust zbus 4, the same zbus the
+# daemon's MPRIS already resolves), Keychain on macOS. MIT OR Apache-2.0, which
+# FSL-1.1-MIT may depend on. 3.x, not 4.x: 4.x needs rustc 1.88 (the workspace
+# floor is 1.85) and moves to zbus 5, a second D-Bus stack in the graph.
+keyring = { version = "3.6", default-features = false, features = ["apple-native", "async-secret-service", "tokio", "crypto-rust"] }
+
+[features]
+# `testing`: the in-process fake Subsonic server, for the parity tests in the
+# fronts. Never in a shipped build.
+testing = []
+
+[dev-dependencies]
+# Only for the private-keyring test that calls the keyring from inside a runtime,
+# the way the daemon does.
+tokio = { workspace = true }
