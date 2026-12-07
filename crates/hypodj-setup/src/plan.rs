@@ -86,11 +86,9 @@ pub struct Plan {
     /// Set when the MPD bind is reachable from other machines.
     pub mpd_note: Option<String>,
     pub store: StorePlan,
-    /// The file store's file already exists and is setup's own: the replaced
-    /// config's password file, or a leftover next to a missing config (apply
-    /// wrote the password then failed to write the config). Apply overwrites it
-    /// and the echo says so. Any other existing file there is a blocker: setup
-    /// never replaces a file it did not write.
+    /// The file store's file already exists and is the replaced config's own
+    /// password file, so apply overwrites it (and the echo says so). Any other
+    /// existing file there is a blocker: setup never replaces a file it did not write.
     pub replaces_secret_file: bool,
     /// The replaced config's password file, when the new config no longer uses it.
     pub stale_secret: Option<StaleSecret>,
@@ -314,11 +312,6 @@ pub fn prepare(req: &SetupRequest, keyring: &dyn SecretBackend) -> Result<Plan, 
     if let StorePlan::File { path, .. } = &store {
         if path.symlink_metadata().is_ok() {
             if old_secret.as_deref() == Some(path.as_path()) {
-                replaces_secret_file = true;
-            } else if !config_exists {
-                // A previous apply stored the password, then failed to write the
-                // config. The file sits at the name setup itself would write, next
-                // to a config that is not there, so it is setup's own.
                 replaces_secret_file = true;
             } else {
                 blocker.get_or_insert_with(|| {
@@ -1018,23 +1011,6 @@ bind = "127.0.0.1:6600"
         assert_eq!(j["lines"], serde_json::json!(e.spoken().lines));
         assert!(j["config_path"].as_str().unwrap().ends_with("hypodj/config.toml"));
         assert!(!j.to_string().contains("right"), "the password never reaches the JSON");
-    }
-
-    #[test]
-    fn a_leftover_password_file_beside_a_missing_config_is_setups_own() {
-        let Some(srv) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
-        let d = tmpdir("leftover");
-        let r = req(&srv.url(), &d, StoreChoice::File);
-        let pw = crate::paths::password_file_for(&r.config_path);
-        std::fs::create_dir_all(pw.parent().unwrap()).unwrap();
-        std::fs::write(&pw, "old-leftover").unwrap();
-        let plan = prepare(&r, &MemKeyring::default()).unwrap();
-        assert!(plan.replaces_secret_file, "a leftover at setup's own name must be replaceable");
-        assert!(plan.armable(), "{:?}", plan.blocker);
-        apply(&plan, &r.password, &MemKeyring::default()).unwrap();
-        assert!(r.config_path.exists());
-        assert_eq!(std::fs::read_to_string(&pw).unwrap(), "right");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
