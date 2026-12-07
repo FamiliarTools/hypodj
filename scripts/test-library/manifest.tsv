@@ -1,0 +1,18 @@
+# HypoDJ test library: CC BY 3.0 recordings from archive.org netlabels, pinned by sha256.
+# Columns (tab separated): kind sha256 url artist album year track title genre licence
+# kind is track or cover; a cover row names its album and leaves track/title/genre as '-'.
+# Audio is never committed: scripts/test-navidrome.sh downloads it into ~/.cache/hypodj-test-library.
+cover	f77e1aff6aee451f29eee66d259a45203ca3c4e9c203bbf3e85374969fa45d10	https://archive.org/download/NicolasFalcon-NicolasFalconaaahh011/nicolas_falcon_front.jpg	Nicolas Falcon	Nicolas Falcon	2011	-	-	-	CC-BY-3.0
+track	652a6457395dd5ca79d41805d3c6e4dac1b6af6ca0666f663ba480c84164f32c	https://archive.org/download/NicolasFalcon-NicolasFalconaaahh011/01ReliableSource.mp3	Nicolas Falcon	Nicolas Falcon	2011	1	Reliable Source	Indie	CC-BY-3.0
+track	fc6bf2c5f2b02483436d437ca6f844e34f55eee68b7596eb76abc45c89114e07	https://archive.org/download/NicolasFalcon-NicolasFalconaaahh011/02TallOakTree.mp3	Nicolas Falcon	Nicolas Falcon	2011	2	Tall Oak Tree	Indie	CC-BY-3.0
+track	df9b513bd7f7d75234eca27dfcddc9c7e05c366e1b6da3fba9668cb524f2ff3c	https://archive.org/download/NicolasFalcon-NicolasFalconaaahh011/03AThousandTimes.mp3	Nicolas Falcon	Nicolas Falcon	2011	3	A Thousand Times	Indie	CC-BY-3.0
+track	26a923ca3fbca6deaa583d8f137a0e4b8ae0d71a6ce75a759dbcd59b28eea114	https://archive.org/download/NicolasFalcon-NicolasFalconaaahh011/05IPromise.mp3	Nicolas Falcon	Nicolas Falcon	2011	5	I Promise	Indie	CC-BY-3.0
+track	e8a679cab720d9be3b86960d911bca591fe3188a3b3fba0c1e72cc5b4b93f024	https://archive.org/download/NicolasFalcon-NicolasFalconaaahh011/07DontApologize.mp3	Nicolas Falcon	Nicolas Falcon	2011	7	Don't Apologize	Indie	CC-BY-3.0
+track	5d5ee33722126f4b75dab52dad962c71f4141e8e2685617ca8aaf23e5631557f	https://archive.org/download/NicolasFalcon-NicolasFalconaaahh011/08RealityToMe.mp3	Nicolas Falcon	Nicolas Falcon	2011	8	Reality to Me	Indie	CC-BY-3.0
+track	7c6557e107524d7ec6de986283ac3686dca05fc3c024afd3cb1c356345451b5a	https://archive.org/download/NicolasFalcon-NicolasFalconaaahh011/09WhatIKnowAboutYou.mp3	Nicolas Falcon	Nicolas Falcon	2011	9	What I Know About You	Indie	CC-BY-3.0
+cover	2f61b6be7a6f578d28273b72b0dc48d9ee81c2b382c87091475d4cc26c755ccc	https://archive.org/download/prak002/prak002.jpg	Alexandr Katar	Click EP	2008	-	-	-	CC-BY-3.0
+track	4c7222ed8e520f05140e5945cfdc771cf72d0ea23643a9a320e5307191dc1b12	https://archive.org/download/prak002/prak002-01_-_Alexandr_Katar_-_Click.mp3	Alexandr Katar	Click EP	2008	1	Click	Tech House	CC-BY-3.0
+track	6c9acb1ea9e513d870da84b8e274cc1d45dea3bab1d51a4a1bc27168161e8b44	https://archive.org/download/prak002/prak002-02_-_Alexandr_Katar_-_Ebasta_Click.mp3	Alexandr Katar	Click EP	2008	2	Ebasta Click	Tech House	CC-BY-3.0
+track	82054a5baf156e534ef8f7a16d9e2e52361f628df7bf4e59f5bf8bea3ae6c31a	https://archive.org/download/prak002/prak002-03_-_Alexandr_Katar_-_S.D.__Original_Mix_.mp3	Alexandr Katar	Click EP	2008	3	S.D. (Original Mix)	Electro House	CC-BY-3.0
+cover	581f68f0e62851c0742ab288cd34af6f026291bd2a6f719f6837b278586bc6e3	https://archive.org/download/badpanda006/Growsound-WetHighway.png	Growsound	Wet Highway	2010	-	-	-	CC-BY-3.0
+track	188deb3749366b0072cdcbfa93416c23f09a44fcf00e21dcb33f0c7ac80c467b	https://archive.org/download/badpanda006/Growsound-WetHighway.mp3	Growsound	Wet Highway	2010	1	Wet Highway	Electronic	CC-BY-3.0

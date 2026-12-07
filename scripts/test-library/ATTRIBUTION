@@ -1,0 +1,41 @@
+HypoDJ test library - attribution
+
+These recordings are used, unmodified in their audio, as a local test library for
+HypoDJ screenshots, journeys and CI. They are downloaded at run time from the
+Internet Archive and are never committed to the HypoDJ repository. The test
+script rewrites only the tags (artist, album, title, track, year, genre and a
+comment naming the licence and source) and places the release artwork as the
+album cover. All three releases are licensed under Creative Commons Attribution
+3.0 Unported (CC BY 3.0): https://creativecommons.org/licenses/by/3.0/
+
+Nicolas Falcon - "Nicolas Falcon" (aaahh records, aaahh011, 2011)
+  Licence: CC BY 3.0
+  Source:  https://archive.org/details/NicolasFalcon-NicolasFalconaaahh011
+  Tracks:  1 Reliable Source
+           2 Tall Oak Tree
+           3 A Thousand Times
+           5 I Promise
+           7 Don't Apologize
+           8 Reality to Me
+           9 What I Know About You
+  Cover:   nicolas_falcon_front.jpg from the same item
+
+Alexandr Katar - "Click EP" (Prakteek Sound, prak002, 2008)
+  Licence: CC BY 3.0
+  Source:  https://archive.org/details/prak002
+  Tracks:  1 Click
+           2 Ebasta Click
+           3 S.D. (Original Mix)
+  Cover:   prak002.jpg from the same item
+
+Growsound - "Wet Highway" (Bad Panda Records, BadPanda006, 2010)
+  Licence: CC BY 3.0
+  Source:  https://archive.org/details/badpanda006
+  Tracks:  1 Wet Highway
+  Cover:   Growsound-WetHighway.png from the same item
+
+The exact files and their sha256 digests are pinned in manifest.tsv.
+
+The offline fallback library ("HypoDJ Synthetic ...") is generated sine tones
+and gradient images made by ffmpeg at run time; it contains no recordings and
+needs no attribution.
