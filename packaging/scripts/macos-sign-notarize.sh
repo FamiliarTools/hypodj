@@ -7,14 +7,16 @@
 #
 #   macos-sign-notarize.sh <path>...
 #
-# ENTITLEMENTS=<plist> (optional) is applied to executables, not libraries.
+# ENTITLEMENTS=<plist> (optional) is applied only to the executables named in
+# ENTITLED_BINS (default "hypodj djq": the ones that run a JIT), never to
+# libraries or the other clients.
 #
 # Run it on single-user machines only (hosted runners are): the keychain and
 # .p12 passwords are passed to `security` as arguments.
 #
 # Each <path> is a staged directory (every Mach-O inside is signed, then the
 # directory is zipped and notarised; tarballs cannot be stapled), a .app
-# (signed deep, notarised, stapled) or a .dmg (signed, notarised, stapled).
+# (signed inside-out, notarised, stapled) or a .dmg (signed, notarised, stapled).
 # Sign a .app before building the .dmg from it, then pass the .dmg.
 #
 # Environment (all six, or the script skips):
@@ -30,7 +32,7 @@ set -euo pipefail
 missing=""
 for v in MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD MACOS_SIGN_IDENTITY \
          NOTARY_KEY_P8_BASE64 NOTARY_KEY_ID NOTARY_ISSUER_ID; do
-  [ -n "${!v:-}" ] || missing="$missing $v"
+  if [ -z "${!v:-}" ]; then missing="$missing $v"; fi
 done
 if [ -n "$missing" ]; then
   echo "signing skipped (not set:$missing); artefacts stay ad hoc signed"
@@ -40,7 +42,12 @@ fi
 tmp=$(mktemp -d)
 keychain="$tmp/sign.keychain-db"
 kc_pass=$(openssl rand -hex 24)
+existing=()
 cleanup() {
+  # Put the user's keychain search list back as it was.
+  if [ ${#existing[@]} -gt 0 ]; then
+    security list-keychains -d user -s "${existing[@]}" >/dev/null 2>&1 || true
+  fi
   security delete-keychain "$keychain" >/dev/null 2>&1 || true
   rm -rf "$tmp"
 }
@@ -57,21 +64,27 @@ security unlock-keychain -p "$kc_pass" "$keychain"
 security import "$tmp/cert.p12" -k "$keychain" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign >/dev/null
 security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_pass" "$keychain" >/dev/null
 # Search this keychain first, keeping the existing ones.
-existing=()
 while IFS= read -r k; do
   k=$(printf '%s' "$k" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')
-  [ -n "$k" ] && existing+=("$k")
+  if [ -n "$k" ]; then existing+=("$k"); fi
 done < <(security list-keychains -d user)
 security list-keychains -d user -s "$keychain" ${existing[@]+"${existing[@]}"}
 
-ent=()
-[ -n "${ENTITLEMENTS:-}" ] && ent=(--entitlements "$ENTITLEMENTS")
+entitled=" ${ENTITLED_BINS:-hypodj djq} "
 
 sign() {
   codesign --force --options runtime --timestamp --keychain "$keychain" \
     --sign "$MACOS_SIGN_IDENTITY" "$@"
 }
-sign_exe() { sign ${ent[@]+"${ent[@]}"} "$@"; }
+sign_exe() {
+  local target=$1 name
+  name=$(basename "$target"); name=${name%.app}
+  if [ "$name" = HypoDJ ]; then name=djq; fi
+  case "$entitled" in
+    *" $name "*) if [ -n "${ENTITLEMENTS:-}" ]; then sign --entitlements "$ENTITLEMENTS" "$target"; return; fi ;;
+  esac
+  sign "$target"
+}
 # notarytool exits 0 when the wait ends, even for an Invalid submission, so
 # the status is read and anything but Accepted fails, with Apple's log.
 notarise() {
@@ -91,12 +104,11 @@ notarise() {
 # bundle itself. No --deep: Apple advises against it for Developer ID.
 sign_tree() {
   while IFS= read -r f; do
-    file -b "$f" | grep -q 'Mach-O.*\(dynamically linked shared library\|bundle\)' && sign "$f"
+    if file -b "$f" | grep -Eq 'Mach-O.*(dynamically linked shared library|bundle)'; then sign "$f"; fi
   done < <(find "$1" -type f)
   while IFS= read -r f; do
-    file -b "$f" | grep -q 'Mach-O.*executable' && sign_exe "$f"
+    if file -b "$f" | grep -q 'Mach-O.*executable'; then sign_exe "$f"; fi
   done < <(find "$1" -type f)
-  return 0
 }
 
 for p in "$@"; do
@@ -121,7 +133,7 @@ for p in "$@"; do
       [ -d "$p" ] || { echo "not a directory, .app or .dmg: $p" >&2; exit 2; }
       sign_tree "$p"
       while IFS= read -r f; do
-        file -b "$f" | grep -q 'Mach-O' && codesign --verify --strict "$f"
+        if file -b "$f" | grep -q 'Mach-O'; then codesign --verify --strict "$f"; fi
       done < <(find "$p" -type f)
       ditto -c -k --keepParent "$p" "$tmp/dir.zip"
       notarise "$tmp/dir.zip"
