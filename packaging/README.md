@@ -1,0 +1,79 @@
+# Packaging
+
+How HypoDJ is built for people who do not run Nix, and the conventions any
+Familiar Tools product (Spirivia next) can follow. Nothing here publishes
+anything: CI builds and tests artefacts, people decide what ships.
+
+## What ships where
+
+| Platform | Artefact | Contents |
+| --- | --- | --- |
+| macOS arm64, x86_64 | `hypodj-<ver>-<target>.tar.gz`, Homebrew formula | `hypodj`, `djc`, `dj`, `dj-gui`, `dj-mcp`; libmpv bundled in the tarball; launchd agent |
+| Arch / Omarchy | AUR `hypodj-git` | the same five plus `dj-search-provider`; systemd user unit; desktop entry |
+| Linux x86_64 | `hypodj-<ver>-x86_64-unknown-linux-gnu.tar.gz` | the same five; systemd user unit; needs system libmpv |
+| NixOS | the flake | everything, including `hypodj-mir`, `djg`, `djq` |
+
+Left out on purpose:
+
+- `hypodj-mir` (offline analysis): needs the Essentia extractor and the
+  TensorFlow models. No Arch or Homebrew package exists, and the memory guard
+  reads `/proc`. Nix only.
+- `djg` (GTK4 + libadwaita) and `djq` (Qt 6): later, as separate packages.
+  On macOS `djq` is the realistic desktop app (Qt bundles cleanly with
+  `macdeployqt`; not yet tried in CI); GTK on macOS costs a lot for an app that
+  would not feel native.
+- `probe`, `play-probe`, `graph-eval`, `fuzzy-bench`: developer tools.
+
+## Files
+
+- `stage-hypodj.sh`: puts the binaries and data into the shared layout below.
+- `test-hypodj-headless.sh`: the package test. The binaries load, the daemon
+  answers an MPD `ping`, `HYPODJ_AUDIO=null` throughout. No server, no network,
+  no sound.
+- `scripts/macos-bundle-dylibs.sh`, `scripts/make-tarball.sh`: product-agnostic.
+- `linux/hypodj.service`, `macos/*`: the daemon as a user service. Both set
+  `HYPODJ_AUDIO=device`, because an installed player is meant to be heard; the
+  daemon's own default stays silent.
+- `homebrew/hypodj.rb`: formula for a future `FamiliarTools/homebrew-tap`.
+- `aur/`: PKGBUILDs and the Omarchy menu patch (see `aur/README.md`).
+- `.github/workflows/package.yml`: builds and tests all of the above.
+
+## Conventions for Familiar Tools products
+
+1. **Artefact name**: `<product>-<version>-<rust-target-triple>.tar.gz` plus a
+   `.sha256` beside it. The tarball unpacks into one directory of the same name.
+2. **Layout inside**: `bin/`, `lib/` (macOS bundled dylibs only), `share/`
+   (completions, icons, service files, `doc/<product>/`), `LICENSE*`,
+   `README.md`. The same tree is what `cp -r bin share ~/.local/` installs.
+3. **Daemon as a user service**: systemd `--user` unit on Linux, launchd agent
+   labelled `tech.familiartools.<product>` on macOS, `brew services` via the
+   formula's `service do` block. Config in `~/.config/<product>/`.
+4. **Package names**: AUR `<product>-git` until tags are regular, then
+   `<product>` (source) and optionally `<product>-bin` (from the tarball).
+   Homebrew: one tap, `FamiliarTools/homebrew-tap`, formula `<product>`, and a
+   cask `<product>-app` once there is a signed `.app`.
+5. **Tests in CI are headless and silent**: no display, no speakers, no
+   network beyond package mirrors.
+6. **macOS without a Mac**: GitHub's `macos-15` (arm64) and `macos-15-intel`
+   runners are free on public repos. Intel runners end in August 2027, after
+   which x86_64 builds would need cross-compiling from arm64.
+
+Reuse is by copying `scripts/` and the job shapes in `package.yml`, then
+swapping the stage and test scripts. If a second product adopts them, move the
+scripts and a `workflow_call` workflow into a shared `FamiliarTools/.github`
+repo. Not before: one user is not a pattern.
+
+## macOS: unsigned now, signed later
+
+Today the binaries are ad hoc signed (required on Apple silicon) but not
+notarised. Gatekeeper quarantines anything downloaded by a browser, so users
+run `xattr -dr com.apple.quarantine <dir>` once (in `INSTALL.md`). Homebrew
+builds from source, so the formula is not affected.
+
+Signed and notarised builds need an Apple Developer Program membership (99 USD
+a year). With one, CI adds: a Developer ID Application certificate as a base64
+secret imported into a temporary keychain, `codesign --options runtime
+--timestamp` over every binary and bundled dylib, then `xcrun notarytool submit
+--wait` with an App Store Connect API key (three more secrets). Tarballs cannot
+be stapled; a `.dmg` or `.pkg` can, and the `djq` `.app` should ship as a
+stapled `.dmg`.

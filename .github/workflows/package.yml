@@ -1,0 +1,148 @@
+# Build and test the HypoDJ packages: macOS (arm64 + x86_64) and Linux x86_64
+# tarballs, the AUR PKGBUILD in an Arch container, and the Homebrew formula.
+#
+# Builds artefacts only. It never creates a tag or release, and never publishes
+# to the AUR or a tap. Every test is headless and silent (HYPODJ_AUDIO=null).
+name: package
+
+on:
+  pull_request:
+    paths:
+      - "packaging/**"
+      - ".github/workflows/package.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  HYPODJ_AUDIO: "null"
+  BINS: "--bin hypodj --bin djc --bin dj --bin dj-gui --bin dj-mcp"
+
+jobs:
+  macos:
+    name: macOS ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            arch: x86_64
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Native deps
+        run: brew install mpv dylibbundler pkgconf
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --locked --release $BINS
+      - name: Unit tests (hypodj-core, offline, null audio)
+        run: cargo test --locked --release -p hypodj-core
+      - name: Stage
+        run: echo "STAGE=$(packaging/stage-hypodj.sh ${{ matrix.target }} target/release dist-stage)" >> "$GITHUB_ENV"
+      - name: Bundle dylibs
+        run: packaging/scripts/macos-bundle-dylibs.sh "$STAGE"
+      - name: Test the bundle without Homebrew's mpv
+        run: |
+          brew uninstall --ignore-dependencies mpv
+          packaging/test-hypodj-headless.sh "$STAGE/bin"
+      - name: Tarball
+        run: packaging/scripts/make-tarball.sh "$STAGE" artefacts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hypodj-${{ matrix.target }}
+          path: artefacts/*
+          if-no-files-found: error
+
+  linux:
+    name: Linux x86_64 tarball
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Native deps
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libmpv-dev pkg-config ffmpeg
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --locked --release $BINS
+      - name: Unit tests (hypodj-core, offline, null audio)
+        run: cargo test --locked --release -p hypodj-core
+      - name: Stage
+        run: echo "STAGE=$(packaging/stage-hypodj.sh x86_64-unknown-linux-gnu target/release dist-stage)" >> "$GITHUB_ENV"
+      - name: Headless test
+        run: packaging/test-hypodj-headless.sh "$STAGE/bin"
+      - name: Tarball
+        run: packaging/scripts/make-tarball.sh "$STAGE" artefacts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hypodj-x86_64-unknown-linux-gnu
+          path: artefacts/*
+          if-no-files-found: error
+
+  aur:
+    name: AUR PKGBUILD (Arch container)
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    steps:
+      - name: Arch deps
+        run: pacman -Syu --noconfirm --needed git rust mpv cmake clang namcap
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: makepkg from this commit
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          useradd -m builder
+          work=/home/builder/pkg
+          mkdir -p "$work"
+          cp packaging/aur/hypodj/PKGBUILD packaging/aur/hypodj/hypodj.install "$work/"
+          # Build this checkout, not upstream master.
+          sed -i "s|^source=.*|source=(\"\$pkgname::git+file://$GITHUB_WORKSPACE#commit=$GITHUB_SHA\")|" "$work/PKGBUILD"
+          chown -R builder "$work"
+          chmod -R a+rX "$GITHUB_WORKSPACE"
+          su builder -c "git config --global --add safe.directory '*' && cd $work && makepkg --noconfirm --nodeps"
+      - name: namcap
+        run: |
+          cd /home/builder/pkg
+          namcap PKGBUILD
+          namcap ./*.pkg.tar.zst
+      - name: Install and headless test
+        run: |
+          pacman -U --noconfirm /home/builder/pkg/*.pkg.tar.zst
+          su builder -c "$GITHUB_WORKSPACE/packaging/test-hypodj-headless.sh /usr/bin"
+          systemd-analyze --user verify /usr/lib/systemd/user/hypodj.service || true
+
+  homebrew:
+    name: Homebrew formula (build from source)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Local tap with the formula pointed at this branch
+        run: |
+          brew tap-new --no-git familiartools/local
+          tap="$(brew --repository)/Library/Taps/familiartools/homebrew-local"
+          branch="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
+          sed "s|branch: \"master\"|branch: \"$branch\"|" packaging/homebrew/hypodj.rb > "$tap/Formula/hypodj.rb"
+      - name: brew install --HEAD
+        run: brew install --HEAD --build-from-source familiartools/local/hypodj
+      - name: brew test
+        run: brew test familiartools/local/hypodj
+      - name: Headless test of the installed formula
+        run: packaging/test-hypodj-headless.sh "$(brew --prefix)/bin"

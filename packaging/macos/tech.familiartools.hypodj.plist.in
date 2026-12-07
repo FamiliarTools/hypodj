@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- launchd user agent for the HypoDJ daemon. install-launchd.sh fills in
+     @PREFIX@ and @HOME@ and loads it into ~/Library/LaunchAgents. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>tech.familiartools.hypodj</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@PREFIX@/bin/hypodj</string>
+    <string>@HOME@/.config/hypodj/config.toml</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HYPODJ_AUDIO</key>
+    <string>device</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>StandardErrorPath</key>
+  <string>@HOME@/Library/Logs/hypodj.log</string>
+</dict>
+</plist>
