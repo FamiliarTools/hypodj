@@ -90,6 +90,8 @@ pub struct Plan {
     /// password file, so apply overwrites it (and the echo says so). Any other
     /// existing file there is a blocker: setup never replaces a file it did not write.
     pub replaces_secret_file: bool,
+    /// The replaced config's password file, when the new config no longer uses it.
+    pub stale_secret: Option<StaleSecret>,
     pub connection: Option<ConnectionReport>,
     /// The first reason this plan cannot be applied. `None` = armable.
     pub blocker: Option<SetupError>,
@@ -97,11 +99,25 @@ pub struct Plan {
     pub config_text: String,
 }
 
+/// A password file the replaced config named and the new one does not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StaleSecret {
+    pub path: PathBuf,
+    /// Apply deletes it: setup wrote the old config (its header says so) and the
+    /// file sits next to it. Otherwise it is left in place and the plan says so.
+    pub remove: bool,
+}
+
 /// What apply did.
 #[derive(Debug, Clone, Serialize)]
 pub struct Applied {
     pub plan: Plan,
+    /// What became of the stale password file, as a sentence (None when none).
+    pub stale_note: Option<String>,
 }
+
+/// The first line of every config setup writes: the proof it wrote one.
+const HEADER: &str = "# HypoDJ daemon configuration, written by HypoDJ setup.";
 
 /// `--check`: the connection test against the config already on disk.
 #[derive(Debug, Clone, Serialize)]
@@ -215,7 +231,7 @@ pub fn render_config(url: &str, username: &str, store: &StorePlan, mpd_bind: &st
         ),
     };
     format!(
-        "# HypoDJ daemon configuration, written by HypoDJ setup.\n\
+        "{HEADER}\n\
          {where_}\n\
          # Rerun `djc setup --replace` to change server, user or password;\n\
          # `djc setup --check` tests the connection again.\n\
@@ -311,6 +327,18 @@ pub fn prepare(req: &SetupRequest, keyring: &dyn SecretBackend) -> Result<Plan, 
         }
     }
 
+    let new_file = match &store {
+        StorePlan::File { path, .. } => Some(path.as_path()),
+        StorePlan::Keyring { .. } => None,
+    };
+    let stale_secret = old_secret
+        .filter(|old| Some(old.as_path()) != new_file && old.symlink_metadata().is_ok())
+        .map(|old| {
+            let ours = std::fs::read_to_string(&config_path).is_ok_and(|t| t.starts_with(HEADER));
+            let beside = old.parent() == config_path.parent();
+            StaleSecret { remove: ours && beside, path: old }
+        });
+
     let connection = match test_connection(&url, &username, &req.password) {
         Ok(r) => Some(r),
         Err(e) => {
@@ -333,6 +361,7 @@ pub fn prepare(req: &SetupRequest, keyring: &dyn SecretBackend) -> Result<Plan, 
         mpd_note,
         store,
         replaces_secret_file,
+        stale_secret,
         connection,
         blocker,
         config_text,
@@ -382,6 +411,13 @@ impl Plan {
             if self.config_exists { "replacing the one there" } else { "new" }
         ));
         l.push(self.store_line());
+        if let Some(st) = &self.stale_secret {
+            l.push(if st.remove {
+                format!("remove {}, the old config's password file, which nothing will read", st.path.display())
+            } else {
+                format!("leave {} in place (setup did not write it); nothing will read it", st.path.display())
+            });
+        }
         l.push(format!("serve MPD on {}", self.mpd_bind));
         if let Some(n) = &self.mpd_note {
             l.push(format!("  ({n})"));
@@ -418,6 +454,7 @@ impl Plan {
             "mpd_note": self.mpd_note,
             "secret_store": self.store,
             "replaces_secret_file": self.replaces_secret_file,
+            "stale_secret": self.stale_secret,
             "connection": self.connection,
             "error": self.blocker.as_ref().map(error_json),
             "lines": spoken.lines,
@@ -465,10 +502,17 @@ fn applied_spoken(plan: &Plan) -> Spoken {
 
 impl Applied {
     pub fn spoken(&self) -> Spoken {
-        applied_spoken(&self.plan)
+        let mut s = applied_spoken(&self.plan);
+        if let Some(n) = &self.stale_note {
+            // After what was stored, before the start hint.
+            s.lines.insert(2, n.clone());
+        }
+        s
     }
     pub fn json(&self) -> serde_json::Value {
-        self.plan.json("apply", true)
+        let mut j = self.plan.json("apply", true);
+        j["lines"] = serde_json::json!(self.spoken().lines);
+        j
     }
 }
 
@@ -515,7 +559,17 @@ pub fn apply(plan: &Plan, password: &Password, keyring: &dyn SecretBackend) -> R
             format!("stored the password but cannot write {} ({e})", plan.config_path.display()),
         )
     })?;
-    Ok(Applied { plan: plan.clone() })
+    let stale_note = plan.stale_secret.as_ref().map(|st| {
+        if !st.remove {
+            return format!("Left {} in place: setup did not write it, and nothing reads it now.", st.path.display());
+        }
+        match std::fs::remove_file(&st.path) {
+            Ok(()) => format!("Removed {}, the old config's password file.", st.path.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => format!("{} was already gone.", st.path.display()),
+            Err(e) => format!("Could not remove {} ({e}); nothing reads it now, so delete it yourself.", st.path.display()),
+        }
+    });
+    Ok(Applied { plan: plan.clone(), stale_note })
 }
 
 /// Re-run the connection test against the config at `config_path`, resolving the
@@ -808,7 +862,7 @@ bind = "127.0.0.1:6600"
         let keys: Vec<&str> = j.as_object().unwrap().keys().map(String::as_str).collect();
         for k in [
             "schema", "mode", "armed", "armable", "config_path", "config_exists", "replace", "server",
-            "url_note", "mpd_bind", "mpd_note", "secret_store", "replaces_secret_file", "connection", "error", "lines",
+            "url_note", "mpd_bind", "mpd_note", "secret_store", "replaces_secret_file", "stale_secret", "connection", "error", "lines",
         ] {
             assert!(keys.contains(&k), "missing {k}");
         }
@@ -865,6 +919,41 @@ bind = "127.0.0.1:6600"
         assert!(rep.replaces_secret_file);
         assert!(rep.spoken().lines.iter().any(|l| l.contains("replacing the old config's password file")), "{:?}", rep.spoken().lines);
         assert_eq!(rep.json("plan", false)["replaces_secret_file"], true);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `--replace` from the file store to the keyring: the old plaintext file is
+    /// named in the plan and removed on apply (setup wrote it); one setup did not
+    /// write is named and left alone.
+    #[test]
+    fn replace_names_the_stale_password_file_and_removes_only_its_own() {
+        let Some(srv) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
+        let d = tmpdir("stale");
+        let kr = MemKeyring::default();
+        let r = req(&srv.url(), &d, StoreChoice::File);
+        apply(&prepare(&r, &kr).unwrap(), &r.password, &kr).unwrap();
+        let old = d.join("hypodj").join("config.password");
+        assert!(old.exists());
+
+        let to_keyring = SetupRequest { store: StoreChoice::Keyring, replace: true, ..r.clone() };
+        let plan = prepare(&to_keyring, &kr).unwrap();
+        assert_eq!(plan.stale_secret, Some(StaleSecret { path: old.clone(), remove: true }));
+        assert!(plan.spoken().lines.iter().any(|l| l.contains("the old config's password file, which nothing will read")));
+        assert_eq!(plan.json("plan", false)["stale_secret"]["remove"], true);
+        let done = apply(&plan, &r.password, &kr).unwrap();
+        assert!(!old.exists(), "the stale plaintext secret is gone");
+        assert!(done.spoken().lines.iter().any(|l| l.starts_with("Removed ")), "{:?}", done.spoken().lines);
+        assert!(done.json()["lines"].to_string().contains("Removed "));
+
+        // A hand-written config naming a file elsewhere: named, left in place.
+        let mine = d.join("mine.secret");
+        std::fs::write(&mine, "right").unwrap();
+        std::fs::write(&r.config_path, format!("[server]\nurl = \"{}\"\nusername = \"alice\"\npassword_file = \"{}\"\n", srv.url(), mine.display())).unwrap();
+        let plan = prepare(&to_keyring, &kr).unwrap();
+        assert_eq!(plan.stale_secret, Some(StaleSecret { path: mine.clone(), remove: false }));
+        let done = apply(&plan, &r.password, &kr).unwrap();
+        assert!(mine.exists());
+        assert!(done.spoken().lines.iter().any(|l| l.starts_with("Left ")));
         let _ = std::fs::remove_dir_all(&d);
     }
 }
