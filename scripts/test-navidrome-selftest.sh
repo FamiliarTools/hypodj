@@ -27,6 +27,7 @@ case_() {
   while [ "$1" != -- ]; do envs+=("$1"); shift; done
   shift
   local out=$T/$name.out
+  # shellcheck disable=SC2016 # expanded by the inner bash, on purpose
   setsid -w env "${envs[@]}" SCRIPT="$SCRIPT" bash -c '
     trap "echo WRAPPER GOT SIGTERM; exit 99" TERM
     rc=0; "$SCRIPT" start "$@" >/dev/null 2>&1 || rc=$?
@@ -50,7 +51,7 @@ for _ in $(seq 50); do (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && break
 case_ port-busy "TEST_NAVIDROME_PORT=$PORT" -- --library synthetic
 
 # Nothing left behind by the failed starts.
-if ls -d /tmp/hypodj-test-navidrome.* 2>/dev/null | grep -q .; then
+if compgen -G '/tmp/hypodj-test-navidrome.*' >/dev/null; then
   echo "note: /tmp/hypodj-test-navidrome.* dirs exist (another run may own them)"
 fi
-[ "$fail" = 0 ] && echo "PASS" || { echo "FAILED"; exit 1; }
+if [ "$fail" = 0 ]; then echo PASS; else echo FAILED; exit 1; fi
