@@ -394,7 +394,7 @@ mod tests {
     /// same config and the same secret, and speak the same refusal.
     #[test]
     fn djc_and_dj_gui_write_the_same_config_and_the_same_secret() {
-        let srv = FakeServer::start(Mode::Navidrome, "alice", "right");
+        let Some(srv) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
         for (store, choice) in [("keyring", StoreChoice::Keyring), ("file", StoreChoice::File)] {
             let (a, b) = (tmp(&format!("par-cli-{store}")), tmp(&format!("par-tui-{store}")));
             let (kr_a, kr_b) = (MemKeyring::default(), Arc::new(MemKeyring::default()));
@@ -447,7 +447,7 @@ mod tests {
 
     #[test]
     fn a_wrong_password_is_refused_in_the_same_words_and_the_fields_are_kept() {
-        let srv = FakeServer::start(Mode::Navidrome, "alice", "right");
+        let Some(srv) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
         let d = tmp("wrong");
         let kr: Arc<MemKeyring> = Arc::new(MemKeyring::default());
         let mut p = SetupPane::new(under(&d), kr.clone(), "127.0.0.1", 1);
@@ -466,7 +466,7 @@ mod tests {
 
     #[test]
     fn echo_then_yes_writes_and_then_waits_for_the_daemon() {
-        let srv = FakeServer::start(Mode::Navidrome, "alice", "right");
+        let Some(srv) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
         let d = tmp("yes");
         let kr: Arc<MemKeyring> = Arc::new(MemKeyring::default());
         let mut p = SetupPane::new(under(&d), kr.clone(), "127.0.0.1", 1);

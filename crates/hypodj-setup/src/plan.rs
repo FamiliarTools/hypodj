@@ -645,7 +645,7 @@ bind = "127.0.0.1:6600"
 
     #[test]
     fn plan_writes_nothing_and_apply_writes_config_and_keyring() {
-        let srv = FakeServer::start(Mode::Navidrome, "alice", "right");
+        let Some(srv) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
         let d = tmpdir("apply");
         let kr = MemKeyring::default();
         let r = req(&srv.url(), &d, StoreChoice::Auto);
@@ -693,7 +693,7 @@ bind = "127.0.0.1:6600"
 
     #[test]
     fn auto_falls_back_to_a_0600_file_and_says_why() {
-        let srv = FakeServer::start(Mode::Navidrome, "alice", "right");
+        let Some(srv) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
         let d = tmpdir("file");
         let kr = MemKeyring::unavailable("no keyring service is reachable (no session bus)");
         let r = req(&srv.url(), &d, StoreChoice::Auto);
@@ -718,7 +718,7 @@ bind = "127.0.0.1:6600"
 
     #[test]
     fn forcing_the_keyring_without_one_refuses() {
-        let srv = FakeServer::start(Mode::Navidrome, "alice", "right");
+        let Some(srv) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
         let d = tmpdir("forced");
         let kr = MemKeyring::unavailable("the keyring is locked or refused access (x)");
         let plan = prepare(&req(&srv.url(), &d, StoreChoice::Keyring), &kr).unwrap();
@@ -729,7 +729,7 @@ bind = "127.0.0.1:6600"
 
     #[test]
     fn a_failed_sign_in_is_the_blocker_and_refusal_reads_as_a_sentence() {
-        let srv = FakeServer::start(Mode::Navidrome, "alice", "right");
+        let Some(srv) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
         let d = tmpdir("authfail");
         let kr = MemKeyring::default();
         let r = SetupRequest { password: Password::new("wrong"), ..req(&srv.url(), &d, StoreChoice::Auto) };
@@ -748,7 +748,7 @@ bind = "127.0.0.1:6600"
 
     #[test]
     fn plan_json_shape_is_stable() {
-        let srv = FakeServer::start(Mode::Navidrome, "alice", "right");
+        let Some(srv) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
         let d = tmpdir("json");
         let plan = prepare(&req(&srv.url(), &d, StoreChoice::File), &MemKeyring::default()).unwrap();
         let j = plan.json("plan", false);

@@ -289,14 +289,16 @@ mod tests {
         assert_eq!(parse_api_version("x"), None);
     }
 
-    fn run(mode: Mode, pw: &str) -> Result<ConnectionReport, SetupError> {
-        let srv = FakeServer::start(mode, "alice", "right");
-        test_connection(&srv.url(), "alice", &Password::new(pw))
+    /// `None` where the HTTP client cannot start (the certless Nix sandbox).
+    fn run(mode: Mode, pw: &str) -> Option<Result<ConnectionReport, SetupError>> {
+        let srv = FakeServer::start(mode, "alice", "right")?;
+        Some(test_connection(&srv.url(), "alice", &Password::new(pw)))
     }
 
     #[test]
     fn a_good_login_reports_the_server() {
-        let r = run(Mode::Navidrome, "right").unwrap();
+        let Some(r) = run(Mode::Navidrome, "right") else { return };
+        let r = r.unwrap();
         assert_eq!(r.describe(), "Navidrome 0.53.3, Subsonic API 1.16.1, OpenSubsonic");
         assert!(r.api_key_auth);
         assert_eq!(r.music_folders, 2);
@@ -304,6 +306,10 @@ mod tests {
 
     #[test]
     fn each_failure_has_its_own_code() {
+        if !crate::testing::http_client_available() {
+            return;
+        }
+        let run = |m, p| run(m, p).unwrap();
         assert_eq!(run(Mode::Navidrome, "wrong").unwrap_err().code, ErrorCode::AuthFailed);
         assert_eq!(run(Mode::Html, "right").unwrap_err().code, ErrorCode::NotSubsonic);
         assert_eq!(run(Mode::Old, "right").unwrap_err().code, ErrorCode::TooOld);
@@ -316,7 +322,7 @@ mod tests {
 
     #[test]
     fn https_against_a_plain_http_server_is_a_tls_failure_and_never_shows_the_token() {
-        let srv = FakeServer::start(Mode::Navidrome, "alice", "right");
+        let Some(srv) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
         let url = srv.url().replace("http://", "https://");
         let e = test_connection(&url, "alice", &Password::new("right")).unwrap_err();
         assert_eq!(e.code, ErrorCode::Tls, "{}", e.message);
@@ -326,7 +332,8 @@ mod tests {
 
     #[test]
     fn plain_subsonic_without_open_subsonic_still_passes() {
-        let r = run(Mode::PlainSubsonic, "right").unwrap();
+        let Some(r) = run(Mode::PlainSubsonic, "right") else { return };
+        let r = r.unwrap();
         assert_eq!(r.describe(), "Subsonic API 1.15.0");
         assert!(!r.api_key_auth);
         assert_eq!(r.music_folders, 1);

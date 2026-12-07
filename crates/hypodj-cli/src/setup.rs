@@ -428,7 +428,7 @@ mod tests {
 
     #[test]
     fn plan_then_yes_with_json_and_password_env() {
-        let srv = FakeServer::start(Mode::Navidrome, "alice", "right");
+        let Some(srv) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
         let d = tmp("flow");
         let kr = MemKeyring::default();
         let cfg = d.join("hypodj/config.toml");
@@ -466,7 +466,7 @@ mod tests {
 
     #[test]
     fn password_stdin_strips_one_newline_and_a_wrong_password_exits_12() {
-        let srv = FakeServer::start(Mode::Navidrome, "alice", "right");
+        let Some(srv) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
         let d = tmp("stdin");
         let cfg = d.join("config.toml");
         let args = v(&["--url", &srv.url(), "--user", "alice", "--password-stdin", "--config", cfg.to_str().unwrap()]);
