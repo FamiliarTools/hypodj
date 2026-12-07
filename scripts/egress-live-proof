@@ -1,0 +1,240 @@
+#!/usr/bin/env nix-shell
+#! nix-shell -i bash -p bash coreutils gnugrep gawk strace iproute2 util-linux python3 ffmpeg-headless netcat-openbsd
+# LIVE, SILENT proof of egress honesty (drill D4): every third-party path is off in
+# a fresh state, a plain-words ask and an identify attempt are refused with the
+# stated sentence and make no connection, `djc egress enable` echoes and changes
+# nothing without --yes, arms with it, the CLI and the daemon's own `egress`
+# command agree, and disable returns to off. The dj-gui pump drives the same page
+# by keys.
+#
+# It runs ENTIRELY inside a private network namespace that has only loopback
+# (`unshare -rn`, `ip link set lo up`): the test Navidrome, a local stream, the
+# daemon, djc and dj-gui. On top of that the daemon and every djc call run under
+# `strace -f -e trace=connect`, and the proof fails if any of them tried to reach
+# an address that is not loopback or a Unix socket. A fake `claude` and a fake
+# `songrec` sit first on PATH and log any call, so "never spawned" is observed,
+# not assumed.
+#
+# Run from the repo root, inside the devshell, with LD_LIBRARY_PATH unset (the
+# daemon needs the devshell's libmpv):
+#
+#   env -u LD_LIBRARY_PATH nix develop --command scripts/egress-live-proof <target-dir>/debug [outdir]
+#
+# It re-enters itself in the namespace, under scripts/test-navidrome.sh (a
+# throwaway local server, synthetic library) and scripts/private-keyring (private
+# HOME, XDG dirs and D-Bus). The daemon runs with HYPODJ_AUDIO=null, MPRIS off, the
+# store off, on a non-6600 port, and is killed on exit. No secret is printed.
+set -euo pipefail
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+SELF="$HERE/$(basename "${BASH_SOURCE[0]}")"
+unset DISPLAY WAYLAND_DISPLAY LD_LIBRARY_PATH
+
+# Stage 1: enter a network namespace with loopback only.
+if [ "${HYPODJ_EGRESS_NETNS:-}" != 1 ]; then
+  BIN=$(cd "${1:?bin dir (target/debug)}" && pwd)
+  OUT=${2:-$(mktemp -d /tmp/hypodj-egress-proof.XXXXXX)}
+  mkdir -p "$OUT"
+  OUT=$(cd "$OUT" && pwd)
+  exec unshare -rn env HYPODJ_EGRESS_NETNS=1 bash -c '
+    ip link set lo up
+    echo "== network namespace: interfaces"
+    ip -brief addr
+    echo "== routes (none beyond loopback means nothing else is reachable)"
+    ip route; ip -6 route
+    exec "$0" "$@"' "$SELF" "$BIN" "$OUT"
+fi
+
+# Stage 2: start the test server and the private keyring/home around stage 3.
+if [ "${HYPODJ_PRIVATE_KEYRING:-}" != 1 ]; then
+  exec "$HERE/test-navidrome.sh" run --library synthetic -- "$HERE/private-keyring" "$SELF" "$@"
+fi
+
+# Stage 3: the journey.
+BIN=$1
+OUT=$2
+: "${TEST_NAVIDROME_URL:?run under test-navidrome.sh run}"
+export HYPODJ_AUDIO=null
+PORT=${HYPODJ_PROOF_PORT:-6731}
+export MPD_HOST=127.0.0.1 MPD_PORT=$PORT HYPODJ_HOST=127.0.0.1 HYPODJ_PORT=$PORT
+TMP=$(mktemp -d /tmp/hypodj-egress-run.XXXXXX)
+chmod 700 "$TMP"
+export HYPODJ_EGRESS_DIR=$TMP/egress
+DPID= SPID=
+# strace's child is the daemon: stop the daemon itself, then strace follows.
+stop_daemon() {
+  [ -n "$DPID" ] || return 0
+  pkill -TERM -P "$DPID" 2>/dev/null || true
+  for _ in $(seq 1 40); do kill -0 "$DPID" 2>/dev/null || break; sleep 0.25; done
+  kill "$DPID" 2>/dev/null || true
+  wait "$DPID" 2>/dev/null || true
+  DPID=
+}
+cleanup() {
+  stop_daemon
+  [ -n "$SPID" ] && kill "$SPID" 2>/dev/null || true
+  wait 2>/dev/null || true
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+step() { printf '\n== %s\n' "$*"; }
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+# Fakes first on PATH: they only record that they were called.
+mkdir -p "$TMP/fake"
+cat >"$TMP/fake/claude" <<EOF
+#!/usr/bin/env bash
+echo "claude \$*" >>"$TMP/claude-calls"
+[ "\${1:-}" = --version ] && { echo "0.0.0 (fake)"; exit 0; }
+exit 1
+EOF
+cat >"$TMP/fake/songrec" <<EOF
+#!/usr/bin/env bash
+echo "songrec \$*" >>"$TMP/songrec-calls"
+exit 1
+EOF
+chmod +x "$TMP/fake/claude" "$TMP/fake/songrec"
+export PATH="$TMP/fake:$PATH"
+: >"$TMP/claude-calls"
+: >"$TMP/songrec-calls"
+
+# A local stream: ten minutes of a quiet tone, served on loopback.
+mkdir -p "$TMP/www"
+ffmpeg -nostdin -loglevel error -f lavfi -i "sine=frequency=220:duration=600" -b:a 32k "$TMP/www/tone.mp3"
+python3 -u -m http.server --bind 127.0.0.1 --directory "$TMP/www" 0 >"$TMP/http.log" 2>&1 &
+SPID=$!
+for _ in $(seq 1 50); do
+  SPORT=$(grep -o 'port [0-9]*' "$TMP/http.log" | awk '{print $2}' | head -n1) && [ -n "$SPORT" ] && break
+  sleep 0.1
+done
+[ -n "${SPORT:-}" ] || fail "the local stream server did not start"
+STREAM="http://127.0.0.1:$SPORT/tone.mp3"
+
+cat >"$TMP/daemon.toml" <<EOF
+[server]
+url = "$TEST_NAVIDROME_URL"
+username = "$TEST_NAVIDROME_USER"
+password_file = "$TEST_NAVIDROME_PASSWORD_FILE"
+client_name = "hypodj-egress-proof"
+
+[mpd]
+bind = "127.0.0.1:$PORT"
+
+[mpris]
+enable = false
+
+[store]
+enable = false
+
+[recognize]
+interval_secs = 60
+EOF
+
+# Every connect(2) a process makes, for the "nothing left loopback" check.
+traced() { local tag=$1; shift; strace -f -qq -e trace=connect -o "$OUT/strace-$tag.txt" "$@"; }
+
+RUST_LOG=info,hypodj_core::handler=debug traced daemon "$BIN/hypodj" "$TMP/daemon.toml" >"$OUT/daemon.log" 2>&1 &
+DPID=$!
+for _ in $(seq 1 80); do
+  "$BIN/djc" status >/dev/null 2>&1 && break
+  sleep 0.5
+done
+"$BIN/djc" status >/dev/null 2>&1 || { tail -n 30 "$OUT/daemon.log" >&2; fail "daemon did not answer"; }
+mpd() { printf '%s\nclose\n' "$1" | nc -N 127.0.0.1 "$PORT" 2>/dev/null || printf '%s\nclose\n' "$1" | nc -q1 127.0.0.1 "$PORT"; }
+
+step "1. fresh state: djc egress (the daemon's own view)"
+traced djc-status "$BIN/djc" egress | tee "$OUT/1-status.txt"
+traced djc-json "$BIN/djc" egress --json >"$OUT/1-status.json"
+grep -q '"origin":"daemon"' "$OUT/1-status.json" || fail "status did not come from the daemon"
+for id in listenbrainz identify claude stations station-identity; do
+  grep -Eq "^$id +third-party +off " "$OUT/1-status.txt" || fail "$id is not off in a fresh state"
+done
+[ ! -e "$HYPODJ_EGRESS_DIR/egress.toml" ] && echo "no consent file yet: ok"
+
+step "2. a plain-words ask the rules do not know: refused, claude never asked for a plan"
+set +e
+echo n | traced djc-ask "$BIN/djc" "conjure the dream of a lighthouse keeper in winter" | tee "$OUT/2-ask.txt"
+set -e
+grep -q "To turn it on: djc egress enable claude" "$OUT/2-ask.txt" || fail "the claude refusal sentence was not shown"
+if grep -v -- '--version' "$TMP/claude-calls" | grep -q .; then fail "claude was spawned for a plan"; fi
+echo "claude calls (presence probe only): $(wc -l <"$TMP/claude-calls")"
+
+step "3. identify on a playing stream: refused, songrec never run"
+mpd "add \"$STREAM\"" >/dev/null
+mpd "play 0" >/dev/null
+sleep 2
+mpd identify | tee "$OUT/3-identify.txt"
+grep -q "To turn it on: djc egress enable identify" "$OUT/3-identify.txt" || fail "identify was not refused with the sentence"
+
+step "4. the automatic attempt: the 15 s grace passes, the tick is skipped, songrec never runs"
+sleep 20
+echo "auto-identify ticks skipped: $(grep -c "auto-identify: skipped, identify is off" "$OUT/daemon.log" || true)"
+grep -q "auto-identify: skipped, identify is off" "$OUT/daemon.log" || fail "no auto-identify tick was observed"
+[ -s "$TMP/songrec-calls" ] && fail "songrec was run"
+echo "songrec calls: 0"
+
+step "5. stations suggest: refused, no connection"
+mpd "stations suggest jazz" | tee "$OUT/5-suggest.txt"
+grep -q "To turn it on: djc egress enable stations" "$OUT/5-suggest.txt" || fail "suggest was not refused"
+
+step "6. djc egress enable listenbrainz, no --yes: the echo, exit 3, nothing written"
+set +e
+traced djc-enable-noyes "$BIN/djc" egress enable listenbrainz | tee "$OUT/6-noyes.txt"
+code=${PIPESTATUS[0]}
+set -e
+[ "$code" = 3 ] || fail "expected exit 3, got $code"
+[ ! -e "$HYPODJ_EGRESS_DIR/egress.toml" ] || fail "a consent file was written without --yes"
+echo "exit 3, no consent file: ok"
+
+step "7. with --yes: armed; the CLI and the daemon's egress command agree"
+traced djc-enable "$BIN/djc" egress enable listenbrainz --yes | tee "$OUT/7-yes.txt"
+ls -l "$HYPODJ_EGRESS_DIR/egress.toml" | awk '{print $1, $NF}'
+cat "$HYPODJ_EGRESS_DIR/egress.toml"
+mpd egress | tee "$OUT/7-daemon.txt" | awk '/^id: listenbrainz/{f=1} f&&/^(on|source):/{print} /^id: identify/{f=0}'
+awk '/^id: listenbrainz/{f=1} f&&/^on:/{print $2; exit}' "$OUT/7-daemon.txt" | grep -qx 1 || fail "daemon does not report listenbrainz on"
+"$BIN/djc" egress --json >"$OUT/7-status.json"
+python3 - "$OUT/7-status.json" <<'EOF'
+import json, sys
+j = json.load(open(sys.argv[1]))
+row = {p["id"]: p for p in j["paths"]}
+assert j["origin"] == "daemon", j["origin"]
+assert row["listenbrainz"]["on"] and row["listenbrainz"]["source"] == "file", row["listenbrainz"]
+assert not any(p["on"] for p in j["paths"] if p["gated"] and p["id"] != "listenbrainz")
+print("djc egress --json (daemon view): listenbrainz on from file, every other third-party path off")
+EOF
+
+step "8. disable: back to off, no --yes needed"
+traced djc-disable "$BIN/djc" egress disable listenbrainz | tee "$OUT/8-disable.txt"
+awk '/^id: listenbrainz/{f=1} f&&/^on:/{print $2; exit}' <(mpd egress) | grep -qx 0 || fail "daemon still reports listenbrainz on"
+echo "daemon: listenbrainz on: 0"
+
+step "9. dj-gui pump: the Egress page by keys (E, 1, y turns listenbrainz on; 1 turns it off)"
+cat >"$TMP/pump.txt" <<'EOF'
+key E
+key 1
+key y
+key 1
+key E
+EOF
+if [ -x "$BIN/dj-gui" ]; then
+  traced dj-gui "$BIN/dj-gui" --pump "$TMP/pump.txt" "$OUT/pump" >"$OUT/pump.log" 2>&1 || { tail "$OUT/pump.log"; fail "pump failed"; }
+  grep -h "1  listenbrainz" "$OUT"/pump/00[1-4].129x40.txt | sed 's/  */ /g' | head -n 4
+  grep -q 'by = "dj-gui"' "$HYPODJ_EGRESS_DIR/egress.toml" || fail "the pump did not write through dj-gui"
+  grep -A1 'path.listenbrainz' "$HYPODJ_EGRESS_DIR/egress.toml"
+else
+  echo "dj-gui not built in $BIN; skipped"
+fi
+
+step "10. no connection left loopback (strace, every process above)"
+stop_daemon
+bad=$(cat "$OUT"/strace-*.txt | grep -E 'connect\(' | grep -vE 'sa_family=AF_(UNIX|NETLINK|UNSPEC)' \
+  | grep -vE 'inet_addr\("127\.0\.0\.1"\)|inet_pton\(AF_INET6, "::1"' | grep -v 'resumed>' || true)
+total=$(cat "$OUT"/strace-*.txt | grep -c 'connect(' || true)
+echo "connect calls recorded: $total"
+cat "$OUT"/strace-*.txt | grep -E 'connect\(' | grep -oE 'sa_family=AF_[A-Z0-9]+|inet_addr\("[^"]+"\)|inet_pton\(AF_INET6, "[^"]+"' | sort | uniq -c
+if [ -n "$bad" ]; then
+  echo "$bad" | head -n 20
+  fail "a connection to a non-loopback address was attempted"
+fi
+echo "every connect was loopback or a Unix socket: ok"
+echo
+echo "PASS: egress live proof ($OUT)"
