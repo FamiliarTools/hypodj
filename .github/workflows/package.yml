@@ -85,19 +85,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Native deps
-        run: brew install qt
+        # Only the Qt modules djq uses, plus qttools for macdeployqt.
+        run: brew install qtbase qtdeclarative qttools
       - name: Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@v2
         with:
           key: djq-aarch64-apple-darwin
       - name: Build djq
-        run: QMAKE="$(brew --prefix qt)/bin/qmake" MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --locked --release --bin djq
+        run: QMAKE="$(brew --prefix qtbase)/bin/qmake" MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --locked --release --bin djq
       - name: HypoDJ.app
-        run: PATH="$(brew --prefix qt)/bin:$PATH" packaging/macos/make-djq-app.sh target/release/djq dist-app
-      - name: Headless launch test (offscreen, no daemon, silent)
+        run: PATH="$(brew --prefix qttools)/bin:$(brew --prefix)/bin:$PATH" packaging/macos/make-djq-app.sh target/release/djq dist-app
+      - name: Launch test (no daemon, silent)
+        # The runner's own window server; djq carries no audio (no libmpv) and
+        # points at a port nothing listens on.
         run: |
-          QT_QPA_PLATFORM=offscreen HYPODJ_AUDIO=null MPD_PORT=1 dist-app/HypoDJ.app/Contents/MacOS/djq > djq.log 2>&1 &
+          HYPODJ_AUDIO=null MPD_HOST=127.0.0.1 MPD_PORT=1 dist-app/HypoDJ.app/Contents/MacOS/djq > djq.log 2>&1 &
           pid=$!
           sleep 8
           if ! kill -0 "$pid" 2>/dev/null; then echo "djq exited early"; cat djq.log; exit 1; fi

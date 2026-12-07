@@ -34,13 +34,19 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-macdeployqt "$app" -qmldir="$root/crates/hypodj-qt/qml" -always-overwrite
+# Homebrew splits Qt into one keg per module, linked together under
+# $(brew --prefix)/lib; -libpath lets macdeployqt resolve @rpath across them.
+libpath=()
+command -v brew >/dev/null && libpath=(-libpath="$(brew --prefix)/lib")
+macdeployqt "$app" -qmldir="$root/crates/hypodj-qt/qml" -always-overwrite ${libpath[@]+"${libpath[@]}"}
 codesign --force --deep --sign - "$app"
 
 bad=0
 while IFS= read -r f; do
   file -b "$f" | grep -q 'Mach-O' || continue
+  id=$(otool -D "$f" | tail -n +2)
   while read -r dep; do
+    [ "$dep" = "$id" ] && continue
     case "$dep" in
       /usr/lib/*|/System/*|@executable_path/*|@loader_path/*|@rpath/*) ;;
       *) echo "unbundled dependency in $f: $dep" >&2; bad=1 ;;
