@@ -31,6 +31,9 @@ pub enum Phase {
     Editing { said: Option<Spoken> },
     Testing { rx: Receiver<Result<Plan, SetupError>> },
     Echo(Box<Plan>),
+    /// The yes was given: storing the password and writing the config off the
+    /// render thread (a keyring write may wait on an unlock prompt).
+    Applying { rx: Receiver<Result<Applied, SetupError>> },
     /// Applied; waiting for the daemon to answer.
     Applied { done: Box<Applied>, last_poll: Option<Instant> },
     /// The daemon answered: the caller hands over to the jukebox.
@@ -79,7 +82,7 @@ impl SetupPane {
 
     /// Waiting on the connection test (a front-end settle loop polls this).
     pub fn busy(&self) -> bool {
-        matches!(self.phase, Phase::Testing { .. })
+        matches!(self.phase, Phase::Testing { .. } | Phase::Applying { .. })
     }
 
     /// Is the password field the one keys go to now?
@@ -129,6 +132,16 @@ impl SetupPane {
                     };
                 }
             },
+            Phase::Applying { rx } => match rx.try_recv() {
+                Ok(Ok(done)) => self.phase = Phase::Applied { done: Box::new(done), last_poll: None },
+                Ok(Err(e)) => self.phase = Phase::Editing { said: Some(e.spoken()) },
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.phase = Phase::Editing {
+                        said: Some(Spoken::new(State::Refused, vec!["Writing the config stopped unexpectedly.".into()])),
+                    };
+                }
+            },
             Phase::Applied { last_poll, .. } => {
                 if last_poll.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
                     *last_poll = Some(Instant::now());
@@ -160,10 +173,12 @@ impl SetupPane {
                     KeyCode::Char('y') | KeyCode::Char('Y') if armable => {
                         let p = (**p).clone();
                         let pw = Password::new(self.fields[PASS].clone());
-                        self.phase = match plan::apply(&p, &pw, self.keyring.as_ref()) {
-                            Ok(done) => Phase::Applied { done: Box::new(done), last_poll: None },
-                            Err(e) => Phase::Editing { said: Some(e.spoken()) },
-                        };
+                        let kr = self.keyring.clone();
+                        let (tx, rx) = mpsc::channel();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(plan::apply(&p, &pw, kr.as_ref()));
+                        });
+                        self.phase = Phase::Applying { rx };
                         Outcome::Stay
                     }
                     KeyCode::Char('q') => Outcome::Quit,
@@ -174,6 +189,8 @@ impl SetupPane {
                     }
                 }
             }
+            // Half a write must not be cut off by a stray key: only Ctrl-C leaves.
+            Phase::Applying { .. } => Outcome::Stay,
             Phase::Applied { .. } => match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => Outcome::Quit,
                 _ => Outcome::Stay,
@@ -287,6 +304,12 @@ impl SetupPane {
             }
             Phase::Testing { .. } => {
                 lines.push(Line::from(Span::styled("Testing the connection to the server...", quiet)));
+            }
+            Phase::Applying { .. } => {
+                lines.push(Line::from(Span::styled(
+                    "Storing the password and writing the config (the keyring may ask to be unlocked)...",
+                    quiet,
+                )));
             }
             Phase::Echo(p) => {
                 push_spoken(&mut lines, &p.spoken());
@@ -414,6 +437,7 @@ mod tests {
             p.store = choice;
             fill(&mut p, &srv.url(), "alice", "right");
             p.handle_key(key(KeyCode::Char('y')));
+            settle(&mut p);
             assert!(matches!(p.phase, Phase::Applied { .. }), "{store}");
 
             let norm = |d: &Path| std::fs::read_to_string(under(d)).unwrap().replace(d.to_str().unwrap(), "<DIR>");
@@ -484,6 +508,7 @@ mod tests {
         assert!(shown.contains("Nothing is written yet. Setup will:"), "{shown}");
         assert!(!d.exists());
         p.handle_key(key(KeyCode::Char('y')));
+        settle(&mut p);
         assert!(matches!(p.phase, Phase::Applied { .. }));
         assert!(under(&d).exists());
         let shown = frame(&p);
@@ -504,5 +529,49 @@ mod tests {
         assert!(matches!(p.handle_key(ctrl_c), Outcome::Quit));
         assert!(!p.skipped);
         assert!(!d.exists(), "nothing written either way");
+    }
+
+    /// A keyring that holds `set` until the test lets it go: an unlock prompt.
+    struct SlowKeyring {
+        inner: MemKeyring,
+        gate: std::sync::Mutex<Receiver<()>>,
+    }
+    impl SecretBackend for SlowKeyring {
+        fn label(&self) -> String {
+            self.inner.label()
+        }
+        fn probe(&self, a: &str) -> Result<(), String> {
+            self.inner.probe(a)
+        }
+        fn get(&self, a: &str) -> Result<Option<Password>, String> {
+            self.inner.get(a)
+        }
+        fn set(&self, a: &str, p: &Password) -> Result<(), String> {
+            let _ = self.gate.lock().unwrap().recv();
+            self.inner.set(a, p)
+        }
+    }
+
+    #[test]
+    fn yes_applies_off_the_render_thread_while_the_keyring_waits() {
+        let Some(srv) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
+        let d = tmp("slow");
+        let (open, gate) = mpsc::channel();
+        let kr = Arc::new(SlowKeyring { inner: MemKeyring::default(), gate: std::sync::Mutex::new(gate) });
+        let mut p = SetupPane::new(under(&d), kr.clone(), "127.0.0.1", 1);
+        p.store = StoreChoice::Keyring;
+        fill(&mut p, &srv.url(), "alice", "right");
+        // y returns at once although the keyring has not answered.
+        p.handle_key(key(KeyCode::Char('y')));
+        assert!(matches!(p.phase, Phase::Applying { .. }));
+        assert!(p.busy());
+        assert!(frame(&p).contains("Storing the password"), "the pane still draws");
+        p.handle_key(key(KeyCode::Esc));
+        assert!(matches!(p.phase, Phase::Applying { .. }), "a stray key does not cut the write off");
+        open.send(()).unwrap();
+        settle(&mut p);
+        assert!(matches!(p.phase, Phase::Applied { .. }));
+        assert!(under(&d).exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
