@@ -408,9 +408,12 @@ mod tests {
 
     /// `djc setup --yes` with flags, driven in-process with no terminal.
     fn via_djc(url: &str, cfg: &Path, store: &str, kr: &MemKeyring) -> (i32, String) {
+        // The pane under test waits on 127.0.0.1:1; djc must be told the same
+        // bind, or the two configs would disagree on [mpd] while agreeing on
+        // everything the person typed.
         let args: Vec<String> = [
             "--url", url, "--user", "alice", "--password-stdin", "--store", store,
-            "--config", cfg.to_str().unwrap(), "--yes",
+            "--config", cfg.to_str().unwrap(), "--mpd-bind", "127.0.0.1:1", "--yes",
         ]
         .iter()
         .map(|s| s.to_string())
