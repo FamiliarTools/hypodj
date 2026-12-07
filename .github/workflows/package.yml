@@ -146,7 +146,7 @@ jobs:
           kill "$pid"; wait "$pid" 2>/dev/null || true
       - name: dmg
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          version=$(packaging/scripts/workspace-version.sh Cargo.toml)
           mkdir -p artefacts
           ln -s /Applications dist-app/Applications
           hdiutil create -volname HypoDJ -srcfolder dist-app -ov -format UDZO "artefacts/HypoDJ-$version-aarch64-apple-darwin.dmg"
@@ -160,6 +160,8 @@ jobs:
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
         run: packaging/scripts/macos-sign-notarize.sh artefacts/*.dmg
+      - name: Checksum (after any signing, which rewrites the dmg)
+        run: cd artefacts && shasum -a 256 *.dmg > "$(ls *.dmg).sha256" && cat ./*.sha256
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: HypoDJ-app-aarch64-apple-darwin
@@ -202,6 +204,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+      - name: .SRCINFO matches the PKGBUILD
+        run: |
+          useradd -m srcinfo
+          cp packaging/aur/hypodj/PKGBUILD packaging/aur/hypodj/hypodj.install /home/srcinfo/
+          chown -R srcinfo /home/srcinfo
+          su srcinfo -c "cd /home/srcinfo && makepkg --printsrcinfo" > srcinfo.new
+          diff -u packaging/aur/hypodj/.SRCINFO srcinfo.new
       - name: makepkg from this commit
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"

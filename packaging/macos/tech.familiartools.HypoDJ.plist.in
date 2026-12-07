@@ -5,7 +5,7 @@
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>tech.familiartools.hypodj</string>
+  <string>tech.familiartools.HypoDJ</string>
   <key>ProgramArguments</key>
   <array>
     <string>@PREFIX@/bin/hypodj</string>

@@ -1,8 +1,9 @@
 # Packaging
 
-How HypoDJ is built for people who do not run Nix, and the conventions any
-Familiar Tools product (Spirivia next) can follow. Nothing here publishes
-anything: CI builds and tests artefacts, people decide what ships.
+How HypoDJ is built for people who do not run Nix, and the conventions another
+Familiar Tools product can copy. Nothing here publishes anything: CI builds and
+tests artefacts, people decide what ships. How to install each artefact:
+[INSTALL.md](INSTALL.md).
 
 ## What ships where
 
@@ -31,48 +32,61 @@ Left out on purpose:
 - `test-hypodj-headless.sh`: the package test. The binaries load, the daemon
   answers an MPD `ping`, `HYPODJ_AUDIO=null` throughout. No server, no network,
   no sound.
-- `scripts/macos-bundle-dylibs.sh`, `scripts/make-tarball.sh`: product-agnostic.
+- `scripts/`: product-agnostic and the part to copy: `workspace-version.sh`,
+  `make-tarball.sh`, `macos-bundle-dylibs.sh`, `macos-sign-notarize.sh`.
 - `linux/hypodj.service`, `macos/*`: the daemon as a user service. Both set
   `HYPODJ_AUDIO=device`, because an installed player is meant to be heard; the
   daemon's own default stays silent.
 - `homebrew/hypodj.rb`: formula for a future `FamiliarTools/homebrew-tap`.
-- `aur/`: PKGBUILDs and the Omarchy menu patch (see `aur/README.md`).
+- `aur/`: the PKGBUILD and the Omarchy menu patch (see `aur/README.md`).
 - `.github/workflows/package.yml`: builds and tests all of the above.
 
 ## Conventions for Familiar Tools products
 
-1. **Artefact name**: `<product>-<version>-<rust-target-triple>.tar.gz` plus a
-   `.sha256` beside it. The tarball unpacks into one directory of the same name.
-2. **Layout inside**: `bin/`, `lib/` (macOS bundled dylibs only), `share/`
+Locked for HypoDJ; another product copying this follows the same rules.
+
+1. **Names.** The user-facing name is the product name (HypoDJ). "FT" appears
+   only in reverse-DNS ids and org names. Slugs are lowercase (`hypodj`) in
+   tarball and package names; the reverse-DNS id (`tech.familiartools.HypoDJ`)
+   is used for the launchd label, the bundle id, the desktop id and the Flatpak
+   id, and nowhere else.
+2. **Artefacts.** `<product>-<version>-<rust-target-triple>.tar.gz`, each with
+   its own `.sha256` beside it (the dmg too, computed after any signing). The
+   tarball unpacks into one directory of the same name.
+3. **Version.** Read from `[workspace.package]` in `Cargo.toml` only, with
+   `scripts/workspace-version.sh`; never from CI variables. The one exception
+   is a `-git` AUR package, whose `pkgver()` comes from `git describe`.
+4. **Layout inside.** `bin/`, `lib/` (macOS bundled dylibs only), `share/`
    (completions, icons, service files, `doc/<product>/`), `LICENSE*`,
-   `README.md`. On Linux `cp -r bin share ~/.local/` installs it; on macOS
-   the directory stays whole, because the binaries load `../lib`.
-3. **Daemon as a user service**: systemd `--user` unit on Linux, launchd agent
-   labelled `tech.familiartools.<product>` on macOS, `brew services` via the
-   formula's `service do` block. Config in `~/.config/<product>/`.
-4. **Package names**: AUR listings are in Guilherme's name. `<product>-git`
-   until tags are regular, then
-   `<product>` (source) and optionally `<product>-bin` (from the tarball).
-   Homebrew: one tap, `FamiliarTools/homebrew-tap`, formula `<product>`, and a
-   cask `<product>-app` once there is a signed `.app`.
-5. **Tests in CI are headless and silent**: no display, no speakers, no
-   network beyond package mirrors.
-6. **macOS without a Mac**: GitHub's `macos-15` (arm64) and `macos-15-intel`
-   runners are free on public repos. Intel runners end in August 2027, after
-   which x86_64 builds would need cross-compiling from arm64.
+   `README.md`. On Linux `cp -r bin share ~/.local/` installs it; on macOS the
+   directory stays whole, because the binaries load `../lib`.
+5. **Daemon as a user service.** systemd `--user` unit on Linux; on macOS a
+   launchd agent labelled with the reverse-DNS id, or `brew services` from the
+   formula's `service do` block, never both. Config in `~/.config/<product>/`.
+6. **Package channels.** One Homebrew tap (`FamiliarTools/homebrew-tap`) with
+   the formula named `<product>`, and a cask named `<product>-app` once there
+   is a signed `.app`. AUR order: `<product>-git` first, then `<product>`
+   (tagged source), then `<product>-bin` (from the tarball).
+7. **Tests in CI are headless and silent.** No display, no speakers, no
+   network beyond package mirrors; `HYPODJ_AUDIO=null`-style defaults.
+8. **Secrets.** Used only on a `workflow_dispatch` run of `master`, in the
+   signing steps and nowhere else.
+9. **CI-agnostic scripts.** Everything under `scripts/` is plain bash
+   (3.2-safe, for macOS) taking paths and environment variables, with no
+   GitHub-only variables, so Gitea Actions can call it unchanged. Only the
+   macOS jobs need GitHub's hosted runners.
+10. **macOS without a Mac.** GitHub's `macos-15` (arm64) and `macos-15-intel`
+    runners are free on public repos. Intel runners end in August 2027, after
+    which x86_64 builds would need cross-compiling from arm64.
 
-7. **Version stamping**: the version comes from the workspace `Cargo.toml`
-   (one place); stage scripts read it from there, never from CI variables.
-8. **CI-agnostic scripts**: everything under `scripts/` and the stage and test
-   scripts are plain bash (3.2-safe, for macOS) taking paths as arguments, with
-   no GitHub-only variables, so Gitea Actions can call them unchanged. Only
-   the macOS jobs need GitHub's hosted runners; a Gitea-hosted product mirrors
-   there for those jobs.
+### Reusing this in another product
 
-Reuse is by copying `scripts/` and the job shapes in `package.yml`, then
-swapping the stage and test scripts. If a second product adopts them, move the
-scripts into a shared Familiar Tools repo. Not before: one user is not a
-pattern.
+There is no shared repo and no shared workflow: copy `packaging/scripts/` into
+the product's own repo, copy the job shapes from `.github/workflows/package.yml`,
+and write that product's own stage and test scripts, service files, formula and
+PKGBUILD. A product keeps its packaging in its own tree, so it never depends
+on this repository. If three products end up copying the same files, move them
+to a shared repo then, not before.
 
 ### Flatpak
 
@@ -86,7 +100,7 @@ Flatpak for the app and the AUR, tarballs and Homebrew for the daemon and CLI.
 
 Today the binaries are ad hoc signed (required on Apple silicon) but not
 notarised. Gatekeeper quarantines anything downloaded by a browser, so users
-run `xattr -dr com.apple.quarantine <dir>` once (in `INSTALL.md`). Homebrew
+run `xattr -dr com.apple.quarantine <path>` once (in `INSTALL.md`). Homebrew
 builds from source, so the formula is not affected.
 
 Signing switches on by itself once the Apple Developer Program membership
@@ -103,9 +117,12 @@ exists and these six repository secrets are set; until then
 | `NOTARY_ISSUER_ID` | its issuer id |
 
 Signing runs only on a manual run (`workflow_dispatch`) of `master`, never on
-pull requests, so a branch cannot reach the secrets. Putting the six secrets
-in a protected GitHub environment with a required reviewer is the stronger
-next step. Executables get `macos/entitlements.plist` (JIT for LuaJIT and
+pull requests, so a branch cannot reach the secrets. The workflow file itself
+can still be edited by anyone with write access, so the recommended setup is a
+protected GitHub environment (for example `apple-signing`, limited to
+`master`, with a required reviewer) holding the six secrets, with the signing
+steps moved into a job that names that environment. Do that when the account
+exists. Executables get `macos/entitlements.plist` (JIT for LuaJIT and
 QML). Run it only on single-user macOS machines.
 
 The script imports the certificate into a throwaway keychain, signs every

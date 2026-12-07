@@ -10,7 +10,7 @@ set -euo pipefail
 djq=${1:?usage: make-djq-app.sh <djq-binary> <out-dir>}
 out=${2:?usage: make-djq-app.sh <djq-binary> <out-dir>}
 root=$(cd "$(dirname "$0")/../.." && pwd)
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)
+version=$("$root/packaging/scripts/workspace-version.sh" "$root/Cargo.toml")
 app="$out/HypoDJ.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"

@@ -2,8 +2,10 @@
 # Destined for a FamiliarTools/homebrew-tap repo (not published yet):
 #   brew install familiartools/tap/hypodj
 #
-# HEAD-only until releases are tagged; a tagged release adds `url` + `sha256`
-# pointing at the GitHub source tarball, and the tap's CI can then bottle it.
+# HEAD-only until releases are tagged, so for now: brew install --HEAD ...
+# A tagged release adds `url` + `sha256` pointing at the GitHub source tarball,
+# and the tap's CI can then bottle it.
+# Update: brew upgrade --fetch-HEAD hypodj
 class Hypodj < Formula
   desc "DJ that speaks MPD and plays your OpenSubsonic library"
   homepage "https://github.com/FamiliarTools/hypodj"
@@ -35,6 +37,8 @@ class Hypodj < Formula
         cp #{opt_pkgshare}/config.toml.example ~/.config/hypodj/config.toml
         chmod 600 ~/.config/hypodj/config.toml
         brew services start hypodj
+      Do not also run the tarball's hypodj-install-launchd: that is a second
+      agent for the same daemon on the same port.
       Then: dj (listening shell), djc (agent and script CLI), dj-gui (TUI).
     EOS
   end

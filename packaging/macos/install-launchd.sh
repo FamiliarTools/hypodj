@@ -5,7 +5,7 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 prefix=$(cd "$here/.." && pwd)
-label=tech.familiartools.hypodj
+label=tech.familiartools.HypoDJ
 plist="$HOME/Library/LaunchAgents/$label.plist"
 domain="gui/$(id -u)"
 
