@@ -1,0 +1,132 @@
+# What leaves your machine (egress)
+
+HypoDJ is local-first. Nothing leaves the machine without an explicit, echoed
+opt-in, except traffic to your music server, which is the product itself.
+
+This document is the inventory every outbound path is checked against. A new
+outbound path is added here, to the catalogue in
+`crates/hypodj-setup/src/egress.rs`, and behind the gate, in the same change. The
+guard test `crates/hypodj-setup/tests/egress_guard.rs` fails when a file starts
+building an HTTP client or spawning a networked tool without being listed.
+
+## Classes
+
+- **your-server**: the OpenSubsonic server you configured (`[server] url`). This is
+  the product: browsing, searching, streaming, cover art, stars, scrobbles, saved
+  stations and offline downloads all go there. Listed, never gated.
+- **user-directed**: you typed or clicked the destination yourself (a radio stream
+  you added, a URL you pasted, a link you opened). Listed, not gated.
+- **third-party**: HypoDJ chooses the destination on your behalf (a recognition
+  service, a planner, a catalogue). Off until you turn it on, one switch per path.
+- **local**: loopback, Unix sockets, D-Bus and local tools. Not egress; listed so
+  the inventory is complete.
+
+## Inventory
+
+| id | class | what triggers it | destination (owner) | what leaves | default before | default now | where you enable it | when off |
+|---|---|---|---|---|---|---|---|---|
+| `listenbrainz` | third-party | the similar ladder (radio, "more like this") when Navidrome and the local embeddings found nothing | `labs.api.listenbrainz.org` (MetaBrainz Foundation) | the MusicBrainz recording id of the seed song and its artist id; your IP address | off (`HYPODJ_SIMILAR_ON=listenbrainz` opted in) | off; `HYPODJ_SIMILAR_ON=listenbrainz` still honoured as "on (from environment)", `HYPODJ_SIMILAR_OFF=listenbrainz` still forces off | `djc egress enable listenbrainz`, dj-gui Egress pane, djg/djq Privacy page | the rung is skipped, the ladder falls to genre/random; no connection |
+| `identify` | third-party | `identify`, `mark` on a stream, and auto-identify on a stream with no title (every 300 s by default) | `amp.shazam.com` (Apple, through the `songrec` tool); recognised cover from `*.mzstatic.com` (Apple) | an audio fingerprint of 12 seconds of the playing stream, songrec's request fields (a random request id, the time and a time zone); your IP address. After a hit, the cover image request | auto ON (`[recognize] auto` defaulted true) | off; an explicit `[recognize] auto = true` is honoured as "on (from config)" | `djc egress enable identify`, panes as above | `identify` ACKs with the refusal sentence; auto-identify does not capture or spawn songrec |
+| `claude` | third-party | a plain-words ask the built-in rules do not understand (djc, dj-gui DJ View), or `--nl-translator claude` | Anthropic, through the local `claude` CLI and its own login | your words, the queue length and whether something plays, up to 20 matching library labels (artist, album, track names) and your genre list | on whenever `claude` was on PATH | off | `djc egress enable claude`, dj-gui (asked once, in the DJ View, at the moment it would be needed), panes as above | the daemon's own rules answer; a miss prints the refusal sentence; `claude` is never spawned for a plan |
+| `stations` | third-party | `stations suggest [lane]` | `all.api.radio-browser.info` (Radio Browser community), `www.nts.live` (NTS Radio), `musicbrainz.org` (MetaBrainz Foundation), and a header-only probe of each candidate stream host | the lane tags (genre words), an artist name for the MusicBrainz lane lookup; your IP address | on | off | `djc egress enable stations`, panes as above | `stations suggest` ACKs with the refusal sentence; no connection |
+| `station-identity` | third-party | a raw stream starts playing and no `[[stream]]` entry names it fully | `www.nts.live` (NTS Radio) for NTS streams; the saved station's own homepage host for its favicon | which NTS channel or mixtape plays; your IP address | on | off | `djc egress enable station-identity`, panes as above | the station keeps its `[[stream]]` or saved name and no picture; no connection |
+| `server` | your-server | everything the music library does: browse, search, play, cover art, star, scrobble, saved stations, the offline store, `djc setup`'s connection test | your `[server] url` (you) | your username and a salted token, requests for your library | on | on, never gated | `djc setup` | not applicable |
+| `streams` | user-directed | playing a radio stream URL you added or chose from a suggestion | that stream's host (the station) | an ordinary stream request; your IP address. If `yt-dlp` is installed, mpv may ask it to resolve a URL it cannot open, which contacts that same site | on | on, not gated | you add the station | not applicable |
+| `pasted-url` | user-directed | a URL you paste into a sentence ("play this radio https://...") | the host you pasted, the hosts it redirects to (at most 3 hops, global addresses only), and for BBC Sounds pages the BBC networks API | an ordinary page or stream request; your IP address | on | on, not gated | you paste it | not applicable |
+| `stream-logo` | user-directed | a `[[stream]]` entry with `logo = "https://..."` in your config | the host you wrote | an image request; your IP address | on | on, not gated | you write it | not applicable |
+| `mir-pull` | user-directed | `hypodj-mir --from <url>`, run by hand | the listing host you named | a listing request and file downloads; your IP address | on | on, not gated | you run it | not applicable |
+| `links` | user-directed | you choose a support or feedback link | your browser or mail client opens it (`xdg-open`, `mailto:`); HypoDJ itself sends nothing | whatever you then send | on | on, not gated | you click it | not applicable |
+| (local) | local | MPD socket `127.0.0.1:6600`, the visualiser socket, the cover side channel, the `spirivia-gpud` Unix socket, the in-process llama model, MPRIS on your session bus, `ffmpeg`/`ffprobe`/`pw-record`, the GNOME search provider's terminal launch, build-time `git` | this machine | nothing leaves | not applicable | not applicable | not applicable | not applicable |
+
+### Local model backends
+
+`hypodj-nl`'s `llm-llama` backend runs a GGUF file in process (`HYPODJ_NL_MODEL` is
+a file path, never a URL). `llm-gpud` talks to `spirivia-gpud` over a Unix socket
+(`SPIRIVIA_GPU_SOCKET` or `$XDG_RUNTIME_DIR`); a Unix socket cannot reach another
+host. `HYPODJ_NL_TRANSLATOR` only pins which of the local paths (or `claude`) a
+client prefers. All three are local.
+
+### The Claude Code feature stays compiled
+
+`hypodj-cli` and `hypodj-tui` keep `default = ["cc"]`. Cargo unifies features
+across a workspace build, so a "sold build" profile that drops `cc` is fragile: one
+crate turning it back on silently restores it. The guarantee is therefore at
+runtime, at the one function that spawns `claude` for a plan
+(`hypodj_nl::cc::run_claude`), which refuses unless `claude` is turned on. The
+`claude --version` presence probe stays ungated: it runs a local binary and sends
+nothing.
+
+djg and djq never call Claude Code: their asks go to the daemon's `nl`, which is
+the local rules (and a local model where built in). They still show and switch
+every path, through the same core.
+
+### Searched for and not found
+
+The tree was searched (`reqwest`, `Client::builder`, `Client::new`, `TcpStream`,
+`UdpSocket`, `Command::new`, every `http://` and `https://` literal, every
+`build.rs`, and the dependency list) for update checks, telemetry, crash
+reporting, analytics and licence calls. There are none:
+
+- no crate depends on an update, telemetry, crash or analytics library
+  (`sentry`, `self_update`, `opentelemetry`, `posthog` and the like are absent from
+  `Cargo.lock`);
+- the support and feedback flow (`hypodj-client/src/support.rs`, `feedback.rs`)
+  only hands a URL or a `mailto:` draft to your own browser or mail client, after
+  you choose it;
+- `build.rs` files run `git` for the version string and the Qt/cxx code
+  generators; none open a network connection.
+
+The guard test keeps it that way: a file that starts building an HTTP client or
+spawning `claude` or `songrec` fails the test until it is catalogued here.
+
+## The consent file
+
+`$XDG_CONFIG_HOME/hypodj/egress.toml` (else `~/.config/hypodj/egress.toml`; on
+macOS always `~/.config/hypodj/egress.toml`), or `$HYPODJ_EGRESS_DIR/egress.toml`.
+It sits next to `config.toml` but is a separate file, because `config.toml` may be
+managed by Nix and read-only. HypoDJ writes it atomically (a temp file renamed into
+place), mode 0600. It holds no secrets.
+
+```toml
+schema = "hypodj.egress.v1"
+
+[path.listenbrainz]
+enabled = true
+at = "2026-12-07T10:00:00Z"
+by = "djc"
+```
+
+The daemon reads it at every gate check, so a switch applies to the running daemon
+at once. Every client reads the same file.
+
+## How a decision is made
+
+Per third-party path, first match wins:
+
+1. An environment variable that switches it off (`HYPODJ_SIMILAR_OFF=listenbrainz`)
+   forces off. Reducing egress never needs a confirmation.
+2. An entry in the consent file (on or off), with when and by which surface.
+3. An old explicit opt-in: `HYPODJ_SIMILAR_ON=listenbrainz` ("on (from
+   environment)"), `[recognize] auto = true` ("on (from config)"). Nothing that was
+   only a default counts: a config without `[recognize]` stays off.
+4. Otherwise off.
+
+An unreadable consent file counts as every third-party path off, and the status
+says so.
+
+## Surfaces
+
+- `djc egress` (`djc egress status`, `--json`): every path, its class, on or off,
+  why, and where it goes. With a running daemon the rows are the daemon's own
+  view (the `egress` MPD command), so environment and config opt-ins of the running
+  process are included; without one, the file alone.
+- `djc egress enable <id>`: echoes what leaves, to whom and when, and changes
+  nothing (exit 3) unless `--yes` is given. `djc egress disable <id>` needs no
+  `--yes` and still echoes.
+- dj-gui: the Egress pane (menu, `Privacy: what leaves`), the same rows and the
+  same echo, confirmed with `y`. The DJ View asks for `claude` once, at the moment
+  a plain-words ask would need it.
+- djg and djq: a page listing the same rows and the same echo with a confirm
+  button.
+
+All of them render the words the core produces; none composes its own.
