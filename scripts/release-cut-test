@@ -6,6 +6,9 @@
 #
 # Usage: scripts/release-cut-test        (exits non-zero on the first failure)
 set -euo pipefail
+# A wrapper may export LD_LIBRARY_PATH from another nixpkgs; never let it reach
+# the nix-built tools this runs.
+unset LD_LIBRARY_PATH
 
 TOOL="$(cd "$(dirname "$0")" && pwd)/release-cut"
 T="$(mktemp -d "${TMPDIR:-/tmp}/hypodj-release-cut-test.XXXXXX")"

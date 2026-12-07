@@ -50,6 +50,9 @@
 # failure:
 #   {schema, ok:false, error:{code, reason}}
 set -euo pipefail
+# A wrapper may export LD_LIBRARY_PATH from another nixpkgs; never let it reach
+# the nix-built tools this runs.
+unset LD_LIBRARY_PATH
 
 SCHEMA="hypodj.release-cut/1"
 JSON=0
