@@ -13,6 +13,14 @@ scripts/test-navidrome.sh stop                       # kill it and delete everyt
 nix run .#test-navidrome -- run -- <command...>      # the same, tools pinned by the flake
 ```
 
+Exit codes: 0 success; 1 a refusal or failure (port busy, download or digest
+failure under `--library cc`, scan timeout, nothing running); 2 usage; `run`
+exits with the command's own status (130 on interrupt). The reason is on stderr,
+prefixed `test-navidrome:`.
+
+A failed `start` cleans up after itself and signals only a Navidrome it
+launched, never the caller: `scripts/test-navidrome-selftest.sh` checks that.
+
 Navidrome comes from nixpkgs, so no container daemon is needed: the script is a
 `nix-shell` script (channel nixpkgs, Navidrome 0.64.2 when written) and the flake
 app pins it to the flake's nixpkgs (Navidrome 0.62.0). The settings below were
@@ -115,7 +123,8 @@ proof run shows them in its `getNowPlaying`, and they vanish with it at `stop`.
 - **No scrobble reaches anyone.** hypodj's scrobbles go to this Navidrome, which
   has no Last.fm or ListenBrainz link and no way to forward them; they die with
   its database at `stop`.
-- **Throwaway credentials.** The admin password is 24 random bytes generated at
+- **Throwaway credentials.** The admin password is a random alphanumeric string (about 30 characters from 24
+  random bytes) generated at
   start, written to a 0600 file and never printed or passed on a command line;
   it is deleted with everything else.
 - **Nothing left behind.** Database, cache, music folder, logs and password live

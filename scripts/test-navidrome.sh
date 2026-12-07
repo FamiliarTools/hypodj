@@ -13,6 +13,10 @@
 #       Starts, runs the command with the env exported, always tears down, and
 #       exits with the command's status.
 #
+# Exit codes: 0 success; 1 a refusal or failure (port busy, download or digest
+# failure under --library cc, scan timeout, nothing running); 2 usage; under
+# `run`, the command's own status (130 on interrupt).
+#
 # Guarantees: binds 127.0.0.1 only; every byte of state (database, cache, music
 # folder, password) lives in one mktemp dir that `stop` deletes; every Navidrome
 # integration that phones out is switched off; the admin password is generated
@@ -41,6 +45,25 @@ ADMIN="admin"
 
 say() { printf 'test-navidrome: %s\n' "$*" >&2; }
 die() { say "$*"; exit 1; }
+
+# is_navidrome <pid>: the pid is alive AND still a Navidrome (a stale env file's
+# pid may since have been reused by an unrelated process).
+is_navidrome() {
+  local pid=$1 comm
+  case $pid in '' | *[!0-9]* | 0 | 1) return 1 ;; esac
+  kill -0 "$pid" 2>/dev/null || return 1
+  if [ -r "/proc/$pid/comm" ]; then comm=$(cat "/proc/$pid/comm"); else comm=$(ps -p "$pid" -o comm= 2>/dev/null || true); fi
+  case $comm in *navidrome*) return 0 ;; *) return 1 ;; esac
+}
+
+# signal_server <signal> <pid>: its process group when it leads one (setsid),
+# else the pid alone. A no-op without a real pid: `kill -- -0` would signal the
+# CALLER's process group.
+signal_server() {
+  local sig=$1 pid=${2:-}
+  case $pid in '' | *[!0-9]* | 0 | 1) return 0 ;; esac
+  kill "-$sig" -- "-$pid" 2>/dev/null || kill "-$sig" "$pid" 2>/dev/null || true
+}
 
 # --- library -----------------------------------------------------------------
 
@@ -180,7 +203,8 @@ cmd_start() {
   dir=$(mktemp -d "$BASE/hypodj-test-navidrome.XXXXXX")
   chmod 700 "$dir"
   # Until the env file exists, a failure must not leave the dir or a server behind.
-  trap 'kill -TERM -- "-${pid:-0}" 2>/dev/null || true; rm -rf "$dir"' EXIT
+  pid=""
+  trap 'signal_server TERM "$pid"; rm -rf "$dir"' EXIT
   mkdir -p "$dir/music" "$dir/data" "$dir/cache" "$dir/home" "$dir/tmp"
 
   served=$library
@@ -227,12 +251,13 @@ cmd_start() {
     "${setsid[@]}" navidrome </dev/null >"$dir/navidrome.log" 2>&1 &
   pid=$!
 
+  local answered=0
   for i in $(seq 120); do
     kill -0 "$pid" 2>/dev/null || die "navidrome exited; see its log above: $(tail -5 "$dir/navidrome.log")"
-    curl -s -o /dev/null --max-time 2 "$url/rest/ping.view" && break
+    if curl -s -o /dev/null --max-time 2 "$url/rest/ping.view"; then answered=1; break; fi
     sleep 0.5
   done
-  [ "$i" -lt 120 ] || die "navidrome did not answer on $url"
+  [ "$answered" = 1 ] || die "navidrome did not answer on $url"
 
   # The first user becomes the admin. The body goes through a 0600 file so the
   # password is on no command line.
@@ -282,10 +307,12 @@ cmd_stop() {
   dir=$(env_get "$envf" TEST_NAVIDROME_DIR)
   pid=$(env_get "$envf" TEST_NAVIDROME_PID)
   case $dir in */hypodj-test-navidrome.*) ;; *) die "refusing to remove $dir" ;; esac
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  if is_navidrome "$pid"; then
+    signal_server TERM "$pid"
     for i in $(seq 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
-    kill -0 "$pid" 2>/dev/null && kill -KILL -- "-$pid" 2>/dev/null || true
+    if is_navidrome "$pid"; then signal_server KILL "$pid"; fi
+  elif [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    say "pid $pid is no longer Navidrome; not signalling it"
   fi
   rm -rf "$dir"
   if [ -f "$POINTER" ] && [ "$(cat "$POINTER")" = "$envf" ]; then rm -f "$POINTER"; fi
@@ -297,7 +324,7 @@ cmd_status() {
   envf=$(resolve_env "${1:-}")
   url=$(env_get "$envf" TEST_NAVIDROME_URL)
   pid=$(env_get "$envf" TEST_NAVIDROME_PID)
-  kill -0 "$pid" 2>/dev/null || die "not running (pid $pid gone); env $envf"
+  is_navidrome "$pid" || die "not running (pid $pid is gone or not Navidrome); env $envf"
   api_call "$url" "$(env_get "$envf" TEST_NAVIDROME_PASSWORD_FILE)" ping | grep -q '"status":"ok"' \
     || die "pid $pid is up but $url does not answer ping"
   say "running: $url pid $pid library $(env_get "$envf" TEST_NAVIDROME_LIBRARY) env $envf"
