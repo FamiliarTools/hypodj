@@ -40,6 +40,7 @@ OPTIONS:
                         where the password goes (default auto: the OS keyring,
                         else a 0600 file next to the config, and it says so)
   --config PATH         default $XDG_CONFIG_HOME/hypodj/config.toml
+                        (on macOS ~/.config/hypodj/config.toml; macOS ignores XDG_CONFIG_HOME)
   --mpd-bind ADDR       the daemon's MPD listener (default 127.0.0.1:6600,
                         or HYPODJ_HOST/HYPODJ_PORT then MPD_HOST/MPD_PORT when
                         those resolve to a loopback address other than the default)

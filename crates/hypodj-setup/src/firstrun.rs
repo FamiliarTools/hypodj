@@ -70,7 +70,7 @@ fn known_configs(h: &Host, target: &Path) -> Vec<PathBuf> {
     if let Some(p) = paths::config_path_for(!h.macos, h.env) {
         v.push(p);
     }
-    // The Nix module renders the config here (user and system flavors).
+    // The Nix module renders the config here (user and system flavours).
     if let Some(rt) = h.var("XDG_RUNTIME_DIR") {
         v.push(rt.join("hypodj/config.toml"));
     }
@@ -313,7 +313,7 @@ mod tests {
         );
         let why = t.decide(false).unwrap_err();
         assert!(why.contains("cannot tell which config"), "{why}");
-        // The home-manager flavor on bubble-gum, verbatim in shape.
+        // The home-manager flavour on bubble-gum, verbatim in shape.
         let t = T::new("hm").set("XDG_RUNTIME_DIR", "/run/user/1000");
         t.put(
             "/home/u/.config/systemd/user/hypodj.service",
