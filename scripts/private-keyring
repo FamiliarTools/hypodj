@@ -10,7 +10,8 @@
 # Usage: scripts/private-keyring <command> [args...]
 #   The command sees DBUS_SESSION_BUS_ADDRESS (private), HOME / XDG_* (private),
 #   HYPODJ_PRIVATE_KEYRING=1, plus PATH, NIX_PATH, CARGO_HOME, RUSTC_WRAPPER, LD_LIBRARY_PATH,
-#   the TEST_NAVIDROME_URL / _USER / _PASSWORD_FILE of a local test server,
+#   the TEST_NAVIDROME_URL / _USER / _PASSWORD_FILE of a local test server, the
+#   GUI toolkit search paths (XDG_DATA_DIRS, QML/Qt plugin paths, fontconfig),
 #   CARGO_TARGET_DIR and any HYPODJ_* / MPD_* variable set by the caller. No
 #   DISPLAY, no WAYLAND_DISPLAY.
 #   HYPODJ_KEYRING=none starts the same private session WITHOUT a Secret Service,
@@ -25,24 +26,47 @@ trap 'rm -rf "$priv"' EXIT
 keep=(PATH="$PATH" HOME="$priv/home" XDG_RUNTIME_DIR="$priv/run"
   XDG_CONFIG_HOME="$priv/config" XDG_DATA_HOME="$priv/data" XDG_CACHE_HOME="$priv/cache"
   HYPODJ_PRIVATE_KEYRING=1 HYPODJ_KEYRING="${HYPODJ_KEYRING:-gnome}" PRIV="$priv")
-for v in NIX_PATH CARGO_HOME RUSTC_WRAPPER CARGO_TARGET_DIR SCCACHE_DIR RUST_LOG LD_LIBRARY_PATH TEST_NAVIDROME_URL TEST_NAVIDROME_USER TEST_NAVIDROME_PASSWORD_FILE; do
+for v in NIX_PATH CARGO_HOME RUSTC_WRAPPER CARGO_TARGET_DIR SCCACHE_DIR RUST_LOG LD_LIBRARY_PATH XDG_DATA_DIRS QML_IMPORT_PATH QML2_IMPORT_PATH QT_PLUGIN_PATH FONTCONFIG_FILE GIO_EXTRA_MODULES GDK_PIXBUF_MODULE_FILE TEST_NAVIDROME_URL TEST_NAVIDROME_USER TEST_NAVIDROME_PASSWORD_FILE; do
   [ -n "${!v:-}" ] && keep+=("$v=${!v}")
 done
 while IFS='=' read -r k _; do
   case "$k" in HYPODJ_KEYRING) ;; HYPODJ_* | MPD_*) keep+=("$k=${!k}") ;; esac
 done < <(env)
 
-# Inside the private bus: start and unlock the throwaway keyring, run the command,
-# stop the keyring. dbus-run-session ends the bus (and its activated services).
+# Inside the private bus: start and unlock the throwaway keyring as a background
+# job of ours (so we stop it), run the command, stop the keyring.
 inner='
-set -euo pipefail
+set -uo pipefail
+kpid=
 if [ "$HYPODJ_KEYRING" != none ]; then
   pw=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d " \n")
   # --unlock reads the new login keyring password from stdin; it creates the
   # keyring under the private XDG_DATA_HOME on first use.
-  printf %s "$pw" | gnome-keyring-daemon --unlock --components=secrets --daemonize >/dev/null
+  printf %s "$pw" | gnome-keyring-daemon --unlock --foreground --components=secrets >/dev/null 2>&1 &
+  kpid=$!
   unset pw
+  for _ in $(seq 1 50); do
+    dbus-send --session --print-reply --dest=org.freedesktop.DBus / \
+      org.freedesktop.DBus.NameHasOwner string:org.freedesktop.secrets 2>/dev/null | grep -q true && break
+    sleep 0.1
+  done
 fi
 "$@"
+rc=$?
+[ -n "$kpid" ] && kill "$kpid" 2>/dev/null
+wait 2>/dev/null
+exit $rc
 '
-exec env -i "${keep[@]}" dbus-run-session -- bash -c "$inner" private-keyring "$@"
+# A bus with NO service directories: nothing can be activated on it, so
+# HYPODJ_KEYRING=none really means "no Secret Service on the bus" (the stock
+# session config would activate the system's gnome-keyring on first use).
+{
+  echo '<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"'
+  echo ' "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">'
+  echo "<busconfig><type>session</type><listen>unix:dir=$priv/run</listen><auth>EXTERNAL</auth>"
+  echo '<policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy>'
+  echo '</busconfig>'
+} >"$priv/bus.conf"
+set +e
+env -i "${keep[@]}" dbus-run-session --config-file="$priv/bus.conf" -- bash -c "$inner" private-keyring "$@"
+exit $?

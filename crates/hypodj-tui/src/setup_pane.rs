@@ -4,7 +4,7 @@
 //! `hypodj-setup`; this file is only the chrome. After a successful apply it waits
 //! for the daemon to come up on the usual address and hands over to the jukebox.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -226,10 +226,10 @@ impl SetupPane {
 
         let mut lines: Vec<Line> = vec![
             Line::from(Span::styled(
-                "No hypodj daemon is answering and there is no config yet. Give your OpenSubsonic",
+                "No hypodj daemon is answering and there is no config yet. Give your OpenSubsonic \
+                 server (Navidrome, Gonic, ...); nothing is written until you say yes.",
                 quiet,
             )),
-            Line::from(Span::styled("server (Navidrome, Gonic, ...); nothing is written until you say yes.", quiet)),
             Line::default(),
         ];
         let labels = ["Server  ", "User    ", "Password", "Keep in "];
@@ -303,20 +303,22 @@ impl SetupPane {
 }
 
 
-/// The keys a string types, for the pump and the tests.
-pub fn type_keys(s: &str) -> Vec<KeyEvent> {
+/// The keys a string types, for the tests.
+#[cfg(test)]
+fn type_keys(s: &str) -> Vec<KeyEvent> {
     s.chars().map(|c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)).collect()
 }
 
 /// The config path a test pane writes into a temp dir.
 #[cfg(test)]
-fn under(dir: &Path) -> PathBuf {
+fn under(dir: &std::path::Path) -> PathBuf {
     dir.join("hypodj").join("config.toml")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use hypodj_setup::secret::MemKeyring;
     use hypodj_setup::testing::{FakeServer, Mode};
 

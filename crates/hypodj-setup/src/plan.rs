@@ -203,7 +203,7 @@ pub fn render_config(url: &str, username: &str, store: &StorePlan, mpd_bind: &st
         ),
     };
     format!(
-        "# HypoDJ daemon configuration, written by `djc setup`.\n\
+        "# HypoDJ daemon configuration, written by HypoDJ setup.\n\
          {where_}\n\
          # Rerun `djc setup --replace` to change server, user or password;\n\
          # `djc setup --check` tests the connection again.\n\
@@ -615,7 +615,7 @@ mod tests {
         };
         assert_eq!(
             render_config("https://m.example", "alice", &kr, "127.0.0.1:6600"),
-            r#"# HypoDJ daemon configuration, written by `djc setup`.
+            r#"# HypoDJ daemon configuration, written by HypoDJ setup.
 # The password is not in this file: it is in the OS keyring (Secret Service),
 # service "hypodj", account "alice@https://m.example".
 # Rerun `djc setup --replace` to change server, user or password;

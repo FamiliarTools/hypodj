@@ -183,6 +183,7 @@ pub struct BackendRust {
     instrument: QString,
     reply: QString,
     words: QString,
+    setup: QString,
     supporter: bool,
     mention: bool,
     tx: Option<Sender<Req>>,
@@ -421,7 +422,7 @@ impl qobject::Backend {
         });
     }
 
-    fn setup_write(mut self: Pin<&mut Self>) {
+    fn setup_write(self: Pin<&mut Self>) {
         let (Some(cfg), Some(plan), Some(pw)) = (self.setup_cfg.clone(), self.setup_plan.clone(), self.setup_pw.clone()) else {
             return;
         };
