@@ -1409,13 +1409,66 @@ pub enum ConfigError {
     Io(String, #[source] std::io::Error),
     #[error("parsing config: {0}")]
     Parse(#[from] toml::de::Error),
+    /// The `[server]` password could not be resolved; the second field is the
+    /// one sentence from `hypodj_setup::secret::resolve_password`.
+    #[error("config {0}: cannot get the server password: {1}")]
+    Password(String, String),
+}
+
+/// Fill `[server].password` from where the config says it lives, BEFORE the typed
+/// parse, so [`ServerConfig`] keeps its plain `password: String` (every struct
+/// literal and the Nix module's rendered runtime config stay unchanged).
+///
+/// Order, first present wins (see `hypodj_setup::secret::resolve_password`): a plain
+/// `password`, then `password_file` (relative to the config's directory), then
+/// `password_source = "keyring"` (the OS keyring, service "hypodj", account
+/// "<username>@<url>"). A config with a plain password never touches the keyring.
+/// The keyring is a parameter so no test ever reaches the user's real one.
+pub fn resolve_server_password(
+    table: &mut toml::Table,
+    config_dir: &Path,
+    keyring: &dyn hypodj_setup::SecretBackend,
+) -> Result<(), String> {
+    let Some(server) = table.get_mut("server").and_then(|s| s.as_table_mut()) else {
+        // No [server] at all: let the typed parse name the missing section.
+        return Ok(());
+    };
+    let get = |k: &str| server.get(k).and_then(|v| v.as_str()).map(str::to_string);
+    let (url, user) = (get("url").unwrap_or_default(), get("username").unwrap_or_default());
+    let (plain, file, source) = (get("password"), get("password_file"), get("password_source"));
+    if plain.as_deref().is_some_and(|p| !p.is_empty()) {
+        return Ok(());
+    }
+    let file = file.map(PathBuf::from);
+    let r = hypodj_setup::secret::SecretRef {
+        url: &url,
+        username: &user,
+        password: plain.as_deref(),
+        password_file: file.as_deref(),
+        password_source: source.as_deref(),
+        config_dir,
+    };
+    let pw = hypodj_setup::secret::resolve_password(&r, keyring)?;
+    server.insert("password".into(), toml::Value::String(pw.expose().to_string()));
+    Ok(())
 }
 
 impl Config {
+    /// Load and normalize the config at `path`, resolving the server password from
+    /// the OS keyring or a password file when the config does not carry it inline.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        Self::load_with(path, &hypodj_setup::OsKeyring)
+    }
+
+    /// [`Config::load`] with an injected keyring (tests use an in-memory one).
+    pub fn load_with(path: &Path, keyring: &dyn hypodj_setup::SecretBackend) -> Result<Self, ConfigError> {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| ConfigError::Io(path.display().to_string(), e))?;
-        let mut cfg: Config = toml::from_str(&raw)?;
+        let mut table: toml::Table = toml::from_str(&raw)?;
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        resolve_server_password(&mut table, dir, keyring)
+            .map_err(|why| ConfigError::Password(path.display().to_string(), why))?;
+        let mut cfg: Config = toml::Value::Table(table).try_into()?;
         cfg.fade.normalize();
         cfg.recognize.normalize();
         cfg.store.normalize();
@@ -1445,6 +1498,85 @@ impl Config {
         cfg.voice.normalize();
         StreamConfig::normalize_list(&mut cfg.streams);
         Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod password_source_tests {
+    use super::*;
+    use hypodj_setup::secret::{MemKeyring, Password};
+    use hypodj_setup::SecretBackend;
+
+    fn dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("hypodj-core-pw-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    const HEAD: &str = "[server]\nurl = \"https://m.example\"\nusername = \"alice\"\n";
+
+    #[test]
+    fn a_plain_password_loads_unchanged_and_never_asks_the_keyring() {
+        let d = dir("plain");
+        std::fs::write(d.join("c.toml"), format!("{HEAD}password = \"s3cr3t\"\n")).unwrap();
+        // An unavailable keyring proves it is never consulted.
+        let cfg = Config::load_with(&d.join("c.toml"), &MemKeyring::unavailable("no bus")).unwrap();
+        assert_eq!(cfg.server.password, "s3cr3t");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn password_file_is_relative_to_the_config() {
+        let d = dir("file");
+        std::fs::write(d.join("password"), "from-file\n").unwrap();
+        std::fs::write(d.join("c.toml"), format!("{HEAD}password_file = \"password\"\n")).unwrap();
+        let cfg = Config::load_with(&d.join("c.toml"), &MemKeyring::default()).unwrap();
+        assert_eq!(cfg.server.password, "from-file");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn keyring_source_resolves_and_a_missing_entry_is_one_clear_sentence() {
+        let d = dir("kr");
+        std::fs::write(d.join("c.toml"), format!("{HEAD}password_source = \"keyring\"\n")).unwrap();
+        let kr = MemKeyring::default();
+        let e = Config::load_with(&d.join("c.toml"), &kr).unwrap_err().to_string();
+        assert!(e.contains("cannot get the server password"), "{e}");
+        assert!(e.contains("no hypodj password for alice@https://m.example"), "{e}");
+        kr.set("alice@https://m.example", &Password::new("from-keyring")).unwrap();
+        let cfg = Config::load_with(&d.join("c.toml"), &kr).unwrap();
+        assert_eq!(cfg.server.password, "from-keyring");
+        let locked = MemKeyring::unavailable("the keyring is locked or refused access (prompt dismissed)");
+        let e = Config::load_with(&d.join("c.toml"), &locked).unwrap_err().to_string();
+        assert!(e.contains("locked") && e.contains("--store file"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_shipped_example_config_loads() {
+        let d = dir("example");
+        std::fs::write(d.join("config.toml"), include_str!("../../../config.toml.example")).unwrap();
+        let kr = MemKeyring::default();
+        kr.set("your-username@https://music.example.com", &Password::new("pw")).unwrap();
+        let cfg = Config::load_with(&d.join("config.toml"), &kr).unwrap();
+        assert_eq!(cfg.server.password, "pw");
+        assert_eq!(cfg.mpd.bind, "127.0.0.1:6600");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_config_djc_setup_writes_loads_in_the_daemon() {
+        let d = dir("setup");
+        let store = hypodj_setup::plan::StorePlan::File { path: d.join("password"), reason: None };
+        std::fs::write(d.join("password"), "pw").unwrap();
+        let text = hypodj_setup::plan::render_config("https://m.example", "alice", &store, "127.0.0.1:6610");
+        std::fs::write(d.join("config.toml"), text).unwrap();
+        let cfg = Config::load_with(&d.join("config.toml"), &MemKeyring::default()).unwrap();
+        assert_eq!(cfg.server.password, "pw");
+        assert_eq!(cfg.server.client_name, "hypodj");
+        assert_eq!(cfg.mpd.bind, "127.0.0.1:6610");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 

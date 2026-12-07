@@ -16,6 +16,7 @@ members = [
     "crates/hypodj-gtk",
     "crates/hypodj-qt",
     "crates/hypodj-sense",
+    "crates/hypodj-setup",
 ]
 
 [workspace.package]

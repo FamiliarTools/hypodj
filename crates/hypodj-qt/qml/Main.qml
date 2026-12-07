@@ -24,6 +24,8 @@ ApplicationWindow {
     readonly property var searchv: backend.search ? JSON.parse(backend.search) : null
     // Support and feedback words, all from hypodj_client's copy module.
     readonly property var words: backend.words ? JSON.parse(backend.words) : ({})
+    // First-run setup (hypodj-setup's words, verbatim), or null when not needed.
+    readonly property var setupv: backend.setup ? JSON.parse(backend.setup) : null
     // The room's lightness, read from the colour the host style actually paints the
     // window with (Fusion and Breeze take it from the palette; Material sets it from
     // its own theme without touching the palette): the instrument follows it.
@@ -41,6 +43,7 @@ ApplicationWindow {
         onConfirmPlan: (token, body) => { planDialog.token = token; planDialog.body = body; planDialog.open() }
         onConfirmCommand: (command, question) => { clearDialog.command = command; clearDialog.title = question; clearDialog.open() }
         onFeedbackReady: (context, journal) => feedbackDialog.begin(context, journal)
+        onSetupConnected: { setupDialog.close(); backend.start(win); proof.begin() }
         // A new snapshot may be the resting moment the mention waits for.
         onNowChanged: win.considerMention()
     }
@@ -57,8 +60,15 @@ ApplicationWindow {
 
     Component.onCompleted: {
         backend.setRoom(roomDark, false)
-        backend.start(win)
-        proof.begin()
+        // First run (no daemon, no config): the setup dialog first; the player
+        // starts once the daemon answers after the write.
+        if (backend.setupNeeded(win)) {
+            setupDialog.open()
+            setupProof.begin()
+        } else {
+            backend.start(win)
+            proof.begin()
+        }
     }
 
     header: ToolBar {
@@ -548,6 +558,95 @@ ApplicationWindow {
         }
         onAccepted: backend.confirm(token)
         onRejected: backend.cancel(token)
+    }
+
+    // First-run setup: three fields and a store choice over hypodj-setup, the same
+    // core as djc setup, dj-gui and djg. Test echoes the plan; Write applies it.
+    Dialog {
+        id: setupDialog
+        title: "Connect your music server"
+        modal: true
+        closePolicy: Popup.NoAutoClose
+        anchors.centerIn: parent
+        width: Math.min(640, win.width - 24)
+        // The echo answers for the fields as they were when Test ran.
+        property bool fresh: false
+        readonly property bool done: !!(win.setupv && win.setupv.done)
+        ColumnLayout {
+            width: parent.width
+            spacing: 6
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: "No hypodj daemon is answering and there is no config yet. Give your OpenSubsonic server (Navidrome, Gonic, ...); nothing is written until you choose Write."
+            }
+            Label { text: "Server address" }
+            TextField { id: setupUrl; Layout.fillWidth: true; placeholderText: "https://music.example.com"; enabled: !setupDialog.done; onTextChanged: setupDialog.fresh = false }
+            Label { text: "Username" }
+            TextField { id: setupUser; Layout.fillWidth: true; enabled: !setupDialog.done; onTextChanged: setupDialog.fresh = false }
+            Label { text: "Password" }
+            TextField { id: setupPass; Layout.fillWidth: true; echoMode: TextInput.Password; enabled: !setupDialog.done; onTextChanged: setupDialog.fresh = false }
+            Label { text: "Keep the password in" }
+            ComboBox {
+                id: setupStore
+                Layout.fillWidth: true
+                enabled: !setupDialog.done
+                model: ["The OS keyring, else a private file", "The OS keyring only", "A private file next to the config"]
+                onCurrentIndexChanged: setupDialog.fresh = false
+            }
+            Label { Layout.fillWidth: true; wrapMode: Text.Wrap; opacity: 0.7; text: "Config: " + (win.setupv ? win.setupv.config : "") }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+                font.bold: !!(win.setupv && win.setupv.state === "refused")
+                visible: text !== ""
+                text: win.setupv ? win.setupv.lines.join("\n") : ""
+            }
+        }
+        footer: DialogButtonBox {
+            Button {
+                id: setupTestButton
+                text: "Test"
+                enabled: !(win.setupv && (win.setupv.busy || win.setupv.done))
+                DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
+                onClicked: { setupDialog.fresh = true; backend.setupTest(setupUrl.text, setupUser.text, setupPass.text, setupStore.currentIndex) }
+            }
+            Button {
+                id: setupWriteButton
+                text: "Write"
+                highlighted: true
+                enabled: setupDialog.fresh && !!(win.setupv && win.setupv.armable && !win.setupv.done)
+                DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
+                onClicked: backend.setupWrite()
+            }
+        }
+    }
+
+    // Setup's headless proof hook: with DJQ_SCREENSHOT, fill from DJQ_SETUP_URL /
+    // DJQ_SETUP_USER / DJQ_SETUP_PASSWORD, press Test, press Write when
+    // DJQ_SETUP_WRITE=1, grab the window after DJQ_SETTLE seconds and quit.
+    QtObject {
+        id: setupProof
+        function begin() {
+            if (proof.path === "" || backend.env("DJQ_SETUP_URL") === "") return
+            setupUrl.text = backend.env("DJQ_SETUP_URL")
+            setupUser.text = backend.env("DJQ_SETUP_USER")
+            setupPass.text = backend.env("DJQ_SETUP_PASSWORD")
+            setupPress.start()
+            if (backend.env("DJQ_SETUP_WRITE") === "1") setupWriteLater.start()
+            setupShoot.start()
+        }
+    }
+    Timer { id: setupPress; interval: 1000; onTriggered: setupTestButton.clicked() }
+    Timer { id: setupWriteLater; interval: proof.settle * 500; onTriggered: if (setupWriteButton.enabled) setupWriteButton.clicked() }
+    Timer {
+        id: setupShoot
+        interval: proof.settle * 1000
+        onTriggered: {
+            if (!backend.screenshot(proof.path)) console.error("djq: screenshot failed")
+            Qt.quit()
+        }
     }
 
     Dialog {

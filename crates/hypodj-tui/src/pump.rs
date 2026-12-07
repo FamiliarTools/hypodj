@@ -306,13 +306,26 @@ pub fn run(args: &[String]) -> Result<(), MpdError> {
 
     let env = hypodj_client::config::Env { get: &|k| std::env::var(k).ok() };
     let (host, port) = hypodj_client::config::resolve(None, None, &env);
+    let start = Instant::now();
+    let mut log = std::fs::File::create(outdir.join("steps.jsonl")).map_err(|e| MpdError::Io(e.to_string()))?;
+
+    // First run, exactly as the interactive path decides it: the script drives the
+    // setup pane until the daemon answers, then the rest of it drives the jukebox.
+    let mut steps = steps;
+    let mut offset = 0usize;
+    if let Some(cfg) = super::setup_pane::first_run_target(&host, port) {
+        let mut pane = super::setup_pane::SetupPane::new(cfg, std::sync::Arc::new(hypodj_setup::OsKeyring), &host, port);
+        let (used, quit) = pump_setup(&mut pane, &steps, &outdir, &mut log, start)?;
+        if quit || !(pane.connected() || pane.skipped) {
+            return Ok(());
+        }
+        steps.drain(..used);
+        offset = used + 1;
+    }
     let workers = worker::spawn(&host, port)?;
     let mut state = TuiState::new();
     state.nl_translator = hypodj_client::nl::NlTranslatorPin::from_process_env().map_err(MpdError::Io)?;
-    let start = Instant::now();
     request_refresh(&workers.req_tx, &mut state);
-
-    let mut log = std::fs::File::create(outdir.join("steps.jsonl")).map_err(|e| MpdError::Io(e.to_string()))?;
     let mut dump = |n: usize, label: &str, state: &mut TuiState, extra: String| -> Result<(), MpdError> {
         let (settled, took) = settle(&workers, state);
         for (w, h) in SIZES {
@@ -337,11 +350,12 @@ pub fn run(args: &[String]) -> Result<(), MpdError> {
         Ok(())
     };
 
-    // Step 000: the first screen, before any input.
-    dump(0, "start", &mut state, String::new())?;
+    // Step 000: the first screen, before any input (after the setup pane's steps
+    // when it ran first).
+    dump(offset, "start", &mut state, String::new())?;
     let mut quit = false;
     for (i, step) in steps.into_iter().enumerate() {
-        let n = i + 1;
+        let n = offset + i + 1;
         match step {
             Step::Keys(label, keys) => {
                 let mut intents = Vec::new();
@@ -393,6 +407,100 @@ pub fn run(args: &[String]) -> Result<(), MpdError> {
     }
     teardown(&workers);
     Ok(())
+}
+
+/// Drive the first-run pane with the script until the daemon answers (the pane
+/// reaches `Connected`), the script quits it, or the steps run out. Frames are
+/// dumped exactly like the jukebox's, numbered from 000; `truth.json` records that
+/// no daemon was there to read. Returns (steps used, quit).
+fn pump_setup(
+    pane: &mut super::setup_pane::SetupPane,
+    steps: &[Step],
+    outdir: &Path,
+    log: &mut std::fs::File,
+    start: Instant,
+) -> Result<(usize, bool), MpdError> {
+    let io = |e: std::io::Error| MpdError::Io(e.to_string());
+    let mut dump = |n: usize, label: &str, pane: &mut super::setup_pane::SetupPane, extra: String| -> Result<(), MpdError> {
+        let t0 = Instant::now();
+        pane.tick();
+        while pane.busy() && t0.elapsed() < SETTLE_CAP {
+            std::thread::sleep(Duration::from_millis(50));
+            pane.tick();
+        }
+        let settled = !pane.busy();
+        for (w, h) in SIZES {
+            let mut term = Terminal::new(TestBackend::new(w, h)).expect("test backend");
+            let _ = term.draw(|f| pane.render(f));
+            let buf = term.backend().buffer();
+            let text: String = (0..h)
+                .map(|y| {
+                    let line: String = (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect();
+                    line.trim_end().to_string() + "\n"
+                })
+                .collect();
+            std::fs::write(outdir.join(format!("{n:03}.{w}x{h}.txt")), text).map_err(io)?;
+        }
+        std::fs::write(outdir.join(format!("{n:03}.truth.json")), "{\"pane\":\"setup\",\"daemon\":null}\n").map_err(io)?;
+        writeln!(
+            log,
+            "{{\"n\":{n},\"pane\":\"setup\",\"step\":{},\"t_ms\":{},\"settled\":{settled},\"settle_ms\":{}{extra}}}",
+            js(label),
+            start.elapsed().as_millis(),
+            t0.elapsed().as_millis()
+        )
+        .map_err(io)?;
+        eprintln!("pump: setup step {n:03} {label} (settled={settled})");
+        Ok(())
+    };
+    dump(0, "setup start", pane, String::new())?;
+    for (i, step) in steps.iter().enumerate() {
+        let n = i + 1;
+        match step {
+            Step::Keys(label, keys) => {
+                // Text typed into the password field is never recorded, not even
+                // in the step log: the label says what happened, not what was typed.
+                let label = if pane.typing_password() && label.starts_with("type ") {
+                    "type (the password, not recorded)".to_string()
+                } else {
+                    label.clone()
+                };
+                for k in keys {
+                    match pane.handle_key(*k) {
+                        super::setup_pane::Outcome::Quit => {
+                            dump(n, &label, pane, String::new())?;
+                            return Ok((n, true));
+                        }
+                        // Skipped: the rest of the script drives the jukebox.
+                        super::setup_pane::Outcome::Skip => {
+                            dump(n, &label, pane, String::new())?;
+                            return Ok((n, false));
+                        }
+                        super::setup_pane::Outcome::Stay => {}
+                    }
+                }
+                dump(n, &label, pane, String::new())?;
+            }
+            Step::Wait(secs) => {
+                let until = Instant::now() + Duration::from_secs_f64(secs.max(0.0));
+                while Instant::now() < until && !pane.connected() {
+                    pane.tick();
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                dump(n, &format!("wait {secs}"), pane, String::new())?;
+            }
+            Step::Exec(cmd) => {
+                let st = std::process::Command::new("sh").arg("-c").arg(cmd).status();
+                let code = st.map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+                dump(n, &format!("exec {cmd}"), pane, format!(",\"exit\":{code}"))?;
+            }
+            Step::Snap(label) => dump(n, &format!("snap {label}"), pane, String::new())?,
+        }
+        if pane.connected() {
+            return Ok((n, false));
+        }
+    }
+    Ok((steps.len(), false))
 }
 
 #[cfg(test)]

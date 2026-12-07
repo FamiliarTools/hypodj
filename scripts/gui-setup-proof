@@ -1,0 +1,55 @@
+#!/usr/bin/env nix-shell
+#! nix-shell -i bash -p bash coreutils gnugrep xorg-server
+# Headless, SILENT proof of the djg and djq first-run setup dialogs: each one fills
+# its fields from the test server, presses Test, and (second shot) Write, then
+# renders its own window to a PNG. Nothing reaches the user's screen: a private
+# Xvfb picked with -displayfd (refuses :0), no Wayland, the private bus and keyring
+# of scripts/private-keyring, a non-6600 port with no daemon on it.
+# The shebang brings the tools (Xvfb, timeout, grep); djg and djq are the bins under
+# test, built in the devshell, so run it inside the devshell (nix-shell keeps the
+# caller's environment):
+#
+#   scripts/test-navidrome.sh run --library synthetic -- \
+#     scripts/private-keyring scripts/gui-setup-proof <bin-dir> <outdir>
+set -euo pipefail
+BIN=${1:?bin dir with djg and djq}
+OUT=${2:?outdir}
+[ "${HYPODJ_PRIVATE_KEYRING:-}" = 1 ] || { echo "refusing: run under scripts/private-keyring" >&2; exit 1; }
+: "${TEST_NAVIDROME_URL:?run under test-navidrome.sh run}"
+unset WAYLAND_DISPLAY
+mkdir -p "$OUT"
+CFG=$XDG_CONFIG_HOME/hypodj/config.toml
+PW=$(cat "$TEST_NAVIDROME_PASSWORD_FILE")
+export HYPODJ_PORT=${HYPODJ_PROOF_PORT:-6730}
+
+exec 5< <(Xvfb -displayfd 1 -screen 0 1280x900x24 -nolisten tcp -noreset 2>/dev/null)
+XPID=$!
+read -r -t 10 DNUM <&5
+case "$DNUM" in "" | 0) echo "refusing display :$DNUM" >&2; kill "$XPID"; exit 1 ;; esac
+export DISPLAY=:$DNUM
+trap 'kill $XPID 2>/dev/null || true; wait 2>/dev/null || true' EXIT
+
+run_djg() { # name write
+  rm -f "$CFG"
+  GDK_BACKEND=x11 GSK_RENDERER=cairo NO_AT_BRIDGE=1 GTK_A11Y=none \
+    DJG_SCREENSHOT="$OUT/djg-setup-$1.png" DJG_SETTLE=8 DJG_SETUP_URL="$TEST_NAVIDROME_URL" \
+    DJG_SETUP_USER="$TEST_NAVIDROME_USER" DJG_SETUP_PASSWORD_ENV=PROOF_PW PROOF_PW="$PW" \
+    DJG_SETUP_WRITE="$2" timeout 60 "$BIN/djg" >"$OUT/djg-$1.log" 2>&1 || true
+  echo "djg $1: $(ls "$OUT/djg-setup-$1.png" 2>/dev/null || echo NO SHOT); config written: $([ -e "$CFG" ] && echo yes || echo no)"
+}
+run_djq() {
+  rm -f "$CFG"
+  QT_QPA_PLATFORM=xcb QT_QUICK_BACKEND=software QT_FORCE_STDERR_LOGGING=1 \
+    DJQ_SCREENSHOT="$OUT/djq-setup-$1.png" DJQ_SETTLE=8 DJQ_SETUP_URL="$TEST_NAVIDROME_URL" \
+    DJQ_SETUP_USER="$TEST_NAVIDROME_USER" DJQ_SETUP_PASSWORD="$PW" DJQ_SETUP_WRITE="$2" \
+    timeout 60 "$BIN/djq" >"$OUT/djq-$1.log" 2>&1 || true
+  echo "djq $1: $(ls "$OUT/djq-setup-$1.png" 2>/dev/null || echo NO SHOT); config written: $([ -e "$CFG" ] && echo yes || echo no)"
+}
+run_djg echo 0
+run_djg written 1
+[ -e "$CFG" ] && cp "$CFG" "$OUT/djg-config.toml"
+run_djq echo 0
+run_djq written 1
+[ -e "$CFG" ] && cp "$CFG" "$OUT/djq-config.toml"
+grep -rl -- "$PW" "$OUT" && { echo "PASSWORD LEAKED INTO PROOF OUTPUT" >&2; exit 1; }
+echo "no password in $OUT: checked"

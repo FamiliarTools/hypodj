@@ -16,6 +16,7 @@ mod keymap;
 mod meaning;
 mod menu;
 mod pump;
+mod setup_pane;
 mod sigil;
 mod state;
 mod support;
@@ -97,6 +98,17 @@ fn main() {
 fn run() -> Result<(), MpdError> {
     let env = Env { get: &|k| std::env::var(k).ok() };
     let (host, port) = config::resolve(None, None, &env);
+    // First run: no daemon answering AND no config for one to read. Ask for the
+    // server here (the same core as `djc setup`), then wait for the daemon and carry
+    // on into the jukebox. Esc skips to the jukebox; Ctrl-C quits HypoDJ.
+    if let Some(cfg) = setup_pane::first_run_target(&host, port) {
+        let mut terminal = setup_terminal().map_err(|e| MpdError::Io(e.to_string()))?;
+        let res = first_run(&mut terminal, &env, cfg, &host, port);
+        restore_terminal(&mut terminal).ok();
+        if !res? {
+            return Ok(());
+        }
+    }
     let workers = worker::spawn(&host, port)?;
 
     let mut terminal = setup_terminal().map_err(|e| MpdError::Io(e.to_string()))?;
@@ -158,6 +170,39 @@ fn run() -> Result<(), MpdError> {
     teardown(&workers);
     restore_terminal(&mut terminal).ok();
     res
+}
+
+/// The interactive first-run pane. `Ok(true)` when the daemon answered and the
+/// jukebox should open; `Ok(false)` when the person quit.
+fn first_run(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    env: &Env,
+    cfg: std::path::PathBuf,
+    host: &str,
+    port: u16,
+) -> Result<bool, MpdError> {
+    let io = |e: std::io::Error| MpdError::Io(e.to_string());
+    let mut pane = setup_pane::SetupPane::new(cfg, std::sync::Arc::new(hypodj_setup::OsKeyring), host, port);
+    pane.truecolor = album_color::truecolor(env);
+    pane.bg = album_color::probe_bg(terminal.backend_mut(), env, Duration::from_millis(150));
+    loop {
+        pane.tick();
+        if pane.connected() {
+            return Ok(true);
+        }
+        terminal.draw(|f| pane.render(f)).map_err(io)?;
+        if event::poll(POLL).map_err(io)? {
+            if let Event::Key(key) = event::read().map_err(io)? {
+                if key.kind == event::KeyEventKind::Press || key.kind == event::KeyEventKind::Repeat {
+                    match pane.handle_key(key) {
+                        setup_pane::Outcome::Quit => return Ok(false),
+                        setup_pane::Outcome::Skip => return Ok(true),
+                        setup_pane::Outcome::Stay => {}
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// What the interactive loop alone holds for support and feedback: the support

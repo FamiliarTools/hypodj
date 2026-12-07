@@ -1,0 +1,41 @@
+# HypoDJ daemon configuration.
+#
+# The quickest way to get this file is to let HypoDJ write it:
+#
+#   djc setup                  # asks for the server, user and password
+#   dj-gui                     # opens the same questions on first run
+#
+# Both test the server first, show what they will write, and write nothing until
+# you say yes. They write ~/.config/hypodj/config.toml ($XDG_CONFIG_HOME/hypodj/
+# config.toml when that is set), which is where the packaged service looks.
+#
+# To write it by hand instead, copy this file there and keep it private
+# (chmod 600) if it carries a password.
+
+[server]
+# Your OpenSubsonic server (Navidrome, Gonic, Airsonic...): the address you open
+# in a browser.
+url = "https://music.example.com"
+username = "your-username"
+
+# Where the password lives. Use exactly ONE of these three; when more than one
+# is present, the first in this order wins: password, password_file, keyring.
+#
+# 1. The OS keyring (Secret Service on Linux, the Keychain on macOS), under
+#    service "hypodj", account "<username>@<url>". `djc setup` stores it there.
+password_source = "keyring"
+#
+# 2. A file holding only the password (mode 0600). A relative path is relative
+#    to this file's directory.
+# password_file = "config.password"
+#
+# 3. The password itself, in this file (keep the file 0600).
+# password = "your-password"
+
+# Client name reported to the server (the Subsonic `c` parameter). Optional.
+client_name = "hypodj"
+
+[mpd]
+# The MPD-protocol listener. djc, dj, dj-gui and any MPD client connect here.
+# 6600 is the MPD default and what the HypoDJ clients look for.
+bind = "127.0.0.1:6600"

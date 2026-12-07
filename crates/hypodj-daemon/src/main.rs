@@ -26,7 +26,14 @@ USAGE:
     hypodj [CONFIG]
 
 ARGS:
-    CONFIG    Path to the TOML config (default: hypodj.toml)
+    CONFIG    Path to the TOML config (default: ./hypodj.toml when it exists,
+              else $XDG_CONFIG_HOME/hypodj/config.toml, else
+              ~/.config/hypodj/config.toml; `djc setup` writes the latter)
+
+    The [server] password is read from, in order: a plain `password`, a
+    `password_file` (mode 0600), or the OS keyring when
+    `password_source = \"keyring\"` (service \"hypodj\", account
+    \"<username>@<url>\").
 
 ENV:
     HYPODJ_AUDIO    \"null\" (default, headless ao=null) or \"device\" (real output)
@@ -40,6 +47,17 @@ ENV:
 OPTIONS:
     -h, --help       Print this help and exit
     -V, --version    Print version and exit";
+
+/// The config path when none is given: `./hypodj.toml` when it exists (the
+/// historical default, kept for dev checkouts), else the per-user path `djc setup`
+/// writes and the packaged service units read.
+fn default_config_path() -> PathBuf {
+    let legacy = PathBuf::from("hypodj.toml");
+    if legacy.exists() {
+        return legacy;
+    }
+    hypodj_setup::paths::default_config_path_from_env().unwrap_or(legacy)
+}
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> anyhow::Result<()> {
@@ -77,11 +95,14 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| "info".into());
     tracing_subscriber::util::SubscriberInitExt::init(log_subscriber(filter, std::io::stderr));
 
-    let cfg_path = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("hypodj.toml"));
-    let cfg = Config::load(&cfg_path)?;
+    let cfg_path = std::env::args().nth(1).map(PathBuf::from).unwrap_or_else(default_config_path);
+    let cfg = match Config::load(&cfg_path) {
+        Ok(c) => c,
+        Err(hypodj_core::config::ConfigError::Io(p, e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!("no config at {p}; run `djc setup` (or `dj-gui`) to write one");
+        }
+        Err(e) => return Err(e.into()),
+    };
 
     // `connect` is pure construction (URL + auth + a bounded HTTP client) and never
     // touches the network, so it fails only on genuinely broken config.

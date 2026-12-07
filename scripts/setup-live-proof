@@ -1,0 +1,145 @@
+#!/usr/bin/env nix-shell
+#! nix-shell -i bash -p bash coreutils gnugrep
+# LIVE, SILENT proof of first-run setup (drill D2): `djc setup` and the dj-gui
+# first-run pane, each against a throwaway local test Navidrome, each followed by a
+# daemon started from the config it wrote, which must then answer `djc status`.
+#
+# The shebang brings the shell tools (stat, grep, nohup, mktemp). The HypoDJ
+# binaries are NOT among them: they are the ones under test, built in the devshell,
+# and the daemon needs the devshell's libmpv. So run it as the innermost layer, from
+# the repo root, inside the devshell (nix-shell keeps the caller's environment):
+#
+#   scripts/test-navidrome.sh run --library synthetic -- \
+#     scripts/private-keyring scripts/setup-live-proof <target-dir>/debug [outdir]
+#
+# so the server is local and throwaway, the keyring is a private gnome-keyring on a
+# private D-Bus, and XDG_CONFIG_HOME is a private dir. The daemon runs with
+# HYPODJ_AUDIO=null, MPRIS off, the store off, no state dir, on a non-6600 port,
+# and is killed on exit. The test server's password is read from its 0600 file and
+# never printed.
+set -euo pipefail
+BIN=${1:?bin dir (target/debug)}
+OUT=${2:-$(mktemp -d /tmp/hypodj-setup-proof.XXXXXX)}
+[ "${HYPODJ_PRIVATE_KEYRING:-}" = 1 ] || { echo "refusing: run under scripts/private-keyring" >&2; exit 1; }
+: "${TEST_NAVIDROME_URL:?run under test-navidrome.sh run}"
+unset DISPLAY WAYLAND_DISPLAY
+export HYPODJ_AUDIO=null
+PORT=${HYPODJ_PROOF_PORT:-6720}
+export MPD_HOST=127.0.0.1 MPD_PORT=$PORT
+mkdir -p "$OUT"
+TMP=$(mktemp -d /tmp/hypodj-setup-run.XXXXXX)
+chmod 700 "$TMP"
+DPID=
+cleanup() {
+  [ -n "$DPID" ] && kill "$DPID" 2>/dev/null || true
+  wait 2>/dev/null || true
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+CFG=$XDG_CONFIG_HOME/hypodj/config.toml
+
+step() { printf '\n== %s\n' "$*"; }
+
+# The written config, plus the test-only sections that keep the daemon silent and
+# away from any real state. The [server] block (and so the keyring lookup) is the
+# one setup wrote, unchanged.
+start_daemon() {
+  # Keep the [mpd] bind setup wrote (it follows MPD_HOST/MPD_PORT, which this
+  # script exports). Only append the test-only sections that keep the daemon silent.
+  cp "$CFG" "$TMP/daemon.toml"
+  cat >>"$TMP/daemon.toml" <<EOF
+
+[mpris]
+enable = false
+
+[store]
+enable = false
+EOF
+  "$BIN/hypodj" "$TMP/daemon.toml" >"$OUT/daemon-$1.log" 2>&1 &
+  DPID=$!
+  for _ in $(seq 1 60); do
+    "$BIN/djc" status >/dev/null 2>&1 && return 0
+    sleep 0.5
+  done
+  echo "daemon did not answer; log:" >&2
+  tail -n 20 "$OUT/daemon-$1.log" >&2
+  return 1
+}
+stop_daemon() { kill "$DPID" 2>/dev/null || true; wait "$DPID" 2>/dev/null || true; DPID=; }
+
+step "1. djc setup with flags, no --yes: the plan, nothing written"
+set +e
+"$BIN/djc" setup --url "$TEST_NAVIDROME_URL" --user "$TEST_NAVIDROME_USER" \
+  --password-stdin --json <"$TEST_NAVIDROME_PASSWORD_FILE"
+echo "exit $?"
+set -e
+[ ! -e "$CFG" ] && echo "no config written: ok"
+
+step "2. a wrong password: refused with its own exit code"
+set +e
+printf 'not-the-password\n' | "$BIN/djc" setup --url "$TEST_NAVIDROME_URL" --user "$TEST_NAVIDROME_USER" --password-stdin
+echo "exit $?"
+set -e
+
+step "3. djc setup --yes: applied"
+"$BIN/djc" setup --url "$TEST_NAVIDROME_URL" --user "$TEST_NAVIDROME_USER" \
+  --password-stdin --yes <"$TEST_NAVIDROME_PASSWORD_FILE"
+echo "exit $?"
+echo "--- written config:"
+cat "$CFG"
+stat -c '%a %n' "$CFG" "$(dirname "$CFG")"
+! grep -q '^password *=' "$CFG" && echo "no plain password in the config: ok"
+grep -q "bind = \"127.0.0.1:$PORT\"" "$CFG" && echo "config bind follows MPD_PORT: ok"
+
+step "4. djc setup --check"
+"$BIN/djc" setup --check
+
+step "5. daemon from the written config (password from the private keyring)"
+start_daemon djc
+"$BIN/djc" status
+grep -i -m3 "greet\|server\|online" "$OUT/daemon-djc.log" || true
+stop_daemon
+
+step "6. dj-gui first-run pane via the headless key pump (config and keyring entry cleared first)"
+rm -f "$CFG"
+# A fresh login keyring entry is overwritten by the pane's write; nothing else to clear.
+cat >"$TMP/pump.txt" <<EOF
+type $TEST_NAVIDROME_URL
+key Tab
+type $TEST_NAVIDROME_USER
+key Tab
+type $(cat "$TEST_NAVIDROME_PASSWORD_FILE")
+key Enter
+snap echo
+key y
+snap applied
+EOF
+# The exec step must start the daemon in the background and return; a helper
+# script keeps that a single line in the pump script.
+cat >"$TMP/start.sh" <<EOF
+#!/usr/bin/env bash
+cp "$CFG" "$TMP/daemon2.toml"
+printf '\n[mpris]\nenable = false\n\n[store]\nenable = false\n' >>"$TMP/daemon2.toml"
+nohup "$BIN/hypodj" "$TMP/daemon2.toml" >"$OUT/daemon-pane.log" 2>&1 &
+echo \$! >"$TMP/daemon2.pid"
+EOF
+chmod 700 "$TMP/start.sh"
+cat >>"$TMP/pump.txt" <<EOF
+exec $TMP/start.sh
+wait 6
+snap jukebox
+EOF
+chmod 600 "$TMP/pump.txt"
+"$BIN/dj-gui" --pump "$TMP/pump.txt" "$OUT/pump" 2>"$OUT/pump.log" || { cat "$OUT/pump.log" >&2; exit 1; }
+rm -f "$TMP/pump.txt"
+DPID=$(cat "$TMP/daemon2.pid")
+cat "$OUT/pump/steps.jsonl"
+for f in "$OUT"/pump/*.80x24.txt; do printf '\n--- %s\n' "$(basename "$f")"; cat "$f"; done
+echo "--- written config (pane):"
+cat "$CFG"
+"$BIN/djc" status
+"$BIN/djc" setup --check
+stop_daemon
+grep -rl "$(cat "$TEST_NAVIDROME_PASSWORD_FILE")" "$OUT" && { echo "PASSWORD LEAKED INTO PROOF OUTPUT" >&2; exit 1; }
+echo
+echo "proof output in $OUT (no password in it: checked)"

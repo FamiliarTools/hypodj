@@ -210,6 +210,58 @@ macOS (tarball, Homebrew, `HypoDJ.app`), Arch and Omarchy (AUR) and other Linux
 [packaging/INSTALL.md](packaging/INSTALL.md). Nothing is published to a store
 yet, and the macOS builds are not notarised yet; that file says so per channel.
 
+## First run: connect your music server
+
+HypoDJ needs one thing from you: the address of your OpenSubsonic server
+(Navidrome, Gonic, Airsonic...) and a login on it. Every HypoDJ surface asks for it
+the same way, through one shared core (`crates/hypodj-setup`): it tests the server,
+shows what it will write, and writes nothing until you say yes. The file, the
+stored password and every refusal are the same whichever surface you used.
+
+- `dj` / `dj-gui`: with no daemon answering and no config yet, HypoDJ opens on a
+  first-run pane (server, user, password, where to keep it). After the yes it
+  waits for the daemon and opens the jukebox when it answers; Esc skips setup
+  and opens the jukebox anyway. "No config yet" means none anywhere the daemon
+  could read one: the default path, `./hypodj.toml`, the Nix module's
+  `$XDG_RUNTIME_DIR/hypodj/config.toml`, and the path named by any installed
+  hypodj user unit or launchd agent. When that cannot be told (a unit that takes
+  its path from a variable, a drop-in, a system unit), it is not a first run, so a
+  stopped or restarting daemon never turns into a setup screen.
+- `djc setup`: asks on the terminal for whatever flags you did not give.
+
+For a script or an AI agent, flags alone, never a prompt:
+
+```
+printf '%s\n' "$PW" | djc setup --url https://music.example.com --user alice --password-stdin
+printf '%s\n' "$PW" | djc setup --url https://music.example.com --user alice --password-stdin --yes
+djc setup --check          # test the connection of the config on disk
+```
+
+Without `--yes` it prints the plan (the file, the secret store, what the server
+answered) and changes nothing; with `--yes` it applies it. `--password-env VAR`
+reads the password from the environment instead; it is never accepted as an
+argument. `--json` prints one object with `"schema": "hypodj.setup.v1"`, and the
+exit code says what went wrong: 0 ok, 2 usage or invalid input, 3 a config already
+exists (`--replace` overwrites it), 4 secret store, 5 write failed, 6 no config,
+7 password unresolved, 8 local failure (this machine cannot start the HTTP
+client), 10 unreachable, 11 TLS, 12 wrong username or password,
+13 not a Subsonic server, 14 server too old, 15 token sign-in unsupported, 16 other
+server error.
+
+Setup writes `~/.config/hypodj/config.toml` (on Linux `$XDG_CONFIG_HOME/hypodj/config.toml`
+when set; macOS always uses `~/.config`, like the launchd agent), mode 0600, the path the packaged service reads. The password goes into
+the OS keyring (Secret Service on Linux, the Keychain on macOS) under service
+`hypodj`, account `<username>@<server url>`, and the config says
+`password_source = "keyring"`. With no keyring reachable (a headless box) it goes
+into a 0600 file next to the config, named after it (`config.password`), instead,
+and setup says so; it never overwrites a file there that it did not write. A plain
+`password = "..."` keeps working unchanged. See `config.toml.example`. Then start
+the daemon: the first time, `djc service install --yes` installs and starts it as
+your user service (systemd on Linux, launchd on macOS); a daemon that already runs
+reads the new config after `systemctl --user restart hypodj.service` (Linux) or
+`launchctl kickstart -k gui/$(id -u)/tech.familiartools.HypoDJ` (macOS); or run
+`hypodj` by hand.
+
 ## Install and run (Nix)
 
 ```
@@ -320,6 +372,7 @@ on:
 | `crates/hypodj-cli` | `djc` (the CLI) and `dj` (the listening shell) |
 | `crates/hypodj-tui` | `dj-gui` (product name HypoDJ) |
 | `crates/hypodj-search` | `dj-search-provider`, the GNOME Shell search provider |
+| `crates/hypodj-setup` | First-run onboarding: validate, test the server, plan, store the password, write the config (shared by every front and the daemon) |
 
 Building, testing, and deploying are covered in [CLAUDE.md](CLAUDE.md); cutting a
 tagged release is [docs/releasing.md](docs/releasing.md).

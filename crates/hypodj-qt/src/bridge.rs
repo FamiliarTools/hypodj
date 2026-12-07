@@ -41,6 +41,9 @@ pub mod qobject {
         #[qproperty(QString, reply)]
         /// Every support and feedback word, as JSON (hypodj_client copy::gui).
         #[qproperty(QString, words)]
+        /// The first-run setup pane as JSON: `{config, state, lines, armable, busy,
+        /// done}`; empty when setup is not needed. Every word is hypodj-setup's.
+        #[qproperty(QString, setup)]
         /// The person said they support (honour system).
         #[qproperty(bool, supporter)]
         /// The one unasked mention is on screen.
@@ -69,6 +72,27 @@ pub mod qobject {
         #[qsignal]
         #[cxx_name = "feedbackReady"]
         fn feedback_ready(self: Pin<&mut Backend>, context: QString, journal: QString);
+
+        /// After a setup write, the daemon answered: QML calls `start` now.
+        #[qsignal]
+        #[cxx_name = "setupConnected"]
+        fn setup_connected(self: Pin<&mut Backend>);
+
+        /// First run? (no daemon answering and no config: `hypodj_setup::first_run_target`,
+        /// the rule every front shares). True fills `setup`; QML shows the setup
+        /// dialog instead of calling `start`.
+        #[qinvokable]
+        #[cxx_name = "setupNeeded"]
+        unsafe fn setup_needed(self: Pin<&mut Backend>, window: *mut QQuickWindow) -> bool;
+        /// Validate, test the server and echo the plan (writes nothing).
+        /// `store`: 0 auto, 1 keyring, 2 file.
+        #[qinvokable]
+        #[cxx_name = "setupTest"]
+        fn setup_test(self: Pin<&mut Backend>, url: &QString, user: &QString, password: &QString, store: i32);
+        /// Apply the echoed plan, then wait for the daemon.
+        #[qinvokable]
+        #[cxx_name = "setupWrite"]
+        fn setup_write(self: Pin<&mut Backend>);
 
         #[qinvokable]
         unsafe fn start(self: Pin<&mut Backend>, window: *mut QQuickWindow);
@@ -159,6 +183,7 @@ pub struct BackendRust {
     instrument: QString,
     reply: QString,
     words: QString,
+    setup: QString,
     supporter: bool,
     mention: bool,
     tx: Option<Sender<Req>>,
@@ -176,7 +201,34 @@ pub struct BackendRust {
     fb_ctx: Option<Context>,
     fb_journal: Vec<String>,
     fb_layout: String,
+    /// First-run setup: where the config goes, the echoed plan, and the password
+    /// it was tested with (held only between Test and Write).
+    setup_cfg: Option<std::path::PathBuf>,
+    setup_plan: Option<hypodj_setup::Plan>,
+    setup_pw: Option<hypodj_setup::Password>,
 }
+
+/// The setup pane's JSON from a spoken reply.
+/// The plan and password for one apply, taking the plan so it cannot run twice.
+fn take_for_write(
+    plan: &mut Option<hypodj_setup::Plan>,
+    pw: &Option<hypodj_setup::Password>,
+) -> Option<(hypodj_setup::Plan, hypodj_setup::Password)> {
+    let pw = pw.clone()?;
+    Some((plan.take()?, pw))
+}
+
+fn setup_json(cfg: &std::path::Path, s: &hypodj_style::Spoken, armable: bool, busy: bool, done: bool) -> Value {
+    let state = match s.state {
+        hypodj_style::State::Echo => "echo",
+        hypodj_style::State::Armed => "armed",
+        hypodj_style::State::Live => "live",
+        hypodj_style::State::Refused => "refused",
+        hypodj_style::State::Note => "note",
+    };
+    json!({ "config": cfg.display().to_string(), "state": state, "lines": s.lines, "armable": armable, "busy": busy, "done": done })
+}
+
 
 fn join(a: Option<&str>, b: Option<&str>) -> Option<String> {
     match (a, b) {
@@ -332,6 +384,97 @@ impl qobject::Backend {
             }
         });
         self.restyle();
+    }
+
+    unsafe fn setup_needed(mut self: Pin<&mut Self>, window: *mut QQuickWindow) -> bool {
+        let env = Env { get: &|k| std::env::var(k).ok() };
+        let (host, port) = config::resolve(None, None, &env);
+        let Some(cfg) = hypodj_setup::first_run_target(&host, port) else { return false };
+        self.as_mut().rust_mut().window = window as usize;
+        let hello = hypodj_style::Spoken::new(hypodj_style::State::Note, vec![]);
+        self.as_mut().set_setup(q(&setup_json(&cfg, &hello, false, false, false).to_string()));
+        self.as_mut().rust_mut().setup_cfg = Some(cfg);
+        true
+    }
+
+    fn setup_test(mut self: Pin<&mut Self>, url: &QString, user: &QString, password: &QString, store: i32) {
+        let Some(cfg) = self.setup_cfg.clone() else { return };
+        let pw = hypodj_setup::Password::new(password.to_string());
+        let env = Env { get: &|k| std::env::var(k).ok() };
+        let (host, port) = config::resolve(None, None, &env);
+        let req = hypodj_setup::SetupRequest {
+            url: url.to_string(),
+            username: user.to_string(),
+            password: pw.clone(),
+            store: [hypodj_setup::StoreChoice::Auto, hypodj_setup::StoreChoice::Keyring, hypodj_setup::StoreChoice::File]
+                [store.clamp(0, 2) as usize],
+            config_path: cfg.clone(),
+            mpd_bind: hypodj_setup::mpd_bind_for_front(&host, port),
+            replace: false,
+        };
+        {
+            let mut me = self.as_mut().rust_mut();
+            me.setup_plan = None;
+            me.setup_pw = Some(pw);
+        }
+        let testing = hypodj_style::Spoken::new(hypodj_style::State::Note, vec!["Testing the connection to the server...".into()]);
+        self.as_mut().set_setup(q(&setup_json(&cfg, &testing, false, true, false).to_string()));
+        let qt = self.qt_thread();
+        std::thread::spawn(move || {
+            let res = hypodj_setup::plan::prepare(&req, &hypodj_setup::OsKeyring);
+            let _ = qt.queue(move |mut b| {
+                let (spoken, armable) = match &res {
+                    Ok(p) => (p.spoken(), p.armable()),
+                    Err(e) => (e.spoken(), false),
+                };
+                b.as_mut().set_setup(q(&setup_json(&cfg, &spoken, armable, false, false).to_string()));
+                b.as_mut().rust_mut().setup_plan = res.ok();
+            });
+        });
+    }
+
+    fn setup_write(mut self: Pin<&mut Self>) {
+        let Some(cfg) = self.setup_cfg.clone() else { return };
+        // The plan is taken, not copied: a second Write (a double click) finds none
+        // and does nothing, so one yes is one apply and one daemon wait.
+        let pw = self.setup_pw.clone();
+        let Some((plan, pw)) = take_for_write(&mut self.as_mut().rust_mut().setup_plan, &pw) else { return };
+        let writing = hypodj_style::Spoken::new(hypodj_style::State::Note, vec!["Storing the password and writing the config...".into()]);
+        self.as_mut().set_setup(q(&setup_json(&cfg, &writing, false, true, false).to_string()));
+        let env = Env { get: &|k| std::env::var(k).ok() };
+        let (host, port) = config::resolve(None, None, &env);
+        let qt = self.qt_thread();
+        std::thread::spawn(move || {
+            let res = hypodj_setup::plan::apply(&plan, &pw, &hypodj_setup::OsKeyring);
+            let ok = res.is_ok();
+            let cfg2 = cfg.clone();
+            let (h2, p2) = (host.clone(), port);
+            let _ = qt.queue(move |mut b| {
+                let s = match &res {
+                    Ok(done) => {
+                        let mut s = done.spoken();
+                        s.lines.push(format!("Waiting for hypodj on {h2}:{p2}; HypoDJ opens when it answers."));
+                        s
+                    }
+                    Err(e) => e.spoken(),
+                };
+                b.as_mut().set_setup(q(&setup_json(&cfg2, &s, false, false, ok).to_string()));
+                if ok {
+                    b.as_mut().rust_mut().setup_pw = None;
+                }
+            });
+            if !ok {
+                return;
+            }
+            // Wait for the daemon (the service restarts itself; a person may start it).
+            loop {
+                if hypodj_setup::daemon_up(&host, port) {
+                    let _ = qt.queue(|b| b.setup_connected());
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        });
     }
 
     fn command(&self, line: &QString) {
@@ -593,6 +736,25 @@ impl qobject::Backend {
 mod tests {
     use super::*;
     use hypodj_client::model::now_playing;
+
+    #[test]
+    fn a_second_write_finds_no_plan() {
+        let Some(srv) = hypodj_setup::testing::FakeServer::start(hypodj_setup::testing::Mode::Navidrome, "alice", "right") else { return };
+        let req = hypodj_setup::SetupRequest {
+            url: srv.url(),
+            username: "alice".into(),
+            password: hypodj_setup::Password::new("right"),
+            store: hypodj_setup::StoreChoice::Keyring,
+            config_path: std::env::temp_dir().join(format!("djq-twice-{}/config.toml", std::process::id())),
+            mpd_bind: None,
+            replace: false,
+        };
+        let mut plan = Some(hypodj_setup::plan::prepare(&req, &hypodj_setup::secret::MemKeyring::default()).unwrap());
+        let pw = Some(req.password.clone());
+        assert!(take_for_write(&mut plan, &pw).is_some());
+        assert!(take_for_write(&mut plan, &pw).is_none(), "the double click does nothing");
+        assert!(take_for_write(&mut None, &pw).is_none());
+    }
 
     fn p(items: &[(&str, &str)]) -> Vec<(String, String)> {
         items.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
