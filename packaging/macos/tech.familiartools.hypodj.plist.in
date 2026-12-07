@@ -13,6 +13,10 @@
   </array>
   <key>EnvironmentVariables</key>
   <dict>
+    <!-- launchd's default PATH lacks Homebrew; tape and now-playing
+         recognition run ffmpeg/ffprobe by name. -->
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     <key>HYPODJ_AUDIO</key>
     <string>device</string>
     <!-- Resume and the offline store live here (StateDirectory= on Linux). -->

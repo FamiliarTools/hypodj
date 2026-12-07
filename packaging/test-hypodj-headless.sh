@@ -10,7 +10,9 @@
 set -euo pipefail
 bin=${1:?usage: test-hypodj-headless.sh <bin-dir>}
 export HYPODJ_AUDIO=null
-unset DISPLAY WAYLAND_DISPLAY
+# No desktop, no session bus (so no MPRIS player appears), no state dir (so
+# the store and tape stay off).
+unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS STATE_DIRECTORY
 
 for b in hypodj djc dj dj-gui dj-mcp; do
   [ -x "$bin/$b" ] || { echo "missing $bin/$b" >&2; exit 1; }
@@ -20,7 +22,7 @@ done
 "$bin/dj" --completions fish > /dev/null
 
 work=$(mktemp -d)
-port=16600
+port=${PORT:-16600}
 cat > "$work/config.toml" <<CFG
 [server]
 # Nothing listens here: the test needs no music server and no network.
@@ -31,12 +33,22 @@ client_name = "hypodj-package-test"
 
 [mpd]
 bind = "127.0.0.1:$port"
+
+[mpris]
+enable = false
+
+[store]
+enable = false
+
+[tape]
+enable = false
 CFG
 
-dyld=""
-[ -n "${FORBID_LIB_PREFIX:-}" ] && dyld=1
+# dyld turns logging on when the variable merely exists, so set it only here.
+[ -n "${FORBID_LIB_PREFIX:-}" ] && export DYLD_PRINT_LIBRARIES=1
 HOME="$work" XDG_STATE_HOME="$work/state" XDG_CONFIG_HOME="$work/config" \
-  DYLD_PRINT_LIBRARIES=$dyld RUST_LOG=info "$bin/hypodj" "$work/config.toml" > "$work/daemon.log" 2>&1 &
+  RUST_LOG=info "$bin/hypodj" "$work/config.toml" > "$work/daemon.log" 2>&1 &
+unset DYLD_PRINT_LIBRARIES
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -rf "$work"' EXIT
 

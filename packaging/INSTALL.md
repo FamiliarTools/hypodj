@@ -7,13 +7,15 @@ Airsonic and similar).
 
 ## macOS (Apple silicon or Intel)
 
-The macOS tarball carries its own copy of libmpv, so nothing else is needed.
-It needs macOS 15 or newer.
+The macOS tarball carries its own copy of libmpv, so playback needs nothing
+else. Tape recording and now-playing recognition also need ffmpeg
+(`brew install ffmpeg`). It needs macOS 15 or newer.
 
 ```sh
 tar -xzf hypodj-<version>-aarch64-apple-darwin.tar.gz   # or x86_64-apple-darwin
 cd hypodj-<version>-aarch64-apple-darwin
-# The build is not notarised yet, so macOS quarantines it. Clear the flag once:
+# Only for builds that are not notarised (the release notes say which):
+# macOS quarantines them, so clear the flag once.
 xattr -dr com.apple.quarantine .
 ./bin/hypodj-install-launchd     # first run writes ~/.config/hypodj/config.toml
 $EDITOR ~/.config/hypodj/config.toml

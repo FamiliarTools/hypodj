@@ -7,6 +7,11 @@
 #
 #   macos-sign-notarize.sh <path>...
 #
+# ENTITLEMENTS=<plist> (optional) is applied to executables, not libraries.
+#
+# Run it on single-user machines only (hosted runners are): the keychain and
+# .p12 passwords are passed to `security` as arguments.
+#
 # Each <path> is a staged directory (every Mach-O inside is signed, then the
 # directory is zipped and notarised; tarballs cannot be stapled), a .app
 # (signed deep, notarised, stapled) or a .dmg (signed, notarised, stapled).
@@ -52,22 +57,56 @@ security unlock-keychain -p "$kc_pass" "$keychain"
 security import "$tmp/cert.p12" -k "$keychain" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign >/dev/null
 security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_pass" "$keychain" >/dev/null
 # Search this keychain first, keeping the existing ones.
-existing=$(security list-keychains -d user | tr -d '"' | xargs)
-security list-keychains -d user -s "$keychain" $existing
+existing=()
+while IFS= read -r k; do
+  k=$(printf '%s' "$k" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')
+  [ -n "$k" ] && existing+=("$k")
+done < <(security list-keychains -d user)
+security list-keychains -d user -s "$keychain" ${existing[@]+"${existing[@]}"}
+
+ent=()
+[ -n "${ENTITLEMENTS:-}" ] && ent=(--entitlements "$ENTITLEMENTS")
 
 sign() {
   codesign --force --options runtime --timestamp --keychain "$keychain" \
     --sign "$MACOS_SIGN_IDENTITY" "$@"
 }
+sign_exe() { sign ${ent[@]+"${ent[@]}"} "$@"; }
+# notarytool exits 0 when the wait ends, even for an Invalid submission, so
+# the status is read and anything but Accepted fails, with Apple's log.
 notarise() {
-  xcrun notarytool submit "$1" --key "$tmp/notary.p8" --key-id "$NOTARY_KEY_ID" \
-    --issuer "$NOTARY_ISSUER_ID" --wait --timeout 30m
+  local out status id
+  out=$(xcrun notarytool submit "$1" --key "$tmp/notary.p8" --key-id "$NOTARY_KEY_ID" \
+    --issuer "$NOTARY_ISSUER_ID" --wait --timeout 30m --output-format json)
+  status=$(printf '%s' "$out" | plutil -extract status raw -o - - 2>/dev/null || echo unknown)
+  id=$(printf '%s' "$out" | plutil -extract id raw -o - - 2>/dev/null || echo "")
+  if [ "$status" != "Accepted" ]; then
+    echo "notarisation of $1 ended as: $status" >&2
+    [ -n "$id" ] && xcrun notarytool log "$id" --key "$tmp/notary.p8" \
+      --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" >&2 || true
+    exit 1
+  fi
+}
+# Inside-out: every library, then every executable, then (for an app) the
+# bundle itself. No --deep: Apple advises against it for Developer ID.
+sign_tree() {
+  while IFS= read -r f; do
+    file -b "$f" | grep -q 'Mach-O.*\(dynamically linked shared library\|bundle\)' && sign "$f"
+  done < <(find "$1" -type f)
+  while IFS= read -r f; do
+    file -b "$f" | grep -q 'Mach-O.*executable' && sign_exe "$f"
+  done < <(find "$1" -type f)
+  return 0
 }
 
 for p in "$@"; do
   case "$p" in
     *.app)
-      sign --deep "$p"
+      # Frameworks are bundles of their own: sign them as such after their
+      # contents, then the app.
+      sign_tree "$p"
+      while IFS= read -r fw; do sign "$fw"; done < <(find "$p/Contents" -type d -name '*.framework' -prune)
+      sign_exe "$p"
       codesign --verify --deep --strict "$p"
       ditto -c -k --keepParent "$p" "$tmp/app.zip"
       notarise "$tmp/app.zip"
@@ -80,12 +119,9 @@ for p in "$@"; do
       ;;
     *)
       [ -d "$p" ] || { echo "not a directory, .app or .dmg: $p" >&2; exit 2; }
-      # Libraries first, then executables.
+      sign_tree "$p"
       while IFS= read -r f; do
-        file -b "$f" | grep -q 'Mach-O.*dynamically linked shared library' && sign "$f"
-      done < <(find "$p" -type f)
-      while IFS= read -r f; do
-        file -b "$f" | grep -q 'Mach-O.*executable' && sign "$f"
+        file -b "$f" | grep -q 'Mach-O' && codesign --verify --strict "$f"
       done < <(find "$p" -type f)
       ditto -c -k --keepParent "$p" "$tmp/dir.zip"
       notarise "$tmp/dir.zip"

@@ -9,6 +9,7 @@ anything: CI builds and tests artefacts, people decide what ships.
 | Platform | Artefact | Contents |
 | --- | --- | --- |
 | macOS arm64, x86_64 | `hypodj-<ver>-<target>.tar.gz`, Homebrew formula | `hypodj`, `djc`, `dj`, `dj-gui`, `dj-mcp`; libmpv bundled in the tarball; launchd agent |
+| macOS arm64 | `HypoDJ-<ver>-aarch64-apple-darwin.dmg` | `HypoDJ.app` (`djq`, Qt bundled); talks to a daemon from the tarball or Homebrew |
 | Arch / Omarchy | AUR `hypodj-git` | the same five plus `dj-search-provider`; systemd user unit; desktop entry |
 | Linux x86_64 | `hypodj-<ver>-x86_64-unknown-linux-gnu.tar.gz` | the same five; systemd user unit; needs system libmpv |
 | NixOS | the flake | everything, including `hypodj-mir`, `djg`, `djq` |
@@ -19,9 +20,9 @@ Left out on purpose:
   TensorFlow models. No Arch or Homebrew package exists, and the memory guard
   reads `/proc`. Nix only.
 - `djg` (GTK4 + libadwaita) and `djq` (Qt 6): later, as separate packages.
-  On macOS `djq` is the realistic desktop app (Qt bundles cleanly with
-  `macdeployqt`; not yet tried in CI); GTK on macOS costs a lot for an app that
-  would not feel native.
+  On macOS `djq` is the desktop app: CI builds `HypoDJ.app` with
+  `macdeployqt` and launches it with Homebrew's Qt removed. GTK on macOS costs
+  a lot for an app that would not feel native.
 - `probe`, `play-probe`, `graph-eval`, `fuzzy-bench`: developer tools.
 
 ## Files
@@ -100,6 +101,12 @@ exists and these six repository secrets are set; until then
 | `NOTARY_KEY_P8_BASE64` | App Store Connect API key (.p8), base64 |
 | `NOTARY_KEY_ID` | its key id |
 | `NOTARY_ISSUER_ID` | its issuer id |
+
+Signing runs only on a manual run (`workflow_dispatch`) of `master`, never on
+pull requests, so a branch cannot reach the secrets. Putting the six secrets
+in a protected GitHub environment with a required reviewer is the stronger
+next step. Executables get `macos/entitlements.plist` (JIT for LuaJIT and
+QML). Run it only on single-user macOS machines.
 
 The script imports the certificate into a throwaway keychain, signs every
 dylib then every executable with the hardened runtime and a timestamp,

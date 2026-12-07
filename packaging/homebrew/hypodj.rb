@@ -12,7 +12,7 @@ class Hypodj < Formula
 
   depends_on "pkgconf" => :build
   depends_on "rust" => :build
-  depends_on "mpv"
+  depends_on "mpv" # brings ffmpeg, which tape and recognition run
 
   def install
     bins = %w[hypodj djc dj dj-gui dj-mcp]
@@ -42,7 +42,8 @@ class Hypodj < Formula
   service do
     run [opt_bin/"hypodj", "#{Dir.home}/.config/hypodj/config.toml"]
     # Resume and the offline store need a state dir (StateDirectory= on Linux).
-    environment_variables HYPODJ_AUDIO: "device", STATE_DIRECTORY: var/"hypodj"
+    # std_service_path_env puts Homebrew's bin on PATH for ffmpeg (tape, recognition).
+    environment_variables HYPODJ_AUDIO: "device", STATE_DIRECTORY: var/"hypodj", PATH: std_service_path_env
     keep_alive successful_exit: false
     process_type :interactive
     log_path var/"log/hypodj.log"

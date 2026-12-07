@@ -39,6 +39,14 @@ PLIST
 libpath=()
 command -v brew >/dev/null && libpath=(-libpath="$(brew --prefix)/lib")
 macdeployqt "$app" -qmldir="$root/crates/hypodj-qt/qml" -always-overwrite ${libpath[@]+"${libpath[@]}"}
+# Drop any search path that leads outside the bundle (the build's Homebrew
+# lib dir, for example); the bundle's own @executable_path ones stay.
+while IFS= read -r f; do
+  file -b "$f" | grep -q 'Mach-O' || continue
+  otool -l "$f" | awk '/cmd LC_RPATH/{r=1} r&&/ path /{print $2; r=0}' | while read -r rp; do
+    case "$rp" in @executable_path/*|@loader_path/*) ;; *) install_name_tool -delete_rpath "$rp" "$f" ;; esac
+  done
+done < <(find "$app" -type f)
 codesign --force --deep --sign - "$app"
 
 bad=0
@@ -52,6 +60,9 @@ while IFS= read -r f; do
       *) echo "unbundled dependency in $f: $dep" >&2; bad=1 ;;
     esac
   done < <(otool -L "$f" | tail -n +2 | awk '{print $1}')
+  while read -r rp; do
+    case "$rp" in @executable_path/*|@loader_path/*) ;; *) echo "search path outside the bundle in $f: $rp" >&2; bad=1 ;; esac
+  done < <(otool -l "$f" | awk '/cmd LC_RPATH/{r=1} r&&/ path /{print $2; r=0}')
 done < <(find "$app" -type f)
 [ "$bad" = 0 ] || exit 1
 echo "$app"

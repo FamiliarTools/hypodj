@@ -42,12 +42,12 @@ jobs:
             target: x86_64-apple-darwin
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Native deps
         run: brew install mpv dylibbundler pkgconf
       - name: Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
       - name: Build
@@ -71,8 +71,9 @@ jobs:
           prefix="$(brew --prefix)"
           brew uninstall --ignore-dependencies mpv
           FORBID_LIB_PREFIX="$prefix/" packaging/test-hypodj-headless.sh "$STAGE/bin"
-      - name: Sign and notarise (only when the Apple secrets exist)
-        # Secrets reach this one step only, never the build.
+      - name: Sign and notarise (manual runs of master, when the Apple secrets exist)
+        # Secrets reach this one step only, never the build, and never a PR run.
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
         env:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
@@ -80,10 +81,13 @@ jobs:
           NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          ENTITLEMENTS: packaging/macos/entitlements.plist
         run: packaging/scripts/macos-sign-notarize.sh "$STAGE"
+      - name: Test what ships (after any signing; dyld logging is off under hardened runtime)
+        run: PORT=16601 packaging/test-hypodj-headless.sh "$STAGE/bin"
       - name: Tarball
         run: packaging/scripts/make-tarball.sh "$STAGE" artefacts
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: hypodj-${{ matrix.target }}
           path: artefacts/*
@@ -93,29 +97,37 @@ jobs:
     name: macOS app (djq) arm64
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Native deps
         # Only the Qt modules djq uses, plus qttools for macdeployqt.
         run: brew install qtbase qtdeclarative qttools
       - name: Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: djq-aarch64-apple-darwin
       - name: Build djq
         run: QMAKE="$(brew --prefix qtbase)/bin/qmake" MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --locked --release --bin djq
       - name: HypoDJ.app
         run: PATH="$(brew --prefix qttools)/bin:$(brew --prefix)/bin:$PATH" packaging/macos/make-djq-app.sh target/release/djq dist-app
-      - name: Launch test (no daemon, silent)
+      - name: Launch test without Homebrew's Qt (no daemon, silent)
         # The runner's own window server; djq carries no audio (no libmpv) and
-        # points at a port nothing listens on.
+        # points at a port nothing listens on. Qt is uninstalled first and dyld
+        # logs every load, so anything still taken from Homebrew fails.
         run: |
-          HYPODJ_AUDIO=null MPD_HOST=127.0.0.1 MPD_PORT=1 dist-app/HypoDJ.app/Contents/MacOS/djq > djq.log 2>&1 &
+          prefix="$(brew --prefix)"
+          brew uninstall --ignore-dependencies qttools qtdeclarative qtbase
+          DYLD_PRINT_LIBRARIES=1 HYPODJ_AUDIO=null MPD_HOST=127.0.0.1 MPD_PORT=1 \
+            dist-app/HypoDJ.app/Contents/MacOS/djq > djq.log 2>&1 &
           pid=$!
           sleep 8
           if ! kill -0 "$pid" 2>/dev/null; then echo "djq exited early"; cat djq.log; exit 1; fi
-          kill "$pid"; cat djq.log
-      - name: Sign and notarise the app (only when the Apple secrets exist)
+          kill "$pid"
+          grep -q dyld djq.log || { echo "no dyld output; cannot prove the bundle"; exit 1; }
+          if grep -F "$prefix/" djq.log; then echo "djq loaded libraries from Homebrew (above)"; exit 1; fi
+          echo "no library loaded from $prefix/"
+      - name: Sign and notarise the app (manual runs of master, when the Apple secrets exist)
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
         env:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
@@ -123,14 +135,23 @@ jobs:
           NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          ENTITLEMENTS: packaging/macos/entitlements.plist
         run: packaging/scripts/macos-sign-notarize.sh dist-app/HypoDJ.app
+      - name: Launch test of what ships
+        run: |
+          HYPODJ_AUDIO=null MPD_HOST=127.0.0.1 MPD_PORT=1 dist-app/HypoDJ.app/Contents/MacOS/djq > djq2.log 2>&1 &
+          pid=$!
+          sleep 8
+          if ! kill -0 "$pid" 2>/dev/null; then echo "djq exited early"; cat djq2.log; exit 1; fi
+          kill "$pid"
       - name: dmg
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           mkdir -p artefacts
           ln -s /Applications dist-app/Applications
           hdiutil create -volname HypoDJ -srcfolder dist-app -ov -format UDZO "artefacts/HypoDJ-$version-aarch64-apple-darwin.dmg"
-      - name: Sign and notarise the dmg (only when the Apple secrets exist)
+      - name: Sign and notarise the dmg (manual runs of master, when the Apple secrets exist)
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
         env:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
@@ -139,7 +160,7 @@ jobs:
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
         run: packaging/scripts/macos-sign-notarize.sh artefacts/*.dmg
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: HypoDJ-app-aarch64-apple-darwin
           path: artefacts/*
@@ -149,12 +170,12 @@ jobs:
     name: Linux x86_64 tarball
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Native deps
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libmpv-dev pkg-config ffmpeg
       - name: Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build
         run: cargo build --locked --release $BINS
       - name: Unit tests (hypodj-core, offline, null audio)
@@ -165,7 +186,7 @@ jobs:
         run: packaging/test-hypodj-headless.sh "$STAGE/bin"
       - name: Tarball
         run: packaging/scripts/make-tarball.sh "$STAGE" artefacts
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: hypodj-x86_64-unknown-linux-gnu
           path: artefacts/*
@@ -178,7 +199,7 @@ jobs:
     steps:
       - name: Arch deps
         run: pacman -Syu --noconfirm --needed git rust mpv cmake clang namcap
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - name: makepkg from this commit
@@ -196,8 +217,9 @@ jobs:
       - name: namcap
         run: |
           cd /home/builder/pkg
-          namcap PKGBUILD
-          namcap ./*.pkg.tar.zst
+          # namcap always exits 0; errors (" E: ") fail the job, warnings show.
+          namcap PKGBUILD ./*.pkg.tar.zst | tee namcap.log
+          ! grep -q ' E: ' namcap.log
       - name: Install and headless test
         run: |
           pacman -U --noconfirm /home/builder/pkg/*.pkg.tar.zst
@@ -208,7 +230,7 @@ jobs:
     name: Homebrew formula (build from source)
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Local tap with the formula pointed at this checkout
         # Builds exactly the commit under test (fork PRs too), from a local
         # branch, so no branch name from the event is ever pasted into Ruby.
