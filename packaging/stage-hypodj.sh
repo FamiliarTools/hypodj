@@ -14,7 +14,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 version=$("$root/packaging/scripts/workspace-version.sh" "$root/Cargo.toml")
 stage="$out/hypodj-$version-$target"
 rm -rf "$stage"
-mkdir -p "$stage/bin" "$stage/share/doc/hypodj" "$stage/share/hypodj" \
+mkdir -p "$stage/bin" "$stage/share/doc/hypodj" \
   "$stage/share/fish/vendor_completions.d"
 
 for b in hypodj djc dj dj-gui dj-mcp; do
@@ -32,6 +32,7 @@ install -m644 "$root/crates/hypodj-search/data/icons/hicolor/scalable/apps/hypod
 
 case "$target" in
   *-apple-darwin)
+    mkdir -p "$stage/share/hypodj"
     install -m644 "$root/packaging/macos/tech.familiartools.HypoDJ.plist.in" "$stage/share/hypodj/"
     install -m755 "$root/packaging/macos/install-launchd.sh" "$stage/bin/hypodj-install-launchd"
     ;;

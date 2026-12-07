@@ -48,8 +48,9 @@ Locked for HypoDJ; another product copying this follows the same rules.
 1. **Names.** The user-facing name is the product name (HypoDJ). "FT" appears
    only in reverse-DNS ids and org names. Slugs are lowercase (`hypodj`) in
    tarball and package names; the reverse-DNS id (`tech.familiartools.HypoDJ`)
-   is used for the launchd label, the bundle id, the desktop id and the Flatpak
-   id, and nowhere else.
+   is used for the launchd label, the macOS bundle id, the Flatpak id and the
+   D-Bus names (`tech.familiartools.HypoDJ.SearchProvider`). The Linux desktop
+   file keeps the short name (`hypodj.desktop`).
 2. **Artefacts.** `<product>-<version>-<rust-target-triple>.tar.gz`, each with
    its own `.sha256` beside it (the dmg too, computed after any signing). The
    tarball unpacks into one directory of the same name.
@@ -122,8 +123,8 @@ can still be edited by anyone with write access, so the recommended setup is a
 protected GitHub environment (for example `apple-signing`, limited to
 `master`, with a required reviewer) holding the six secrets, with the signing
 steps moved into a job that names that environment. Do that when the account
-exists. Executables get `macos/entitlements.plist` (JIT for LuaJIT and
-QML). Run it only on single-user macOS machines.
+exists. Only `hypodj` and `djq` get `macos/entitlements.plist` (JIT for LuaJIT and
+QML; `ENTITLED_BINS` changes the list). Run it only on single-user macOS machines.
 
 The script imports the certificate into a throwaway keychain, signs every
 dylib then every executable with the hardened runtime and a timestamp,

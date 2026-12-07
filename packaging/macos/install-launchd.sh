@@ -39,5 +39,7 @@ if launchctl print "$domain/$label" >/dev/null 2>&1; then
     sleep 0.2; i=$((i + 1))
   done
 fi
+# An early test build used the lowercase label; drop its agent if present.
+launchctl bootout "$domain/tech.familiartools.hypodj" 2>/dev/null || true
 launchctl bootstrap "$domain" "$plist"
 echo "Started $label. Logs: ~/Library/Logs/hypodj.log"

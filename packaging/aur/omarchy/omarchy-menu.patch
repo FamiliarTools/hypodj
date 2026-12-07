@@ -1,5 +1,5 @@
 diff --git a/default/omarchy/omarchy-menu.jsonc b/default/omarchy/omarchy-menu.jsonc
-index 41717db..b805c9b 100644
+index 41717db..0000000 100644
 --- a/default/omarchy/omarchy-menu.jsonc
 +++ b/default/omarchy/omarchy-menu.jsonc
 @@ -299,6 +299,7 @@

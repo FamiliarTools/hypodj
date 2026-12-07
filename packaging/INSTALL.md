@@ -57,11 +57,22 @@ $EDITOR ~/.config/hypodj/config.toml  # your server, user, password
 The launchd agent (`tech.familiartools.HypoDJ`) points at the directory, so
 keep it where it is. Logs: `~/Library/Logs/hypodj.log`.
 
-**Update:** unpack the new version over `~/Applications/hypodj` (replace the
-directory), then run `./bin/hypodj-install-launchd` again. It restarts the
-agent on the new files. **Uninstall:** `./bin/hypodj-install-launchd --remove`,
-then delete the directory. Your config (`~/.config/hypodj`) and state
-(`~/Library/Application Support/hypodj`) stay until you delete them.
+**Update:** from the folder holding the new download (not from inside the old
+directory):
+
+```sh
+tar -xzf hypodj-<version>-aarch64-apple-darwin.tar.gz
+rm -rf ~/Applications/hypodj
+mv hypodj-<version>-aarch64-apple-darwin ~/Applications/hypodj
+cd ~/Applications/hypodj
+xattr -dr com.apple.quarantine .
+./bin/hypodj-install-launchd     # restarts the agent on the new files
+```
+
+**Uninstall:** `~/Applications/hypodj/bin/hypodj-install-launchd --remove`,
+then delete the directory. Your config (`~/.config/hypodj`), state
+(`~/Library/Application Support/hypodj`) and log (`~/Library/Logs/hypodj.log`)
+stay until you delete them.
 
 ## macOS, Homebrew (not yet published)
 
@@ -77,7 +88,9 @@ brew services start hypodj
 run the tarball's `hypodj-install-launchd`: that is a second agent for the same
 daemon. **Update:** `brew upgrade --fetch-HEAD hypodj`, then
 `brew services restart hypodj`. **Uninstall:** `brew services stop hypodj &&
-brew uninstall hypodj`.
+brew uninstall hypodj`. Your config (`~/.config/hypodj`), state
+(`$(brew --prefix)/var/hypodj`) and log (`$(brew --prefix)/var/log/hypodj.log`)
+stay until you delete them.
 
 ## macOS, HypoDJ.app (Apple silicon)
 
@@ -117,8 +130,17 @@ dj
 the directory exists; check with `echo $PATH`, and add it in your shell
 profile if not).
 
-**Update:** unpack the new version, `cp -r bin share ~/.local/` again, then
-`systemctl --user restart hypodj`. **Uninstall:**
+**Update:** unpack the new version, then stop the daemon before copying (Linux
+will not overwrite a running program):
+
+```sh
+systemctl --user stop hypodj
+cp -r bin share ~/.local/
+systemctl --user daemon-reload
+systemctl --user start hypodj
+```
+
+**Uninstall:**
 
 ```sh
 systemctl --user disable --now hypodj
@@ -145,5 +167,7 @@ systemctl --user enable --now hypodj
 
 Dependencies (mpv) come from the Arch repositories; `ffmpeg` is optional and
 enables tape recording and now-playing recognition. **Update:** `yay -Syu
---devel` (a `-git` package only rebuilds when asked to). **Remove:**
+--devel` (a `-git` package only rebuilds when asked to), then
+`systemctl --user daemon-reload && systemctl --user restart hypodj`: pacman
+does not restart a user service. **Remove:**
 `systemctl --user disable --now hypodj && sudo pacman -Rns hypodj-git`.
