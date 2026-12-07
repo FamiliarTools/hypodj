@@ -5,7 +5,7 @@
 # Xvfb picked with -displayfd (refuses :0), no Wayland, the private bus and keyring
 # of scripts/private-keyring, a non-6600 port with no daemon on it.
 #
-#   <d7>/scripts/test-navidrome.sh run --library synthetic -- \
+#   scripts/test-navidrome.sh run --library synthetic -- \
 #     scripts/private-keyring scripts/gui-setup-proof <bin-dir> <outdir>
 set -euo pipefail
 BIN=${1:?bin dir with djg and djq}

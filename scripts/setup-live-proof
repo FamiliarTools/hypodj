@@ -6,7 +6,7 @@
 # Run it as the innermost layer, from the repo root, inside the devshell (it needs
 # the built bins and libmpv):
 #
-#   <d7>/scripts/test-navidrome.sh run --library synthetic -- \
+#   scripts/test-navidrome.sh run --library synthetic -- \
 #     scripts/private-keyring scripts/setup-live-proof <target-dir>/debug [outdir]
 #
 # so the server is local and throwaway, the keyring is a private gnome-keyring on a
