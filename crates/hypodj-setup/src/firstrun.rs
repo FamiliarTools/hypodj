@@ -143,7 +143,7 @@ fn check_systemd(h: &Host, target: &Path) -> Result<(), String> {
 /// manager's specifiers expanded. `None` for anything not a plain literal: a
 /// variable, an unknown specifier, no argument, more than one argument.
 pub fn unit_config(text: &str, h: &Host) -> Option<PathBuf> {
-    let line = text.lines().filter_map(|l| l.trim().strip_prefix("ExecStart=")).last()?;
+    let line = text.lines().filter_map(|l| l.trim().strip_prefix("ExecStart=")).next_back()?;
     let line = line.trim_start_matches(['-', '@', '+', '!', ':']);
     let words = split_words(line)?;
     let [_, arg] = words.as_slice() else { return None };
