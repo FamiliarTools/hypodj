@@ -31,8 +31,9 @@ Gatekeeper does not apply to it.
 Every download has a `.sha256` file beside it. In the download folder:
 
 ```sh
-shasum -a 256 -c hypodj-<version>-<target>.tar.gz.sha256   # macOS
-sha256sum -c hypodj-<version>-<target>.tar.gz.sha256       # Linux
+shasum -a 256 -c hypodj-<version>-<target>.tar.gz.sha256   # macOS tarball
+shasum -a 256 -c HypoDJ-<version>-aarch64-apple-darwin.dmg.sha256   # macOS app
+sha256sum -c hypodj-<version>-<target>.tar.gz.sha256       # Linux tarball
 ```
 
 It must print `OK`. A checksum next to the file catches a damaged download,
