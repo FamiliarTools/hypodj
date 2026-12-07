@@ -219,11 +219,6 @@ fn setup_json(cfg: &std::path::Path, s: &hypodj_style::Spoken, armable: bool, bu
     json!({ "config": cfg.display().to_string(), "state": state, "lines": s.lines, "armable": armable, "busy": busy, "done": done })
 }
 
-fn setup_refusal(e: &hypodj_setup::SetupError) -> hypodj_style::Spoken {
-    let mut c = e.message.chars();
-    let first = c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default();
-    hypodj_style::Spoken::new(hypodj_style::State::Refused, vec![format!("{first}."), "Nothing was written.".into()])
-}
 
 fn join(a: Option<&str>, b: Option<&str>) -> Option<String> {
     match (a, b) {
@@ -418,7 +413,7 @@ impl qobject::Backend {
             let _ = qt.queue(move |mut b| {
                 let (spoken, armable) = match &res {
                     Ok(p) => (p.spoken(), p.armable()),
-                    Err(e) => (setup_refusal(e), false),
+                    Err(e) => (e.spoken(), false),
                 };
                 b.as_mut().set_setup(q(&setup_json(&cfg, &spoken, armable, false, false).to_string()));
                 b.as_mut().rust_mut().setup_plan = res.ok();
@@ -445,7 +440,7 @@ impl qobject::Backend {
                         s.lines.push(format!("Waiting for hypodj on {h2}:{p2}; HypoDJ opens when it answers."));
                         s
                     }
-                    Err(e) => setup_refusal(e),
+                    Err(e) => e.spoken(),
                 };
                 b.as_mut().set_setup(q(&setup_json(&cfg2, &s, false, false, ok).to_string()));
                 if ok {

@@ -142,16 +142,20 @@ pub fn test_connection(url: &str, username: &str, password: &Password) -> Result
     let call = |endpoint: &str| -> Result<(u16, String), SetupError> {
         let s = salt();
         let t = token(password.expose(), &s);
-        let resp = http
-            .get(format!("{url}/rest/{endpoint}"))
-            .query(&[
+        let target = url::Url::parse_with_params(
+            &format!("{url}/rest/{endpoint}"),
+            &[
                 ("u", username),
                 ("t", t.as_str()),
                 ("s", s.as_str()),
                 ("v", API_VERSION),
                 ("c", crate::CLIENT_NAME),
                 ("f", "json"),
-            ])
+            ],
+        )
+        .map_err(|e| SetupError::new(ErrorCode::InvalidInput, format!("{url} is not a usable address ({e})")))?;
+        let resp = http
+            .get(target)
             .send()
             .map_err(|e| transport_error(url, e))?;
         let status = resp.status().as_u16();

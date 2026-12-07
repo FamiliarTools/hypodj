@@ -45,11 +45,6 @@ fn paint(label: &gtk::Label, s: &Spoken) {
     label.set_visible(true);
 }
 
-fn refusal(e: &SetupError) -> Spoken {
-    let mut c = e.message.chars();
-    let first = c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default();
-    Spoken::new(State::Refused, vec![format!("{first}."), "Nothing was written.".into()])
-}
 
 impl Setup {
     fn request(&self) -> SetupRequest {
@@ -86,7 +81,7 @@ impl Setup {
                     me.write.set_sensitive(p.armable());
                     *me.plan.borrow_mut() = Some(p);
                 }
-                Err(e) => paint(&me.said, &refusal(&e)),
+                Err(e) => paint(&me.said, &e.spoken()),
             }
         });
     }
@@ -126,7 +121,7 @@ impl Setup {
                     });
                 }
                 Ok(Err(e)) => {
-                    paint(&me.said, &refusal(&e));
+                    paint(&me.said, &e.spoken());
                     me.test.set_sensitive(true);
                 }
                 Err(_) => me.test.set_sensitive(true),

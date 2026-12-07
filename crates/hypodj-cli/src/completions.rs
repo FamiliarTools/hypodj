@@ -11,6 +11,11 @@ use hypodj_client::route::{VerbSpec, ROUTED_VERBS};
 /// (`heard`, `store`), these args are merged with the routed ones.
 pub const CLI_VERBS: &[VerbSpec] = &[
     VerbSpec {
+        word: "setup",
+        args: &[],
+        help: "connect hypodj to your music server (djc setup --help)",
+    },
+    VerbSpec {
         word: "stations",
         args: &["import", "rm", "list"],
         help: "manage radio stations (.pls import)",

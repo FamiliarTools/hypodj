@@ -97,7 +97,7 @@ impl ErrorCode {
 }
 
 /// A refusal: the stable code plus the one human sentence every front shows verbatim.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
 #[error("{message}")]
 pub struct SetupError {
     pub code: ErrorCode,
@@ -108,11 +108,47 @@ impl SetupError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self { code, message: message.into() }
     }
+
+    /// The message as a sentence: a capital first letter (unless it opens with an
+    /// address, which keeps its case) and a full stop.
+    pub fn sentence(&self) -> String {
+        sentence(&self.message)
+    }
+
+    /// What every front shows for a refusal, word for word.
+    pub fn spoken(&self) -> hypodj_style::Spoken {
+        hypodj_style::Spoken::new(hypodj_style::State::Refused, vec![self.sentence(), "Nothing was written.".into()])
+    }
+}
+
+/// Capitalise and end with a full stop; an opening URL keeps its case.
+pub fn sentence(msg: &str) -> String {
+    let lower = msg.to_ascii_lowercase();
+    let mut out = if lower.starts_with("http://") || lower.starts_with("https://") {
+        msg.to_string()
+    } else {
+        let mut c = msg.chars();
+        match c.next() {
+            Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+            None => String::new(),
+        }
+    };
+    if !out.ends_with('.') {
+        out.push('.');
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sentence_keeps_an_opening_address_as_typed() {
+        assert_eq!(sentence("http://m refused it"), "http://m refused it.");
+        assert_eq!(sentence("the keyring is locked"), "The keyring is locked.");
+        assert_eq!(sentence("done."), "Done.");
+    }
 
     #[test]
     fn codes_and_exit_statuses_are_distinct_and_never_collide_with_success_or_usage() {

@@ -257,7 +257,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
                 });
                 let _ = writeln!(io.out, "{j}");
             } else {
-                show(io, &Spoken::new(hypodj_style::State::Refused, vec![format!("{}.", capitalise(&e.message)), "Nothing was written.".into()]));
+                show(io, &e.spoken());
             }
             return e.code.exit_code();
         }
@@ -310,20 +310,13 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
                 j["error"] = serde_json::json!({ "code": e.code.as_str(), "exit": e.code.exit_code(), "message": e.message });
                 let _ = writeln!(io.out, "{j}");
             } else {
-                show(io, &Spoken::new(hypodj_style::State::Refused, vec![format!("{}.", capitalise(&e.message))]));
+                show(io, &Spoken::new(hypodj_style::State::Refused, vec![e.sentence()]));
             }
             e.code.exit_code()
         }
     }
 }
 
-fn capitalise(s: &str) -> String {
-    let mut c = s.chars();
-    match c.next() {
-        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-        None => String::new(),
-    }
-}
 
 /// Read one line from the terminal with echo off. Falls back to an echoed read
 /// when stdin is not a terminal (the prompt path only runs on one anyway).

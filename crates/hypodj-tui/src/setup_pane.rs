@@ -76,6 +76,11 @@ impl SetupPane {
         matches!(self.phase, Phase::Testing { .. })
     }
 
+    /// Is the password field the one keys go to now?
+    pub fn typing_password(&self) -> bool {
+        matches!(self.phase, Phase::Editing { .. }) && self.focus == PASS
+    }
+
     pub fn connected(&self) -> bool {
         matches!(self.phase, Phase::Connected)
     }
@@ -109,7 +114,7 @@ impl SetupPane {
             Phase::Testing { rx } => match rx.try_recv() {
                 Ok(Ok(p)) => self.phase = Phase::Echo(Box::new(p)),
                 Ok(Err(e)) => {
-                    self.phase = Phase::Editing { said: Some(refusal(&e)) };
+                    self.phase = Phase::Editing { said: Some(e.spoken()) };
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -151,7 +156,7 @@ impl SetupPane {
                         let pw = Password::new(self.fields[PASS].clone());
                         self.phase = match plan::apply(&p, &pw, self.keyring.as_ref()) {
                             Ok(done) => Phase::Applied { done: Box::new(done), last_poll: None },
-                            Err(e) => Phase::Editing { said: Some(refusal(&e)) },
+                            Err(e) => Phase::Editing { said: Some(e.spoken()) },
                         };
                         Outcome::Stay
                     }
@@ -297,11 +302,6 @@ impl SetupPane {
     }
 }
 
-fn refusal(e: &SetupError) -> Spoken {
-    let mut c = e.message.chars();
-    let first = c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default();
-    Spoken::new(State::Refused, vec![format!("{first}."), "Nothing was written.".into()])
-}
 
 /// The keys a string types, for the pump and the tests.
 pub fn type_keys(s: &str) -> Vec<KeyEvent> {
@@ -449,12 +449,12 @@ mod tests {
         let d = tmp("wrong");
         let kr: Arc<MemKeyring> = Arc::new(MemKeyring::default());
         let mut p = SetupPane::new(under(&d), kr.clone(), "127.0.0.1", 1);
-        fill(&mut p, &srv.url(), "alice", "wrong");
+        fill(&mut p, &srv.url(), "alice", "zq-not-it-77");
         let Phase::Echo(plan) = &p.phase else { panic!("expected the echo") };
         assert!(!plan.armable());
         let shown = frame(&p);
         assert!(shown.contains("refused the username or password"), "{shown}");
-        assert!(!shown.contains("wrong"), "the password is never drawn: {shown}");
+        assert!(!shown.contains("zq-not-it-77"), "the password is never drawn: {shown}");
         // y does nothing on a refusal; any other key goes back with the answers kept.
         p.handle_key(key(KeyCode::Char('y')));
         assert!(matches!(p.phase, Phase::Editing { .. }));

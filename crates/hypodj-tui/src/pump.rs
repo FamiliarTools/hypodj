@@ -458,13 +458,20 @@ fn pump_setup(
         let n = i + 1;
         match step {
             Step::Keys(label, keys) => {
+                // Text typed into the password field is never recorded, not even
+                // in the step log: the label says what happened, not what was typed.
+                let label = if pane.typing_password() && label.starts_with("type ") {
+                    "type (the password, not recorded)".to_string()
+                } else {
+                    label.clone()
+                };
                 for k in keys {
                     if let super::setup_pane::Outcome::Quit = pane.handle_key(*k) {
-                        dump(n, label, pane, String::new())?;
+                        dump(n, &label, pane, String::new())?;
                         return Ok((n, true));
                     }
                 }
-                dump(n, label, pane, String::new())?;
+                dump(n, &label, pane, String::new())?;
             }
             Step::Wait(secs) => {
                 let until = Instant::now() + Duration::from_secs_f64(secs.max(0.0));

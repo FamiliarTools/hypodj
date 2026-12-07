@@ -9,7 +9,8 @@
 #
 # Usage: scripts/private-keyring <command> [args...]
 #   The command sees DBUS_SESSION_BUS_ADDRESS (private), HOME / XDG_* (private),
-#   HYPODJ_PRIVATE_KEYRING=1, plus PATH, NIX_PATH, CARGO_HOME, RUSTC_WRAPPER,
+#   HYPODJ_PRIVATE_KEYRING=1, plus PATH, NIX_PATH, CARGO_HOME, RUSTC_WRAPPER, LD_LIBRARY_PATH,
+#   the TEST_NAVIDROME_URL / _USER / _PASSWORD_FILE of a local test server,
 #   CARGO_TARGET_DIR and any HYPODJ_* / MPD_* variable set by the caller. No
 #   DISPLAY, no WAYLAND_DISPLAY.
 #   HYPODJ_KEYRING=none starts the same private session WITHOUT a Secret Service,
@@ -24,7 +25,7 @@ trap 'rm -rf "$priv"' EXIT
 keep=(PATH="$PATH" HOME="$priv/home" XDG_RUNTIME_DIR="$priv/run"
   XDG_CONFIG_HOME="$priv/config" XDG_DATA_HOME="$priv/data" XDG_CACHE_HOME="$priv/cache"
   HYPODJ_PRIVATE_KEYRING=1 HYPODJ_KEYRING="${HYPODJ_KEYRING:-gnome}" PRIV="$priv")
-for v in NIX_PATH CARGO_HOME RUSTC_WRAPPER CARGO_TARGET_DIR SCCACHE_DIR RUST_LOG; do
+for v in NIX_PATH CARGO_HOME RUSTC_WRAPPER CARGO_TARGET_DIR SCCACHE_DIR RUST_LOG LD_LIBRARY_PATH TEST_NAVIDROME_URL TEST_NAVIDROME_USER TEST_NAVIDROME_PASSWORD_FILE; do
   [ -n "${!v:-}" ] && keep+=("$v=${!v}")
 done
 while IFS='=' read -r k _; do

@@ -190,13 +190,15 @@ fn toml_str(s: &str) -> String {
 /// Compatible with `packaging/config.toml.example`: the same `[server]` and `[mpd]`
 /// keys, with the plain `password` replaced by where the password lives.
 pub fn render_config(url: &str, username: &str, store: &StorePlan, mpd_bind: &str) -> String {
+    // Comment text must stay on its comment line, whatever a path contains.
+    let c = |s: &str| s.chars().map(|ch| if ch.is_control() { '?' } else { ch }).collect::<String>();
     let (where_, key) = match store {
         StorePlan::Keyring { label, service, account } => (
-            format!("# The password is not in this file: it is in {label},\n# service \"{service}\", account \"{account}\"."),
+            format!("# The password is not in this file: it is in {},\n# service \"{}\", account \"{}\".", c(label), c(service), c(account)),
             "password_source = \"keyring\"".to_string(),
         ),
         StorePlan::File { path, .. } => (
-            format!("# The password is not in this file: it is in {} (mode 0600).", path.display()),
+            format!("# The password is not in this file: it is in {} (mode 0600).", c(&path.display().to_string())),
             format!("password_file = {}", toml_str(&path.display().to_string())),
         ),
     };
@@ -359,7 +361,7 @@ impl Plan {
                 lines.extend(self.fact_lines().into_iter().map(|f| format!("  {f}")));
                 Spoken::new(State::Echo, lines)
             }
-            Some(b) => Spoken::new(State::Refused, vec![capitalise(&b.message) + ".", "Nothing was written.".into()]),
+            Some(b) => b.spoken(),
         }
     }
 
@@ -389,13 +391,6 @@ fn error_json(e: &SetupError) -> serde_json::Value {
     serde_json::json!({ "code": e.code.as_str(), "exit": e.code.exit_code(), "message": e.message })
 }
 
-fn capitalise(s: &str) -> String {
-    let mut c = s.chars();
-    match c.next() {
-        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-        None => String::new(),
-    }
-}
 
 /// How to start the daemon on this platform, for the line after a successful apply.
 pub fn start_hint(config_path: &Path) -> Vec<String> {
@@ -546,7 +541,7 @@ impl CheckReport {
                     if c.music_folders == 1 { "" } else { "s" }
                 )],
             ),
-            (Some(e), _) => Spoken::new(State::Refused, vec![capitalise(&e.message) + "."]),
+            (Some(e), _) => Spoken::new(State::Refused, vec![e.sentence()]),
             (None, None) => Spoken::new(State::Refused, vec!["The check did not run.".into()]),
         }
     }
@@ -637,13 +632,14 @@ client_name = "hypodj"
 bind = "127.0.0.1:6600"
 "#
         );
-        let f = StorePlan::File { path: "/home/a \"q\"/.config/hypodj/password".into(), reason: None };
+        let f = StorePlan::File { path: "/home/a \"q\"\n[x]/.config/hypodj/password".into(), reason: None };
         let text = render_config("https://m.example", "al\"ice", &f, "127.0.0.1:6600");
-        assert!(text.contains(r#"password_file = "/home/a \"q\"/.config/hypodj/password""#), "{text}");
-        assert!(text.contains(r#"username = "al\"ice""#), "{text}");
-        // The written file is valid TOML that names the same values back.
+        // Hostile characters survive as VALUES (however the TOML writer quotes them)
+        // and never escape their comment line.
         let t: toml::Table = text.parse().unwrap();
         assert_eq!(t["server"]["username"].as_str(), Some("al\"ice"));
+        assert_eq!(t["server"]["password_file"].as_str(), Some("/home/a \"q\"\n[x]/.config/hypodj/password"));
+        assert!(t.get("x").is_none(), "{text}");
         assert!(t["server"].get("password").is_none(), "never a plain password");
     }
 
