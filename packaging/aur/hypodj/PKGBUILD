@@ -8,9 +8,10 @@ url='https://github.com/FamiliarTools/hypodj'
 # Functional Source License 1.1, MIT Future License: source-available, converts
 # to MIT two years after each release. Not an SPDX id on the Arch list, so LicenseRef-.
 license=('LicenseRef-FSL-1.1-MIT')
-depends=('mpv' 'gcc-libs' 'glibc')
+depends=('mpv' 'libgcc' 'glibc' 'hicolor-icon-theme')
 makedepends=('git' 'cargo' 'pkgconf' 'cmake' 'clang')
-optdepends=('ffmpeg: now-playing recognition (side-band stream capture)'
+install=hypodj.install
+optdepends=('ffmpeg: tape recording and now-playing recognition'
             'songrec: now-playing recognition (open-source Shazam), AUR'
             'claude-code: client-side natural-language planning backend for djc/dj')
 provides=('hypodj')
@@ -21,8 +22,12 @@ options=('!lto')
 
 pkgver() {
   cd "$pkgname"
-  git describe --long --tags --match 'v*' \
-    | sed 's/^v//;s/\([^-]*\)-\([0-9]*\)-g/\1.r\2.g/'
+  local d
+  if d=$(git describe --long --tags --match 'v*' 2>/dev/null); then
+    printf '%s' "$d" | sed 's/^v//;s/\([^-]*\)-\([0-9]*\)-g/\1.r\2.g/'
+  else
+    printf '0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+  fi
 }
 
 prepare() {
@@ -67,29 +72,10 @@ package() {
   sed 's|@bindir@|/usr/bin|' "$d/tech.familiartools.HypoDJ.SearchProvider.service" \
     > "$pkgdir/usr/share/dbus-1/services/tech.familiartools.HypoDJ.SearchProvider.service"
 
-  # The repo ships no standalone user unit (it lives in the Nix module), so this
-  # one is written here. Config: ~/.config/hypodj/config.toml (see the example
-  # installed under /usr/share/doc/hypodj-git).
-  install -d "$pkgdir/usr/lib/systemd/user"
-  cat > "$pkgdir/usr/lib/systemd/user/hypodj.service" <<'UNIT'
-[Unit]
-Description=hypodj MPD-to-OpenSubsonic daemon
-
-[Service]
-ExecStart=/usr/bin/hypodj %E/hypodj/config.toml
-StateDirectory=hypodj
-RuntimeDirectory=hypodj
-RuntimeDirectoryMode=0700
-TimeoutStopSec=15
-KillSignal=SIGTERM
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=default.target
-UNIT
+  # systemd user unit, shared with the Linux tarball: systemctl --user enable --now hypodj
+  install -Dm644 packaging/linux/hypodj.service "$pkgdir/usr/lib/systemd/user/hypodj.service"
 
   install -Dm644 LICENSE.md "$pkgdir/usr/share/licenses/$pkgname/LICENSE.md"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
-  install -Dm644 subsonity.toml.example "$pkgdir/usr/share/doc/$pkgname/config.toml.example"
+  install -Dm644 packaging/config.toml.example "$pkgdir/usr/share/doc/$pkgname/config.toml.example"
 }

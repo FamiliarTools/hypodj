@@ -1,0 +1,21 @@
+# systemd user unit for the HypoDJ daemon (AUR package and Linux tarball).
+#   systemctl --user enable --now hypodj
+[Unit]
+Description=HypoDJ daemon (MPD server over your OpenSubsonic library)
+Documentation=https://github.com/FamiliarTools/hypodj
+
+[Service]
+# A packaged install is a listening install: real audio output. The daemon's
+# own default is the silent null output, which is what tests rely on.
+Environment=HYPODJ_AUDIO=device
+ExecStart=/usr/bin/hypodj %E/hypodj/config.toml
+StateDirectory=hypodj
+RuntimeDirectory=hypodj
+RuntimeDirectoryMode=0700
+TimeoutStopSec=15
+KillSignal=SIGTERM
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

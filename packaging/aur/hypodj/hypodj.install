@@ -1,0 +1,10 @@
+post_install() {
+  cat <<'MSG'
+HypoDJ: copy the example config, fill in your OpenSubsonic server, then start the daemon:
+  mkdir -p ~/.config/hypodj
+  cp /usr/share/doc/hypodj-git/config.toml.example ~/.config/hypodj/config.toml
+  chmod 600 ~/.config/hypodj/config.toml
+  systemctl --user enable --now hypodj
+Then run dj (listening shell), djc (CLI) or dj-gui (TUI).
+MSG
+}

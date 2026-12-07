@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- launchd user agent for the HypoDJ daemon. install-launchd.sh fills in
+     @PREFIX@ and @HOME@ and loads it into ~/Library/LaunchAgents. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>tech.familiartools.HypoDJ</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@PREFIX@/bin/hypodj</string>
+    <string>@HOME@/.config/hypodj/config.toml</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- launchd's default PATH lacks Homebrew; tape and now-playing
+         recognition run ffmpeg/ffprobe by name. -->
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HYPODJ_AUDIO</key>
+    <string>device</string>
+    <!-- Resume and the offline store live here (StateDirectory= on Linux). -->
+    <key>STATE_DIRECTORY</key>
+    <string>@HOME@/Library/Application Support/hypodj</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>@HOME@/Library/Logs/hypodj.log</string>
+  <key>StandardErrorPath</key>
+  <string>@HOME@/Library/Logs/hypodj.log</string>
+</dict>
+</plist>
