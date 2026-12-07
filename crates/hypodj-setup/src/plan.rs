@@ -86,9 +86,11 @@ pub struct Plan {
     /// Set when the MPD bind is reachable from other machines.
     pub mpd_note: Option<String>,
     pub store: StorePlan,
-    /// The file store's file already exists and is the replaced config's own
-    /// password file, so apply overwrites it (and the echo says so). Any other
-    /// existing file there is a blocker: setup never replaces a file it did not write.
+    /// The file store's file already exists and is setup's own: the replaced
+    /// config's password file, or a leftover next to a missing config (apply
+    /// wrote the password then failed to write the config). Apply overwrites it
+    /// and the echo says so. Any other existing file there is a blocker: setup
+    /// never replaces a file it did not write.
     pub replaces_secret_file: bool,
     /// The replaced config's password file, when the new config no longer uses it.
     pub stale_secret: Option<StaleSecret>,
@@ -312,6 +314,11 @@ pub fn prepare(req: &SetupRequest, keyring: &dyn SecretBackend) -> Result<Plan, 
     if let StorePlan::File { path, .. } = &store {
         if path.symlink_metadata().is_ok() {
             if old_secret.as_deref() == Some(path.as_path()) {
+                replaces_secret_file = true;
+            } else if !config_exists {
+                // A previous apply stored the password, then failed to write the
+                // config. The file sits at the name setup itself would write, next
+                // to a config that is not there, so it is setup's own.
                 replaces_secret_file = true;
             } else {
                 blocker.get_or_insert_with(|| {
@@ -580,6 +587,13 @@ pub fn apply(plan: &Plan, password: &Password, keyring: &dyn SecretBackend) -> R
         })?,
     }
     write_private(&plan.config_path, plan.config_text.as_bytes()).map_err(|e| {
+        // The password was stored first. If this was a new file (not a replace of
+        // setup's own), remove it so a later run is not locked out by a leftover.
+        if let StorePlan::File { path, .. } = &plan.store {
+            if !plan.replaces_secret_file {
+                let _ = std::fs::remove_file(path);
+            }
+        }
         SetupError::new(
             ErrorCode::WriteFailed,
             format!("stored the password but cannot write {} ({e})", plan.config_path.display()),
@@ -1004,5 +1018,55 @@ bind = "127.0.0.1:6600"
         assert_eq!(j["lines"], serde_json::json!(e.spoken().lines));
         assert!(j["config_path"].as_str().unwrap().ends_with("hypodj/config.toml"));
         assert!(!j.to_string().contains("right"), "the password never reaches the JSON");
+    }
+
+    #[test]
+    fn a_leftover_password_file_beside_a_missing_config_is_setups_own() {
+        let Some(srv) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
+        let d = tmpdir("leftover");
+        let r = req(&srv.url(), &d, StoreChoice::File);
+        let pw = crate::paths::password_file_for(&r.config_path);
+        std::fs::create_dir_all(pw.parent().unwrap()).unwrap();
+        std::fs::write(&pw, "old-leftover").unwrap();
+        let plan = prepare(&r, &MemKeyring::default()).unwrap();
+        assert!(plan.replaces_secret_file, "a leftover at setup's own name must be replaceable");
+        assert!(plan.armable(), "{:?}", plan.blocker);
+        apply(&plan, &r.password, &MemKeyring::default()).unwrap();
+        assert!(r.config_path.exists());
+        assert_eq!(std::fs::read_to_string(&pw).unwrap(), "right");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_failed_config_write_removes_the_password_file_apply_just_wrote() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmpdir("rollback");
+        let cfg_dir = d.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let config_path = cfg_dir.join("config.toml");
+        let pw_path = d.join("config.password");
+        let plan = Plan {
+            config_path: config_path.clone(),
+            config_exists: false,
+            replace: false,
+            url: "https://m.example".into(),
+            url_note: None,
+            username: "alice".into(),
+            mpd_bind: "127.0.0.1:6600".into(),
+            mpd_note: None,
+            store: StorePlan::File { path: pw_path.clone(), reason: None },
+            replaces_secret_file: false,
+            stale_secret: None,
+            connection: None,
+            blocker: None,
+            config_text: "dummy
+".into(),
+        };
+        std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let err = apply(&plan, &Password::new("right"), &MemKeyring::default()).unwrap_err();
+        let _ = std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o700));
+        assert_eq!(err.code, ErrorCode::WriteFailed);
+        assert!(!pw_path.exists(), "the password file apply just wrote must be removed");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
