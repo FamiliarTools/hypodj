@@ -235,13 +235,15 @@ fn plist_golden() {
     let got = render_plist(
         Path::new("/opt/homebrew/bin/hypodj"),
         Path::new("/Users/a/.config/hypodj/config.toml"),
+        Path::new("/Users/a/Library/Application Support/hypodj"),
         Path::new("/Users/a/Library/Logs/hypodj.log"),
     );
     let want = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- launchd user agent for the HypoDJ daemon. This is the canonical template:
-     `djc service install` fills in the daemon binary, the config file and the
-     log file, all absolute, and writes it to ~/Library/LaunchAgents. -->
+     `djc service install` fills in the daemon binary, the config file, the
+     state directory and the log file, all absolute, and writes it to
+     ~/Library/LaunchAgents. -->
 <!-- djc-service-marker: written by `djc service install`; `djc service uninstall` removes it. -->
 <plist version="1.0">
 <dict>
@@ -254,8 +256,15 @@ fn plist_golden() {
   </array>
   <key>EnvironmentVariables</key>
   <dict>
+    <!-- launchd's default PATH lacks Homebrew; tape and now-playing
+         recognition run ffmpeg/ffprobe by name. -->
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     <key>HYPODJ_AUDIO</key>
     <string>device</string>
+    <!-- Resume and the offline store live here (StateDirectory= on Linux). -->
+    <key>STATE_DIRECTORY</key>
+    <string>/Users/a/Library/Application Support/hypodj</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -266,6 +275,8 @@ fn plist_golden() {
   </dict>
   <key>ProcessType</key>
   <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>/Users/a/Library/Logs/hypodj.log</string>
   <key>StandardErrorPath</key>
   <string>/Users/a/Library/Logs/hypodj.log</string>
 </dict>
@@ -278,7 +289,8 @@ fn plist_golden() {
 #[test]
 fn plist_escapes_xml_and_reads_back() {
     let p = "/Users/a & b/<bin>/hypodj";
-    let x = render_plist(Path::new(p), Path::new("/c"), Path::new("/l"));
+    let x = render_plist(Path::new(p), Path::new("/c"), Path::new("/s & t"), Path::new("/l"));
+    assert!(x.contains("<string>/s &amp; t</string>"));
     assert!(x.contains("<string>/Users/a &amp; b/&lt;bin&gt;/hypodj</string>"));
     assert_eq!(daemon_in(Platform::Launchd, &x).as_deref(), Some(p));
 }
@@ -289,6 +301,13 @@ fn templates_keep_the_packaging_contract() {
     assert!(PLIST_TEMPLATE.contains("<string>tech.familiartools.hypodj</string>"));
     assert!(PLIST_TEMPLATE.contains("<key>HYPODJ_AUDIO</key>\n    <string>device</string>"));
     assert!(PLIST_TEMPLATE.contains("<key>SuccessfulExit</key>\n    <false/>"));
+    assert!(PLIST_TEMPLATE.contains("<key>STATE_DIRECTORY</key>\n    <string>@STATE@</string>"));
+    assert!(PLIST_TEMPLATE.contains(
+        "<key>PATH</key>\n    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>"
+    ));
+    assert!(PLIST_TEMPLATE.contains("<key>StandardOutPath</key>\n  <string>@LOG@</string>"));
+    assert!(PLIST_TEMPLATE.contains("<key>StandardErrorPath</key>\n  <string>@LOG@</string>"));
+    assert!(UNIT_TEMPLATE.contains("StateDirectory=hypodj"));
     assert!(UNIT_TEMPLATE.contains("Environment=HYPODJ_AUDIO=device"));
     assert!(UNIT_TEMPLATE.contains("ExecStart=@HYPODJ@ %E/hypodj/config.toml"));
     assert!(UNIT_TEMPLATE.contains("Restart=on-failure"));
@@ -310,6 +329,7 @@ fn paths_follow_xdg_and_home() {
     // macOS reads ~/.config regardless of XDG_CONFIG_HOME, as the packaging does.
     assert_eq!(config_path(Platform::Launchd, &get).unwrap(), Path::new("/h/.config/hypodj/config.toml"));
     assert_eq!(log_path(&get).unwrap(), Path::new("/h/Library/Logs/hypodj.log"));
+    assert_eq!(state_path(&get).unwrap(), Path::new("/h/Library/Application Support/hypodj"));
 
     let env2: BTreeMap<&str, &str> = [("HOME", "/h"), ("XDG_CONFIG_HOME", "")].into();
     let get2 = |k: &str| env2.get(k).map(|s| s.to_string());
@@ -584,6 +604,11 @@ fn launchd_install_status_uninstall() {
     let mut f = Fake::default();
     let rep = w.with(Platform::Launchd, |c| install(c, &mut f, &dry()));
     assert_eq!(rep.exit, 0);
+    let state = w.root().join("home/Library/Application Support/hypodj");
+    let logs = w.root().join("home/Library/Logs");
+    assert_eq!(rep.steps[0], Step::Mkdir(state.clone()));
+    assert_eq!(rep.steps[1], Step::Mkdir(logs.clone()));
+    assert!(!state.exists(), "a plan creates nothing");
     assert_eq!(
         runs(&rep.steps),
         [
@@ -598,6 +623,8 @@ fn launchd_install_status_uninstall() {
     assert_eq!((rep.exit, rep.changed), (0, Some(true)));
     let body = std::fs::read_to_string(w.plist()).unwrap();
     assert!(body.contains(MARKER));
+    assert!(state.is_dir() && logs.is_dir(), "the state and log directories exist before bootstrap");
+    assert!(body.contains(&format!("<key>STATE_DIRECTORY</key>\n    <string>{}</string>", state.display())));
     assert!(body.contains(&format!("<string>{}</string>", w.root().join("home/Library/Logs/hypodj.log").display())));
     assert!(body.contains(&format!("<string>{}</string>", w.root().join("home/.config/hypodj/config.toml").display())));
     assert!(f.loaded && f.active && f.enabled);
@@ -711,9 +738,9 @@ fn exit_codes_are_the_documented_ones() {
 fn placeholders_appear_only_where_they_are_filled() {
     // A placeholder named in a comment would be rewritten along with the real one.
     assert_eq!(UNIT_TEMPLATE.matches("@HYPODJ@").count(), 1);
-    for p in ["@HYPODJ@", "@CONFIG@", "@LOG@"] {
-        assert_eq!(PLIST_TEMPLATE.matches(p).count(), 1, "{p}");
+    for (p, n) in [("@HYPODJ@", 1), ("@CONFIG@", 1), ("@STATE@", 1), ("@LOG@", 2)] {
+        assert_eq!(PLIST_TEMPLATE.matches(p).count(), n, "{p}");
     }
     assert!(!render_unit(Path::new("/b")).contains('@'));
-    assert!(!render_plist(Path::new("/b"), Path::new("/c"), Path::new("/l")).contains('@'));
+    assert!(!render_plist(Path::new("/b"), Path::new("/c"), Path::new("/s"), Path::new("/l")).contains('@'));
 }

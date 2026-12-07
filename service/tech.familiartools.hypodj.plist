@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- launchd user agent for the HypoDJ daemon. This is the canonical template:
-     `djc service install` fills in the daemon binary, the config file and the
-     log file, all absolute, and writes it to ~/Library/LaunchAgents. -->
+     `djc service install` fills in the daemon binary, the config file, the
+     state directory and the log file, all absolute, and writes it to
+     ~/Library/LaunchAgents. -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
@@ -14,8 +15,15 @@
   </array>
   <key>EnvironmentVariables</key>
   <dict>
+    <!-- launchd's default PATH lacks Homebrew; tape and now-playing
+         recognition run ffmpeg/ffprobe by name. -->
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     <key>HYPODJ_AUDIO</key>
     <string>device</string>
+    <!-- Resume and the offline store live here (StateDirectory= on Linux). -->
+    <key>STATE_DIRECTORY</key>
+    <string>@STATE@</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -26,6 +34,8 @@
   </dict>
   <key>ProcessType</key>
   <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>@LOG@</string>
   <key>StandardErrorPath</key>
   <string>@LOG@</string>
 </dict>

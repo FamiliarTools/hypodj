@@ -44,8 +44,8 @@
 //! config_exists bool
 //! host, port    the MPD address status probes
 //! port_answers  bool for status (an MPD greeting came back), null otherwise
-//! steps         [{"write": path, "content": text} | {"run": [argv]}
-//!                | {"remove": path}], in order: planned when unarmed, done when
+//! steps         [{"mkdir": path} | {"write": path, "content": text}
+//!                | {"run": [argv]} | {"remove": path}], in order: planned when unarmed, done when
 //!               armed (a failed run is the last step listed)
 //! ```
 //!
@@ -259,6 +259,8 @@ pub fn parse(words: &[String]) -> Result<Opts, String> {
 /// One step of a plan, in order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
+    /// Create a directory (and its parents) the service needs before it starts.
+    Mkdir(PathBuf),
     Write { path: PathBuf, content: String },
     Run(Vec<String>),
     Remove(PathBuf),
@@ -268,6 +270,7 @@ impl Step {
     fn json(&self) -> Value {
         match self {
             Step::Write { path, content } => json!({"write": path.display().to_string(), "content": content}),
+            Step::Mkdir(p) => json!({"mkdir": p.display().to_string()}),
             Step::Run(argv) => json!({ "run": argv }),
             Step::Remove(p) => json!({"remove": p.display().to_string()}),
         }
@@ -278,6 +281,7 @@ impl Step {
                 let body: String = content.lines().map(|l| format!("      {l}\n")).collect();
                 format!("  write {}:\n{body}", path.display())
             }
+            Step::Mkdir(p) => format!("  mkdir {}\n", p.display()),
             Step::Run(argv) => format!("  run   {}\n", argv.join(" ")),
             Step::Remove(p) => format!("  remove {}\n", p.display()),
         }
@@ -479,6 +483,14 @@ pub fn log_path(get: &dyn Fn(&str) -> Option<String>) -> Result<PathBuf, String>
     Ok(home(get)?.join("Library/Logs/hypodj.log"))
 }
 
+/// The daemon's state directory on macOS, handed over as `$STATE_DIRECTORY` (what
+/// systemd's `StateDirectory=` provides on Linux). Without it the daemon has no
+/// state path, so resume, the offline store, the heard ledger and the rest of
+/// what persists are all off.
+pub fn state_path(get: &dyn Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
+    Ok(home(get)?.join("Library/Application Support/hypodj"))
+}
+
 fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
@@ -561,8 +573,9 @@ pub fn render_unit(daemon: &Path) -> String {
 }
 
 /// The launchd agent plist, marked as djc's.
-pub fn render_plist(daemon: &Path, config: &Path, log: &Path) -> String {
+pub fn render_plist(daemon: &Path, config: &Path, state: &Path, log: &Path) -> String {
     let body = PLIST_TEMPLATE
+        .replace("@STATE@", &xml_escape(&state.display().to_string()))
         .replace("@HYPODJ@", &xml_escape(&daemon.display().to_string()))
         .replace("@CONFIG@", &xml_escape(&config.display().to_string()))
         .replace("@LOG@", &xml_escape(&log.display().to_string()));
@@ -854,6 +867,11 @@ fn execute(rep: &mut Report, steps: Vec<Step>, r: &mut dyn Runner) -> Result<(),
                     return Err((EXIT_IO, "io", format!("could not write {}: {e}", path.display())));
                 }
             }
+            Step::Mkdir(path) => {
+                if let Err(e) = std::fs::create_dir_all(path) {
+                    return Err((EXIT_IO, "io", format!("could not create {}: {e}", path.display())));
+                }
+            }
             Step::Remove(path) => {
                 if let Err(e) = std::fs::remove_file(path) {
                     if e.kind() != std::io::ErrorKind::NotFound {
@@ -913,16 +931,27 @@ pub fn install(ctx: &Ctx, r: &mut dyn Runner, opts: &Opts) -> Report {
     let content = match ctx.platform {
         Platform::Systemd => render_unit(&daemon),
         Platform::Launchd => {
-            let (Ok(cfg), Ok(log)) = (config_path(ctx.platform, ctx.get), log_path(ctx.get)) else {
+            let (Ok(cfg), Ok(state), Ok(log)) =
+                (config_path(ctx.platform, ctx.get), state_path(ctx.get), log_path(ctx.get))
+            else {
                 return rep.fail(EXIT_IO, "io", "HOME is not set".into());
             };
-            render_plist(&daemon, &cfg, &log)
+            render_plist(&daemon, &cfg, &state, &log)
         }
     };
     let file_changes = existing != Existing::Owned(content.clone());
     let start = !opts.no_start;
     let running = st.active == Some(true);
     let mut steps = Vec::new();
+    if ctx.platform == Platform::Launchd {
+        // launchd creates neither the state directory nor the log's directory.
+        for d in [state_path(ctx.get), log_path(ctx.get).map(|l| l.with_file_name(""))] {
+            match d {
+                Ok(d) if !d.is_dir() => steps.push(Step::Mkdir(d.components().collect())),
+                _ => {}
+            }
+        }
+    }
     if file_changes {
         steps.push(Step::Write { path: path.clone(), content });
     }
