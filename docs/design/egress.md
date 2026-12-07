@@ -36,12 +36,12 @@ building an HTTP client or spawning a networked tool without being listed.
 | `stream-logo` | user-directed | a `[[stream]]` entry with `logo = "https://..."` in your config | the host you wrote | an image request; your IP address | on | on, not gated | you write it | not applicable |
 | `mir-pull` | user-directed | `hypodj-mir --from <url>`, run by hand | the listing host you named | a listing request and file downloads; your IP address | on | on, not gated | you run it | not applicable |
 | `links` | user-directed | you choose a support or feedback link | your browser or mail client opens it (`xdg-open`, `mailto:`); HypoDJ itself sends nothing | whatever you then send | on | on, not gated | you click it | not applicable |
-| (local) | local | MPD socket `127.0.0.1:6600`, the visualiser socket, the cover side channel, the `spirivia-gpud` Unix socket, the in-process llama model, MPRIS on your session bus, `ffmpeg`/`ffprobe`/`pw-record`, the GNOME search provider's terminal launch, build-time `git` | this machine | nothing leaves | not applicable | not applicable | not applicable | not applicable |
+| (local) | local | MPD socket `127.0.0.1:6600`, the visualiser socket, the cover side channel, the local GPU daemon Unix socket, the in-process llama model, MPRIS on your session bus, `ffmpeg`/`ffprobe`/`pw-record`, the GNOME search provider's terminal launch, build-time `git` | this machine | nothing leaves | not applicable | not applicable | not applicable | not applicable |
 
 ### Local model backends
 
 `hypodj-nl`'s `llm-llama` backend runs a GGUF file in process (`HYPODJ_NL_MODEL` is
-a file path, never a URL). `llm-gpud` talks to `spirivia-gpud` over a Unix socket
+a file path, never a URL). `llm-gpud` talks to the local GPU daemon over a Unix socket
 (`SPIRIVIA_GPU_SOCKET` or `$XDG_RUNTIME_DIR`); a Unix socket cannot reach another
 host. `HYPODJ_NL_TRANSLATOR` only pins which of the local paths (or `claude`) a
 client prefers. All three are local.
