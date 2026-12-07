@@ -247,10 +247,11 @@ fi
 
 # Merges on the first-parent line that are not PR merges already listed.
 # "Merge pull request #N from x" takes its title from the body; "Merge wNN:
-# text" keeps the text; "Merge branch 'x'" keeps the branch name; merging the
-# release branch INTO a topic branch is not a change and is skipped.
+# text" keeps the text; a bare branch merge takes the headline of the oldest
+# commit it brought in; merging the release branch INTO a topic branch is not a
+# change and is skipped.
 git_merge_entries() {
-  git log --merges --first-parent --format='%H%x1f%s%x1f%b%x1e' $RANGE | while IFS= read -r -d $'\x1e' rec; do
+  git log --reverse --merges --first-parent --format='%H%x1f%s%x1f%b%x1e' $RANGE | while IFS= read -r -d $'\x1e' rec; do
     rec="${rec#$'\n'}"
     oid="${rec%%$'\x1f'*}"; rest="${rec#*$'\x1f'}"
     subj="${rest%%$'\x1f'*}"; body="${rest#*$'\x1f'}"
@@ -262,13 +263,15 @@ git_merge_entries() {
     elif [[ "$subj" =~ ^Merge\ (remote-tracking\ )?branch(es)?\ \'?($BRANCH|origin/$BRANCH)\'?\ into ]] \
       || [[ "$subj" =~ ^Merge\ ($BRANCH|origin/$BRANCH)\ into ]]; then
       continue
-    elif [[ "$subj" =~ ^Merge\ (remote-tracking\ )?branch(es)?\ (.*)$ ]]; then
-      text="${BASH_REMATCH[3]//\'/}"
-      text="${text%% into *}"
-    elif [[ "$subj" =~ ^Merge\ [^:]+:\ *(.+)$ ]]; then
+    elif [[ "$subj" =~ ^Merge\ [^:\']+:\ *(.+)$ ]]; then
       text="${BASH_REMATCH[1]}"
     else
-      text="${subj#Merge }"
+      # A bare branch merge says nothing about the change: use the oldest
+      # commit the merge brought in as its headline.
+      text="$(git log --no-merges --reverse --format=%s "$oid^1..$oid" | sed -n 1p)"
+      more="$(git rev-list --no-merges --count "$oid^1..$oid")"
+      [ -n "$text" ] || continue
+      [ "$more" -le 1 ] || text="$text (and $((more - 1)) more)"
     fi
     printf '%s\t%s\n' "$(classify "$text")" "$text"
   done
@@ -276,11 +279,12 @@ git_merge_entries() {
 git_merge_entries >>"$ENTRIES"
 if [ ! -s "$ENTRIES" ]; then
   # A history with no merges at all: fall back to first-parent subjects.
-  git log --no-merges --first-parent --format='%s' $RANGE | while IFS= read -r s; do
+  git log --reverse --no-merges --first-parent --format='%s' $RANGE | while IFS= read -r s; do
     case "$s" in "Release v"*) continue ;; esac
     printf '%s\t%s\n' "$(classify "$s")" "$s"
   done >>"$ENTRIES"
 fi
+awk '!seen[$0]++' "$ENTRIES" >"$ENTRIES.u" && mv "$ENTRIES.u" "$ENTRIES"
 N_ENTRIES="$(wc -l <"$ENTRIES" | tr -d ' ')"
 
 section_md() { # $1 = section name
