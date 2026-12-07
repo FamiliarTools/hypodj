@@ -23,7 +23,8 @@
 //!
 //! ```text
 //! schema        "hypodj.service.v1"
-//! action        "install" | "status" | "uninstall"
+//! action        "install" | "status" | "uninstall", or null for a usage error
+//!               that named none
 //! platform      "systemd" | "launchd" | null (unsupported)
 //! ok            bool, true when exit is 0
 //! exit          the process exit code (see below)
@@ -32,7 +33,7 @@
 //! message       the human sentence
 //! armed         bool for install/uninstall (false = plan only), null for status
 //! changed       bool for install/uninstall, null for status
-//! unit          "hypodj.service" | "tech.familiartools.hypodj"
+//! unit          "hypodj.service" | "tech.familiartools.HypoDJ"
 //! path          the unit / plist path this verb owns
 //! installed     bool, the file exists at path
 //! owned         bool, it carries the djc marker; null when not installed
@@ -45,8 +46,11 @@
 //! host, port    the MPD address status probes
 //! port_answers  bool for status (an MPD greeting came back), null otherwise
 //! steps         [{"mkdir": path} | {"write": path, "content": text}
-//!                | {"run": [argv]} | {"remove": path}], in order: planned when unarmed, done when
-//!               armed (a failed run is the last step listed)
+//!                | {"run": [argv]} | {"wait_gone": target} | {"remove": path}],
+//!               in order: planned when unarmed, done when armed (a failed run
+//!               or wait is the last step listed). `wait_gone` polls
+//!               `launchctl print <target>` until the job is gone, up to
+//!               [`WAIT_GONE`], because `bootout` returns before it is.
 //! ```
 //!
 //! Exit codes: 0 ok (status is 0 whenever it could look, installed or not),
@@ -69,11 +73,19 @@ pub const SCHEMA: &str = "hypodj.service.v1";
 /// The line that marks a file as written by `djc service install`.
 pub const MARKER: &str = "djc-service-marker";
 pub const UNIT_NAME: &str = "hypodj.service";
-pub const LABEL: &str = "tech.familiartools.hypodj";
+/// The launchd label, shared with the packaged installer (`packaging/macos`).
+pub const LABEL: &str = "tech.familiartools.HypoDJ";
+/// The label early test builds used (djc and the packaging both). On the default
+/// case-insensitive APFS its plist is the same file as [`LABEL`]'s. djc boots it
+/// out and removes its plist only when that plist is one djc wrote.
+pub const OLD_LABEL: &str = "tech.familiartools.hypodj";
+/// How long `wait_gone` waits for a booted-out job to leave launchd.
+pub const WAIT_GONE: Duration = Duration::from_secs(10);
+const WAIT_TICK: Duration = Duration::from_millis(200);
 
 /// The canonical templates (repo `service/`); packaging can consume the same files.
 pub const UNIT_TEMPLATE: &str = include_str!("../../../service/hypodj.service");
-pub const PLIST_TEMPLATE: &str = include_str!("../../../service/tech.familiartools.hypodj.plist");
+pub const PLIST_TEMPLATE: &str = include_str!("../../../service/tech.familiartools.HypoDJ.plist");
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_IO: i32 = 1;
@@ -155,6 +167,10 @@ pub struct CmdOut {
 /// The seam over the service manager: run one argv, report how it ended.
 pub trait Runner {
     fn run(&mut self, argv: &[String]) -> Result<CmdOut, String>;
+    /// Wait between polls; the fake does not.
+    fn sleep(&mut self, d: Duration) {
+        std::thread::sleep(d);
+    }
 }
 
 /// The real runner. `argv[0]` is `systemctl` / `launchctl`, swapped for
@@ -210,8 +226,15 @@ pub struct Opts {
 }
 
 /// Parse the words after `service`.
+#[cfg(test)]
 pub fn parse(words: &[String]) -> Result<Opts, String> {
     let mut o = Opts::default();
+    parse_into(words, &mut o).map(|()| o)
+}
+
+/// [`parse`] into `o`, which keeps what was parsed before an error (the action,
+/// for the usage report).
+fn parse_into(words: &[String], o: &mut Opts) -> Result<(), String> {
     let mut it = words.iter();
     while let Some(w) = it.next() {
         if let Some(v) = w.strip_prefix("--daemon=") {
@@ -242,7 +265,7 @@ pub fn parse(words: &[String]) -> Result<Opts, String> {
         }
     }
     if o.help {
-        return Ok(o);
+        return Ok(());
     }
     if o.action.is_empty() {
         return Err("service needs install, status or uninstall".into());
@@ -253,7 +276,7 @@ pub fn parse(words: &[String]) -> Result<Opts, String> {
     if o.action == "status" && o.yes {
         return Err("status changes nothing, so it takes no --yes".into());
     }
-    Ok(o)
+    Ok(())
 }
 
 /// One step of a plan, in order.
@@ -263,6 +286,10 @@ pub enum Step {
     Mkdir(PathBuf),
     Write { path: PathBuf, content: String },
     Run(Vec<String>),
+    /// Poll `launchctl print <target>` until it fails (the job is gone), up to
+    /// [`WAIT_GONE`]: `bootout` returns before the job has left, and a
+    /// `bootstrap` too soon fails.
+    WaitGone(String),
     Remove(PathBuf),
 }
 
@@ -272,6 +299,7 @@ impl Step {
             Step::Write { path, content } => json!({"write": path.display().to_string(), "content": content}),
             Step::Mkdir(p) => json!({"mkdir": p.display().to_string()}),
             Step::Run(argv) => json!({ "run": argv }),
+            Step::WaitGone(t) => json!({ "wait_gone": t }),
             Step::Remove(p) => json!({"remove": p.display().to_string()}),
         }
     }
@@ -283,6 +311,9 @@ impl Step {
             }
             Step::Mkdir(p) => format!("  mkdir {}\n", p.display()),
             Step::Run(argv) => format!("  run   {}\n", argv.join(" ")),
+            Step::WaitGone(t) => {
+                format!("  wait  until {t} is gone (up to {} s)\n", WAIT_GONE.as_secs())
+            }
             Step::Remove(p) => format!("  remove {}\n", p.display()),
         }
     }
@@ -350,7 +381,7 @@ impl Report {
         let p = |x: &Option<PathBuf>| x.as_ref().map(|p| p.display().to_string());
         json!({
             "schema": SCHEMA,
-            "action": self.action,
+            "action": (!self.action.is_empty()).then_some(&self.action),
             "platform": self.platform.map(Platform::name),
             "ok": self.exit == EXIT_OK,
             "exit": self.exit,
@@ -549,10 +580,11 @@ pub fn resolve_daemon(
 
 // ---------------------------------------------------------------- rendering
 
-/// One argument for a systemd command line: `%` doubled (specifiers), and quoted
-/// when it holds whitespace, a quote or a backslash.
+/// One argument for a systemd command line: `%` doubled (specifiers), `$` doubled
+/// (environment expansion), and quoted when it holds whitespace, a quote or a
+/// backslash.
 fn systemd_arg(s: &str) -> String {
-    let s = s.replace('%', "%%");
+    let s = s.replace('%', "%%").replace('$', "$$");
     if s.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\' || c == '\'') {
         format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
     } else {
@@ -609,7 +641,7 @@ pub fn daemon_in(p: Platform, content: &str) -> Option<String> {
             } else {
                 line.split_whitespace().next()?.to_string()
             };
-            Some(arg.replace("%%", "%"))
+            Some(arg.replace("%%", "%").replace("$$", "$"))
         }
         Platform::Launchd => {
             let after = content.split("<key>ProgramArguments</key>").nth(1)?;
@@ -719,7 +751,53 @@ fn domain(uid: u32) -> String {
 }
 
 fn target(uid: u32) -> String {
-    format!("gui/{uid}/{LABEL}")
+    target_of(uid, LABEL)
+}
+
+fn target_of(uid: u32, label: &str) -> String {
+    format!("gui/{uid}/{label}")
+}
+
+/// Is `label` loaded in the user's launchd domain? `None`: launchctl did not run.
+fn launchd_loaded(r: &mut dyn Runner, uid: u32, label: &str) -> Option<bool> {
+    r.run(&launchctl(&["print", &target_of(uid, label)])).ok().map(|o| o.code == 0)
+}
+
+/// The early lowercase-label agent djc may clean up: its plist, when that is a
+/// different file from ours (a case-sensitive volume) and djc wrote it, and
+/// whether its job is loaded. On a case-insensitive volume the two names are
+/// one file, which [`inspect`] of our own path already judged. A foreign old
+/// plist is left alone, and so is its job.
+struct OldAgent {
+    /// The distinct old plist to remove.
+    remove: Option<PathBuf>,
+    /// The old job is loaded and is ours to boot out.
+    loaded: bool,
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
+    }
+}
+
+fn old_agent(ctx: &Ctx, r: &mut dyn Runner, ours: &Path, existing: &Existing) -> OldAgent {
+    let Ok(home) = home(ctx.get) else {
+        return OldAgent { remove: None, loaded: false };
+    };
+    let old = home.join("Library/LaunchAgents").join(format!("{OLD_LABEL}.plist"));
+    let (mine, remove) = if same_file(&old, ours) {
+        (matches!(existing, Existing::Owned(_)), None)
+    } else {
+        match inspect(&old) {
+            Existing::Owned(_) => (true, Some(old)),
+            _ => (false, None),
+        }
+    };
+    let loaded = mine && launchd_loaded(r, ctx.uid, OLD_LABEL) == Some(true);
+    OldAgent { remove, loaded }
 }
 
 pub fn query(ctx: &Ctx, r: &mut dyn Runner, path: &Path) -> MgrState {
@@ -879,6 +957,27 @@ fn execute(rep: &mut Report, steps: Vec<Step>, r: &mut dyn Runner) -> Result<(),
                     }
                 }
             }
+            Step::WaitGone(t) => {
+                let argv = launchctl(&["print", t]);
+                let mut waited = Duration::ZERO;
+                loop {
+                    match r.run(&argv) {
+                        Ok(o) if o.code == 0 && waited < WAIT_GONE => {
+                            r.sleep(WAIT_TICK);
+                            waited += WAIT_TICK;
+                        }
+                        Ok(o) if o.code == 0 => {
+                            rep.steps.push(st.clone());
+                            return Err((
+                                EXIT_ACTIVATION,
+                                "activation-failed",
+                                format!("{t} was still loaded {} s after bootout", WAIT_GONE.as_secs()),
+                            ));
+                        }
+                        _ => break,
+                    }
+                }
+            }
             Step::Run(argv) => {
                 let out = r.run(argv);
                 rep.steps.push(st.clone());
@@ -955,6 +1054,10 @@ pub fn install(ctx: &Ctx, r: &mut dyn Runner, opts: &Opts) -> Report {
     if file_changes {
         steps.push(Step::Write { path: path.clone(), content });
     }
+    let old = match ctx.platform {
+        Platform::Launchd => old_agent(ctx, r, &path, &existing),
+        Platform::Systemd => OldAgent { remove: None, loaded: false },
+    };
     match ctx.platform {
         Platform::Systemd => {
             if file_changes {
@@ -973,15 +1076,28 @@ pub fn install(ctx: &Ctx, r: &mut dyn Runner, opts: &Opts) -> Report {
             }
         }
         Platform::Launchd => {
-            let loaded = st.loaded == Some(true);
-            if loaded && file_changes {
-                steps.push(Step::Run(launchctl(&["bootout", &target(ctx.uid)])));
+            let mut loaded = st.loaded == Some(true);
+            // With --no-start nothing running is stopped: the new plist takes
+            // effect at the next login.
+            if start {
+                if old.loaded {
+                    steps.push(Step::Run(launchctl(&["bootout", &target_of(ctx.uid, OLD_LABEL)])));
+                    steps.push(Step::WaitGone(target_of(ctx.uid, OLD_LABEL)));
+                }
+                if loaded && file_changes {
+                    steps.push(Step::Run(launchctl(&["bootout", &target(ctx.uid)])));
+                    steps.push(Step::WaitGone(target(ctx.uid)));
+                    loaded = false;
+                }
+            }
+            if let Some(p) = &old.remove {
+                steps.push(Step::Remove(p.clone()));
             }
             if st.enabled != Some(true) {
                 steps.push(Step::Run(launchctl(&["enable", &target(ctx.uid)])));
             }
             if start {
-                if !loaded || file_changes {
+                if !loaded {
                     let p = path.display().to_string();
                     steps.push(Step::Run(launchctl(&["bootstrap", &domain(ctx.uid), &p])));
                 }
@@ -1018,7 +1134,12 @@ pub fn install(ctx: &Ctx, r: &mut dyn Runner, opts: &Opts) -> Report {
     rep.owned = Some(true);
     let after = query(ctx, r, &path);
     fill_state(&mut rep, &after);
-    rep.message = if !start {
+    let pending = ctx.platform == Platform::Launchd && file_changes && running;
+    rep.message = if !start && pending {
+        format!(
+            "installed and enabled; the running daemon keeps its old definition until your next login.{config_note}"
+        )
+    } else if !start {
         format!("installed and enabled; it starts at your next login.{config_note}")
     } else if rep.config_exists {
         "installed and started.".into()
@@ -1056,11 +1177,16 @@ pub fn uninstall(ctx: &Ctx, r: &mut dyn Runner, opts: &Opts) -> Report {
             Step::Run(systemctl(&["daemon-reload"])),
         ],
         Platform::Launchd => {
+            let old = old_agent(ctx, r, &path, &existing);
             let mut v = Vec::new();
+            if old.loaded {
+                v.push(Step::Run(launchctl(&["bootout", &target_of(ctx.uid, OLD_LABEL)])));
+            }
             if st.loaded == Some(true) {
                 v.push(Step::Run(launchctl(&["bootout", &target(ctx.uid)])));
             }
             v.push(Step::Remove(path.clone()));
+            v.extend(old.remove.map(Step::Remove));
             v
         }
     };
@@ -1106,18 +1232,26 @@ pub fn dispatch(ctx: Option<&Ctx>, r: &mut dyn Runner, opts: &Opts, host: &str, 
     }
 }
 
+/// [`parse`], or the usage report: its action is the one parsed before the error,
+/// else none (`null` in JSON), never a stray word such as a `--daemon` path.
+pub fn parse_or_report(words: &[String]) -> Result<Opts, Report> {
+    let mut o = Opts::default();
+    match parse_into(words, &mut o) {
+        Ok(()) => Ok(o),
+        Err(e) => Err(Report::new(&o.action, None, "", 0).fail(EXIT_USAGE, "usage", e)),
+    }
+}
+
 /// Run `djc service ...` for real. Returns the exit code.
 pub fn run(words: &[String], host: Option<String>, port: Option<u16>) -> i32 {
     let json_wanted = words.iter().any(|w| w == "--json");
-    let opts = match parse(words) {
+    let opts = match parse_or_report(words) {
         Ok(o) if o.help => {
             print!("{USAGE}");
             return EXIT_OK;
         }
         Ok(o) => o,
-        Err(e) => {
-            let action = words.iter().find(|w| !w.starts_with('-')).cloned().unwrap_or_default();
-            let rep = Report::new(&action, None, "", 0).fail(EXIT_USAGE, "usage", e);
+        Err(rep) => {
             if json_wanted {
                 println!("{}", rep.json());
             } else {

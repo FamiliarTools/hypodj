@@ -250,8 +250,9 @@ it arms, like any other.
 On Arch/Omarchy, macOS or any install without the Nix module, `djc` writes and
 manages the per-user service itself: a systemd user unit on Linux
 (`~/.config/systemd/user/hypodj.service`), a launchd agent on macOS
-(`~/Library/LaunchAgents/tech.familiartools.hypodj.plist`, logging to
-`~/Library/Logs/hypodj.log`). It plays through the real audio device
+(`~/Library/LaunchAgents/tech.familiartools.HypoDJ.plist`, the same label the
+packaged installer uses, logging to `~/Library/Logs/hypodj.log`, with its state
+in `~/Library/Application Support/hypodj`). It plays through the real audio device
 (`HYPODJ_AUDIO=device`), restarts on failure, and reads
 `$XDG_CONFIG_HOME/hypodj/config.toml` (Linux) or `~/.config/hypodj/config.toml`
 (macOS), so write that first.
@@ -272,7 +273,10 @@ platform, 5 the service manager failed, 6 daemon binary not found.
 
 djc only ever replaces or removes a file it wrote (it carries a
 `djc-service-marker` line). A unit it did not write, such as the one the Nix
-module installs or one a package ships, is refused with exit 3 and left alone.
+module installs or one a package ships, is refused with exit 3 and left alone. An
+agent an early test build of djc wrote under the lowercase label
+`tech.familiartools.hypodj` is booted out and replaced; one djc did not write
+is left alone.
 On Nix, the NixOS / Home-Manager module above remains the way. The canonical
 unit and plist templates live in `service/`.
 
