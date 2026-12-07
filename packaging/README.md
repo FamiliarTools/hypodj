@@ -49,8 +49,11 @@ Locked for HypoDJ; another product copying this follows the same rules.
    only in reverse-DNS ids and org names. Slugs are lowercase (`hypodj`) in
    tarball and package names; the reverse-DNS id (`tech.familiartools.HypoDJ`)
    is used for the launchd label, the macOS bundle id, the Flatpak id and the
-   D-Bus names (`tech.familiartools.HypoDJ.SearchProvider`). The Linux desktop
-   file keeps the short name (`hypodj.desktop`).
+   D-Bus names (`tech.familiartools.HypoDJ.SearchProvider`). The daemon's and
+   search provider's desktop file keeps the short name (`hypodj.desktop`);
+   the GUI apps use their app id (`tech.familiartools.HypoDJ` and
+   `tech.familiartools.HypoDJ.Qt`). The QML module URI stays lowercase
+   (`tech.familiartools.hypodj`): it is already compiled into djq.
 2. **Artefacts.** `<product>-<version>-<rust-target-triple>.tar.gz`, each with
    its own `.sha256` beside it (the dmg too, computed after any signing). The
    tarball unpacks into one directory of the same name.

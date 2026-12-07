@@ -61,9 +61,9 @@ keep it where it is. Logs: `~/Library/Logs/hypodj.log`.
 directory):
 
 ```sh
-tar -xzf hypodj-<version>-aarch64-apple-darwin.tar.gz
+tar -xzf hypodj-<version>-aarch64-apple-darwin.tar.gz   # or x86_64-apple-darwin
 rm -rf ~/Applications/hypodj
-mv hypodj-<version>-aarch64-apple-darwin ~/Applications/hypodj
+mv hypodj-<version>-aarch64-apple-darwin ~/Applications/hypodj   # or x86_64-apple-darwin
 cd ~/Applications/hypodj
 xattr -dr com.apple.quarantine .
 ./bin/hypodj-install-launchd     # restarts the agent on the new files
@@ -130,12 +130,15 @@ dj
 the directory exists; check with `echo $PATH`, and add it in your shell
 profile if not).
 
-**Update:** unpack the new version, then stop the daemon before copying (Linux
-will not overwrite a running program):
+**Update:** stop the daemon, then copy. Linux will not overwrite a running
+program ("Text file busy"); `-f` also replaces any client that is still
+open (`dj`, `dj-gui`, `dj-mcp`):
 
 ```sh
+tar -xzf hypodj-<version>-x86_64-unknown-linux-gnu.tar.gz
+cd hypodj-<version>-x86_64-unknown-linux-gnu
 systemctl --user stop hypodj
-cp -r bin share ~/.local/
+cp -rf bin share ~/.local/
 systemctl --user daemon-reload
 systemctl --user start hypodj
 ```
