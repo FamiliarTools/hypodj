@@ -382,6 +382,9 @@ pub fn run_claude(
         std::env::var("HYPODJ_CC_MAX_BUDGET_USD").ok().as_deref(),
     )?;
     let mut child = Command::new("claude")
+        // The claude command also sends its own usage data and error reports. Asking
+        // for a plan is not consent to that, so switch it off for this child only.
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .arg("-p")
         .arg(&prompt)
         .arg("--model")

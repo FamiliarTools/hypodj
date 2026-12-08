@@ -147,7 +147,7 @@ pub const CATALOGUE: &[PathInfo] = &[
         trigger: "when the built-in rules do not understand what you asked in plain words",
         destinations: &["api.anthropic.com, through the claude command"],
         owner: "Anthropic",
-        data: "your words, the queue length, whether something is playing, up to 20 matching artist, album and track names from your library, and your genre list",
+        data: "your words, the queue length, whether something is playing, up to 20 matching artist, album and track names from your library, your genre list, and whatever the claude command sends under your Anthropic login for that request (usage data and error reports are switched off for it)",
         runs_in: RunsIn::Client,
     },
     PathInfo {
