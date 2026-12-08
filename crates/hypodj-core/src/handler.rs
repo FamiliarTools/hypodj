@@ -3326,6 +3326,8 @@ pub struct HypodjHandler {
     /// `[acquire].library_dir` and the configured store dir it must stay disjoint
     /// from, for the human `remove` / `restore` verbs ([`crate::trash`]).
     library: Mutex<Option<(PathBuf, Option<PathBuf>)>>,
+    /// `[acquire.door]`: the NAS door every library move goes through.
+    library_door: Mutex<Option<crate::trash::Door>>,
     /// Library files moved (removes + restores) so far. For the invariant tests.
     library_moves: AtomicU64,
     /// The witnessed ask behind each DEFERRED plan an `nl confirm` armed, by plan id,
@@ -4426,6 +4428,7 @@ impl HypodjHandler {
             nl_pending: Mutex::new(HashMap::new()),
             acquire: crate::acquire::AcquireDesk::new(),
             library: Mutex::new(None),
+            library_door: Mutex::new(None),
             library_moves: AtomicU64::new(0),
             plan_asks: Mutex::new(HashMap::new()),
             next_nl_token: AtomicU64::new(0),
@@ -20154,7 +20157,7 @@ fn push_song_tags(p: &mut Vec<(String, String)>, s: &Song, now_unix: u64) {
 /// A removal resolved down to one file, not yet done.
 struct PreparedRemoval {
     song: Song,
-    root: PathBuf,
+    door: crate::trash::Door,
     rel: String,
 }
 
@@ -20169,8 +20172,26 @@ impl HypodjHandler {
     /// Plumb `[acquire].library_dir` and the configured store dir (whether or not
     /// the store opened) once at startup. `None` leaves `remove` answering that
     /// it is not configured.
-    pub fn set_library(&self, dir: Option<PathBuf>, store_dir: Option<PathBuf>) {
+    pub fn set_library(&self, dir: Option<PathBuf>, store_dir: Option<PathBuf>, door: Option<crate::trash::Door>) {
         *self.library.lock().unwrap() = dir.map(|d| (d, store_dir));
+        *self.library_door.lock().unwrap() = door;
+    }
+
+    /// The NAS door, or the refusal that names what to configure.
+    fn library_door(&self) -> Result<crate::trash::Door, crate::trash::TrashError> {
+        self.library_door.lock().unwrap().clone().ok_or(crate::trash::TrashError::DoorNotConfigured)
+    }
+
+    /// Read the trash manifests over the (read-only) mount, newest first.
+    async fn trash_list(&self) -> Result<Vec<crate::trash::Trashed>, crate::trash::TrashError> {
+        let (lib, store) = self.library_paths()?;
+        tokio::task::spawn_blocking(move || {
+            let root = crate::trash::check_root(&lib, store.as_deref())?;
+            crate::trash::list(&root)
+        })
+        .await
+        .map_err(|e| crate::trash::TrashError::Io(e.to_string()))
+        .and_then(|r| r)
     }
 
     /// Library files moved by `remove` / `restore` so far.
@@ -20195,24 +20216,23 @@ impl HypodjHandler {
             None => self.current_song().map(|s| s.id).ok_or("nothing (library) is playing to remove")?,
         };
         let (lib, store) = self.library_paths().map_err(|e| e.to_string())?;
+        // No door, no move: refused before the server is even asked.
+        let door = self.library_door().map_err(|e| e.to_string())?;
         let (song, reported) = self
             .client
             .song_file(&id)
             .await
             .map_err(|e| format!("could not read song {} from the server: {e}", id.0))?;
         let (size, suffix) = (song.size, song.suffix.clone());
-        let (root, rel) = tokio::task::spawn_blocking(move || {
+        // Local and read-only: the move itself is the door's.
+        let rel = tokio::task::spawn_blocking(move || {
             let root = crate::trash::check_root(&lib, store.as_deref())?;
-            let rel = crate::trash::locate(&root, &reported, size, suffix.as_deref())?;
-            // Write access is checked here, before the unstar, so a folder this
-            // account cannot write changes nothing at all.
-            crate::trash::preflight(&root, &rel)?;
-            Ok::<_, crate::trash::TrashError>((root, rel))
+            crate::trash::locate(&root, &reported, size, suffix.as_deref())
         })
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-        Ok(PreparedRemoval { song, root, rel })
+        Ok(PreparedRemoval { song, door, rel })
     }
 
     /// `remove` / `restore`. A HUMAN verb: reached from the wire and from a
@@ -20237,17 +20257,7 @@ impl HypodjHandler {
             }
             LibraryCmd::Restore { sel } => self.do_restore(sel).await,
             LibraryCmd::List => {
-                let items = match self.library_paths() {
-                    Err(e) => return ack(ACK_ERROR_UNKNOWN, "restore", &e.to_string()),
-                    Ok((lib, store)) => tokio::task::spawn_blocking(move || {
-                        let root = crate::trash::check_root(&lib, store.as_deref())?;
-                        crate::trash::list(&root)
-                    })
-                    .await
-                    .map_err(|e| crate::trash::TrashError::Io(e.to_string()))
-                    .and_then(|r| r),
-                };
-                let items = match items {
+                let items = match self.trash_list().await {
                     Ok(i) => i,
                     Err(e) => return ack(ACK_ERROR_UNKNOWN, "restore", &e.to_string()),
                 };
@@ -20288,14 +20298,13 @@ impl HypodjHandler {
             starred,
             origin: origin.to_string(),
         };
-        let (root, rel) = (prep.root.clone(), prep.rel.clone());
         let now = chrono::Local::now().fixed_offset();
-        let moved = tokio::task::spawn_blocking(move || crate::trash::trash(&root, &rel, &r, now))
-            .await
-            .map_err(|e| crate::trash::TrashError::Io(e.to_string()))
-            .and_then(|r| r);
-        let t = match moved {
-            Ok(t) => t,
+        let moved = match crate::trash::trash_request(&prep.rel, &r, now) {
+            Ok((req, t)) => prep.door.call(&req).await.map(|to| (t, to)),
+            Err(e) => Err(e),
+        };
+        let (t, moved_to) = match moved {
+            Ok(m) => m,
             Err(e) => {
                 // Put back only what this verb took away: the star.
                 if starred {
@@ -20306,7 +20315,7 @@ impl HypodjHandler {
             }
         };
         self.library_moves.fetch_add(1, Ordering::Relaxed);
-        tracing::info!(song = %id.0, path = %t.trash_rel(), origin, "remove: moved to the library trash");
+        tracing::info!(song = %id.0, path = %moved_to, origin, "remove: the NAS door moved it to the library trash");
         // Out of the queue: every row of this song, named by qid now and re-located
         // before each delete (each delete awaits).
         let qids: Vec<u64> = {
@@ -20332,29 +20341,31 @@ impl HypodjHandler {
         let scan = self.client.start_scan().await.map_err(|e| e.to_string());
         MpdResponse::pairs()
             .pair(PAIR_RESULT, crate::trash::removed_line(&t, scan))
-            .pair("X-Trashed", t.trash_rel())
+            .pair("X-Trashed", moved_to)
             .pair("X-SongId", id.0)
             .build()
     }
 
     async fn do_restore(&self, sel: Option<String>) -> MpdResponse {
-        let (lib, store) = match self.library_paths() {
-            Ok(p) => p,
-            Err(e) => return ack(ACK_ERROR_UNKNOWN, "restore", &e.to_string()),
+        let door = match self.library_door() {
+            Ok(d) => d,
+            Err(e) => {
+                // Name the library first when that is missing too.
+                let e = self.library_paths().err().unwrap_or(e);
+                return ack(ACK_ERROR_UNKNOWN, "restore", &e.to_string());
+            }
         };
-        let done = tokio::task::spawn_blocking(move || {
-            let root = crate::trash::check_root(&lib, store.as_deref())?;
-            crate::trash::restore(&root, sel.as_deref())
-        })
-        .await
-        .map_err(|e| crate::trash::TrashError::Io(e.to_string()))
-        .and_then(|r| r);
-        let t = match done {
+        let done = async {
+            let t = crate::trash::pick(self.trash_list().await?, sel.as_deref())?;
+            door.call(&crate::trash::restore_request(&t)?).await?;
+            Ok::<_, crate::trash::TrashError>(t)
+        };
+        let t = match done.await {
             Ok(t) => t,
             Err(e) => return ack(ACK_ERROR_UNKNOWN, "restore", &e.to_string()),
         };
         self.library_moves.fetch_add(1, Ordering::Relaxed);
-        tracing::info!(song = %t.entry.song_id, path = %t.entry.original, "restore: moved back from the library trash");
+        tracing::info!(song = %t.entry.song_id, path = %t.entry.original, "restore: the NAS door moved it back from the library trash");
         // Rescan first so the song is back in the index, then re-star it only if
         // the remove took a star away.
         let scan = self.client.start_scan().await.map_err(|e| e.to_string());
@@ -20394,15 +20405,9 @@ impl HypodjHandler {
                 ),
             },
             LibraryIntent::Restore => {
-                let newest = match self.library_paths() {
+                let newest = match self.library_door() {
                     Err(e) => Err(e),
-                    Ok((lib, store)) => tokio::task::spawn_blocking(move || {
-                        let root = crate::trash::check_root(&lib, store.as_deref())?;
-                        crate::trash::list(&root)
-                    })
-                    .await
-                    .map_err(|e| crate::trash::TrashError::Io(e.to_string()))
-                    .and_then(|r| r),
+                    Ok(_) => self.trash_list().await,
                 };
                 match newest.map(|v| v.into_iter().next()) {
                     Err(e) => return ack(ACK_ERROR_UNKNOWN, "nl", &e.to_string()),
@@ -26219,7 +26224,11 @@ mod tests {
             r#"{"original":"B/y.flac","song_id":"sy","title":"Y","artist":null,"starred":false,"time":"2026-12-08T10:00:00+00:00","origin":"wire"}"#,
         )
         .unwrap();
-        h.set_library(Some(lib.clone()), None);
+        let door_dir = lib.with_extension("door");
+        let _ = std::fs::remove_dir_all(&door_dir);
+        std::fs::create_dir_all(&door_dir).unwrap();
+        let door = crate::trash::tests::fake_door(&door_dir, "echo '{\"ok\":true,\"moved_to\":\"B/y.flac\"}'", None);
+        h.set_library(Some(lib.clone()), None, Some(door));
         let token = "nl-lib-1".to_string();
         h.acquire.hold_library(token.clone(), crate::mpd::LibraryCmd::Restore { sel: None }, 1);
         let words = format!("nl confirm {token} remove restore song/sx");
@@ -26271,11 +26280,17 @@ mod tests {
         // Another connection cannot spend it; the owner can, once, and that moves the file.
         h.handle(nl_confirm(&token, 2)).await;
         assert_eq!(h.library_moves(), 0);
+        // The door is a real child process: real time from here, or the paused
+        // clock would jump straight to its timeout.
+        tokio::time::resume();
         let resp = h.handle(nl_confirm(&token, 1)).await;
         assert_eq!(h.library_moves(), 1, "{resp:?}");
-        assert!(lib.join("B/y.flac").exists(), "restored to its exact original path");
+        let sent: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(door_dir.join("request.json")).unwrap()).unwrap();
+        assert_eq!((sent["op"].as_str(), sent["path"].as_str(), sent["date"].as_str()), (Some("restore"), Some("B/y.flac"), Some("2026-12-08")));
         assert!(!h.acquire.is_pending(&token));
         let _ = std::fs::remove_dir_all(&lib);
+        let _ = std::fs::remove_dir_all(&door_dir);
         // And by construction: nothing in the plan layer can even name the module.
         for (file, src) in [
             ("plan.rs", include_str!("plan.rs")),
@@ -26288,17 +26303,138 @@ mod tests {
         }
     }
 
-    /// The wire verbs end to end against a temp library: a restore conflict is
-    /// refused with nothing moved, `restore list` lists, an unconfigured daemon
-    /// says what to set.
+    /// A one-thread HTTP server answering getSong with ONE starred song (size 3,
+    /// a synthesized path) and every other call with an empty ok, recording each
+    /// request path so a test can see the unstar, the re-star and the scan.
+    fn library_server() -> Option<(String, Arc<Mutex<Vec<String>>>)> {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+        let addr = listener.local_addr().ok()?;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut sock) = stream else { continue };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                let inner = if path.contains("getSong") {
+                    r#","song":{"id":"s1","parent":"al","isDir":false,"title":"Ether","album":"Ecume","artist":"Thomas","size":3,"suffix":"flac","duration":200,"type":"music","isVideo":false,"starred":"2026-12-01T10:00:00Z","path":"Thomas/Ecume/01-01 - Ether.flac"}"#
+                } else {
+                    ""
+                };
+                log.lock().unwrap().push(path);
+                let body = format!(r#"{{"subsonic-response":{{"status":"ok","version":"1.16.1"{inner}}}}}"#);
+                let _ = write!(
+                    sock,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Some((format!("http://{addr}/"), seen))
+    }
+
+    fn library_handler(url: String) -> Option<HypodjHandler> {
+        let cfg = ServerConfig { url, username: "u".into(), password: "p".into(), client_name: "test".into() };
+        let client = match std::panic::catch_unwind(|| SubsonicClient::connect(&cfg)) {
+            Ok(Ok(c)) => Arc::new(c),
+            _ => return None,
+        };
+        let (player, _events) = crate::player::NullPlayer::spawn();
+        Some(HypodjHandler::new(client, player))
+    }
+
+    fn calls(seen: &Arc<Mutex<Vec<String>>>, verb: &str) -> usize {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.split("/rest/").nth(1).is_some_and(|r| r.strip_prefix(verb).is_some_and(|t| t.starts_with(['?', '.']))))
+            .count()
+    }
+
+    /// A remove the door refuses (each refusal code, a garbage answer, a door that
+    /// cannot start) re-stars the song, leaves the library file where it was,
+    /// moves nothing, never rescans, and says why. Then one the door accepts.
     #[tokio::test]
-    async fn restore_on_the_wire_refuses_a_conflict_and_lists_the_trash() {
+    async fn a_refused_remove_restars_and_changes_nothing() {
+        let Some((url, seen)) = library_server() else { return };
+        let Some(h) = library_handler(url) else { return };
+        let lib = std::env::temp_dir().join(format!("hypodj-lib-refuse-{}", std::process::id()));
+        let door_dir = lib.with_extension("door");
+        for d in [&lib, &door_dir] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        std::fs::create_dir_all(lib.join("Thomas - Ecume")).unwrap();
+        std::fs::create_dir_all(&door_dir).unwrap();
+        std::fs::write(lib.join("Thomas - Ecume/01 - Ether.flac"), b"abc").unwrap();
+        let remove = || MpdCommand::Library(crate::mpd::LibraryCmd::Remove { id: Some("s1".into()), preview: false });
+
+        // No door configured: refused before anything, not even an unstar.
+        h.set_library(Some(lib.clone()), None, None);
+        let r = h.handle(remove()).await;
+        let MpdResponse::Ack { message, .. } = r else { panic!("{r:?}") };
+        assert!(message.contains("[acquire.door]"), "{message}");
+        assert_eq!(calls(&seen, "unstar"), 0);
+
+        let refusals = [
+            ("echo '{\"ok\":false,\"error\":\"eacces\",\"detail\":\"EACCES\"}'", "no write access to the folder Thomas - Ecume"),
+            ("echo '{\"ok\":false,\"error\":\"bad_request\",\"detail\":\"date out of range\"}'", "bad request (date out of range)"),
+            ("echo '{\"ok\":false,\"error\":\"exists\"}'", "already in today's trash"),
+            ("echo '{\"ok\":false,\"error\":\"symlink\"}'", "behind a symlink"),
+            ("echo '{\"ok\":false,\"error\":\"bad_path\"}'", "not a plain library path"),
+            ("echo '{\"ok\":false,\"error\":\"not_found\"}'", "the NAS has no file at"),
+            ("echo '{\"ok\":false,\"error\":\"io\",\"detail\":\"EIO\"}'", "I/O error"),
+            ("echo 'Welcome!'", "unreadable"),
+            ("exit 255", "closed without answering"),
+        ];
+        for (n, (body, want)) in refusals.iter().enumerate() {
+            h.set_library(Some(lib.clone()), None, Some(crate::trash::tests::fake_door(&door_dir, body, None)));
+            let r = h.handle(remove()).await;
+            let MpdResponse::Ack { message, .. } = r else { panic!("{body}: {r:?}") };
+            assert!(message.contains(want), "{body}: {message}");
+            assert!(message.contains("Thomas - Ecume/01 - Ether.flac") || n >= 7 || message.contains("folder Thomas - Ecume") || message.contains("date sent"), "{message}");
+            assert_eq!((calls(&seen, "unstar"), calls(&seen, "star")), (n + 1, n + 1), "{body}: unstarred then re-starred");
+            assert_eq!(calls(&seen, "startScan"), 0, "{body}: no rescan");
+            assert_eq!(h.library_moves(), 0);
+            assert_eq!(std::fs::read(lib.join("Thomas - Ecume/01 - Ether.flac")).unwrap(), b"abc");
+        }
+        // The request the door got names the LOCATED file, not the server's path.
+        let sent: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(door_dir.join("request.json")).unwrap()).unwrap();
+        assert_eq!(sent["path"], "Thomas - Ecume/01 - Ether.flac");
+        assert_eq!(sent["meta"]["starred"], true);
+
+        // Accepted: counted, rescanned, the star stays off, X-Trashed is the door's.
+        let star_before = calls(&seen, "star");
+        let ok = "echo '{\"ok\":true,\"moved_to\":\".trash/2026-12-08/Thomas - Ecume/01 - Ether.flac\"}'";
+        h.set_library(Some(lib.clone()), None, Some(crate::trash::tests::fake_door(&door_dir, ok, None)));
+        let r = h.handle(remove()).await;
+        assert_eq!(pair(&r, "X-Trashed"), Some(".trash/2026-12-08/Thomas - Ecume/01 - Ether.flac"), "{r:?}");
+        assert_eq!(h.library_moves(), 1);
+        assert_eq!(calls(&seen, "startScan"), 1);
+        assert_eq!(calls(&seen, "star"), star_before, "no re-star after a done remove");
+        for d in [&lib, &door_dir] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// The wire restore: `restore list` reads the manifest locally, a door refusal
+    /// (`exists`) is the human line with nothing counted, an unconfigured daemon
+    /// says what to set, and the store may never overlap the library.
+    #[tokio::test]
+    async fn restore_on_the_wire_maps_the_door_refusal_and_lists_the_trash() {
         let Some((h, _e)) = handler_with_null_player() else { return };
         let r = h.handle(MpdCommand::Library(crate::mpd::LibraryCmd::Restore { sel: None })).await;
         let MpdResponse::Ack { message, .. } = r else { panic!("{r:?}") };
         assert!(message.contains("library_dir"), "{message}");
         let lib = std::env::temp_dir().join(format!("hypodj-lib-wire-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&lib);
+        let door_dir = lib.with_extension("door");
+        for d in [&lib, &door_dir] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        std::fs::create_dir_all(&door_dir).unwrap();
         std::fs::create_dir_all(lib.join(".trash/2026-12-08/B")).unwrap();
         std::fs::write(lib.join(".trash/2026-12-08/B/y.flac"), b"old").unwrap();
         std::fs::write(
@@ -26306,22 +26442,28 @@ mod tests {
             r#"{"original":"B/y.flac","song_id":"sy","title":"Y","artist":"Z","starred":false,"time":"2026-12-08T10:00:00+00:00","origin":"wire"}"#,
         )
         .unwrap();
-        std::fs::create_dir_all(lib.join("B")).unwrap();
-        std::fs::write(lib.join("B/y.flac"), b"new").unwrap();
-        h.set_library(Some(lib.clone()), None);
+        // A library but no door: list works (read-only), restore says what to set.
+        h.set_library(Some(lib.clone()), None, None);
         let r = h.handle(MpdCommand::Library(crate::mpd::LibraryCmd::List)).await;
         assert_eq!(pair(&r, "Trashed"), Some("2026-12-08/B/y.flac"));
         let r = h.handle(MpdCommand::Library(crate::mpd::LibraryCmd::Restore { sel: None })).await;
         let MpdResponse::Ack { message, .. } = r else { panic!("{r:?}") };
+        assert!(message.contains("[acquire.door]"), "{message}");
+        let door = crate::trash::tests::fake_door(&door_dir, "echo '{\"ok\":false,\"error\":\"exists\"}'", None);
+        h.set_library(Some(lib.clone()), None, Some(door.clone()));
+        let r = h.handle(MpdCommand::Library(crate::mpd::LibraryCmd::Restore { sel: None })).await;
+        let MpdResponse::Ack { message, .. } = r else { panic!("{r:?}") };
         assert_eq!(message, "refused: B/y.flac already exists - nothing was moved");
-        assert_eq!(std::fs::read(lib.join("B/y.flac")).unwrap(), b"new");
+        assert!(lib.join(".trash/2026-12-08/B/y.flac").exists());
         assert_eq!(h.library_moves(), 0);
         // The store dir may never overlap the library.
-        h.set_library(Some(lib.clone()), Some(lib.join("store")));
+        h.set_library(Some(lib.clone()), Some(lib.join("store")), Some(door));
         let r = h.handle(MpdCommand::Library(crate::mpd::LibraryCmd::List)).await;
         let MpdResponse::Ack { message, .. } = r else { panic!("{r:?}") };
         assert!(message.contains("overlap"), "{message}");
-        let _ = std::fs::remove_dir_all(&lib);
+        for d in [&lib, &door_dir] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     /// A refused URL answers one plain line and mints nothing.

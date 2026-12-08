@@ -76,8 +76,8 @@ pub struct Config {
     #[serde(default)]
     pub voice: VoiceConfig,
     /// `[acquire]`: where the music library lives on disk (`docs/design/acquire.md`).
-    /// Today only `library_dir`, which the human `remove` / `restore` verbs move
-    /// files within. Optional; without it those verbs answer that it is not set.
+    /// `library_dir`, where the human `remove` / `restore` verbs find files, and
+    /// `door`, the NAS door that moves them. Optional; without it those verbs answer that it is not set.
     #[serde(default)]
     pub acquire: AcquireConfig,
 }
@@ -89,6 +89,39 @@ pub struct Config {
 pub struct AcquireConfig {
     #[serde(default)]
     pub library_dir: Option<PathBuf>,
+    /// `[acquire.door]`: the NAS's ssh door that does every move.
+    #[serde(default)]
+    pub door: DoorConfig,
+}
+
+/// `[acquire.door]`: the NAS's `music-trash-door`, an ssh forced command that
+/// performs the file moves `remove` / `restore` cannot do over NFS
+/// ([`crate::trash::Door`]). Both `ssh` and `key` are needed; without them remove
+/// answers that the door is not configured. On bubble-gum:
+///
+/// ```toml
+/// [acquire.door]
+/// ssh = "music-door@canned-ideapad"
+/// key = "/home/guibaeta/.local/state/hypodj/door_ed25519"
+/// ```
+///
+/// It runs `ssh -i <key> -o IdentitiesOnly=yes -o IdentityAgent=none -o
+/// BatchMode=yes <ssh> music-trash-door`; host key checking stays on (the NAS
+/// key is pinned in the system known_hosts).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DoorConfig {
+    /// `user@host` the door is reached at.
+    #[serde(default)]
+    pub ssh: Option<String>,
+    /// The private key file the door's `authorized_keys` line names.
+    #[serde(default)]
+    pub key: Option<PathBuf>,
+    /// What to run instead of `ssh` (same arguments). Default `ssh` on PATH.
+    #[serde(default)]
+    pub program: Option<PathBuf>,
+    /// Seconds a call may take. Default 20.
+    #[serde(default)]
+    pub timeout_secs: Option<f64>,
 }
 
 /// THE VOICE LAYER's tunables. The voice plays on its own mpv context with its own

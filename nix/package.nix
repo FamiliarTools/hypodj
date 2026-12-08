@@ -13,6 +13,9 @@
 # The classic Essentia extractor for hypodj-mir (bpm, key, beats, loudness); a
 # static 11 MB binary run as a child process.
 , essentia-extractor
+# `ssh` for the NAS trash door (`[acquire.door]`): remove / restore move library
+# files through an ssh forced command on the NAS, never over NFS.
+, openssh
 # DISPLAY-only enrichment (from flake.nix): the semver read from Cargo.toml and
 # the HYPODJ_BUILD_INFO grammar baked into the runtime env (the nix sandbox has
 # no .git, so this is what `hypodj --version` shows).
@@ -73,7 +76,7 @@ rustPlatform.buildRustPackage {
   postInstall = ''
     wrapProgram $out/bin/hypodj \
       --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ mpv-unwrapped ]} \
-      --prefix PATH : ${lib.makeBinPath [ songrec ffmpeg-headless ]} \
+      --prefix PATH : ${lib.makeBinPath [ songrec ffmpeg-headless openssh ]} \
       --set-default HYPODJ_BUILD_INFO ${lib.escapeShellArg buildInfo}
     # hypodj-mir links hypodj-core (so libmpv) and runs Essentia's classic
     # extractor as a CHILD process (AGPL, never linked). The learned-heads models

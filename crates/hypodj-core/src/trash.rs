@@ -13,21 +13,32 @@
 //! `run_action_outcome` can name it, and `dj-mcp` has no tool that reaches it
 //! (both tested).
 //!
-//! # What is decided here
+//! # Where each part is decided
 //!
-//! Everything that touches the disk: where the file is (the server's `path` is
-//! only a hint, Navidrome synthesizes it unless "report real path" is on), that it
-//! is inside the library and not behind a symlink, that the library is reachable
-//! and disjoint from the offline store, the no-clobber move, and the manifest.
-//! All of it is blocking I/O on a soft NFS mount, so the handler runs it under
-//! `spawn_blocking` and never holds a lock across it.
+//! Locating the file is LOCAL and read-only: the server's `path` is only a hint
+//! (Navidrome synthesizes it unless "report real path" is on), so the file is
+//! found under `[acquire].library_dir` (the soft NFS mount `/mnt/nas/Music`), and
+//! refused when it escapes the library, sits behind a symlink, is in the trash, or
+//! the library overlaps the offline store. `restore list` reads the manifests over
+//! the same mount, also read-only.
 //!
-//! Purging the trash after 30 days is the NAS's job; this module only reads and
-//! writes `.trash`.
+//! The MOVE is not done here. slskd album folders on the NAS are writable only by
+//! the NAS's `music-services` group, which this host's account is not in, so a
+//! rename over NFS fails EACCES. Every move goes through the NAS's door instead:
+//! an ssh forced command, `music-trash-door`, that takes ONE JSON request line on
+//! stdin and answers ONE JSON line on stdout ([`Door`]). The door re-checks the
+//! path, does the no-clobber move and writes the manifest line on the NAS; this
+//! side maps its answer to a human line. There is no NFS-rename fallback: without
+//! a door, remove says the door is not configured.
+//!
+//! Purging the trash after 30 days is the NAS's job.
 
+use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
@@ -40,12 +51,59 @@ pub const MANIFEST: &str = "manifest.jsonl";
 /// What the NAS purge keeps, for the human text only.
 pub const KEEP_DAYS: u32 = 30;
 
+/// Which way a door call moves a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    Trash,
+    Restore,
+}
+
+impl Op {
+    fn wire(self) -> &'static str {
+        match self {
+            Op::Trash => "trash",
+            Op::Restore => "restore",
+        }
+    }
+}
+
+/// The door's refusal codes (`{"ok":false,"error":...}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoorCode {
+    BadPath,
+    Symlink,
+    NotFound,
+    Exists,
+    Eacces,
+    Io,
+    /// Not JSON, not a v1 request, or a date outside the NAS's today plus or
+    /// minus one day.
+    BadRequest,
+}
+
+impl DoorCode {
+    fn parse(s: &str) -> Option<DoorCode> {
+        Some(match s {
+            "bad_path" => DoorCode::BadPath,
+            "symlink" => DoorCode::Symlink,
+            "not_found" => DoorCode::NotFound,
+            "exists" => DoorCode::Exists,
+            "eacces" => DoorCode::Eacces,
+            "io" => DoorCode::Io,
+            "bad_request" => DoorCode::BadRequest,
+            _ => return None,
+        })
+    }
+}
+
 /// Why a remove or restore did not happen. `Display` is the line the listener
 /// reads, so each one says what to do or what was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrashError {
     /// No `[acquire].library_dir` is configured.
     NotConfigured,
+    /// No `[acquire.door]` is configured, so nothing can move.
+    DoorNotConfigured,
     /// The library path did not answer (soft NFS away, not a directory).
     Unreachable(String),
     /// The library and the offline store overlap; the store deletes what it does
@@ -57,16 +115,16 @@ pub enum TrashError {
     NotFound(String),
     /// Several files could be the song; nothing is guessed for a delete.
     Ambiguous(String, usize),
-    /// Something already exists where the file would go.
-    Conflict(String),
     /// The trash holds nothing to restore.
     NothingToRestore,
     /// The trash holds nothing matching what was named.
     NoMatch(String),
-    /// This account cannot write a directory the move needs (EACCES / EPERM over
-    /// NFS: e.g. a folder only the `music-services` group may write).
-    NoWrite(String),
-    /// Any other I/O failure, with what was being done.
+    /// The door answered and refused: nothing was moved.
+    Door { op: Op, code: DoorCode, path: String, date: String, detail: String },
+    /// The door call itself failed (would not start, timed out, closed, answered
+    /// garbage). Whether the move happened is unknown.
+    DoorFailed(String),
+    /// Any other local I/O failure, with what was being done.
     Io(String),
 }
 
@@ -76,6 +134,10 @@ impl std::fmt::Display for TrashError {
             TrashError::NotConfigured => {
                 write!(f, "remove needs the library folder: set [acquire] library_dir in the config")
             }
+            TrashError::DoorNotConfigured => write!(
+                f,
+                "the NAS trash door is not configured: set [acquire.door] ssh and key in the config - nothing was moved"
+            ),
             TrashError::Unreachable(why) => write!(f, "the library is not reachable ({why}) - nothing was moved"),
             TrashError::StoreOverlap(p) => write!(
                 f,
@@ -86,12 +148,44 @@ impl std::fmt::Display for TrashError {
             TrashError::Ambiguous(p, n) => {
                 write!(f, "refused: {n} files could be this song (server says {p}) - nothing was moved")
             }
-            TrashError::Conflict(p) => write!(f, "refused: {p} already exists - nothing was moved"),
             TrashError::NothingToRestore => write!(f, "the trash is empty - nothing to restore"),
             TrashError::NoMatch(s) => write!(f, "nothing in the trash matches {s}"),
-            TrashError::NoWrite(d) => write!(
+            TrashError::Door { op, code, path, date, detail } => {
+                let why = if detail.is_empty() { String::new() } else { format!(" ({detail})") };
+                match (code, op) {
+                    (DoorCode::BadPath, _) => {
+                        write!(f, "refused by the NAS: {path} is not a plain library path{why} - nothing was moved")
+                    }
+                    (DoorCode::Symlink, _) => {
+                        write!(f, "refused by the NAS: {path} is behind a symlink{why} - nothing was moved")
+                    }
+                    (DoorCode::NotFound, Op::Trash) => {
+                        write!(f, "the NAS has no file at {path}{why} - nothing was moved")
+                    }
+                    (DoorCode::NotFound, Op::Restore) => {
+                        write!(f, "the NAS trash no longer holds {path}{why} - nothing was moved")
+                    }
+                    (DoorCode::Exists, Op::Trash) => {
+                        write!(f, "refused: {path} is already in today's trash - nothing was moved")
+                    }
+                    (DoorCode::Exists, Op::Restore) => write!(f, "refused: {path} already exists - nothing was moved"),
+                    (DoorCode::Eacces, _) => {
+                        // The folder the move writes into or out of: the file's
+                        // own folder for a trash, the original folder for a restore.
+                        let dir = Path::new(path).parent().map(|p| p.display().to_string()).filter(|d| !d.is_empty());
+                        let dir = dir.unwrap_or_else(|| "at the library root".into());
+                        write!(f, "refused by the NAS: the door has no write access to the folder {dir}{why} - nothing was moved")
+                    }
+                    (DoorCode::BadRequest, _) => write!(
+                        f,
+                        "refused by the NAS door as a bad request{why} - nothing was moved (the date sent was {date}; it must be the NAS's today within a day, so check both clocks)"
+                    ),
+                    (DoorCode::Io, _) => write!(f, "the NAS door hit an I/O error on {path}{why}"),
+                }
+            }
+            TrashError::DoorFailed(why) => write!(
                 f,
-                "refused: this account has no write access to the folder {d} in the library - nothing was changed"
+                "the NAS trash door {why} - the move may or may not have happened, `restore list` shows the trash"
             ),
             TrashError::Io(e) => write!(f, "{e}"),
         }
@@ -99,38 +193,155 @@ impl std::fmt::Display for TrashError {
 }
 
 fn io_err(what: &str, p: &Path, e: io::Error) -> TrashError {
-    if e.kind() == io::ErrorKind::PermissionDenied {
-        // A file's own path names the folder whose write access was missing.
-        let dir = if p.is_dir() { p } else { p.parent().unwrap_or(p) };
-        return TrashError::NoWrite(dir.display().to_string());
-    }
     TrashError::Io(format!("{what} {}: {e}", p.display()))
 }
 
-/// May this process create and remove entries in `dir`? `access(2)`, so over NFS
-/// the SERVER answers (its ACCESS call sees the export's squash and groups), not
-/// a guess from mode bits.
-fn writable(dir: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return false };
-    // SAFETY: a valid NUL-terminated path; access reads it and keeps nothing.
-    unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+/// The NAS's `music-trash-door`, reached as
+/// `ssh -i <key> -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes <dest> music-trash-door`
+/// (the forced command ignores the argument). One JSON line in, one JSON line
+/// out, bounded by a timeout. `program` stands in for `ssh` (a test door, or a
+/// wrapper); it receives the same arguments.
+#[derive(Debug, Clone)]
+pub struct Door {
+    argv: Vec<OsString>,
+    timeout: Duration,
 }
 
-/// Before anything changes (the unstar comes first in a remove): can the file's
-/// folder lose it, and can the trash take it? Refused with the folder named.
-pub fn preflight(root: &Path, rel: &str) -> Result<(), TrashError> {
-    let src = confine(root, rel)?;
-    let dir = src.parent().unwrap_or(root);
-    if !writable(dir) {
-        return Err(TrashError::NoWrite(dir.display().to_string()));
+/// How long a door call may take before it is abandoned (and the child killed).
+pub const DOOR_TIMEOUT: Duration = Duration::from_secs(20);
+
+impl Door {
+    /// From `[acquire.door]`: `None` unless both `ssh` and `key` are set.
+    pub fn from_config(c: &crate::config::DoorConfig) -> Option<Door> {
+        let (dest, key) = (c.ssh.as_ref()?, c.key.as_ref()?);
+        let program = c.program.clone().unwrap_or_else(|| PathBuf::from("ssh"));
+        let mut argv: Vec<OsString> = vec![program.into(), "-i".into(), key.into()];
+        // Host key checking stays on: the NAS key is pinned in known_hosts.
+        for o in ["IdentitiesOnly=yes", "IdentityAgent=none", "BatchMode=yes"] {
+            argv.push("-o".into());
+            argv.push(o.into());
+        }
+        argv.push(dest.into());
+        argv.push("music-trash-door".into());
+        let timeout = c
+            .timeout_secs
+            .and_then(|s| Duration::try_from_secs_f64(s).ok())
+            .filter(|d| !d.is_zero())
+            .unwrap_or(DOOR_TIMEOUT);
+        Some(Door { argv, timeout })
     }
-    let trash = root.join(TRASH_DIR);
-    let probe = if trash.is_dir() { trash } else { root.to_path_buf() };
-    if !writable(&probe) {
-        return Err(TrashError::NoWrite(probe.display().to_string()));
+
+    /// Send one request, read one reply. `Ok` is the door's `moved_to`.
+    pub async fn call(&self, req: &DoorRequest) -> Result<String, TrashError> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        let mut line = serde_json::to_string(req).map_err(|e| TrashError::Io(e.to_string()))?;
+        line.push('\n');
+        let prog = self.argv[0].to_string_lossy().into_owned();
+        let mut child = tokio::process::Command::new(&self.argv[0])
+            .args(&self.argv[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| TrashError::DoorFailed(format!("could not be started ({prog}: {e})")))?;
+        let (Some(mut stdin), Some(stdout), Some(mut stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            return Err(TrashError::DoorFailed("had no pipes".into()));
+        };
+        let exchange = async {
+            stdin.write_all(line.as_bytes()).await?;
+            stdin.shutdown().await?;
+            drop(stdin);
+            let mut reply = String::new();
+            tokio::io::BufReader::new(stdout).read_line(&mut reply).await?;
+            let mut err = String::new();
+            if reply.trim().is_empty() {
+                // Closed without answering: what it said on stderr (ssh's own
+                // "Permission denied (publickey)") is the reason.
+                let _ = (&mut stderr).take(4096).read_to_string(&mut err).await;
+            }
+            Ok::<_, io::Error>((reply, err))
+        };
+        let (reply, err) = match tokio::time::timeout(self.timeout, exchange).await {
+            Err(_) => {
+                let _ = child.start_kill();
+                return Err(TrashError::DoorFailed(format!("did not answer within {} s", self.timeout.as_secs_f64())));
+            }
+            Ok(Err(e)) => {
+                let _ = child.start_kill();
+                return Err(TrashError::DoorFailed(format!("call failed ({e})")));
+            }
+            Ok(Ok(r)) => r,
+        };
+        // Reap it off this path: a door that lingers after answering is killed.
+        tokio::spawn(async move {
+            if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
+                let _ = child.kill().await;
+            }
+        });
+        parse_reply(&reply, &err, req)
     }
-    Ok(())
+}
+
+/// One door request line.
+#[derive(Debug, Clone, Serialize)]
+pub struct DoorRequest {
+    pub v: u32,
+    pub op: &'static str,
+    /// Library-relative. For `restore`, the ORIGINAL path.
+    pub path: String,
+    /// `yyyy-mm-dd`: today for `trash`, the trash folder for `restore`.
+    pub date: String,
+    pub meta: DoorMeta,
+}
+
+/// What the door writes into the manifest line on the NAS.
+#[derive(Debug, Clone, Serialize)]
+pub struct DoorMeta {
+    pub song_id: String,
+    pub title: String,
+    pub artist: Option<String>,
+    pub starred: bool,
+    pub origin: String,
+    pub time: String,
+}
+
+#[derive(Deserialize)]
+struct DoorReply {
+    ok: bool,
+    #[serde(default)]
+    moved_to: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
+}
+
+/// PURE. Map the door's reply line (and its stderr, when it said nothing) to a
+/// result. Anything but a well-formed reply is a failed call, never a success.
+pub fn parse_reply(reply: &str, stderr: &str, req: &DoorRequest) -> Result<String, TrashError> {
+    let op = if req.op == "restore" { Op::Restore } else { Op::Trash };
+    let reply = reply.trim();
+    if reply.is_empty() {
+        let last = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        return Err(TrashError::DoorFailed(if last.is_empty() {
+            "closed without answering".into()
+        } else {
+            format!("closed without answering ({last})")
+        }));
+    }
+    let short: String = reply.chars().take(120).collect();
+    let malformed = || TrashError::DoorFailed(format!("answered something unreadable: {short}"));
+    let r: DoorReply = serde_json::from_str(reply).map_err(|_| malformed())?;
+    match r {
+        DoorReply { ok: true, moved_to: Some(m), .. } if !m.is_empty() => Ok(m),
+        DoorReply { ok: false, error: Some(code), detail, .. } => {
+            let code = DoorCode::parse(&code).ok_or_else(malformed)?;
+            Err(TrashError::Door { op, code, path: req.path.clone(), date: req.date.clone(), detail: detail.unwrap_or_default() })
+        }
+        _ => Err(malformed()),
+    }
 }
 
 /// One manifest line. Everything `restore` needs and everything a human reading
@@ -305,40 +516,6 @@ fn walk(root: &Path, dir: &Path, f: &mut dyn FnMut(&str, u64)) -> Result<(), Tra
     Ok(())
 }
 
-/// Move `src` to `dst` without ever replacing `dst`. A hard link refuses an
-/// existing name atomically (NFS 4 included, where `RENAME_NOREPLACE` is not
-/// available); the old name is then unlinked. Both names are in one export, so
-/// nothing is ever copied. Where links are unsupported, an existence check and a
-/// rename.
-fn move_noreplace(src: &Path, dst: &Path) -> Result<(), TrashError> {
-    match fs::hard_link(src, dst) {
-        Ok(()) => fs::remove_file(src).map_err(|e| {
-            let _ = fs::remove_file(dst);
-            io_err("unlinking", src, e)
-        }),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(TrashError::Conflict(dst.display().to_string())),
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(io_err("moving", src, e)),
-        Err(_) => {
-            if fs::symlink_metadata(dst).is_ok() {
-                return Err(TrashError::Conflict(dst.display().to_string()));
-            }
-            fs::rename(src, dst).map_err(|e| io_err("moving", src, e))
-        }
-    }
-}
-
-fn append_line(path: &Path, e: &Entry) -> Result<(), TrashError> {
-    let mut line = serde_json::to_string(e).map_err(|x| TrashError::Io(x.to_string()))?;
-    line.push('\n');
-    let mut f = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|x| io_err("opening", path, x))?;
-    f.write_all(line.as_bytes()).map_err(|x| io_err("writing", path, x))?;
-    f.sync_all().map_err(|x| io_err("syncing", path, x))
-}
-
 /// What a removal records about the song, beside the path.
 #[derive(Debug, Clone)]
 pub struct Removal {
@@ -349,21 +526,11 @@ pub struct Removal {
     pub origin: String,
 }
 
-/// Move the library file `rel` into today's trash and append its manifest line.
-/// If the manifest cannot be written the file is moved back: a trashed file with
-/// no line would be invisible to `restore`.
-pub fn trash(root: &Path, rel: &str, r: &Removal, now: DateTime<FixedOffset>) -> Result<Trashed, TrashError> {
-    let src = confine(root, rel)?;
-    if is_regular(&src).is_none() {
-        return Err(TrashError::NotFound(rel.to_string()));
-    }
-    preflight(root, rel)?;
+/// The `trash` request for the library file `rel`, and the [`Trashed`] it
+/// describes once the door has done it.
+pub fn trash_request(rel: &str, r: &Removal, now: DateTime<FixedOffset>) -> Result<(DoorRequest, Trashed), TrashError> {
+    check_rel(rel)?;
     let date = now.format("%Y-%m-%d").to_string();
-    let day = root.join(TRASH_DIR).join(&date);
-    let dst = day.join(rel);
-    let parent = dst.parent().unwrap_or(&day);
-    fs::create_dir_all(parent).map_err(|e| io_err("creating", parent, e))?;
-    move_noreplace(&src, &dst)?;
     let entry = Entry {
         original: rel.to_string(),
         song_id: r.song_id.clone(),
@@ -373,11 +540,35 @@ pub fn trash(root: &Path, rel: &str, r: &Removal, now: DateTime<FixedOffset>) ->
         time: now.to_rfc3339(),
         origin: r.origin.clone(),
     };
-    if let Err(e) = append_line(&day.join(MANIFEST), &entry) {
-        let _ = move_noreplace(&dst, &src);
-        return Err(e);
+    let t = Trashed { date, entry };
+    Ok((request(Op::Trash, &t), t))
+}
+
+/// The `restore` request for a trashed entry: its original path and its folder.
+pub fn restore_request(t: &Trashed) -> Result<DoorRequest, TrashError> {
+    check_rel(&t.entry.original)?;
+    if !is_date(&t.date) {
+        return Err(TrashError::Outside(t.trash_rel()));
     }
-    Ok(Trashed { date, entry })
+    Ok(request(Op::Restore, t))
+}
+
+fn request(op: Op, t: &Trashed) -> DoorRequest {
+    let e = &t.entry;
+    DoorRequest {
+        v: 1,
+        op: op.wire(),
+        path: e.original.clone(),
+        date: t.date.clone(),
+        meta: DoorMeta {
+            song_id: e.song_id.clone(),
+            title: e.title.clone(),
+            artist: e.artist.clone(),
+            starred: e.starred,
+            origin: e.origin.clone(),
+            time: e.time.clone(),
+        },
+    }
 }
 
 fn is_date(s: &str) -> bool {
@@ -419,56 +610,17 @@ pub fn list(root: &Path) -> Result<Vec<Trashed>, TrashError> {
     Ok(out)
 }
 
-/// Create the directories `rel`'s file lives in, one level at a time, refusing a
-/// level that exists as anything but a real directory (a symlink out of the
-/// library is never followed, so nothing is created outside it).
-fn make_dirs_inside(root: &Path, rel: &str) -> Result<(), TrashError> {
-    let mut cur = root.to_path_buf();
-    let comps: Vec<_> = Path::new(rel).components().collect();
-    for c in &comps[..comps.len().saturating_sub(1)] {
-        cur.push(c);
-        match fs::symlink_metadata(&cur) {
-            Ok(m) if m.file_type().is_dir() => {}
-            Ok(_) => return Err(TrashError::Outside(rel.to_string())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir(&cur).map_err(|e| io_err("creating", &cur, e))?
-            }
-            Err(e) => return Err(io_err("reading", &cur, e)),
-        }
-    }
-    Ok(())
-}
-
-/// Put the newest trashed entry (or the newest one `sel` names: a song id, the
-/// original path, or `<date>/<original path>`) back at its exact original path.
-/// Refused when something now exists there.
-pub fn restore(root: &Path, sel: Option<&str>) -> Result<Trashed, TrashError> {
-    let items = list(root)?;
-    let pick = match sel {
-        None => items.into_iter().next().ok_or(TrashError::NothingToRestore)?,
+/// Choose what to restore from `items` (newest first, from [`list`]): the newest,
+/// or the newest one `sel` names (a song id, the original path, or
+/// `<date>/<original path>`).
+pub fn pick(items: Vec<Trashed>, sel: Option<&str>) -> Result<Trashed, TrashError> {
+    match sel {
+        None => items.into_iter().next().ok_or(TrashError::NothingToRestore),
         Some(s) => items
             .into_iter()
             .find(|t| t.entry.song_id == s || t.entry.original == s || format!("{}/{}", t.date, t.entry.original) == s)
-            .ok_or_else(|| TrashError::NoMatch(s.to_string()))?,
-    };
-    let rel = &pick.entry.original;
-    check_rel(rel)?;
-    let src = root.join(TRASH_DIR).join(&pick.date).join(rel);
-    if is_regular(&src).is_none() {
-        return Err(TrashError::NotFound(pick.trash_rel()));
+            .ok_or_else(|| TrashError::NoMatch(s.to_string())),
     }
-    // Recreate the directories the original lived in, then confine: a directory
-    // that is now a symlink out of the library is refused before anything moves.
-    make_dirs_inside(root, rel)?;
-    let dst = confine(root, rel)?;
-    if fs::symlink_metadata(&dst).is_ok() {
-        return Err(TrashError::Conflict(rel.clone()));
-    }
-    move_noreplace(&src, &dst).map_err(|e| match e {
-        TrashError::Conflict(_) => TrashError::Conflict(rel.clone()),
-        other => other,
-    })?;
-    Ok(pick)
 }
 
 /// What an `nl` sentence asks of the library, decided by rules over the RAW
@@ -551,7 +703,7 @@ pub fn restored_line(t: &Trashed, starred: Result<bool, String>, scan: Result<()
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn tmp(tag: &str) -> PathBuf {
@@ -578,6 +730,25 @@ mod tests {
             starred,
             origin: "wire".into(),
         }
+    }
+
+    /// A fake door: a shell script standing in for `ssh`. It ignores the ssh
+    /// arguments, saves the request line next to itself, and runs `body`.
+    #[cfg(unix)]
+    pub(crate) fn fake_door(dir: &Path, body: &str, timeout_secs: Option<f64>) -> Door {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("door.sh");
+        let req = dir.join("request.json");
+        fs::write(&script, format!("#!/bin/sh\nIFS= read -r line\nprintf '%s\\n' \"$line\" > '{}'\n{body}\n", req.display()))
+            .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        Door::from_config(&crate::config::DoorConfig {
+            ssh: Some("music-trash@nas".into()),
+            key: Some(dir.join("key")),
+            program: Some(script),
+            timeout_secs,
+        })
+        .unwrap()
     }
 
     #[test]
@@ -613,7 +784,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlink_escapes_are_refused() {
+    fn symlink_escapes_are_refused_before_any_request_exists() {
         let root = tmp("escape");
         let (lib, out) = (root.join("lib"), root.join("out"));
         write(&out.join("secret.flac"), b"0123");
@@ -622,19 +793,15 @@ mod tests {
         std::os::unix::fs::symlink(out.join("secret.flac"), lib.join("leaf.flac")).unwrap();
         assert!(matches!(confine(&lib, "Out/secret.flac"), Err(TrashError::Outside(_))));
         assert!(matches!(confine(&lib, "leaf.flac"), Err(TrashError::Outside(_))));
-        let r = removal("s1", false);
-        assert!(trash(&lib, "Out/secret.flac", &r, at("2026-12-08T10:00:00+00:00")).is_err());
-        assert!(trash(&lib, "leaf.flac", &r, at("2026-12-08T10:00:00+00:00")).is_err());
-        assert!(out.join("secret.flac").exists(), "nothing outside moved");
-        // A restore whose directory is now a symlink out creates nothing outside.
-        write(&lib.join("Real/r.flac"), b"r");
-        trash(&lib, "Real/r.flac", &r, at("2026-12-08T10:00:00+00:00")).unwrap();
-        fs::remove_dir(lib.join("Real")).unwrap();
-        std::os::unix::fs::symlink(&out, lib.join("Real")).unwrap();
-        assert!(matches!(restore(&lib, None), Err(TrashError::Outside(_))));
-        assert!(!out.join("r.flac").exists());
-        // The walk never follows the symlinked directory either.
+        // locate is what hands the door a path, and it never yields either one.
+        assert!(locate(&lib, "Out/secret.flac", Some(4), Some("flac")).is_err());
+        assert!(locate(&lib, "leaf.flac", Some(4), Some("flac")).is_err());
         assert!(matches!(locate(&lib, "X/secret.flac", Some(4), Some("flac")), Err(TrashError::NotFound(_))));
+        // Nor can a request carry a traversal or a trash path.
+        let now = at("2026-12-08T10:00:00+00:00");
+        for bad in ["../out/secret.flac", ".trash/2026-12-08/x.flac", "/etc/passwd"] {
+            assert!(trash_request(bad, &removal("s", false), now).is_err(), "{bad}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -665,57 +832,135 @@ mod tests {
     }
 
     #[test]
-    fn trash_writes_the_manifest_and_restore_reads_it_back() {
-        let lib = tmp("round");
-        write(&lib.join("Art/Alb/01 - One.flac"), b"one");
-        write(&lib.join("Art/Alb/02 - Two.flac"), b"two");
-        let t1 = trash(&lib, "Art/Alb/01 - One.flac", &removal("s1", true), at("2026-12-08T10:00:00+00:00")).unwrap();
-        let t2 = trash(&lib, "Art/Alb/02 - Two.flac", &removal("s2", false), at("2026-12-08T11:00:00+00:00")).unwrap();
-        assert_eq!(t1.trash_rel(), ".trash/2026-12-08/Art/Alb/01 - One.flac");
-        assert!(!lib.join("Art/Alb/01 - One.flac").exists());
-        assert_eq!(fs::read(lib.join(t1.trash_rel())).unwrap(), b"one");
-        let raw = fs::read_to_string(lib.join(".trash/2026-12-08").join(MANIFEST)).unwrap();
-        let first: serde_json::Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
-        assert_eq!(first["original"], "Art/Alb/01 - One.flac");
-        assert_eq!(first["song_id"], "s1");
-        assert_eq!(first["starred"], true);
-        assert_eq!(first["artist"], "Thomas Vaquie");
-        assert_eq!(first["origin"], "wire");
-        assert_eq!(list(&lib).unwrap(), vec![t2.clone(), t1.clone()], "newest first");
-        // Bare restore takes the newest; a named one takes that one.
-        assert_eq!(restore(&lib, None).unwrap(), t2);
-        assert_eq!(fs::read(lib.join("Art/Alb/02 - Two.flac")).unwrap(), b"two");
-        assert_eq!(restore(&lib, Some("s1")).unwrap(), t1);
-        assert!(t1.entry.starred);
-        assert_eq!(fs::read(lib.join("Art/Alb/01 - One.flac")).unwrap(), b"one");
-        assert!(matches!(restore(&lib, None), Err(TrashError::NothingToRestore)));
-        // The same file trashed again the same day is listed once.
-        let t3 = trash(&lib, "Art/Alb/01 - One.flac", &removal("s1", false), at("2026-12-08T12:00:00+00:00")).unwrap();
-        assert_eq!(list(&lib).unwrap(), vec![t3]);
-        let _ = fs::remove_dir_all(&lib);
+    fn requests_carry_the_protocol_fields() {
+        let (req, t) = trash_request("Art/Alb/01 - One.flac", &removal("s1", true), at("2026-12-08T10:00:00+01:00")).unwrap();
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["v"], 1);
+        assert_eq!(v["op"], "trash");
+        assert_eq!(v["path"], "Art/Alb/01 - One.flac");
+        assert_eq!(v["date"], "2026-12-08");
+        assert_eq!(v["meta"]["song_id"], "s1");
+        assert_eq!(v["meta"]["title"], "Ether");
+        assert_eq!(v["meta"]["artist"], "Thomas Vaquie");
+        assert_eq!(v["meta"]["starred"], true);
+        assert_eq!(v["meta"]["origin"], "wire");
+        assert_eq!(v["meta"]["time"], "2026-12-08T10:00:00+01:00");
+        assert_eq!(t.trash_rel(), ".trash/2026-12-08/Art/Alb/01 - One.flac");
+        let r = serde_json::to_value(restore_request(&t).unwrap()).unwrap();
+        assert_eq!((r["op"].as_str(), r["path"].as_str(), r["date"].as_str()), (Some("restore"), Some("Art/Alb/01 - One.flac"), Some("2026-12-08")));
+        // A hand-edited folder name is never sent.
+        let mut bad = t.clone();
+        bad.date = "../x".into();
+        assert!(restore_request(&bad).is_err());
+    }
+
+    /// Every reply shape: ok, each refusal code with its human line, and every
+    /// malformed or empty answer as a failed call (never a success).
+    #[test]
+    fn door_replies_map_to_results_and_human_lines() {
+        let (tr, t) = trash_request("A/b.flac", &removal("s", false), at("2026-12-08T10:00:00+00:00")).unwrap();
+        let rr = restore_request(&t).unwrap();
+        assert_eq!(parse_reply("{\"ok\":true,\"moved_to\":\".trash/2026-12-08/A/b.flac\"}\n", "", &tr).unwrap(), ".trash/2026-12-08/A/b.flac");
+        let refused = |code: &str, req: &DoorRequest| {
+            let line = format!("{{\"ok\":false,\"error\":\"{code}\",\"detail\":\"d\"}}");
+            parse_reply(&line, "", req).unwrap_err().to_string()
+        };
+        for (code, req, want) in [
+            ("bad_path", &tr, "refused by the NAS: A/b.flac is not a plain library path (d) - nothing was moved"),
+            ("symlink", &tr, "refused by the NAS: A/b.flac is behind a symlink (d) - nothing was moved"),
+            ("not_found", &tr, "the NAS has no file at A/b.flac (d) - nothing was moved"),
+            ("not_found", &rr, "the NAS trash no longer holds A/b.flac (d) - nothing was moved"),
+            ("exists", &tr, "refused: A/b.flac is already in today's trash - nothing was moved"),
+            ("exists", &rr, "refused: A/b.flac already exists - nothing was moved"),
+            ("eacces", &tr, "refused by the NAS: the door has no write access to the folder A (d) - nothing was moved"),
+            ("bad_request", &tr, "refused by the NAS door as a bad request (d) - nothing was moved (the date sent was 2026-12-08; it must be the NAS's today within a day, so check both clocks)"),
+            ("io", &tr, "the NAS door hit an I/O error on A/b.flac (d)"),
+        ] {
+            assert_eq!(refused(code, req), want, "{code}");
+        }
+        for bad in ["not json", "{\"ok\":true}", "{\"ok\":true,\"moved_to\":\"\"}", "{\"ok\":false}", "{\"ok\":false,\"error\":\"wat\"}", "[1]"] {
+            let e = parse_reply(bad, "", &tr).unwrap_err();
+            assert!(matches!(e, TrashError::DoorFailed(ref m) if m.contains("unreadable")), "{bad}: {e:?}");
+        }
+        let e = parse_reply("", "Warning: x\nPermission denied (publickey).\n", &tr).unwrap_err();
+        assert_eq!(e, TrashError::DoorFailed("closed without answering (Permission denied (publickey).)".into()));
+        assert!(e.to_string().contains("may or may not have happened"), "{e}");
     }
 
     #[test]
-    fn restore_recreates_directories_and_refuses_a_conflict() {
-        let lib = tmp("conflict");
-        write(&lib.join("Solo/Only/01.flac"), b"orig");
-        let t = trash(&lib, "Solo/Only/01.flac", &removal("s1", false), at("2026-12-08T10:00:00+00:00")).unwrap();
-        fs::remove_dir_all(lib.join("Solo")).unwrap();
-        // Something new now holds the name: refused, both files kept.
-        write(&lib.join("Solo/Only/01.flac"), b"new");
-        assert_eq!(restore(&lib, None), Err(TrashError::Conflict("Solo/Only/01.flac".into())));
-        assert_eq!(fs::read(lib.join("Solo/Only/01.flac")).unwrap(), b"new");
-        assert!(lib.join(t.trash_rel()).exists());
-        // Gone again, including its directories: restore makes them.
-        fs::remove_dir_all(lib.join("Solo")).unwrap();
-        restore(&lib, Some("2026-12-08/Solo/Only/01.flac")).unwrap();
-        assert_eq!(fs::read(lib.join("Solo/Only/01.flac")).unwrap(), b"orig");
-        assert!(matches!(restore(&lib, Some("nope")), Err(TrashError::NoMatch(_))));
-        // A trash target that already exists is a conflict too, the source stays.
-        write(&lib.join(".trash/2026-12-09/Solo/Only/01.flac"), b"old");
-        let e = trash(&lib, "Solo/Only/01.flac", &removal("s1", false), at("2026-12-09T10:00:00+00:00"));
-        assert!(matches!(e, Err(TrashError::Conflict(_))), "{e:?}");
-        assert!(lib.join("Solo/Only/01.flac").exists());
+    fn a_door_needs_both_dest_and_key_and_builds_the_ssh_line() {
+        let mut c = crate::config::DoorConfig { ssh: Some("u@nas".into()), ..Default::default() };
+        assert!(Door::from_config(&c).is_none());
+        c.key = Some("/k".into());
+        let d = Door::from_config(&c).unwrap();
+        let argv: Vec<_> = d.argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(argv, ["ssh", "-i", "/k", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "BatchMode=yes", "u@nas", "music-trash-door"]);
+        assert_eq!(d.timeout, DOOR_TIMEOUT);
+        c.ssh = None;
+        assert!(Door::from_config(&c).is_none());
+    }
+
+    /// The real process path: one line in, one line out, through a fake door.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_door_call_sends_one_line_and_reads_one() {
+        let dir = tmp("door-ok");
+        let door = fake_door(&dir, "echo '{\"ok\":true,\"moved_to\":\".trash/2026-12-08/A/b.flac\"}'", None);
+        let (req, _) = trash_request("A/b.flac", &removal("s", true), at("2026-12-08T10:00:00+00:00")).unwrap();
+        assert_eq!(door.call(&req).await.unwrap(), ".trash/2026-12-08/A/b.flac");
+        let sent: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.join("request.json")).unwrap()).unwrap();
+        assert_eq!(sent["op"], "trash");
+        assert_eq!(sent["meta"]["starred"], true);
+        // A refusal, a garbage answer, and a silent exit with stderr.
+        let door = fake_door(&dir, "echo '{\"ok\":false,\"error\":\"eacces\",\"detail\":\"Permission denied\"}'", None);
+        assert!(matches!(door.call(&req).await, Err(TrashError::Door { code: DoorCode::Eacces, .. })));
+        let door = fake_door(&dir, "echo '{\"ok\":false,\"error\":\"bad_request\",\"detail\":\"date\"}'", None);
+        let e = door.call(&req).await.unwrap_err();
+        assert!(matches!(e, TrashError::Door { code: DoorCode::BadRequest, ref date, .. } if date == "2026-12-08"), "{e:?}");
+        let door = fake_door(&dir, "echo 'Welcome to the NAS'", None);
+        assert!(matches!(door.call(&req).await, Err(TrashError::DoorFailed(m)) if m.contains("unreadable")));
+        let door = fake_door(&dir, "echo 'Permission denied (publickey).' >&2; exit 255", None);
+        assert_eq!(door.call(&req).await, Err(TrashError::DoorFailed("closed without answering (Permission denied (publickey).)".into())));
+        // A program that does not exist.
+        let mut gone = door.clone();
+        gone.argv[0] = dir.join("no-such-ssh").into();
+        assert!(matches!(gone.call(&req).await, Err(TrashError::DoorFailed(m)) if m.contains("could not be started")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A door that never answers is abandoned at the timeout (virtual clock: the
+    /// paused runtime advances to the deadline as soon as it is idle).
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_door_times_out() {
+        let dir = tmp("door-slow");
+        let door = fake_door(&dir, "exec sleep 600", Some(20.0));
+        let (req, _) = trash_request("A/b.flac", &removal("s", false), at("2026-12-08T10:00:00+00:00")).unwrap();
+        let e = door.call(&req).await.unwrap_err();
+        assert_eq!(e, TrashError::DoorFailed("did not answer within 20 s".into()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_reads_the_doors_manifest_and_pick_chooses() {
+        let lib = tmp("list");
+        let day = lib.join(".trash/2026-12-08");
+        write(&day.join("Art/Alb/01 - One.flac"), b"one");
+        write(&day.join("Art/Alb/02 - Two.flac"), b"two");
+        let (_, t1) = trash_request("Art/Alb/01 - One.flac", &removal("s1", true), at("2026-12-08T10:00:00+00:00")).unwrap();
+        let (_, t2) = trash_request("Art/Alb/02 - Two.flac", &removal("s2", false), at("2026-12-08T11:00:00+00:00")).unwrap();
+        // What the door writes: one JSON line per removal, plus a line whose file
+        // was already restored (listed only while its file is there).
+        let (_, gone) = trash_request("Art/Alb/03.flac", &removal("s3", false), at("2026-12-08T12:00:00+00:00")).unwrap();
+        let lines: Vec<String> = [&t1, &t2, &gone].iter().map(|t| serde_json::to_string(&t.entry).unwrap()).collect();
+        fs::write(day.join(MANIFEST), lines.join("\n") + "\n").unwrap();
+        let items = list(&lib).unwrap();
+        assert_eq!(items, vec![t2.clone(), t1.clone()], "newest first");
+        assert_eq!(pick(items.clone(), None).unwrap(), t2);
+        assert_eq!(pick(items.clone(), Some("s1")).unwrap(), t1);
+        assert_eq!(pick(items.clone(), Some("2026-12-08/Art/Alb/01 - One.flac")).unwrap(), t1);
+        assert!(matches!(pick(items, Some("nope")), Err(TrashError::NoMatch(_))));
+        assert!(matches!(pick(Vec::new(), None), Err(TrashError::NothingToRestore)));
         let _ = fs::remove_dir_all(&lib);
     }
 
@@ -735,41 +980,6 @@ mod tests {
         };
         fs::write(day.join(MANIFEST), format!("{}\nnot json\n", serde_json::to_string(&evil).unwrap())).unwrap();
         assert!(list(&lib).unwrap().is_empty());
-        assert!(matches!(restore(&lib, None), Err(TrashError::NothingToRestore)));
-        let _ = fs::remove_dir_all(&lib);
-    }
-
-    /// The coordinator's NAS fact: slskd folders are writable only by group
-    /// `music-services`, so a move out of one fails EACCES over NFS. That must be
-    /// known BEFORE the unstar, so the check is its own step, and it names the folder.
-    #[cfg(unix)]
-    #[test]
-    fn a_folder_without_write_access_is_refused_before_anything_changes() {
-        use std::os::unix::fs::PermissionsExt;
-        let lib = tmp("nowrite");
-        write(&lib.join("slskd/Album/01.flac"), b"x");
-        let dir = lib.join("slskd/Album");
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
-        if writable(&dir) {
-            // Running as root: access(2) grants everything, nothing to prove here.
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-            let _ = fs::remove_dir_all(&lib);
-            return;
-        }
-        let e = preflight(&lib, "slskd/Album/01.flac").unwrap_err();
-        assert_eq!(e, TrashError::NoWrite(dir.display().to_string()));
-        assert!(e.to_string().contains("no write access to the folder"), "{e}");
-        assert!(e.to_string().contains("slskd/Album"), "{e}");
-        let t = trash(&lib, "slskd/Album/01.flac", &removal("s", false), at("2026-12-08T10:00:00+00:00"));
-        assert_eq!(t.unwrap_err(), TrashError::NoWrite(dir.display().to_string()));
-        assert!(dir.join("01.flac").exists(), "the file stayed");
-        assert!(!lib.join(TRASH_DIR).exists(), "no trash was even created");
-        // A read-only trash is refused the same way.
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::create_dir_all(lib.join(TRASH_DIR)).unwrap();
-        fs::set_permissions(lib.join(TRASH_DIR), fs::Permissions::from_mode(0o555)).unwrap();
-        assert_eq!(preflight(&lib, "slskd/Album/01.flac").unwrap_err(), TrashError::NoWrite(lib.join(TRASH_DIR).display().to_string()));
-        fs::set_permissions(lib.join(TRASH_DIR), fs::Permissions::from_mode(0o755)).unwrap();
         let _ = fs::remove_dir_all(&lib);
     }
 
@@ -814,5 +1024,6 @@ mod tests {
             "removed \"Ether\" by Thomas Vaquie (in trash for 30 days, `restore` brings it back)"
         );
         assert_eq!(restored_line(&t, Ok(true), Ok(())), "restored \"Ether\" by Thomas Vaquie to A/b.flac, starred again");
+        assert!(TrashError::DoorNotConfigured.to_string().contains("[acquire.door]"));
     }
 }
