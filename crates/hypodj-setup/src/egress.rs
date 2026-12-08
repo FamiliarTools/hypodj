@@ -339,7 +339,8 @@ impl Consent {
     pub fn render(&self) -> String {
         let mut s = String::from(
             "# What HypoDJ may send off this machine. Written by djc egress, dj-gui, djg and djq;\n\
-             # see `djc egress`. Your music server is never listed here: it is always allowed.\n",
+             # see `djc egress`. Your own servers (the music server, the NAS trash door) are\n\
+             # never listed here: they are always allowed.\n",
         );
         s.push_str(&format!("schema = \"{SCHEMA}\"\n"));
         for (id, e) in &self.entries {
