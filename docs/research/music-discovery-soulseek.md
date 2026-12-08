@@ -5,7 +5,7 @@ Status: complete
 
 ## Summary
 
-The tool Guilherme remembered is almost certainly Explo (github.com/LumePart/Explo, MIT, in nixpkgs): it takes ListenBrainz weekly recommendations, downloads them through slskd or YouTube, and builds Navidrome playlists. It is now deployed on canned (os-configurations PR #283).
+The tool Guilherme remembered is almost certainly Explo (github.com/LumePart/Explo, MIT, in nixpkgs): it takes ListenBrainz weekly recommendations, downloads them through slskd or YouTube, and builds Navidrome playlists. It is now deployed on the media server.
 
 ## Candidates
 

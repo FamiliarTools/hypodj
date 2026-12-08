@@ -254,7 +254,7 @@ async fn main() -> anyhow::Result<()> {
         // `llm-llama` builds consult a local GGUF named by HYPODJ_NL_MODEL, and only
         // for asks the rules miss; an unset variable or a missing file stays
         // rules-only rather than failing the daemon.
-        // `llm-gpud` builds ask the shared spirivia-gpud worker; it holds the
+        // `llm-gpud` builds ask the shared local GPU inference worker (gpud); it holds the
         // model, so the daemon loads nothing. Wired when its socket exists
         // (socket activation starts the worker on the first ask).
         // The meaning search asks the same gpud for query expansion and text
@@ -262,16 +262,16 @@ async fn main() -> anyhow::Result<()> {
         #[cfg(feature = "llm-gpud")]
         if let Some(b) = hypodj_nl::gpud::GpudBackend::open() {
             handler.set_meaning_brain(Arc::new(b));
-            tracing::info!("meaning search: spirivia-gpud");
+            tracing::info!("meaning search: gpud");
         }
         #[cfg(feature = "llm-gpud")]
         let model = match hypodj_nl::gpud::GpudBackend::open() {
             Some(b) => {
-                tracing::info!(socket = %b.socket().display(), "NL model: spirivia-gpud");
+                tracing::info!(socket = %b.socket().display(), "NL model: gpud");
                 Some(Box::new(hypodj_nl::LlmTranslator::new(b)) as Box<dyn Translator>)
             }
             None => {
-                tracing::warn!("spirivia-gpud socket absent (or neither SPIRIVIA_GPU_SOCKET nor XDG_RUNTIME_DIR set); NL stays rules-only");
+                tracing::warn!("gpud socket absent (or neither HYPODJ_GPU_SOCKET nor XDG_RUNTIME_DIR set); NL stays rules-only");
                 None
             }
         };

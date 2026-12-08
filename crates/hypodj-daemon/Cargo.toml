@@ -48,7 +48,7 @@ path = "src/bin/fuzzy_bench.rs"
 # libclang + a model file - a deploy/ops artifact).
 llm = ["hypodj-nl/llm"]
 llm-llama = ["hypodj-nl/llm-llama"]
-# The shared engine: NL asks the rules miss go to spirivia-gpud over its socket.
+# The shared engine: NL asks the rules miss go to the shared local GPU inference daemon (gpud) over its socket.
 llm-gpud = ["hypodj-nl/llm-gpud"]
 
 [build-dependencies]

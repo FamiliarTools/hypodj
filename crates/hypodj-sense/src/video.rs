@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 
 /// Analysis geometry: 320x240 at 10 fps. Nyquist is 5 Hz, which still covers the
 /// 0.5-4 Hz beat band (2x of 120 bpm is 4 Hz). 15 fps was measured at about 10%
-/// of one core for the detector alone on bubble-gum, at the budget's edge; 10 fps
+/// of one core for the detector alone on the dev workstation, at the budget's edge; 10 fps
 /// keeps it near 7% (see the design doc's measured results).
 pub const WIDTH: usize = 320;
 pub const HEIGHT: usize = 240;

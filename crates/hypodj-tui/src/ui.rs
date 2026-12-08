@@ -2476,7 +2476,7 @@ mod tests {
     fn the_real_mirror_line_still_shows_its_reasons_at_the_real_terminal_width() {
         let mut s = TuiState::new();
         s.now.state = Some("play".into());
-        // Exactly what `store_status_pairs` builds for the live mirror on bubble-gum:
+        // Exactly what `store_status_pairs` builds for the live mirror on the dev workstation:
         // 384 held, 58 in flight, 4 given up (384 + 58 + 4 == 446), 3 below the line.
         s.now.store = Some(
             "384 of 446 songs - 62 still coming [\u{25c9}\u{25c9}\u{25c9}\u{25c9}\u{25c9}\u{25c9}\u{25c9}\u{25c9}\u{25c9}\u{25c9}], \
@@ -4297,7 +4297,7 @@ fn render_list_tile(f: &mut Frame, rect: Rect) {
     f.render_widget(block, rect);
     // Each shelf has a short form for a tile sized down to fill the grid's height;
     // a word is never cut mid-way, the shorter form is used instead.
-    let words = [("on this device", "on device"), ("your arcs", "arcs"), ("your lanes", "lanes"), ("newest, recent", "newest")];
+    let words = [("on this device", "on device"), ("your arcs", "arcs"), ("explore", "explore"), ("your lanes", "lanes"), ("newest, recent", "newest")];
     let width = inner.width as usize;
     let n = (inner.height as usize).min(words.len());
     let top = inner.y + (inner.height - n as u16) / 2;

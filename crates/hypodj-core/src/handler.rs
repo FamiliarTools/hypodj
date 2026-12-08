@@ -3199,6 +3199,11 @@ pub struct HypodjHandler {
     listings: TtlLru<String, Vec<Song>>,
     /// Cache for stable album/artist directory listings (name-bearing rows).
     dir_cache: TtlLru<String, Vec<(String, String)>>,
+    /// The Explore shelf's playlist as last read: when it was checked and what it
+    /// held (`None` = no such playlist). An async mutex, held across the refill on
+    /// purpose so concurrent shelf reads share one fetch. Keyed by NAME every
+    /// refill, never by a remembered id: Explo recreates the playlist weekly.
+    explore: tokio::sync::Mutex<Option<(Instant, Option<Arc<Playlist>>)>>,
     /// Decoded cover-art bytes, keyed by cover id. Big win: ncmpcpp requests
     /// albumart in many small offset chunks; caching avoids re-fetching the whole
     /// image per chunk. Longer TTL (art rarely changes).
@@ -4375,6 +4380,7 @@ impl HypodjHandler {
             fade_cfg,
             listings: TtlLru::new(256, Duration::from_secs(60)),
             dir_cache: TtlLru::new(256, Duration::from_secs(60)),
+            explore: tokio::sync::Mutex::new(None),
             cover_cache: TtlLru::new(64, Duration::from_secs(600)),
             cover_nostore: TtlLru::new(16, COVER_NOSTORE_TTL),
             cover_store: std::sync::OnceLock::new(),
@@ -16986,6 +16992,11 @@ const ORDER_SHELVES: [(&str, &str, &str); 5] = [
     ("random", "Random", "a fresh random pick of albums"),
 ];
 
+/// How long the Explore shelf trusts its last read of the playlist. Explo rewrites
+/// it once a week, so ten minutes keeps Shelves fast and still notices a new week
+/// within one sitting.
+const EXPLORE_TTL: Duration = Duration::from_secs(600);
+
 /// Epoch seconds for a snapshot's age. Display only, never timing logic.
 fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -18760,11 +18771,55 @@ impl HypodjHandler {
         (lanes, arcs, stored)
     }
 
+    /// The weekly exploration playlist with its songs, re-read at most every
+    /// [`EXPLORE_TTL`]. A refill lists playlists (one cheap call) and fetches the
+    /// songs only when the playlist's id or change stamp moved. A failed refill keeps
+    /// the last good answer (so an offline Shelves stays fast and quiet) and is
+    /// retried after the same interval; no answer at all means no shelf, never an error.
+    async fn explore_playlist(&self) -> Option<Arc<Playlist>> {
+        let mut slot = self.explore.lock().await;
+        let now = Instant::now();
+        if let Some((at, pl)) = slot.as_ref() {
+            if now.saturating_duration_since(*at) < EXPLORE_TTL {
+                return pl.clone();
+            }
+        }
+        let prev = slot.as_ref().and_then(|(_, p)| p.clone());
+        let next = match self.client.get_playlists().await {
+            Ok(list) => match crate::shelves::pick_explore(&list) {
+                None => None,
+                Some(head) => match &prev {
+                    Some(p) if p.id == head.id && p.changed == head.changed => Some(p.clone()),
+                    _ => match self.client.get_playlist(&head.id).await {
+                        Ok(full) => Some(Arc::new(full)),
+                        Err(e) => {
+                            tracing::debug!("explore shelf: getPlaylist failed: {e}");
+                            prev.clone()
+                        }
+                    },
+                },
+            },
+            Err(e) => {
+                tracing::debug!("explore shelf: getPlaylists failed: {e}");
+                prev.clone()
+            }
+        };
+        *slot = Some((now, next.clone()));
+        next
+    }
+
     /// `lsinfo Shelves`: one `shelf/<token>` dir per shelf with its name, its why
     /// line, and the honesty marks (left-out count, snapshot age).
     async fn lsinfo_shelves(&self) -> MpdResponse {
         let (lanes, arcs, stored) = self.shelf_data().await;
-        let inputs = crate::shelves::ShelfInputs { lanes: lanes.as_deref(), arcs: &arcs, stored: &stored, now_unix: unix_now() };
+        let explore = self.explore_playlist().await;
+        let inputs = crate::shelves::ShelfInputs {
+            lanes: lanes.as_deref(),
+            arcs: &arcs,
+            stored: &stored,
+            now_unix: unix_now(),
+            explore: explore.as_deref(),
+        };
         let mut pairs = Vec::new();
         for s in crate::shelves::build(&inputs) {
             pairs.push(("directory".to_string(), format!("shelf/{}", s.token())));
@@ -18787,7 +18842,14 @@ impl HypodjHandler {
         use crate::shelves::{Resolved, Row, ShelfRef};
         let Some(r) = ShelfRef::parse(token) else { return MpdResponse::ok() };
         let (lanes, arcs, stored) = self.shelf_data().await;
-        let inputs = crate::shelves::ShelfInputs { lanes: lanes.as_deref(), arcs: &arcs, stored: &stored, now_unix: unix_now() };
+        let explore = self.explore_playlist().await;
+        let inputs = crate::shelves::ShelfInputs {
+            lanes: lanes.as_deref(),
+            arcs: &arcs,
+            stored: &stored,
+            now_unix: unix_now(),
+            explore: explore.as_deref(),
+        };
         let shelf = match crate::shelves::resolve(&inputs, &r) {
             Resolved::Found(s) => s,
             Resolved::Missing => return MpdResponse::ok(),
@@ -18812,6 +18874,10 @@ impl HypodjHandler {
                     if let Some(w) = why {
                         pairs.push(("X-Why".to_string(), w.clone()));
                     }
+                }
+                Row::Song { song, on_device } => {
+                    pairs.extend(browse_song_pairs(song));
+                    pairs.push(("X-OnDevice".to_string(), if *on_device { "1" } else { "0" }.to_string()));
                 }
                 Row::Arc { name, tracks, on_disk, summary } => {
                     pairs.push(("directory".to_string(), format!("arc/{name}")));

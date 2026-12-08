@@ -21,7 +21,7 @@
 //! - RELATED: cosine nearest albums in a text-embedding space, never a literal hit.
 //!   The query is first spelled out by the local text model ([`EXPAND_SYSTEM`]) and
 //!   the spelled-out text is what is embedded. Measured on the real library
-//!   (2026-12-03, 300 albums, 7 judged queries, spirivia-gpud granite): MRR 0.41 for
+//!   (2026-12-03, 300 albums, 7 judged queries, gpud granite): MRR 0.41 for
 //!   the raw query, 1.00 for the spelled-out one; the hub correction below lifted
 //!   hits@5 for the broad queries ("film music" 1 -> 3).
 //!
@@ -32,7 +32,7 @@
 //! ## What runs where
 //!
 //! Everything here is pure except [`Brain`], the seam to the model. The daemon
-//! injects a `Brain` backed by spirivia-gpud (`hypodj-nl`, feature `llm-gpud`), the
+//! injects a `Brain` backed by the shared local GPU inference daemon, gpud (`hypodj-nl`, feature `llm-gpud`), the
 //! machine's existing local inference worker; without one the search is literal
 //! only and says so (`X-Related: off`), never a guess. The album documents come
 //! from the fuzzy index's whole-library pass ([`crate::fuzzy::FuzzyIndex`]), so the

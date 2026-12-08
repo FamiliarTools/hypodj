@@ -1,14 +1,14 @@
-//! The shared-engine backend (feature = "llm-gpud"): asks spirivia-gpud, the
-//! machine's one local inference worker, instead of loading a model in-process.
+//! The shared-engine backend (feature = "llm-gpud"): asks gpud, the
+//! machine's one shared local GPU inference worker, instead of loading a model in-process.
 //!
 //! The daemon holds no weights and no model runtime. Each ask the rules miss is
 //! one `generate` request over gpud's Unix socket (socket-activated, so the first
 //! connection starts the worker): the same few-shot chat as the llama backend,
 //! decoded GREEDILY with a fixed seed, so the same ask decodes the same text.
 //!
-//! The wire client below is hypodj's own, written from spirivia's protocol spec
-//! (docs/design/spirivia-infer.md, "Wire protocol" and "Text generation"); no
-//! spirivia code is linked. It speaks only what this backend needs: the frame,
+//! The wire client below is hypodj's own, written from gpud's
+//! published protocol spec ("Wire protocol" and "Text generation"); no
+//! gpud code is linked. It speaks only what this backend needs: the frame,
 //! the hello, one `generate`, and the error kinds.
 //!
 //! gpud has no grammar sampler, so the text is unconstrained. That changes
@@ -53,7 +53,7 @@ const MAX_JSON_PART: usize = 1 << 20;
 const MAX_BINARY_PART: usize = 16 << 20;
 /// Max tokens one plan may take; the longest plan object is well under this.
 const MAX_TOKENS: u32 = 96;
-/// Ceiling for the whole ask. Measured on bubble-gum (2026-12-01): a warm
+/// Ceiling for the whole ask. Measured on the dev workstation (2026-12-01): a warm
 /// generate is 3.5 to 8 s, a reload of the packed blob after idle eviction
 /// about 9.5 s more, the first-ever pack 57 s more. So a warm or reloading
 /// model answers inside it, and only the first pack runs past it, which is
@@ -120,18 +120,18 @@ fn fail(v: &Value) -> String {
     let kind = v["kind"].as_str().unwrap_or("unknown");
     let msg = v["message"].as_str().unwrap_or("");
     match v["retry_after_s"].as_u64() {
-        Some(s) if kind == "busy" => format!("spirivia-gpud busy (retry after {s} s): {msg}"),
-        _ => format!("spirivia-gpud {kind}: {msg}"),
+        Some(s) if kind == "busy" => format!("gpud busy (retry after {s} s): {msg}"),
+        _ => format!("gpud {kind}: {msg}"),
     }
 }
 
-/// The socket path: `$SPIRIVIA_GPU_SOCKET`, else
-/// `$XDG_RUNTIME_DIR/spirivia/gpu.sock` (the spec's default). `None` when neither
+/// The socket path: `$HYPODJ_GPU_SOCKET`, else
+/// `$XDG_RUNTIME_DIR/gpud/gpud.sock`. `None` when neither
 /// is set to a usable (absolute) path: the client fails closed, with no fallback
 /// to a shared directory such as /tmp where another user could plant a socket.
 pub fn default_socket() -> Option<PathBuf> {
     socket_from(
-        std::env::var_os("SPIRIVIA_GPU_SOCKET").map(PathBuf::from),
+        std::env::var_os("HYPODJ_GPU_SOCKET").map(PathBuf::from),
         std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
     )
 }
@@ -140,10 +140,10 @@ fn socket_from(explicit: Option<PathBuf>, runtime_dir: Option<PathBuf>) -> Optio
     if let Some(p) = explicit.filter(|p| !p.as_os_str().is_empty()) {
         return Some(p);
     }
-    runtime_dir.filter(|d| d.is_absolute()).map(|d| d.join("spirivia/gpu.sock"))
+    runtime_dir.filter(|d| d.is_absolute()).map(|d| d.join("gpud/gpud.sock"))
 }
 
-/// A spirivia-gpud client backend. Holds only the socket path; it connects per
+/// A gpud client backend. Holds only the socket path; it connects per
 /// ask, so a worker that exited on idle is restarted by the socket unit on the
 /// next connection.
 pub struct GpudBackend {
@@ -286,7 +286,7 @@ impl LlmBackend for GpudBackend {
     /// The outcome is logged once by the translator; this adds only the cost.
     fn generate(&self, chat: &[ChatTurn], _gbnf: &str) -> Result<String, GenError> {
         let a = self.ask(chat)?;
-        tracing::debug!(cpu_s = a.cpu_s, gpu_s = a.gpu_s, "NL asked spirivia-gpud");
+        tracing::debug!(cpu_s = a.cpu_s, gpu_s = a.gpu_s, "NL asked gpud");
         Ok(plan_text(&a.text).to_string())
     }
 }
@@ -421,7 +421,7 @@ mod tests {
         assert_eq!(socket_from(None, None), None);
         assert_eq!(socket_from(None, rt("relative/run")), None);
         assert_eq!(socket_from(rt(""), None), None);
-        assert_eq!(socket_from(None, rt("/run/user/1000")), rt("/run/user/1000/spirivia/gpu.sock"));
+        assert_eq!(socket_from(None, rt("/run/user/1000")), rt("/run/user/1000/gpud/gpud.sock"));
         assert_eq!(socket_from(rt("/x/gpu.sock"), rt("/run/user/1000")), rt("/x/gpu.sock"));
     }
 

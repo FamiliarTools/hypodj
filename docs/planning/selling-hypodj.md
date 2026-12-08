@@ -21,13 +21,13 @@ HypoDJ is sold as a support stream for ongoing work: experimentation, research, 
 - The work: the built app, the updates, the research. Not permission.
 - Source stays open to read and run under FSL-1.1-MIT; each release becomes MIT two years later. FSL forbids competing commercial use, which is the real moat.
 - The mood-analysis models (Essentia, CC BY-NC-SA) are never in the paid bundle. They stay a separate optional download under their own licence.
-- The local model engine (`spirivia-gpud`, AGPL) is a separate install, never bundled (see [ADR 0003](../decisions/0003-local-model-through-shared-engine.md)).
+- The local model engine (`gpud`, AGPL) is a separate install, never bundled (see [ADR 0003](../decisions/0003-local-model-through-shared-engine.md)).
 
 ## Payments
 
 - Polar.sh is merchant of record for cards: it collects and remits EU VAT and issues invoices.
 - Anything off Polar (crypto, bank transfer) leaves the VAT to Guilherme.
-- Reuse Spirivia's site pieces by copying (slider, waitlist, server-side checkout, Cloudflare Workers). No third-party requests from the page.
+- Reuse our other product's site pieces by copying (slider, waitlist, server-side checkout, Cloudflare Workers). No third-party requests from the page.
 
 ## Copy rules
 

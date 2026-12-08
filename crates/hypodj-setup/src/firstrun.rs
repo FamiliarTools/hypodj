@@ -313,7 +313,7 @@ mod tests {
         );
         let why = t.decide(false).unwrap_err();
         assert!(why.contains("cannot tell which config"), "{why}");
-        // The home-manager flavour on bubble-gum, verbatim in shape.
+        // The home-manager flavour on the dev workstation, verbatim in shape.
         let t = T::new("hm").set("XDG_RUNTIME_DIR", "/run/user/1000");
         t.put(
             "/home/u/.config/systemd/user/hypodj.service",

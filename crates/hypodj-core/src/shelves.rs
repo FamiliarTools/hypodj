@@ -12,11 +12,16 @@
 //! shelf per taste lane. A lane has no stable id (its place in `TasteLanes.lanes`
 //! can move on a rebuild), so its wire token carries the lane's name as a slug and
 //! [`resolve`] refuses a token whose name no longer matches the lane at that place.
+//!
+//! Explore is the one shelf read from the server rather than from local state: the
+//! Navidrome playlist Explo rebuilds each week from ListenBrainz "Weekly
+//! Exploration". Explo deletes and recreates it on every run, so its id changes
+//! weekly and its exact name ([`EXPLORE_PLAYLIST`]) is the only stable handle.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::arc::SavedArc;
-use crate::model::{Album, AlbumId, Song};
+use crate::model::{Album, AlbumId, Playlist, Song};
 use crate::taste::TasteLanes;
 
 /// A thinner shelf is not rendered ("Your arcs" and the lanes are exempt: two
@@ -24,12 +29,15 @@ use crate::taste::TasteLanes;
 pub const MIN_SHELF: usize = 3;
 /// The most rows one shelf shows.
 pub const SHELF_CAP: usize = 40;
+/// The exact Navidrome playlist name Explo writes the weekly exploration to.
+pub const EXPLORE_PLAYLIST: &str = "Weekly-Exploration";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ShelfId {
     OnDevice,
     Arcs,
     Lane(u8),
+    Explore,
 }
 
 impl ShelfId {
@@ -39,6 +47,7 @@ impl ShelfId {
             ShelfId::OnDevice => "on-device".to_string(),
             ShelfId::Arcs => "arcs".to_string(),
             ShelfId::Lane(n) => format!("lane-{n}"),
+            ShelfId::Explore => "explore".to_string(),
         }
     }
 }
@@ -57,6 +66,7 @@ impl ShelfRef {
         match s {
             "on-device" => return Some(ShelfRef { id: ShelfId::OnDevice, lane_slug: None }),
             "arcs" => return Some(ShelfRef { id: ShelfId::Arcs, lane_slug: None }),
+            "explore" => return Some(ShelfRef { id: ShelfId::Explore, lane_slug: None }),
             _ => {}
         }
         let rest = s.strip_prefix("lane-")?;
@@ -116,6 +126,8 @@ fn ascii_slug(name: &str) -> String {
 pub enum Row {
     Album { album: Album, on_device: bool, why: Option<String> },
     Arc { name: String, tracks: usize, on_disk: usize, summary: String },
+    /// A playable song row (Explore lists the week's songs, not their albums).
+    Song { song: Song, on_device: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +167,18 @@ pub struct ShelfInputs<'a> {
     pub stored: &'a [Song],
     /// Epoch seconds, from the caller's clock.
     pub now_unix: u64,
+    /// The weekly exploration playlist WITH its songs, if the server has one.
+    pub explore: Option<&'a Playlist>,
+}
+
+/// The weekly exploration playlist among the server's playlists: the exact name,
+/// and when more than one carries it (a run that recreated before deleting), the
+/// most recently changed. `None` when there is none, which hides the shelf.
+pub fn pick_explore(playlists: &[Playlist]) -> Option<&Playlist> {
+    playlists
+        .iter()
+        .filter(|p| p.name == EXPLORE_PLAYLIST)
+        .max_by(|a, b| a.changed.cmp(&b.changed).then_with(|| b.id.0.cmp(&a.id.0)))
 }
 
 /// How a shelf read resolved.
@@ -176,6 +200,9 @@ pub fn build(inputs: &ShelfInputs<'_>) -> Vec<Shelf> {
     }
     if !inputs.arcs.is_empty() {
         out.push(arcs(inputs));
+    }
+    if let Some(s) = explore(inputs) {
+        out.push(s);
     }
     if let Some(l) = inputs.lanes {
         for i in 0..l.lanes.len().min(u8::MAX as usize) {
@@ -317,7 +344,7 @@ fn lane(inputs: &ShelfInputs<'_>, lanes: &TasteLanes, i: u8) -> Shelf {
     // Heaviest first: the albums with the most member songs carry the lane.
     rows.sort_by_key(|r| match r {
         Row::Album { album, .. } => std::cmp::Reverse(album.song_count),
-        Row::Arc { .. } => std::cmp::Reverse(0),
+        Row::Arc { .. } | Row::Song { .. } => std::cmp::Reverse(0),
     });
     rows.truncate(SHELF_CAP);
     let lead = l.artists.iter().take(2).cloned().collect::<Vec<_>>().join(" and ");
@@ -335,6 +362,31 @@ fn lane(inputs: &ShelfInputs<'_>, lanes: &TasteLanes, i: u8) -> Shelf {
         left_out,
         as_of: Freshness::Snapshot { age_secs: inputs.now_unix.saturating_sub(lanes.built_at) },
     }
+}
+
+/// Explore: the songs of the weekly exploration playlist in Explo's order. Not
+/// capped (it is one week's list, read whole) and exempt from MIN_SHELF; an empty
+/// or absent playlist is no shelf at all.
+fn explore(inputs: &ShelfInputs<'_>) -> Option<Shelf> {
+    let pl = inputs.explore?;
+    if pl.songs.is_empty() {
+        return None;
+    }
+    let held = held_ids(inputs);
+    let rows: Vec<Row> = pl
+        .songs
+        .iter()
+        .map(|s| Row::Song { song: s.clone(), on_device: held.contains(s.id.0.as_str()) })
+        .collect();
+    let when = pl.changed.as_deref().and_then(|c| c.get(..10)).filter(|d| d.len() == 10);
+    let why = match when {
+        Some(d) => format!(
+            "ListenBrainz weekly exploration from your listening: {}, refreshed {d}",
+            plural(rows.len(), "song", "songs")
+        ),
+        None => format!("ListenBrainz weekly exploration from your listening: {}", plural(rows.len(), "song", "songs")),
+    };
+    Some(Shelf { id: ShelfId::Explore, name: "Explore".to_string(), why, rows, left_out: 0, as_of: Freshness::Live })
 }
 
 /// "3 days", "5 hours", "12 minutes", "moments": the age a snapshot marker shows.
@@ -407,7 +459,7 @@ mod tests {
     #[test]
     fn on_device_groups_by_album_and_an_id_less_song_is_left_out() {
         let st = stored();
-        let i = ShelfInputs { lanes: None, arcs: &[], stored: &st, now_unix: 0 };
+        let i = ShelfInputs { lanes: None, arcs: &[], stored: &st, now_unix: 0, explore: None };
         let s = on_device(&i);
         assert_eq!(s.rows.len(), 3);
         assert_eq!(s.left_out, 1);
@@ -421,7 +473,7 @@ mod tests {
     #[test]
     fn a_thin_on_device_shelf_is_not_rendered() {
         let st = vec![song("s1", Some("a1"), "Burial")];
-        let i = ShelfInputs { lanes: None, arcs: &[], stored: &st, now_unix: 0 };
+        let i = ShelfInputs { lanes: None, arcs: &[], stored: &st, now_unix: 0, explore: None };
         assert!(build(&i).is_empty());
         assert!(matches!(resolve(&i, &ShelfRef::parse("on-device").unwrap()), Resolved::Missing));
     }
@@ -436,7 +488,7 @@ mod tests {
             tracks: vec![track("s1", false), track("s3", true), track("zz", false), track("s4", false)],
         };
         let arcs_v = vec![arc];
-        let i = ShelfInputs { lanes: None, arcs: &arcs_v, stored: &st, now_unix: 0 };
+        let i = ShelfInputs { lanes: None, arcs: &arcs_v, stored: &st, now_unix: 0, explore: None };
         let s = arcs(&i);
         assert_eq!(s.rows.len(), 1);
         let Row::Arc { name, tracks, on_disk, summary } = &s.rows[0] else { panic!() };
@@ -462,7 +514,7 @@ mod tests {
             key: 1,
             built_at: 1_000,
         };
-        let i = ShelfInputs { lanes: Some(&lanes), arcs: &[], stored: &st, now_unix: 1_000 + 2 * 86_400 };
+        let i = ShelfInputs { lanes: Some(&lanes), arcs: &[], stored: &st, now_unix: 1_000 + 2 * 86_400, explore: None };
         let shelves = build(&i);
         let s = shelves.iter().find(|s| s.id == ShelfId::Lane(0)).unwrap();
         assert_eq!(s.as_of, Freshness::Snapshot { age_secs: 2 * 86_400 });
@@ -484,12 +536,78 @@ mod tests {
 }
 
 #[cfg(test)]
+mod explore_tests {
+    use super::*;
+    use crate::model::PlaylistId;
+
+    fn song(id: &str) -> Song {
+        serde_json::from_value(serde_json::json!({"id": id, "title": id})).unwrap()
+    }
+
+    fn pl(id: &str, name: &str, changed: Option<&str>, songs: &[&str]) -> Playlist {
+        Playlist {
+            id: PlaylistId(id.into()),
+            name: name.into(),
+            song_count: songs.len() as u32,
+            songs: songs.iter().map(|s| song(s)).collect(),
+            changed: changed.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn pick_takes_the_exact_name_and_the_newest_change() {
+        let list = vec![
+            pl("a", "Weekly-Exploration-2026-Week48", Some("2026-11-30T09:00:00Z"), &[]),
+            pl("b", "Weekly-Exploration", Some("2026-11-30T09:00:00Z"), &[]),
+            pl("c", "Weekly-Exploration", Some("2026-12-07T09:00:00Z"), &[]),
+            pl("d", "weekly-exploration", Some("2026-12-08T09:00:00Z"), &[]),
+        ];
+        assert_eq!(pick_explore(&list).unwrap().id.0, "c");
+        assert!(pick_explore(&list[..1]).is_none());
+        assert!(pick_explore(&[]).is_none());
+    }
+
+    #[test]
+    fn explore_lists_songs_in_order_with_a_dated_why_and_hides_when_empty() {
+        let stored = vec![song("s2")];
+        let p = pl("c", EXPLORE_PLAYLIST, Some("2026-12-07T09:12:00Z"), &["s1", "s2", "s3"]);
+        let i = ShelfInputs { lanes: None, arcs: &[], stored: &stored, now_unix: 0, explore: Some(&p) };
+        let shelves = build(&i);
+        assert_eq!(shelves.len(), 1, "a thin store hides On this device, Explore stays");
+        let s = &shelves[0];
+        assert_eq!((s.id, s.token().as_str(), s.name.as_str()), (ShelfId::Explore, "explore", "Explore"));
+        assert_eq!(s.why, "ListenBrainz weekly exploration from your listening: 3 songs, refreshed 2026-12-07");
+        let ids: Vec<(&str, bool)> = s
+            .rows
+            .iter()
+            .map(|r| match r {
+                Row::Song { song, on_device } => (song.id.0.as_str(), *on_device),
+                _ => panic!("explore rows are songs"),
+            })
+            .collect();
+        assert_eq!(ids, vec![("s1", false), ("s2", true), ("s3", false)]);
+        assert!(matches!(resolve(&i, &ShelfRef::parse("explore").unwrap()), Resolved::Found(_)));
+
+        let undated = pl("c", EXPLORE_PLAYLIST, None, &["s1"]);
+        let i = ShelfInputs { lanes: None, arcs: &[], stored: &[], now_unix: 0, explore: Some(&undated) };
+        assert_eq!(build(&i)[0].why, "ListenBrainz weekly exploration from your listening: 1 song");
+
+        let empty = pl("c", EXPLORE_PLAYLIST, None, &[]);
+        for e in [Some(&empty), None] {
+            let i = ShelfInputs { lanes: None, arcs: &[], stored: &[], now_unix: 0, explore: e };
+            assert!(build(&i).is_empty());
+            assert!(matches!(resolve(&i, &ShelfRef::parse("explore").unwrap()), Resolved::Missing));
+        }
+    }
+}
+
+#[cfg(test)]
 mod rev51 { use super::*; use crate::taste::Lane;
  fn s(id:&str,album:&str)->Song{ let mut s:Song=serde_json::from_value(serde_json::json!({"id":id,"title":id})).unwrap(); s.album_id=Some(AlbumId(album.to_string())); s }
  fn lane(artist:&str,album:&str)->Lane{ Lane{centroid:None,artists:vec![artist.into()],genre:Some("J-Pop".into()),favorites:1,plays:1,weight:1.0,members:vec![s(album,album)]} }
  #[test] fn rev51_drifted_lane_with_non_ascii_name_is_not_refused(){
   let before=TasteLanes{lanes:vec![lane("宇多田ヒカル","a1")],..Default::default()};
-  let i=ShelfInputs{lanes:Some(&before),arcs:&[],stored:&[],now_unix:0}; let token=build(&i)[0].token();
+  let i=ShelfInputs{lanes:Some(&before),arcs:&[],stored:&[],now_unix:0, explore: None}; let token=build(&i)[0].token();
   let after=TasteLanes{lanes:vec![lane("椎名林檎","a2")],..Default::default()};
-  let i=ShelfInputs{lanes:Some(&after),arcs:&[],stored:&[],now_unix:0};
+  let i=ShelfInputs{lanes:Some(&after),arcs:&[],stored:&[],now_unix:0, explore: None};
   let r=resolve(&i,&ShelfRef::parse(&token).unwrap()); assert!(matches!(r,Resolved::Moved{..}),"token {token} resolved to {r:?}"); } }
