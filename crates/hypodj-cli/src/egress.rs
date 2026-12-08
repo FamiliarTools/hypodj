@@ -36,9 +36,9 @@ USAGE:
 
   Your music server is never switched here: it is the product. Nor is the NAS
   trash door (trash-door): ssh to the host in [acquire.door], only on remove or
-  restore; its row says whether the running daemon has it configured. Paths you direct
-  yourself (a stream you add, a URL you paste, a link you open) are listed but
-  not switched. Every third-party path is off until you turn it on:
+  restore; its row says whether the running daemon has it configured. Paths you
+  direct yourself (a stream you add, a URL you paste, a link you open) are
+  listed but not switched. Every third-party path is off until you turn it on:
     listenbrainz      similar picks from ListenBrainz
     identify          name what a stream plays (audio fingerprint to Shazam)
     claude            the Claude Code planner for plain-words asks
