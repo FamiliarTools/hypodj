@@ -212,7 +212,8 @@ Hard-won from the player/fade work; they apply to all player/state code:
   crate reaching one through `Cargo.lock`. A third-party entry must call its
   gate. It CANNOT see: whether a listed bind or connect stays on loopback (the
   reason says so, review checks it), a spawn it does not recognise as one (a
-  `type` alias of `Command`, a macro), URLs a person hands to mpv or ffmpeg,
+  `type` alias of `Command`, a macro, `Command::new` passed as a function), URLs
+  handed to mpv or ffmpeg by a person or by the code,
   what a spawned tool or a dependency does internally, and code loaded at run
   time. `scripts/egress-live-proof` (a loopback-only network namespace plus
   `strace` of every connect, with fake `claude`, `songrec` and `ssh`) is the

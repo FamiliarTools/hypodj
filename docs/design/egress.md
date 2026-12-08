@@ -130,8 +130,8 @@ What a source scan CANNOT see, and so the guard does not claim:
   checks it, the live proof observes it);
 - a spawn written in a form it does not recognise as one: a `type` alias of
   `Command`, a macro that expands to one, a program reached by a path the scan
-  does not resolve;
-- a URL a person hands to mpv or ffmpeg (mpv opens what it is given, and may ask
+  does not resolve, `Command::new` passed as a function rather than called;
+- a URL handed to mpv or ffmpeg, by a person or by the code (mpv opens what it is given, and may ask
   `yt-dlp` to resolve it);
 - what a spawned tool, or a dependency, does inside itself beyond the crates on
   the list;

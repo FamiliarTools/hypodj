@@ -40,7 +40,8 @@
 //! stays on loopback (that is the reason text, checked by review), a program name
 //! that reaches a spawn through a path this scan does not recognise as a spawn (a
 //! `type` alias of `Command`, a macro that expands to one, a glob import that
-//! renames), a URL a person hands to mpv or ffmpeg (mpv opens what it is given),
+//! renames, `Command::new` passed as a function rather than called), a URL
+//! handed to mpv or ffmpeg, by a person or by the code,
 //! what a spawned tool itself does once started, code loaded at run time (a
 //! dynamic library, an mpv script, a model), and what a dependency does inside
 //! itself beyond the crates named in [`NET_CRATES`].
@@ -96,8 +97,6 @@ const LOCAL_TOOLS: &[&str] = &[
     "pw-record",
     "kill",
     "false",
-    "git",
-    "cargo",
     "gnome-terminal",
     "kgx",
     "xdg-terminal-exec",
@@ -226,6 +225,12 @@ const ALLOWED: &[Allowed] = &[
     a("crates/hypodj-daemon/src/bin/mir.rs", "spawn computed", 2, "local", &[], "the feature extractor and its python on a local audio file"),
     a("crates/hypodj-daemon/src/bin/mir/guard.rs", "spawn computed", 3, "test", &[], "re-runs the test binary as a worker"),
     a("crates/hypodj-daemon/src/bin/mir/guard.rs", "spawn \"sh\"", 2, "test", &[], "signal and orphan tests"),
+    // git and cargo can reach the network (clone, fetch, downloading crates), so
+    // they are not local by name: each call site is listed on its own.
+    a("crates/hypodj-build-info/src/lib.rs", "spawn \"git\"", 1, "local", &[],
+        "git describe on the local checkout for the build info"),
+    a("crates/hypodj-nl/src/lib.rs", "spawn \"cargo\"", 1, "test", &[],
+        "cargo tree over the local workspace in a test"),
     a("crates/hypodj-cli/src/support.rs", "spawn \"sh\"", 1, "local", &[], "opens the feedback draft in your $EDITOR"),
     a("crates/hypodj-tui/src/main.rs", "spawn \"sh\"", 1, "local", &[], "opens the feedback draft in your $EDITOR"),
     a("crates/hypodj-tui/src/pump.rs", "spawn \"sh\"", 2, "local", &[], "the exec step of a pump script you wrote"),
@@ -658,7 +663,8 @@ fn problems(src: &[(String, String)], allowed: &[Allowed]) -> Vec<String> {
         if hypodj_setup::egress::info(a.path).is_some_and(|p| p.gated()) && a.gates.is_empty() {
             problems.push(format!("{}: third-party path {} needs a gate", a.file, a.path));
         }
-        let text = &src.iter().find(|(f, _)| f == a.file).unwrap().1;
+        // Code only: a comment that names a gate is not a call to it.
+        let text = code_only(&src.iter().find(|(f, _)| f == a.file).unwrap().1);
         for g in a.gates {
             if !text.contains(g) {
                 problems.push(format!("{}: serves a third-party path but never calls the gate `{g}`", a.file));
