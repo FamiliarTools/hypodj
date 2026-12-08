@@ -2476,7 +2476,7 @@ mod tests {
     fn the_real_mirror_line_still_shows_its_reasons_at_the_real_terminal_width() {
         let mut s = TuiState::new();
         s.now.state = Some("play".into());
-        // Exactly what `store_status_pairs` builds for the live mirror on bubble-gum:
+        // Exactly what `store_status_pairs` builds for the live mirror on the dev workstation:
         // 384 held, 58 in flight, 4 given up (384 + 58 + 4 == 446), 3 below the line.
         s.now.store = Some(
             "384 of 446 songs - 62 still coming [\u{25c9}\u{25c9}\u{25c9}\u{25c9}\u{25c9}\u{25c9}\u{25c9}\u{25c9}\u{25c9}\u{25c9}], \

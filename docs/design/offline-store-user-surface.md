@@ -47,7 +47,7 @@ So the badge never gets truncated into a half-sentence. It silently drops *whole
 reason clauses* instead. **Every cell the daemon adds to the `X-Store` line is
 paid for by a reason vanishing at some width.**
 
-The reference width is **129 columns**, Guilherme's real terminal on bubble-gum.
+The reference width is **129 columns**, Guilherme's real terminal on the dev workstation.
 Measured twice off screenshots, two independent methods agreeing: a 63-character
 row spans ~975px at ~15.5px per cell, and the old 96-cell badge left a wave smear
 of 24.75% of the row, which is exactly `129 - 96`.

@@ -1278,24 +1278,24 @@ mod tests {
     }
 
     /// The same eval against the shared engine: every ask is one greedy
-    /// `generate` on the real spirivia-gpud (granite-4.2-3b). Ignored (needs the
+    /// `generate` on the real gpud (granite-4.2-3b). Ignored (needs the
     /// worker's socket); run with `cargo test -p hypodj-nl --features llm-gpud
     /// -- --ignored --nocapture gpud_eval`.
     #[cfg(feature = "llm-gpud")]
     #[test]
-    #[ignore = "needs the spirivia-gpud socket"]
+    #[ignore = "needs the gpud socket"]
     fn gpud_eval() {
         // One untimed ask first, so a model load (or the first-ever pack) is
         // paid and shown here rather than as timeouts in the measured rows.
         let t0 = std::time::Instant::now();
         let w = gpud::GpudBackend::from_env()
-            .expect("SPIRIVIA_GPU_SOCKET or XDG_RUNTIME_DIR is set")
+            .expect("HYPODJ_GPU_SOCKET or XDG_RUNTIME_DIR is set")
             .with_deadline(std::time::Duration::from_secs(900))
             .ask(&[ChatTurn { role: "user", content: "say ok".into() }])
             .expect("warm-up generate");
         println!("gpud warm-up {} ms, cpu_s {:.2}, gpu_s {:.2}", t0.elapsed().as_millis(), w.cpu_s, w.gpu_s);
         let b = std::sync::Arc::new(Tally(
-            gpud::GpudBackend::open().expect("spirivia-gpud socket exists"),
+            gpud::GpudBackend::open().expect("gpud socket exists"),
             std::sync::Mutex::new(Vec::new()),
         ));
         run_eval(LlmTranslator::new(b.clone()));

@@ -53,14 +53,14 @@ const HOST_FLOOR: u64 = RESERVE / 2;
 /// resident set plus swap may reach before the guard kills it. The classic
 /// extractor measured 0.16 GiB on a two-minute track and 2.9 GiB on an hour (about
 /// 0.8 MiB per second of audio); the TF helper 1.1 GiB and 0.2 MiB per second
-/// (bubble-gum, 2026-12-03, docs/mir.md "Memory"). 3 GiB takes every track up to
+/// (the dev workstation, 2026-12-03, docs/mir.md "Memory"). 3 GiB takes every track up to
 /// the default length cap with margin, and kills anything stranger.
 /// It is also what admission assumes per worker, so `jobs` x this is the most the
 /// batch can hold.
 const DEFAULT_WORKER_MEMORY: u64 = 3 * GIB;
 /// The longest track (seconds) analysed at all: `--max-track-seconds`. The classic
 /// extractor grows about 0.8 MiB per second of audio (2.9 GiB for an hour, measured
-/// on bubble-gum, 2026-12-03), the TF helper about 0.2; 45 minutes is about 2.2 GiB
+/// on the dev workstation, 2026-12-03), the TF helper about 0.2; 45 minutes is about 2.2 GiB
 /// of the 3 GiB budget at the heavier rate.
 const DEFAULT_MAX_TRACK_SECS: u64 = 45 * 60;
 /// Cores handed to one TF worker (it barely uses more, design measurement).

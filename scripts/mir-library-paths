@@ -17,7 +17,7 @@ enters the salted token; it is never printed.
 usage: scripts/mir-library-paths [SAMPLE]   (SAMPLE lines printed, default 12)
 env:   HYPODJ_URL (https://navidrome.skyisnt.blue), HYPODJ_USER (guiwf),
        HYPODJ_PASSWORD_FILE (/run/user/$UID/secrets/navidrome/users/pen-and-paper/password),
-       HYPODJ_SSH_HOST (canned-ideapad), HYPODJ_MUSIC_DIR (/mnt/storage/Music)
+       HYPODJ_SSH_HOST (required, the music server's ssh host), HYPODJ_MUSIC_DIR (/mnt/storage/Music)
 exit:  0 when every song resolves, 1 otherwise (the unresolved are listed).
 """
 import collections, hashlib, json, os, random, secrets, shlex, subprocess, sys, urllib.parse, urllib.request
@@ -26,7 +26,9 @@ url = os.environ.get("HYPODJ_URL", "https://navidrome.skyisnt.blue").rstrip("/")
 user = os.environ.get("HYPODJ_USER", "guiwf")
 pwf = os.environ.get("HYPODJ_PASSWORD_FILE",
                      f"/run/user/{os.getuid()}/secrets/navidrome/users/pen-and-paper/password")
-host = os.environ.get("HYPODJ_SSH_HOST", "canned-ideapad")
+host = os.environ.get("HYPODJ_SSH_HOST")
+if not host:
+    sys.exit("set HYPODJ_SSH_HOST to the music server's ssh host")
 music = os.environ.get("HYPODJ_MUSIC_DIR", "/mnt/storage/Music")
 sample = int(sys.argv[1]) if len(sys.argv) > 1 else 12
 

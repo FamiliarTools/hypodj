@@ -39,7 +39,7 @@ rustPlatform.buildRustPackage {
   # are live-server provers, not something a deployed service needs.
   cargoBuildFlags = [ "--bin" "hypodj" "--bin" "hypodj-mir" ];
 
-  # NL asks the rules miss go to the shared local model service (spirivia-gpud)
+  # NL asks the rules miss go to the shared local model service (gpud)
   # over its socket. Dormant without the socket: the rules answer alone, so this
   # costs nothing where the service is absent. Plain serde, no model runtime.
   buildFeatures = [ "hypodj-daemon/llm-gpud" ];

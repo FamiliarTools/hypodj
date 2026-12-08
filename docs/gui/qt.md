@@ -32,7 +32,7 @@ translated), the same ask routing and the same words; each shell only folds
 Judged on Nix buildability, maintenance, and staying on hypodj-client only.
 
 - **cxx-qt 0.10 + QML (chosen).** KDAB-maintained, Qt 6 first, regular releases.
-  Already proven on this machine's nixpkgs by Spirivia's shipped Qt frontend,
+  Already proven on this machine's nixpkgs by another shipped Qt frontend of ours,
   including the one Nix trap: cxx-qt-build finds Qt through ONE `qmake -query`
   prefix while nixpkgs splits qtbase and qtdeclarative, so `QMAKE` must point at a
   `qt6.env` joining them, re-exported in `preConfigure` because the qtbase setup

@@ -32,7 +32,7 @@ before AcousticBrainz's 2022 freeze. Server data is a fallback, not a source.
 The offline mirror (`~/.local/state/hypodj/store`) holds 422 of 1950 tracks
 (413 flac, 16 GB, ~38 MB/track).
 
-## Measurements (bubble-gum, Framework 13 AMD, 6 mirror files, 1652 s audio, read-only)
+## Measurements (the dev workstation, Framework 13 AMD, 6 mirror files, 1652 s audio, read-only)
 
 Run under `nice -n19`, pinned to 4 cores (`taskset -c 0-3`), files read in place.
 
@@ -206,7 +206,7 @@ also feeds the startle-risk input of step 3 (covers the 81% with no replayGain).
 1. **Model license**: accept CC BY-NC-SA Essentia models for personal use, weights
    fetched not shipped. Default: yes. Alternative: CLAP-only (permissive, weaker on
    "no voices", unmeasured).
-2. **Where the batch runs**: Default: bubble-gum over the mirror first (422 tracks,
+2. **Where the batch runs**: Default: the dev workstation over the mirror first (422 tracks,
    zero network, ~2.5 h), then `download` for the rest overnight. Alternative: run
    on the Navidrome host next to the files (no 74 GB transfer; needs a deploy
    there).

@@ -2,7 +2,7 @@
 //!
 //! Admission (`features::workers_for`) only looks at the host BEFORE a worker
 //! starts; nothing used to watch a worker once it ran, so one track that made the
-//! child grow could eat the whole machine (canned-ideapad, 3 Dec 2026: the classic
+//! child grow could eat the whole machine (the media server, 3 Dec 2026: the classic
 //! Essentia extractor, `streaming_extra` to the kernel, reached 5 GiB resident plus
 //! 3.9 GiB swapped and the OOM killer took the host's CI runners first). This module runs a child under a watchdog that polls `/proc` and kills
 //! it when
@@ -340,7 +340,7 @@ mod tests {
     #[test]
     fn swapped_out_pages_count_against_the_budget() {
         // 1 GiB resident is under a 3 GiB budget, but 1 GiB + 3 GiB swapped is not:
-        // the canned-ideapad worker held 5 GiB resident AND 3.9 GiB in swap.
+        // the media server's worker held 5 GiB resident AND 3.9 GiB in swap.
         let f = Footprint { rss: 1 << 30, swap: 3 << 30 };
         assert!(matches!(judge(f.total(), 3 << 30, u64::MAX, 0, false), Verdict::OverBudget { .. }));
     }

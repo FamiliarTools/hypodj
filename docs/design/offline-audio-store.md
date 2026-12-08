@@ -29,7 +29,7 @@ A cached entry for song id X is VALID iff:
 
 ### On-disk layout and keys
 
-Root: `<state_dir>/store` (state_dir resolved exactly as today, main.rs:208-223; on this machine `/home/guibaeta/.local/state/hypodj/store`). No state_dir means the store is disabled with a warn - resume's posture. Flat directory, two files per song:
+Root: `<state_dir>/store` (state_dir resolved exactly as today, main.rs:208-223; on this machine `~/.local/state/hypodj/store`). No state_dir means the store is disabled with a warn - resume's posture. Flat directory, two files per song:
 
 - `<id>.<suffix>` - the audio bytes. Suffix from the server `Child`, sanitized to `[a-z0-9]{1,8}`, else `bin`.
 - `<id>.toml` - the sidecar.
@@ -193,6 +193,6 @@ Almost none - the refuters were substantially right, and the design changed acco
 2. **Range resume for interrupted downloads.** v1 restarts a failed download from byte 0 (delete-tmp-on-failure). Whether Navidrome's `/rest/download` honors Range is unverified. Worth adding for large FLACs on slow links, or is the bounded-batch retry cadence enough?
 3. **Filtering environment errors out of the suspect signal.** libmpv's end-file event carries an error code; excluding ao/output-init failures would prevent a suspend-hiccup from de-offering a pinned song until the next pass. Costs libmpv API digging in player.rs. Keep-until-replaced already bounds the damage to a temporary de-offer - is that enough?
 4. **The pin set.** `getStarred2` is v1's whole answer to "what should be local". Do explicit playlist pins (for example, a `Pinned` playlist) belong on the roadmap, or is starred-is-offline the product?
-5. **`max_bytes` default.** 8 GiB of originals is roughly 350 to 400 FLACs at the live-observed ~22 MB. Right size for bubble-gum's disk and the starred set?
+5. **`max_bytes` default.** 8 GiB of originals is roughly 350 to 400 FLACs at the live-observed ~22 MB. Right size for the dev workstation's disk and the starred set?
 6. **Unit posture after offline-tolerant startup.** With warn-and-continue, `Restart=on-failure` no longer doubles as network-wait. Keep it as-is (crash coverage only), or take the occasion to revisit the HM unit's ordering comments in the same change?
 7. **Confirmed by design, restated for the record**: the store is on by default, only `/rest/download` originals are stored (a transcoded-cache mode is explicitly out), and two daemons sharing one state dir remain unsupported per the resume.toml precedent. Say the word if any of those three postures should flip before implementation starts.

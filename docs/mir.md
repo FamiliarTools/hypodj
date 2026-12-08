@@ -87,7 +87,7 @@ On NixOS it runs as the daemon's dynamic user with no network. Watch a run with
 
 An analysis child (the classic extractor, the TF helper) is a separate process,
 and until 3 Dec 2026 nothing watched it once it was running: admission looked at
-the host only before a worker started. On canned-ideapad one child, named
+the host only before a worker started. On the media server one child, named
 `streaming_extra` by the kernel (that is the classic Essentia
 `streaming_extractor_music`, not the TF script), reached 5.2 GiB resident plus
 3.9 GiB swapped while `--jobs 4` had the other workers yielding, and the kernel OOM
@@ -96,7 +96,7 @@ nights.
 
 **Root cause.** The classic extractor loads the whole file and keeps its
 frame-level pools for it, so its memory is proportional to the track's length and
-nothing capped the length. Measured on bubble-gum, 3 Dec 2026 (synthetic
+nothing capped the length. Measured on the dev workstation, 3 Dec 2026 (synthetic
 tone-plus-noise, one core): 0.16 GiB for 120 s of audio, 0.45 GiB for 480 s,
 1.0 GiB for 1200 s and 2.9 GiB for 3600 s, about 0.8 MiB per second, 2.9 GiB an
 hour. So 5.2 GiB resident is a track of about 1.8 hours and 9 GiB (with the swap)
@@ -127,7 +127,7 @@ slope being exact.
    TF helper), and `SIGKILL`s the child's process group when the
    resident set plus swap of the whole group (a wrapper's children included; a
    descendant that leaves the group with `setsid` is not seen) passes the budget. Swap counts: the
-   canned worker was at 5.2 GiB resident and 3.9 GiB in swap, and a worker that is
+   media server's worker was at 5.2 GiB resident and 3.9 GiB in swap, and a worker that is
    merely being swapped is still hurting the host. It is measured, not set as
    `RLIMIT_AS`/`RLIMIT_DATA`: TensorFlow reserves a great deal of address space it
    never touches, so an address-space limit either kills a healthy worker or is set
@@ -137,7 +137,7 @@ slope being exact.
    Why 3 GiB: the heavier child, the classic extractor, needs about 2.2 GiB for
    the longest track allowed (45 minutes) and a TF worker 1.1 to 1.7 GiB, with
    transient peaks (2.3 GiB seen) inside it; and it sits comfortably under the
-   5 GiB `MemoryHigh` / 6 GiB `MemoryMax` canned-ideapad runs with `jobs = 1`. It is also what admission assumes
+   5 GiB `MemoryHigh` / 6 GiB `MemoryMax` media server runs with `jobs = 1`. It is also what admission assumes
    per worker, so `jobs` x 3 GiB is roughly the most the batch can hold (the poll
    can overshoot by what a worker allocates in 200 ms, and more when the batch's
    own idle-priority poll is starved; `MemoryMax` is the hard stop behind it, and
@@ -185,7 +185,7 @@ records for songs the library no longer has. Delete a `.fail` file to retry now.
 Songs whose id is not a plain file name (letters, digits, `-`, `_`) are skipped,
 as the store itself refuses them.
 
-**The segmented helper against the old one** (bubble-gum, 3 Dec 2026, two real
+**The segmented helper against the old one** (the dev workstation, 3 Dec 2026, two real
 FLAC tracks of 233 s and 249 s, all six models): embedding cosine 0.99991 and
 0.99966; voice, relaxed and danceable within 0.009 (probabilities); arousal and
 valence within 0.015 (a 1 to 9 scale). Small, and the same on both tracks, so
@@ -212,7 +212,7 @@ on; otherwise `path` is a synthesized `artist/album/nn - title.suffix`, and the
 file is the ONE file of the reported size and suffix under the root (among
 several, the one with the reported basename, or the first when all hold the same
 bytes, a duplicated album). Anything else is skipped and logged, never analysed:
-a wrong-size file is mid-copy or another song. Measured on canned-ideapad
+a wrong-size file is mid-copy or another song. Measured on the media server
 2026-11-29 (`scripts/mir-library-paths`): 2140 of 2140 songs resolve. After a
 pass that FINISHED (complete, non-empty listing, no `--limit` truncation, every
 job attempted) it deletes files for ids the library no longer has and then writes
@@ -255,7 +255,7 @@ nix build .#mir-models   # re-fetch; result/ is the --models DIR
 Essentia itself (the classic extractor and the wheel) is AGPL-3.0 and runs only
 as a child process; nothing of it is linked into hypodj.
 
-## Measured (bubble-gum, 2026-11-25, 7 mirror copies, 1762 s of audio)
+## Measured (the dev workstation, 2026-11-25, 7 mirror copies, 1762 s of audio)
 
 | Run | child CPU / track | CPU real-time factor | wall (7 tracks) | peak child RSS |
 |---|---|---|---|---|

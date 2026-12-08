@@ -6,7 +6,7 @@ Status: accepted
 
 The badge tells the user that favourites did not fit in the offline mirror. It
 offers no way to do anything about it. `store.max_bytes` is a config key, and on
-bubble-gum the config is rendered by home-manager, so changing the cache size
+the dev workstation the config is rendered by home-manager, so changing the cache size
 means editing a Nix expression and rebuilding the system.
 
 That makes the one actionable fact on the surface unactionable in practice. A
