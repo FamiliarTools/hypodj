@@ -663,11 +663,50 @@ pub fn switch_at(file: &Path, id: &str, enabled: bool, by: &str) -> Result<Switc
 /// (a test comparing two surfaces byte for byte) passes its own.
 pub fn switch_at_time(file: &Path, id: &str, enabled: bool, by: &str, at: &str) -> Result<Switched, SwitchError> {
     let p = switchable(id)?;
+    // Two surfaces switching different paths at once must keep both: the read, the
+    // change and the write happen under one exclusive lock on the directory.
+    let dir = file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let _lock = DirLock::exclusive(dir).map_err(|e| SwitchError::Io(format!("{} could not be locked ({e})", dir.display())))?;
     let mut c = load(file).map_err(SwitchError::Io)?;
     let before = c.entries.get(id).map(|e| e.enabled);
     c.entries.insert(id.to_string(), Entry { enabled, at: at.to_string(), by: by.to_string() });
     store(file, &c).map_err(|e| SwitchError::Io(format!("{} ({e})", file.display())))?;
     Ok(Switched { path: p, enabled, changed: before != Some(enabled) })
+}
+
+/// An advisory exclusive `flock(2)` on the consent DIRECTORY, held until dropped.
+/// Locking the directory (not a lock file beside the consent file) leaves nothing on
+/// disk, and the kernel releases the lock when the descriptor closes, so a crash
+/// cannot leave it stale. Linux and macOS both lock a directory descriptor.
+struct DirLock {
+    #[cfg(unix)]
+    _dir: std::fs::File,
+}
+
+impl DirLock {
+    fn exclusive(dir: &Path) -> std::io::Result<DirLock> {
+        crate::secret::ensure_private_dir(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let f = std::fs::File::open(dir)?;
+            loop {
+                // SAFETY: a valid open descriptor, owned by `f` for the call.
+                if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                    break;
+                }
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+            Ok(DirLock { _dir: f })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(DirLock {})
+        }
+    }
 }
 
 /// [`switch_at`] on the consent file the environment names.
@@ -994,6 +1033,31 @@ mod tests {
         // No temp file left behind.
         let left: Vec<_> = std::fs::read_dir(f.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(left, [std::ffi::OsString::from(FILE)]);
+    }
+
+    #[test]
+    fn concurrent_switches_of_different_paths_keep_both() {
+        for round in 0..20 {
+            let f = tmp(&format!("race{round}"));
+            let ids = [LISTENBRAINZ, IDENTIFY, CLAUDE, STATIONS, STATION_IDENTITY];
+            let threads: Vec<_> = ids
+                .iter()
+                .map(|id| {
+                    let f = f.clone();
+                    let id = id.to_string();
+                    std::thread::spawn(move || switch_at_time(&f, &id, true, "test", "2026-12-08T00:00:00Z").unwrap())
+                })
+                .collect();
+            for t in threads {
+                t.join().unwrap();
+            }
+            let c = load(&f).unwrap();
+            for id in ids {
+                assert!(c.entries.get(id).is_some_and(|e| e.enabled), "round {round}: lost the switch of {id}");
+            }
+            let left: Vec<_> = std::fs::read_dir(f.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
+            assert_eq!(left, [std::ffi::OsString::from(FILE)], "no lock or temp file may be left");
+        }
     }
 
     #[test]

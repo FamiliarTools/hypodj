@@ -1847,6 +1847,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hypodj-style",
  "keyring",
+ "libc",
  "md-5",
  "reqwest",
  "serde",
