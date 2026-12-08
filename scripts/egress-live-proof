@@ -271,13 +271,17 @@ echo "disable against it: exit 0 (the daemon agrees: off)"
 step "11. the NAS trash door: configured at a fake destination, remove makes exactly one ssh call to it"
 stop_daemon
 DOOR_DEST="music-door@nas.invalid"
+# The test server's library: its password file sits in the server directory, next
+# to music/ (scripts/private-keyring passes only the URL, user and password file).
+LIBDIR=${TEST_NAVIDROME_DIR:-$(dirname "$TEST_NAVIDROME_PASSWORD_FILE")}/music
+[ -d "$LIBDIR" ] || fail "the test library is not at $LIBDIR"
 : >"$TMP/door_key"
 chmod 600 "$TMP/door_key"
 cp "$TMP/daemon.toml" "$TMP/daemon-door.toml"
 cat >>"$TMP/daemon-door.toml" <<EOF
 
 [acquire]
-library_dir = "$TEST_NAVIDROME_DIR/music"
+library_dir = "$LIBDIR"
 
 [acquire.door]
 ssh = "$DOOR_DEST"
