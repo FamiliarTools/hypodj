@@ -76,8 +76,8 @@ pub enum DoorCode {
     Exists,
     Eacces,
     Io,
-    /// Not JSON, not a v1 request, or a date outside the NAS's today plus or
-    /// minus one day.
+    /// Not JSON, a missing or wrong `v`, an unknown op, or a `meta` that is not
+    /// an object. (A bad trash date is `bad_path`.)
     BadRequest,
 }
 
@@ -120,7 +120,7 @@ pub enum TrashError {
     /// The trash holds nothing matching what was named.
     NoMatch(String),
     /// The door answered and refused: nothing was moved.
-    Door { op: Op, code: DoorCode, path: String, date: String, detail: String },
+    Door { op: Op, code: DoorCode, path: String, detail: String },
     /// The door call itself failed (would not start, timed out, closed, answered
     /// garbage). Whether the move happened is unknown.
     DoorFailed(String),
@@ -150,11 +150,16 @@ impl std::fmt::Display for TrashError {
             }
             TrashError::NothingToRestore => write!(f, "the trash is empty - nothing to restore"),
             TrashError::NoMatch(s) => write!(f, "nothing in the trash matches {s}"),
-            TrashError::Door { op, code, path, date, detail } => {
+            TrashError::Door { op, code, path, detail } => {
                 let why = if detail.is_empty() { String::new() } else { format!(" ({detail})") };
                 match (code, op) {
+                    // The door also says bad_path for a trash date outside its today
+                    // plus or minus one day, so its own detail is the reason shown.
+                    (DoorCode::BadPath, _) if !detail.is_empty() => {
+                        write!(f, "refused by the NAS: {detail} ({path}) - nothing was moved")
+                    }
                     (DoorCode::BadPath, _) => {
-                        write!(f, "refused by the NAS: {path} is not a plain library path{why} - nothing was moved")
+                        write!(f, "refused by the NAS: {path} is not a plain library path - nothing was moved")
                     }
                     (DoorCode::Symlink, _) => {
                         write!(f, "refused by the NAS: {path} is behind a symlink{why} - nothing was moved")
@@ -178,7 +183,7 @@ impl std::fmt::Display for TrashError {
                     }
                     (DoorCode::BadRequest, _) => write!(
                         f,
-                        "refused by the NAS door as a bad request{why} - nothing was moved (the date sent was {date}; it must be the NAS's today within a day, so check both clocks)"
+                        "refused by the NAS door as a bad request{why} - nothing was moved (hypodj and the door disagree on the request format)"
                     ),
                     (DoorCode::Io, _) => write!(f, "the NAS door hit an I/O error on {path}{why}"),
                 }
@@ -338,7 +343,7 @@ pub fn parse_reply(reply: &str, stderr: &str, req: &DoorRequest) -> Result<Strin
         DoorReply { ok: true, moved_to: Some(m), .. } if !m.is_empty() => Ok(m),
         DoorReply { ok: false, error: Some(code), detail, .. } => {
             let code = DoorCode::parse(&code).ok_or_else(malformed)?;
-            Err(TrashError::Door { op, code, path: req.path.clone(), date: req.date.clone(), detail: detail.unwrap_or_default() })
+            Err(TrashError::Door { op, code, path: req.path.clone(), detail: detail.unwrap_or_default() })
         }
         _ => Err(malformed()),
     }
@@ -595,19 +600,60 @@ pub fn list(root: &Path) -> Result<Vec<Trashed>, TrashError> {
         let Ok(raw) = fs::read_to_string(ent.path().join(MANIFEST)) else { continue };
         let mut day: Vec<Trashed> = Vec::new();
         for line in raw.lines() {
-            let Ok(entry) = serde_json::from_str::<Entry>(line) else { continue };
-            if check_rel(&entry.original).is_err() {
-                continue;
+            match parse_manifest_line(line) {
+                Some(ManifestLine::Trashed(entry)) => {
+                    day.retain(|t| t.entry.original != entry.original);
+                    day.push(Trashed { date: date.clone(), entry });
+                }
+                // A later restore line hides the entry it names.
+                Some(ManifestLine::Restored(p)) => day.retain(|t| t.entry.original != p),
+                None => {}
             }
-            day.retain(|t| t.entry.original != entry.original);
-            day.push(Trashed { date: date.clone(), entry });
         }
         day.retain(|t| is_regular(&ent.path().join(&t.entry.original)).is_some());
         out.extend(day);
     }
-    let key = |t: &Trashed| DateTime::parse_from_rfc3339(&t.entry.time).ok();
+    let key = |t: &Trashed| parse_time(&t.entry.time);
     out.sort_by(|a, b| key(b).cmp(&key(a)));
     Ok(out)
+}
+
+/// One line of the door's `manifest.jsonl`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestLine {
+    /// `{"path", "trashed_at", "meta": <what hypodj sent, verbatim>}`.
+    Trashed(Entry),
+    /// `{"restored": <path>, "restored_at", "meta"}`.
+    Restored(String),
+}
+
+/// PURE. Read one manifest line as the door writes it. `None` for anything
+/// unreadable or naming a path that is not a plain library path.
+pub fn parse_manifest_line(line: &str) -> Option<ManifestLine> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let str_of = |o: &serde_json::Value, k: &str| o.get(k).and_then(|x| x.as_str()).map(str::to_string);
+    if let Some(p) = str_of(&v, "restored") {
+        return check_rel(&p).is_ok().then_some(ManifestLine::Restored(p));
+    }
+    let original = str_of(&v, "path")?;
+    check_rel(&original).ok()?;
+    let meta = v.get("meta").filter(|m| m.is_object())?;
+    Some(ManifestLine::Trashed(Entry {
+        original,
+        song_id: str_of(meta, "song_id")?,
+        title: str_of(meta, "title").unwrap_or_default(),
+        artist: str_of(meta, "artist"),
+        starred: meta.get("starred").and_then(|x| x.as_bool()).unwrap_or(false),
+        time: str_of(&v, "trashed_at").unwrap_or_default(),
+        origin: str_of(meta, "origin").unwrap_or_default(),
+    }))
+}
+
+/// RFC 3339, or an offset-less ISO 8601 time read as UTC.
+fn parse_time(s: &str) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc3339(s).ok().or_else(|| {
+        chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f").ok().map(|n| n.and_utc().fixed_offset())
+    })
 }
 
 /// Choose what to restore from `items` (newest first, from [`list`]): the newest,
@@ -866,14 +912,14 @@ pub(crate) mod tests {
             parse_reply(&line, "", req).unwrap_err().to_string()
         };
         for (code, req, want) in [
-            ("bad_path", &tr, "refused by the NAS: A/b.flac is not a plain library path (d) - nothing was moved"),
+            ("bad_path", &tr, "refused by the NAS: d (A/b.flac) - nothing was moved"),
             ("symlink", &tr, "refused by the NAS: A/b.flac is behind a symlink (d) - nothing was moved"),
             ("not_found", &tr, "the NAS has no file at A/b.flac (d) - nothing was moved"),
             ("not_found", &rr, "the NAS trash no longer holds A/b.flac (d) - nothing was moved"),
             ("exists", &tr, "refused: A/b.flac is already in today's trash - nothing was moved"),
             ("exists", &rr, "refused: A/b.flac already exists - nothing was moved"),
             ("eacces", &tr, "refused by the NAS: the door has no write access to the folder A (d) - nothing was moved"),
-            ("bad_request", &tr, "refused by the NAS door as a bad request (d) - nothing was moved (the date sent was 2026-12-08; it must be the NAS's today within a day, so check both clocks)"),
+            ("bad_request", &tr, "refused by the NAS door as a bad request (d) - nothing was moved (hypodj and the door disagree on the request format)"),
             ("io", &tr, "the NAS door hit an I/O error on A/b.flac (d)"),
         ] {
             assert_eq!(refused(code, req), want, "{code}");
@@ -916,7 +962,14 @@ pub(crate) mod tests {
         assert!(matches!(door.call(&req).await, Err(TrashError::Door { code: DoorCode::Eacces, .. })));
         let door = fake_door(&dir, "echo '{\"ok\":false,\"error\":\"bad_request\",\"detail\":\"date\"}'", None);
         let e = door.call(&req).await.unwrap_err();
-        assert!(matches!(e, TrashError::Door { code: DoorCode::BadRequest, ref date, .. } if date == "2026-12-08"), "{e:?}");
+        assert!(matches!(e, TrashError::Door { code: DoorCode::BadRequest, .. }), "{e:?}");
+        // A bad trash date is the door's bad_path, and its detail is the line.
+        let door = fake_door(&dir, "echo '{\"ok\":false,\"error\":\"bad_path\",\"detail\":\"trash date must be today\"}'", None);
+        assert_eq!(door.call(&req).await.unwrap_err().to_string(), "refused by the NAS: trash date must be today (A/b.flac) - nothing was moved");
+        assert_eq!(
+            parse_reply("{\"ok\":false,\"error\":\"bad_path\"}", "", &req).unwrap_err().to_string(),
+            "refused by the NAS: A/b.flac is not a plain library path - nothing was moved"
+        );
         let door = fake_door(&dir, "echo 'Welcome to the NAS'", None);
         assert!(matches!(door.call(&req).await, Err(TrashError::DoorFailed(m)) if m.contains("unreadable")));
         let door = fake_door(&dir, "echo 'Permission denied (publickey).' >&2; exit 255", None);
@@ -941,6 +994,26 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A trash line exactly as the door writes it: `meta` is the request's, verbatim.
+    pub(crate) fn door_line(t: &Trashed) -> String {
+        let req = request(Op::Trash, t);
+        serde_json::json!({"path": req.path, "trashed_at": t.entry.time, "meta": req.meta}).to_string()
+    }
+
+    #[test]
+    fn manifest_lines_in_the_doors_format() {
+        let l = r#"{"path":"A/b.flac","trashed_at":"2026-12-08T10:00:00Z","meta":{"song_id":"s","title":"T","artist":"Ar","starred":true,"origin":"nl","time":"x"}}"#;
+        let Some(ManifestLine::Trashed(e)) = parse_manifest_line(l) else { panic!() };
+        assert_eq!((e.original.as_str(), e.song_id.as_str(), e.title.as_str(), e.artist.as_deref(), e.starred, e.origin.as_str(), e.time.as_str()),
+                   ("A/b.flac", "s", "T", Some("Ar"), true, "nl", "2026-12-08T10:00:00Z"));
+        assert_eq!(parse_manifest_line(r#"{"restored":"A/b.flac","restored_at":"t","meta":{}}"#), Some(ManifestLine::Restored("A/b.flac".into())));
+        for bad in ["not json", r#"{"path":"../x","meta":{"song_id":"s"}}"#, r#"{"path":"A/b","meta":"no"}"#, r#"{"path":"A/b","meta":{}}"#] {
+            assert_eq!(parse_manifest_line(bad), None, "{bad}");
+        }
+        assert!(parse_time("2026-12-08T10:00:00Z").is_some());
+        assert!(parse_time("2026-12-08T10:00:00.123456").is_some());
+    }
+
     #[test]
     fn list_reads_the_doors_manifest_and_pick_chooses() {
         let lib = tmp("list");
@@ -952,7 +1025,13 @@ pub(crate) mod tests {
         // What the door writes: one JSON line per removal, plus a line whose file
         // was already restored (listed only while its file is there).
         let (_, gone) = trash_request("Art/Alb/03.flac", &removal("s3", false), at("2026-12-08T12:00:00+00:00")).unwrap();
-        let lines: Vec<String> = [&t1, &t2, &gone].iter().map(|t| serde_json::to_string(&t.entry).unwrap()).collect();
+        let mut lines: Vec<String> = [&t1, &t2, &gone].iter().map(|t| door_line(t)).collect();
+        // A file trashed, restored, and still lying in the trash (a copy) is hidden
+        // by its later restore line.
+        write(&day.join("Art/Alb/04.flac"), b"four");
+        let (_, back) = trash_request("Art/Alb/04.flac", &removal("s4", false), at("2026-12-08T09:00:00+00:00")).unwrap();
+        lines.push(door_line(&back));
+        lines.push(r#"{"restored":"Art/Alb/04.flac","restored_at":"2026-12-08T09:30:00Z","meta":{}}"#.into());
         fs::write(day.join(MANIFEST), lines.join("\n") + "\n").unwrap();
         let items = list(&lib).unwrap();
         assert_eq!(items, vec![t2.clone(), t1.clone()], "newest first");
@@ -978,7 +1057,8 @@ pub(crate) mod tests {
             time: "2026-12-08T10:00:00+00:00".into(),
             origin: "wire".into(),
         };
-        fs::write(day.join(MANIFEST), format!("{}\nnot json\n", serde_json::to_string(&evil).unwrap())).unwrap();
+        let t = Trashed { date: "2026-12-08".into(), entry: evil };
+        fs::write(day.join(MANIFEST), format!("{}\nnot json\n", door_line(&t))).unwrap();
         assert!(list(&lib).unwrap().is_empty());
         let _ = fs::remove_dir_all(&lib);
     }

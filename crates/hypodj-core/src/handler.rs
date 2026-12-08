@@ -26221,7 +26221,7 @@ mod tests {
         std::fs::write(day.join("y.flac"), b"y").unwrap();
         std::fs::write(
             lib.join(".trash/2026-12-08/manifest.jsonl"),
-            r#"{"original":"B/y.flac","song_id":"sy","title":"Y","artist":null,"starred":false,"time":"2026-12-08T10:00:00+00:00","origin":"wire"}"#,
+            r#"{"path":"B/y.flac","trashed_at":"2026-12-08T10:00:00Z","meta":{"song_id":"sy","title":"Y","artist":null,"starred":false,"origin":"wire","time":"2026-12-08T10:00:00+00:00"}}"#,
         )
         .unwrap();
         let door_dir = lib.with_extension("door");
@@ -26380,10 +26380,11 @@ mod tests {
 
         let refusals = [
             ("echo '{\"ok\":false,\"error\":\"eacces\",\"detail\":\"EACCES\"}'", "no write access to the folder Thomas - Ecume"),
-            ("echo '{\"ok\":false,\"error\":\"bad_request\",\"detail\":\"date out of range\"}'", "bad request (date out of range)"),
+            ("echo '{\"ok\":false,\"error\":\"bad_request\",\"detail\":\"unknown op\"}'", "bad request (unknown op)"),
             ("echo '{\"ok\":false,\"error\":\"exists\"}'", "already in today's trash"),
             ("echo '{\"ok\":false,\"error\":\"symlink\"}'", "behind a symlink"),
             ("echo '{\"ok\":false,\"error\":\"bad_path\"}'", "not a plain library path"),
+            ("echo '{\"ok\":false,\"error\":\"bad_path\",\"detail\":\"trash date must be today\"}'", "trash date must be today"),
             ("echo '{\"ok\":false,\"error\":\"not_found\"}'", "the NAS has no file at"),
             ("echo '{\"ok\":false,\"error\":\"io\",\"detail\":\"EIO\"}'", "I/O error"),
             ("echo 'Welcome!'", "unreadable"),
@@ -26394,7 +26395,7 @@ mod tests {
             let r = h.handle(remove()).await;
             let MpdResponse::Ack { message, .. } = r else { panic!("{body}: {r:?}") };
             assert!(message.contains(want), "{body}: {message}");
-            assert!(message.contains("Thomas - Ecume/01 - Ether.flac") || n >= 7 || message.contains("folder Thomas - Ecume") || message.contains("date sent"), "{message}");
+            assert!(message.contains("Thomas - Ecume/01 - Ether.flac") || n >= 7 || message.contains("folder Thomas - Ecume") || message.contains("bad request"), "{message}");
             assert_eq!((calls(&seen, "unstar"), calls(&seen, "star")), (n + 1, n + 1), "{body}: unstarred then re-starred");
             assert_eq!(calls(&seen, "startScan"), 0, "{body}: no rescan");
             assert_eq!(h.library_moves(), 0);
@@ -26439,7 +26440,7 @@ mod tests {
         std::fs::write(lib.join(".trash/2026-12-08/B/y.flac"), b"old").unwrap();
         std::fs::write(
             lib.join(".trash/2026-12-08/manifest.jsonl"),
-            r#"{"original":"B/y.flac","song_id":"sy","title":"Y","artist":"Z","starred":false,"time":"2026-12-08T10:00:00+00:00","origin":"wire"}"#,
+            r#"{"path":"B/y.flac","trashed_at":"2026-12-08T10:00:00Z","meta":{"song_id":"sy","title":"Y","artist":"Z","starred":false,"origin":"wire","time":"2026-12-08T10:00:00+00:00"}}"#,
         )
         .unwrap();
         // A library but no door: list works (read-only), restore says what to set.
