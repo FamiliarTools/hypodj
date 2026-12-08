@@ -632,6 +632,10 @@ fn sites(text: &str) -> BTreeMap<String, usize> {
         }
     }
     for at in find_all(&code, "get(") {
+        // A method call (`map.get(k)`, `client\n    .get(url)`) is not the free function.
+        if code[..at].trim_end().ends_with('.') {
+            continue;
+        }
         let fulls: Vec<String> = resolve(&uses, &path_before(&code, at), "get").into_iter().map(&canon).collect();
         if fulls.iter().any(|f| f == "reqwest::get" || f == "reqwest::blocking::get") {
             add("reqwest::get".into());
@@ -1009,6 +1013,14 @@ fn a_reqwest_client_is_seen_through_its_import() {
     ] {
         assert_eq!(keys(src).get(key), Some(&1), "{src}: {:?}", keys(src));
         assert!(!planted(src).is_empty(), "{src}");
+    }
+    // A `.get(` method call is not `reqwest::get`, even where that is imported.
+    for src in [
+        "use reqwest::*;\nfn f(m: &HashMap<u8, u8>) { m.get(&1); }",
+        "use reqwest::blocking::get;\nfn f(v: &[u8]) { v.get(0); }",
+        "use reqwest::*;\nfn f(c: &Client) { c\n    .get(u); }",
+    ] {
+        assert!(!keys(src).contains_key("reqwest::get"), "{src}: {:?}", keys(src));
     }
     // Another crate's Client is not reqwest's, through a glob or an alias either.
     assert!(keys("use opensub::Client;\nfn f() { Client::new(); }").is_empty());
