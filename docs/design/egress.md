@@ -89,21 +89,26 @@ masked out, so a doc comment neither counts nor hides anything) and every
 `Cargo.toml` and `Cargo.lock`. Each finding must be in its allow-list with the
 file, the exact count, a catalogue id or `local` / `test`, and a one-line reason;
 a third-party entry must also call its gate. A new site, or one more in a listed
-file, fails the test until it is reviewed. It finds:
+file, fails the test until it is reviewed. Names are resolved within one file,
+through its `use` statements (plain, renamed, grouped, glob `::*`, and a crate
+rename `use reqwest as rq;`) and its `type Name = path;` aliases, chains
+included. It finds:
 
 - every process spawn, `Command::new(..)` from `std::process` or
   `tokio::process`, written as `Command::new`, `process::Command::new`,
-  `std::process::Command::new`, or through a renamed or grouped import (`use
-  std::process::Command as Proc;`), whose program is not a literal on the guard's
+  `std::process::Command::new`, or through a renamed, grouped or glob import
+  (`use std::process::Command as Proc;`) or a `type` alias, whose program is not
+  a literal on the guard's
   local-tool list: a program held in a variable or read from config or the
   environment (the trash door's `argv[0]`, `[mpris] raise_command`,
   `HYPODJ_TERMINAL`), a shell (`sh -c`), a networked tool (`claude`, `songrec`,
   `ssh`, `xdg-open`, ...), or any literal it does not know;
 - every reqwest client construction (`Client::new`, `Client::builder`,
   `Client::default`, `ClientBuilder::new`, `reqwest::get`) written as a full path
-  or reached through any import or rename (`use reqwest::Client;`, `use
-  reqwest::blocking::Client;`, `use reqwest::{self, Client as Http};`, `use reqwest
-  as rq;`, `use reqwest::blocking;`);
+  or reached through an import or alias in the same file (`use reqwest::Client;`,
+  `use reqwest::blocking::Client;`, `use reqwest::{self, Client as Http};`, `use
+  reqwest as rq;`, `use reqwest::blocking;`, `use reqwest::*;`, `use
+  reqwest::blocking::*;`, `type Http = reqwest::Client;`);
 - every code reference to another network client crate (`ureq`, `hyper`,
   `hyper-util`, `isahc`, `surf`, `attohttpc`, `curl`, `tungstenite` and its
   async forms, `h2`, `h3`, `quinn`, `tonic`, `socket2`, the DNS resolvers,
@@ -128,9 +133,14 @@ What a source scan CANNOT see, and so the guard does not claim:
 
 - whether a listed bind or connect stays on loopback (its reason says so, review
   checks it, the live proof observes it);
-- a spawn written in a form it does not recognise as one: a `type` alias of
-  `Command`, a macro that expands to one, a program reached by a path the scan
-  does not resolve, `Command::new` passed as a function rather than called;
+- a name that comes from another file: a `pub use` re-export or a `type` alias
+  defined in another module (`crate::net::Http::new()`), or `Self::new()` inside
+  an impl on such a type;
+- a crate renamed in `Cargo.toml` (`http = { package = "reqwest" }`, then
+  `http::Client::new()`): the dependency check fails on the edge, but the code
+  scan does not see the call;
+- a macro that expands to a spawn or a client, and `Command::new` passed as a
+  function rather than called;
 - a URL handed to mpv or ffmpeg, by a person or by the code (mpv opens what it is given, and may ask
   `yt-dlp` to resolve it);
 - what a spawned tool, or a dependency, does inside itself beyond the crates on

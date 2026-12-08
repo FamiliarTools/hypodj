@@ -202,17 +202,20 @@ Hard-won from the player/fade work; they apply to all player/state code:
   changes nothing). `crates/hypodj-setup/tests/egress_guard.rs` reads CODE only
   (comments and strings masked) and fails until each of these is in its
   allow-list with file, exact count, a catalogue id or `local`/`test`, and a
-  reason: every `Command::new` (std or tokio, any path or renamed import) whose
+  reason (names resolved within one file through `use`, including renames,
+  groups and globs, and `type` aliases): every `Command::new` (std or tokio) whose
   program is not a literal on its local-tool list (a computed program, config's
   `argv[0]`, a shell, a networked or unknown tool); every reqwest client
-  construction, full path or through any `use`/rename; any reference to another
+  construction, full path or through an import or alias; any reference to another
   network client crate; every `TcpStream::connect`, `TcpListener::bind`,
   `UdpSocket`, `tokio::net`, DNS lookup and raw `libc` socket or exec. It also
   fails on a new `Cargo.toml` edge to a network client crate, or a new workspace
   crate reaching one through `Cargo.lock`. A third-party entry must call its
   gate. It CANNOT see: whether a listed bind or connect stays on loopback (the
-  reason says so, review checks it), a spawn it does not recognise as one (a
-  `type` alias of `Command`, a macro, `Command::new` passed as a function), URLs
+  reason says so, review checks it), a name from another file (a `pub use`
+  re-export or `type` alias in another module, `Self::new` on one), a crate
+  renamed in `Cargo.toml` (the edge is caught, the call is not), a macro,
+  `Command::new` passed as a function, URLs
   handed to mpv or ffmpeg by a person or by the code,
   what a spawned tool or a dependency does internally, and code loaded at run
   time. `scripts/egress-live-proof` (a loopback-only network namespace plus

@@ -1,12 +1,16 @@
 //! THE EGRESS GUARD: a new outbound path cannot land without being catalogued.
 //!
 //! What this test ENFORCES, over the CODE (comments and string contents are masked
-//! out) of every `crates/*/src/**/*.rs`, and over every `Cargo.toml` and `Cargo.lock`:
+//! out) of every `crates/*/src/**/*.rs`, and over every `Cargo.toml` and `Cargo.lock`.
+//! Names are resolved WITHIN ONE FILE through its `use` statements (plain,
+//! renamed, grouped, glob `::*`, and a crate rename `use reqwest as rq;`) and its
+//! `type Name = path;` aliases (chains included):
 //!
 //! - every process spawn, `Command::new(..)` from `std::process` or `tokio::process`
 //!   in any spelling (`Command::new`, `process::Command::new`,
 //!   `std::process::Command::new`, a renamed import such as `use std::process::Command
-//!   as Proc;` then `Proc::new`, inside a grouped `use`): one whose program is NOT a
+//!   as Proc;` then `Proc::new`, inside a grouped `use`, `type Proc =
+//!   std::process::Command;`): one whose program is NOT a
 //!   string literal (held in a variable, read from config or the environment, the
 //!   trash door's `argv[0]`), one that runs a shell (`sh -c`), and one that names a
 //!   networked tool (`claude`, `songrec`, `ssh`, `curl`, `xdg-open`, ...) must be in
@@ -17,7 +21,9 @@
 //!   `Client::default`, `ClientBuilder::new`, `reqwest::get`) whether written as a
 //!   full path or through an import (`use reqwest::Client;`, `use
 //!   reqwest::blocking::Client;`, `use reqwest::{self, Client as Http};`, `use reqwest
-//!   as rq;`, `use reqwest::blocking;` then `blocking::Client::new`);
+//!   as rq;`, `use reqwest::blocking;` then `blocking::Client::new`, `use
+//!   reqwest::*;` or `use reqwest::blocking::*;` then `Client::builder`) or a `type`
+//!   alias (`type Http = reqwest::Client;` then `Http::new`);
 //! - every code reference to another HTTP, socket or RPC client crate
 //!   ([`NET_CRATES`]: `ureq::`, `hyper::`, `tonic::`, ...);
 //! - every socket site: `TcpStream::connect` (and `connect_timeout`),
@@ -37,10 +43,13 @@
 //!
 //! What it CANNOT see (the network-namespace proof `scripts/egress-live-proof` is
 //! the second line of defence for these): whether a listed bind or connect really
-//! stays on loopback (that is the reason text, checked by review), a program name
-//! that reaches a spawn through a path this scan does not recognise as a spawn (a
-//! `type` alias of `Command`, a macro that expands to one, a glob import that
-//! renames, `Command::new` passed as a function rather than called), a URL
+//! stays on loopback (that is the reason text, checked by review), a name that
+//! comes from ANOTHER file (a `pub use` re-export or a `type` alias defined in
+//! another module, used as `crate::net::Http::new()`, or `Self::new()` inside an
+//! impl on such a type), a crate renamed in `Cargo.toml` (`http = { package =
+//! "reqwest" }` then `http::Client::new()`: the dependency check sees the edge, the
+//! code scan does not see the call), a macro that expands to a spawn or a client,
+//! `Command::new` passed as a function rather than called, a URL
 //! handed to mpv or ffmpeg, by a person or by the code,
 //! what a spawned tool itself does once started, code loaded at run time (a
 //! dynamic library, an mpv script, a model), and what a dependency does inside
@@ -485,16 +494,55 @@ fn path_before(code: &str, at: usize) -> Vec<String> {
     segs
 }
 
-/// Resolve the full path of `written` (segments then `name`) through the file's
-/// `use` map: the first segment (or the bare name) may be an imported alias.
-fn resolve(uses: &[(String, String)], written: &[String], name: &str) -> String {
+/// Every full path `written` (segments then `name`) may stand for, through the
+/// file's `use` map: the first segment (or the bare name) may be an imported
+/// alias, a `type` alias, or a name a glob import (`use reqwest::*;`) brings in.
+/// The literal path itself is always a candidate.
+fn resolve(uses: &[(String, String)], written: &[String], name: &str) -> Vec<String> {
     let mut segs: Vec<String> = written.to_vec();
     segs.push(name.to_string());
     let first = segs[0].clone();
-    let head = uses.iter().find(|(_, local)| *local == first).map(|(full, _)| full.clone()).unwrap_or(first);
-    let mut out = vec![head];
-    out.extend(segs.into_iter().skip(1));
-    out.join("::")
+    let rest: Vec<String> = segs.into_iter().skip(1).collect();
+    let with = |head: String| std::iter::once(head).chain(rest.iter().cloned()).collect::<Vec<_>>().join("::");
+    // A name may have several candidates (an alias of a glob-imported name).
+    let mut out: Vec<String> = uses.iter().filter(|(_, local)| *local == first).map(|(full, _)| with(full.clone())).collect();
+    if out.is_empty() {
+        out.push(with(first.clone()));
+        for (full, local) in uses {
+            if local == "*" {
+                if let Some(prefix) = full.strip_suffix("::*") {
+                    out.push(with(format!("{prefix}::{first}")));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Every `type Name = path;` in `code`, as (full path, local name), the path
+/// resolved through `uses` (and through earlier aliases, so a chain resolves).
+fn type_aliases(code: &str, uses: &[(String, String)]) -> Vec<(String, String)> {
+    let b = code.as_bytes();
+    let mut known: Vec<(String, String)> = uses.to_vec();
+    let mut out = Vec::new();
+    for at in find_all(code, "type ") {
+        let Some(end) = code[at..].find(';') else { continue };
+        let stmt = &code[at + 5..at + end];
+        let Some((lhs, rhs)) = stmt.split_once('=') else { continue };
+        let name: String = lhs.trim().chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        let path = rhs.trim().trim_start_matches("::");
+        let simple = !name.is_empty() && !path.is_empty() && path.split("::").all(|s| !s.is_empty() && s.bytes().all(is_ident));
+        if !simple || prev_ident(b, at) {
+            continue;
+        }
+        let mut segs: Vec<String> = path.split("::").map(str::to_string).collect();
+        let last = segs.pop().unwrap();
+        for full in resolve(&known, &segs, &last) {
+            known.push((full.clone(), name.clone()));
+            out.push((full, name.clone()));
+        }
+    }
+    out
 }
 
 /// Every code occurrence of `needle` at an identifier boundary (not preceded by an
@@ -519,7 +567,9 @@ fn local_names(uses: &[(String, String)], fulls: &[&str]) -> BTreeSet<String> {
 /// The guard's findings for one file's text: key to count.
 fn sites(text: &str) -> BTreeMap<String, usize> {
     let code = code_only(text);
-    let uses = uses(&code);
+    let mut uses = uses(&code);
+    let aliases = type_aliases(&code, &uses);
+    uses.extend(aliases);
     let mut out: BTreeMap<String, usize> = BTreeMap::new();
     let mut add = |k: String| *out.entry(k).or_default() += 1;
 
@@ -562,8 +612,8 @@ fn sites(text: &str) -> BTreeMap<String, usize> {
     for t in &typenames {
         for method in ["new(", "builder(", "default("] {
             for at in find_all(&code, &format!("{t}::{method}")) {
-                let full = canon(resolve(&uses, &path_before(&code, at), t));
-                if reqwest_types.contains(&full.as_str()) {
+                let fulls: Vec<String> = resolve(&uses, &path_before(&code, at), t).into_iter().map(&canon).collect();
+                if let Some(full) = fulls.into_iter().find(|f| reqwest_types.contains(&f.as_str())) {
                     let ty = if full.ends_with("ClientBuilder") { "ClientBuilder" } else { "Client" };
                     let m = method.trim_end_matches('(');
                     add(format!("reqwest {ty}::{m}"));
@@ -572,8 +622,8 @@ fn sites(text: &str) -> BTreeMap<String, usize> {
         }
     }
     for at in find_all(&code, "get(") {
-        let full = canon(resolve(&uses, &path_before(&code, at), "get"));
-        if full == "reqwest::get" || full == "reqwest::blocking::get" {
+        let fulls: Vec<String> = resolve(&uses, &path_before(&code, at), "get").into_iter().map(&canon).collect();
+        if fulls.iter().any(|f| f == "reqwest::get" || f == "reqwest::blocking::get") {
             add("reqwest::get".into());
         }
     }
@@ -877,6 +927,9 @@ fn a_computed_program_is_seen_in_every_spelling() {
         "use std::process::Command;\nfn f(p: &str) { Command::new(p).spawn(); }",
         "use tokio::process::Command as Proc;\nfn f(p: &str) { Proc::new(p).spawn(); }",
         "use std::{io, process::{Command as Run, Stdio}};\nfn f(p: &str) { Run::new(p).stdin(Stdio::null()); }",
+        "use std::process::*;\nfn f(p: &str) { Command::new(p).spawn(); }",
+        "type Proc = tokio::process::Command;\nfn f(p: &str) { Proc::new(p).spawn(); }",
+        "use std::process::Command;\ntype Proc = Command;\nfn f(p: &str) { Proc::new(p).spawn(); }",
         // The trash door's shape: the program read from config.
         "fn call(&self) { tokio::process::Command::new(&self.argv[0]).args(&self.argv[1..]); }",
         "fn call(c: &Cfg) { std::process::Command::new(c.program.clone().unwrap_or_else(|| \"ssh\".into())); }",
@@ -921,12 +974,27 @@ fn a_reqwest_client_is_seen_through_its_import() {
         ("use reqwest::ClientBuilder;\nfn f() { ClientBuilder::new(); }", "reqwest ClientBuilder::new"),
         ("fn f() { reqwest::get(u); }", "reqwest::get"),
         ("use reqwest::blocking::get;\nfn f() { get(u); }", "reqwest::get"),
+        // Glob imports.
+        ("use reqwest::*;\nfn f() { Client::builder().build(); }", "reqwest Client::builder"),
+        ("use reqwest::blocking::*;\nfn f() { Client::new(); }", "reqwest Client::new"),
+        ("use reqwest::{blocking::*, Url};\nfn f() { Client::default(); }", "reqwest Client::default"),
+        ("use reqwest::*;\nfn f() { blocking::Client::new(); }", "reqwest Client::new"),
+        ("use reqwest::*;\nfn f() { get(u); }", "reqwest::get"),
+        ("use reqwest as rq;\nuse rq::*;\nfn f() { Client::new(); }", "reqwest Client::new"),
+        // Type aliases, also of an import, of a glob name, and chained.
+        ("type Http = reqwest::Client;\nfn f() { Http::new(); }", "reqwest Client::new"),
+        ("pub type Http = ::reqwest::blocking::Client;\nfn f() { Http::builder(); }", "reqwest Client::builder"),
+        ("use reqwest::Client;\ntype Http = Client;\nfn f() { Http::default(); }", "reqwest Client::default"),
+        ("use reqwest::*;\ntype Http = Client;\nfn f() { Http::new(); }", "reqwest Client::new"),
+        ("type A = reqwest::Client;\ntype B = A;\nfn f() { B::builder(); }", "reqwest Client::builder"),
     ] {
         assert_eq!(keys(src).get(key), Some(&1), "{src}: {:?}", keys(src));
         assert!(!planted(src).is_empty(), "{src}");
     }
-    // Another crate's Client is not reqwest's.
+    // Another crate's Client is not reqwest's, through a glob or an alias either.
     assert!(keys("use opensub::Client;\nfn f() { Client::new(); }").is_empty());
+    assert!(keys("use opensub::*;\nfn f() { Client::new(); }").is_empty());
+    assert!(keys("type Http = opensub::Client;\nfn f() { Http::new(); }").is_empty());
     assert!(keys("fn f() { zbus::Client::new(); }").is_empty());
 }
 
@@ -941,6 +1009,8 @@ fn sockets_dns_and_other_client_crates_are_seen() {
         ("async fn f() { tokio::net::TcpStream::connect(a).await; }", "tokio::net"),
         ("use tokio::{net::UnixStream, io};\nfn f() {}", "tokio::net"),
         ("async fn f() { tokio::net::lookup_host(h).await; }", "lookup_host"),
+        ("use std::net::*;\nfn f() { TcpStream::connect(a); }", "TcpStream::connect"),
+        ("type L = std::net::TcpListener;\nfn f() { L::bind(a); }", "TcpListener::bind"),
         ("fn f() { (h, 80).to_socket_addrs(); }", "to_socket_addrs"),
         ("fn f() { ureq::get(u).call(); }", "uses ureq"),
         ("use hyper_util::client::legacy::Client;\nfn f() {}", "uses hyper-util"),
