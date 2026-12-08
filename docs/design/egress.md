@@ -169,6 +169,18 @@ by default. Where they do not (a daemon under another account, as the NixOS
 system-service flavour with `DynamicUser`, or a different `XDG_CONFIG_HOME`),
 `djc egress` shows the daemon's own `file`.
 
+### The NixOS system service
+
+The NixOS system service runs with `DynamicUser` and `ProtectHome=true`, so it
+cannot read any person's file. The module gives it a consent file of its own,
+`/var/lib/hypodj/egress/egress.toml` (`HYPODJ_EGRESS_DIR`), rendered from the
+options `services.hypodj.egress.<id>` (`listenbrainz`, `identify`, `stations`,
+`station-identity`) and copied in at every start. Only paths set to `true` are
+listed, so the old `similar.listenbrainz` opt-in still counts. On that
+deployment the configuration is the one place that decides: a switch made with
+`djc egress` writes the person's own file, does not reach that daemon, and exits
+5 saying so. The Home-Manager user service reads the person's own file as usual.
+
 After every switch, each surface runs the same check against the running daemon's
 view (`egress::check_daemon`) and shows the same notes:
 

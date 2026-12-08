@@ -145,6 +145,29 @@ let
   # about the playing song leaves the machine.
   similarEnv = lib.optional cfg.similar.listenbrainz "HYPODJ_SIMILAR_ON=listenbrainz";
 
+  # egress: the NixOS system service runs with DynamicUser and ProtectHome, so it
+  # cannot read any person's ~/.config/hypodj/egress.toml. Its consent file lives
+  # in its own StateDirectory, rendered here from `egress.<id>` options and copied
+  # in at every start (the configuration is the one place that decides it there).
+  egressIds = [ "listenbrainz" "identify" "stations" "station-identity" ];
+  egressText = (''
+    # Managed by the NixOS module (services.hypodj.egress.<id>). Do not edit: the
+    # next start of the service copies this file over it.
+    schema = "hypodj.egress.v1"
+  '' + lib.concatMapStrings (id: ''
+
+    [path.${id}]
+    enabled = ${lib.boolToString cfg.egress.${id}}
+    at = "1970-01-01T00:00:00Z"
+    by = "nixos"
+  '') (lib.filter (id: cfg.egress.${id}) egressIds));
+  egressFile = pkgs.writeText "hypodj-egress.toml" egressText;
+  egressEnv = lib.optional isNixos "HYPODJ_EGRESS_DIR=/var/lib/hypodj/egress";
+  egressInstall = "${pkgs.runtimeShell} -c ${lib.escapeShellArg ''
+    install -d -m 0700 /var/lib/hypodj/egress
+    install -m 0600 ${egressFile} /var/lib/hypodj/egress/egress.toml
+  ''}";
+
   # ---- NixOS systemd.services.hypodj ----
   nixosService = {
     description = "hypodj MPD-to-OpenSubsonic daemon";
@@ -159,8 +182,8 @@ let
 
     serviceConfig = {
       # Foreground long-running process; no sd_notify -> Type=simple (default).
-      Environment = [ audioEnv ] ++ similarEnv;
-      ExecStartPre = execStartPre;
+      Environment = [ audioEnv ] ++ similarEnv ++ egressEnv;
+      ExecStartPre = [ execStartPre ] ++ lib.optional isNixos egressInstall;
       ExecStart = "${pkgs.runtimeShell} -c ${lib.escapeShellArg execStart}";
 
       RuntimeDirectory = "hypodj";
@@ -467,6 +490,20 @@ in
         HTTPS, and the answer is cached under the state directory.
       '';
     };
+
+    egress = lib.genAttrs egressIds (id: mkOption {
+      type = types.bool;
+      default = false;
+      example = true;
+      description = ''
+        NixOS system service only: turn on the third-party path `${id}` for the
+        daemon (see docs/design/egress.md). The system service runs with
+        DynamicUser and ProtectHome, so it cannot read a person's consent file;
+        this option renders its own, in the service's state directory, and the
+        configuration is the one place that decides it. OFF by default. Ignored
+        by the Home-Manager user service, which reads the person's own file.
+      '';
+    });
 
     searchProvider = {
       enable = mkEnableOption ''
@@ -882,4 +919,5 @@ in
     }
   ))
   ];
+
 }
