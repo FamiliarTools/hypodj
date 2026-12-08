@@ -30,10 +30,6 @@ pub const FILE: &str = "egress.toml";
 /// Overrides the directory the consent file lives in (tests, live proofs).
 pub const DIR_ENV: &str = "HYPODJ_EGRESS_DIR";
 
-/// Pins the timestamp written into the consent file (RFC 3339). A test hook, so two
-/// surfaces driven through the same sequence can be compared byte for byte.
-pub const NOW_ENV: &str = "HYPODJ_EGRESS_NOW";
-
 /// The catalogue id of each third-party path, for the gate call sites.
 pub const LISTENBRAINZ: &str = "listenbrainz";
 pub const IDENTIFY: &str = "identify";
@@ -619,11 +615,8 @@ pub fn armed(p: &PathInfo, enabled: bool) -> Spoken {
     }
 }
 
-/// The current time, RFC 3339 UTC to the second (or [`NOW_ENV`] when set).
+/// The current time, RFC 3339 UTC to the second.
 pub fn now_rfc3339() -> String {
-    if let Some(v) = std::env::var(NOW_ENV).ok().filter(|v| !v.trim().is_empty()) {
-        return v;
-    }
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -663,10 +656,16 @@ pub struct Switched {
 /// write every surface calls. Turning on must be preceded by the [`echo`] and a yes;
 /// that is the surface's job, and `djc` enforces it with `--yes`.
 pub fn switch_at(file: &Path, id: &str, enabled: bool, by: &str) -> Result<Switched, SwitchError> {
+    switch_at_time(file, id, enabled, by, &now_rfc3339())
+}
+
+/// [`switch_at`] with the timestamp given (RFC 3339): a surface with a pinned clock
+/// (a test comparing two surfaces byte for byte) passes its own.
+pub fn switch_at_time(file: &Path, id: &str, enabled: bool, by: &str, at: &str) -> Result<Switched, SwitchError> {
     let p = switchable(id)?;
     let mut c = load(file).map_err(SwitchError::Io)?;
     let before = c.entries.get(id).map(|e| e.enabled);
-    c.entries.insert(id.to_string(), Entry { enabled, at: now_rfc3339(), by: by.to_string() });
+    c.entries.insert(id.to_string(), Entry { enabled, at: at.to_string(), by: by.to_string() });
     store(file, &c).map_err(|e| SwitchError::Io(format!("{} ({e})", file.display())))?;
     Ok(Switched { path: p, enabled, changed: before != Some(enabled) })
 }

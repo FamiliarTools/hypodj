@@ -116,6 +116,8 @@ pub struct Io<'a> {
     pub daemon: &'a dyn Fn() -> Option<Vec<(String, String)>>,
     /// The consent file this front reads and writes.
     pub gatekeeper: egress::Gatekeeper,
+    /// A pinned timestamp for what this front writes (tests); `None` is the clock.
+    pub now: Option<String>,
 }
 
 /// The real entry point.
@@ -136,7 +138,7 @@ pub fn main(args: &[String]) -> i32 {
         let ct = std::env::var("COLORTERM").ok();
         Ansi::from_env(std::io::IsTerminal::is_terminal(&std::io::stdout()), no.as_deref(), ct.as_deref())
     };
-    let mut io = Io { out: &mut stdout, ansi, daemon: &daemon, gatekeeper: egress::Gatekeeper::from_env() };
+    let mut io = Io { out: &mut stdout, ansi, daemon: &daemon, gatekeeper: egress::Gatekeeper::from_env(), now: None };
     run(args, &mut io)
 }
 
@@ -228,7 +230,8 @@ fn switch(io: &mut Io, id: &str, enable: bool, yes: bool, json: bool) -> i32 {
             return EXIT_FILE;
         }
     };
-    match egress::switch_at(&file, p.id, enable, SURFACE) {
+    let at = io.now.clone().unwrap_or_else(egress::now_rfc3339);
+    match egress::switch_at_time(&file, p.id, enable, SURFACE, &at) {
         Ok(done) => {
             let armed = egress::armed(p, done.enabled);
             if json {
@@ -300,7 +303,7 @@ mod tests {
         let mut out = Vec::new();
         let none = || None;
         let code = {
-            let mut io = Io { out: &mut out, ansi: Ansi::off(), daemon: &none, gatekeeper: egress::Gatekeeper::at(file) };
+            let mut io = Io { out: &mut out, ansi: Ansi::off(), daemon: &none, gatekeeper: egress::Gatekeeper::at(file), now: None };
             run(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &mut io)
         };
         (code, String::from_utf8(out).unwrap())
@@ -356,7 +359,7 @@ mod tests {
         let mut out = Vec::new();
         let daemon = move || Some(pairs.clone());
         {
-            let mut io = Io { out: &mut out, ansi: Ansi::off(), daemon: &daemon, gatekeeper: egress::Gatekeeper::at(&f) };
+            let mut io = Io { out: &mut out, ansi: Ansi::off(), daemon: &daemon, gatekeeper: egress::Gatekeeper::at(&f), now: None };
             assert_eq!(run(&[], &mut io), EXIT_OK);
         }
         let out = String::from_utf8(out).unwrap();
@@ -371,7 +374,7 @@ mod tests {
         let daemon = move || Some(pairs.clone());
         let mut out = Vec::new();
         let code = {
-            let mut io = Io { out: &mut out, ansi: Ansi::off(), daemon: &daemon, gatekeeper: egress::Gatekeeper::at(&f) };
+            let mut io = Io { out: &mut out, ansi: Ansi::off(), daemon: &daemon, gatekeeper: egress::Gatekeeper::at(&f), now: None };
             run(&["enable".into(), "claude".into(), "--yes".into()], &mut io)
         };
         assert_eq!(code, EXIT_DAEMON_ELSEWHERE);

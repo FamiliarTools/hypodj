@@ -1185,6 +1185,8 @@ pub struct TuiState {
     /// The consent file this front reads and writes (the environment's; a test
     /// points it at a throwaway one).
     pub egress_gk: hypodj_setup::egress::Gatekeeper,
+    /// A pinned timestamp for what this front writes (tests); `None` is the clock.
+    pub egress_now: Option<String>,
     /// In the Arcs panel: what `arc play` takes for the row keyed `1`..=`9` (a saved
     /// arc's name, or a recent session's number), in key order.
     pub arc_targets: Vec<String>,
@@ -1341,6 +1343,7 @@ impl Default for TuiState {
             egress_ask: None,
             egress_asked: std::collections::HashSet::new(),
             egress_gk: hypodj_setup::egress::Gatekeeper::from_env(),
+            egress_now: None,
             arc_targets: Vec::new(),
             undo_offer: None,
             term_bg: crate::album_color::TermBg::dark_default(),

@@ -570,7 +570,10 @@ fn egress_switch(
     use hypodj_setup::egress;
     let gk = state.egress_gk.clone();
     let done = match gk.file.as_deref() {
-        Some(f) => egress::switch_at(f, id, enable, egress::BY_DJ_GUI),
+        Some(f) => {
+            let at = state.egress_now.clone().unwrap_or_else(egress::now_rfc3339);
+            egress::switch_at_time(f, id, enable, egress::BY_DJ_GUI, &at)
+        }
         None => Err(egress::SwitchError::Io("no config directory (set HOME or HYPODJ_EGRESS_DIR)".into())),
     };
     let done = match done {
@@ -1644,7 +1647,7 @@ mod tests {
     /// in `by` is set aside) and the same `djc egress --json`.
     #[test]
     fn djc_and_dj_gui_write_the_same_consent() {
-        std::env::set_var(hypodj_setup::egress::NOW_ENV, "2026-12-07T12:00:00Z");
+        const AT: &str = "2026-12-07T12:00:00Z";
         let (a, b) = (egress_tmp("parity-djc"), egress_tmp("parity-gui"));
         let djc = |args: &[&str]| -> (i32, String) {
             let mut out = Vec::new();
@@ -1655,6 +1658,7 @@ mod tests {
                     ansi: hypodj_style::Ansi::off(),
                     daemon: &none,
                     gatekeeper: hypodj_setup::egress::Gatekeeper::at(&a),
+                    now: Some(AT.to_string()),
                 };
                 hypodj_cli::egress::run(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &mut io)
             };
@@ -1669,6 +1673,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel::<Req>();
         let (cc, _cc_rx) = mpsc::channel::<Req>();
         let mut st = gui_state(&b);
+        st.egress_now = Some(AT.to_string());
         for k in ['E', '1', 'n', 'E', '1', 'y', '4', 'y', '1'] {
             press(&mut st, &tx, &cc, k);
         }
@@ -1697,6 +1702,7 @@ mod tests {
                     ansi: hypodj_style::Ansi::off(),
                     daemon: &none,
                     gatekeeper: hypodj_setup::egress::Gatekeeper::at(&b),
+                    now: Some(AT.to_string()),
                 };
                 hypodj_cli::egress::run(&["--json".to_string()], &mut io)
             };
