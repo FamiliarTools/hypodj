@@ -796,6 +796,15 @@ enum IcyTransition {
 /// Drop the split recognition tags from an overlay. They described the track the
 /// recognizer named; once the station's own line moves (or is retracted) they would put
 /// a stale artist beside a fresh line - or beside no line at all.
+/// Drop a recognized cover latched to `queue_id`: it named the recognized track, and the
+/// tags it sat beside were just cleared, so keeping it would put one track's artwork
+/// beside another's title.
+fn retire_recognized_cover(st: &mut State, queue_id: QueueId) {
+    if st.recognized_cover.as_ref().is_some_and(|(q, _)| *q == queue_id) {
+        st.recognized_cover = None;
+    }
+}
+
 fn clear_recognized_tags(meta: &mut StreamMeta) {
     meta.artist = None;
     meta.track_title = None;
@@ -873,6 +882,7 @@ fn apply_icy_stream_meta(
         if let (Some(old), Some(TitleSource::Icy)) = (old_title, old_source) {
             meta.title = None;
             clear_recognized_tags(&mut meta);
+            retire_recognized_cover(st, queue_id);
             st.prev_icy = Some((
                 queue_id,
                 RetiredTitle {
@@ -923,6 +933,7 @@ fn apply_icy_stream_meta(
     }
     meta.title = Some(raw.clone());
     clear_recognized_tags(&mut meta);
+    retire_recognized_cover(st, queue_id);
     st.stream_meta = Some((queue_id, meta));
     st.stream_title_since =
         Some((queue_id, TitleStamp { since: now, source: TitleSource::Icy, pos }));
@@ -8018,10 +8029,8 @@ impl HypodjHandler {
     /// (task g96g064). One write and one `notify_change`, so a client can never observe
     /// a fresh cover beside stale tags.
     ///
-    /// `cover_url = None` LEAVES any existing recognized cover (the previous
-    /// `set_recognized_cover` semantics, unchanged). `library` is written
-    /// UNCONDITIONALLY, including `None`: a new recognition on the same stream must
-    /// RETIRE the previous track's match rather than keep serving its album art beside
+    /// `cover_url` and `library` are BOTH written UNCONDITIONALLY, including `None`: a
+    /// new recognition on the same stream must RETIRE the previous track's cover and match rather than keep serving its album art beside
     /// the new track's tags. Same lock discipline as its siblings - the std lock is held
     /// only for the field writes and dropped BEFORE `notify_change`, never across an
     /// await; mutated through `&self` interior mutability.
@@ -8051,9 +8060,11 @@ impl HypodjHandler {
                     pos: Some(elapsed),
                 },
             ));
-            if let Some(url) = cover_url {
-                st.recognized_cover = Some((queue_id, url));
-            }
+            // WRITTEN UNCONDITIONALLY, like the library match below: a hit is a whole
+            // new track, so a hit without artwork must RETIRE the previous track's cover
+            // rather than keep showing it beside the new tags (the "None leaves" rule this
+            // replaced let one stream mix two tracks on screen).
+            st.recognized_cover = cover_url.map(|url| (queue_id, url));
             // The match is STAMPED with what makes it true: the title it was resolved
             // for and when. Without that stamp the slot outlives its subject on every
             // exit path but a qid change, which is precisely the stale wrong-star.
@@ -27381,6 +27392,92 @@ mod tests {
         );
     }
 
+    async fn current_pairs(h: &HypodjHandler) -> Vec<(String, String)> {
+        match h.handle(MpdCommand::CurrentSong).await {
+            MpdResponse::Pairs(p) => p,
+            other => panic!("expected Pairs, got {other:?}"),
+        }
+    }
+
+    fn np_pair<'a>(cur: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        cur.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_recognized_track_change_never_mixes_two_tracks() {
+        // The REPLAYED NTS 2 sequence from 2026-12-08: a full Movietone hit (cover, album,
+        // date, genre, label), then a Can hit that carries no artwork and no label. Every
+        // per-track field must come from the Can hit alone - a hit is a whole new track,
+        // never a patch on the previous one.
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let qid = QueueId(h.enqueue_stream_for_test(NTS).await);
+        h.play_for_test(0).await;
+        h.set_stream_surface(
+            qid,
+            StreamMeta {
+                title: Some("Movietone - The Crystallisation of Salt At Night".into()),
+                artist: Some("Movietone".into()),
+                track_title: Some("The Crystallisation of Salt At Night".into()),
+                album: Some("Day and Night".into()),
+                date: Some("1997".into()),
+                genre: Some("Alternative".into()),
+                label: Some("Domino".into()),
+                ..Default::default()
+            },
+            Some("https://shazam.example/movietone.jpg".into()),
+            None,
+        );
+        let cur = current_pairs(&h).await;
+        assert_eq!(np_pair(&cur, "Album"), Some("Day and Night"));
+        assert_eq!(np_pair(&cur, "X-CoverArt"), Some("https://shazam.example/movietone.jpg"));
+
+        tokio::time::advance(Duration::from_secs(240)).await;
+        h.set_stream_surface(
+            qid,
+            StreamMeta {
+                title: Some("Can - Oh Yeah".into()),
+                artist: Some("Can".into()),
+                track_title: Some("Oh Yeah".into()),
+                album: Some("Tago Mago (40th Anniversary Edition)".into()),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        let cur = current_pairs(&h).await;
+        assert_eq!(np_pair(&cur, "Title"), Some("Oh Yeah"));
+        assert_eq!(np_pair(&cur, "Artist"), Some("Can"));
+        assert_eq!(np_pair(&cur, "Album"), Some("Tago Mago (40th Anniversary Edition)"));
+        for gone in ["Date", "Genre", "Label", "X-CoverArt"] {
+            assert_eq!(np_pair(&cur, gone), None, "{gone} must not survive from Movietone: {cur:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_icy_title_change_retires_the_recognized_cover_with_its_tags() {
+        // A recognized hit, then the STATION names a new track: the tags were already
+        // cleared on that edge, and the cover that named the old track must go with them.
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let qid = QueueId(h.enqueue_stream_for_test(NTS).await);
+        h.play_for_test(0).await;
+        h.set_stream_surface(
+            qid,
+            StreamMeta {
+                title: Some("A - One".into()),
+                artist: Some("A".into()),
+                album: Some("First".into()),
+                ..Default::default()
+            },
+            Some("https://shazam.example/a.jpg".into()),
+            None,
+        );
+        h.set_stream_meta(qid, Some("Station".into()), Some("B - Two".into()));
+        let cur = current_pairs(&h).await;
+        assert_eq!(np_pair(&cur, "Title"), Some("B - Two"));
+        assert_eq!(np_pair(&cur, "Album"), None, "{cur:?}");
+        assert_eq!(np_pair(&cur, "X-CoverArt"), None, "the old track's cover is retired: {cur:?}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_icy_title_change_retires_the_previous_title_and_restamps_its_age() {
         // Nothing carried the previous title before this, so a press moments after a flip
@@ -28134,8 +28231,15 @@ mod tests {
         };
         let np = crate::recognize::now_playing_title(&track);
         assert_eq!(np.as_deref(), Some("Calvin Harris & Clementine Douglas - Blessings"));
-        h.set_recognized_cover(QueueId(qid), track.cover_url.clone().unwrap());
-        h.set_stream_meta(QueueId(qid), None, np.clone());
+        // The production write: tags and cover in ONE surface. Seeding the title through
+        // the ICY path instead would read as a station track change, which retires the
+        // recognized cover by design.
+        h.set_stream_surface(
+            QueueId(qid),
+            StreamMeta { title: np.clone(), ..Default::default() },
+            track.cover_url.clone(),
+            None,
+        );
 
         let cur = match h.handle(MpdCommand::CurrentSong).await {
             MpdResponse::Pairs(p) => p,
