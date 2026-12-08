@@ -18,13 +18,14 @@ usage: scripts/mir-library-paths [SAMPLE]   (SAMPLE lines printed, default 12)
 env (all required except the music dir; the script exits before any network use if one is missing):
        HYPODJ_URL (the Navidrome base URL), HYPODJ_USER, HYPODJ_PASSWORD_FILE (a file holding the password),
        HYPODJ_SSH_HOST (the music server's ssh host), HYPODJ_MUSIC_DIR (default /mnt/storage/Music)
-exit:  0 when every song resolves, 1 otherwise (the unresolved are listed).
+exit:  0 when every song resolves, 1 otherwise (the unresolved are listed), 2 when a required variable is missing.
 """
 import collections, hashlib, json, os, random, secrets, shlex, subprocess, sys, urllib.parse, urllib.request
 
 missing = [k for k in ("HYPODJ_URL", "HYPODJ_USER", "HYPODJ_PASSWORD_FILE", "HYPODJ_SSH_HOST") if not os.environ.get(k)]
 if missing:
-    sys.exit("set " + ", ".join(missing) + " (see the usage text at the top of this script)")
+    sys.stderr.write("set " + ", ".join(missing) + " (see the usage text at the top of this script)\n")
+    sys.exit(2)
 url = os.environ["HYPODJ_URL"].rstrip("/")
 user = os.environ["HYPODJ_USER"]
 pwf = os.environ["HYPODJ_PASSWORD_FILE"]

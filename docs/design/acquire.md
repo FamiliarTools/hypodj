@@ -397,7 +397,7 @@ Migration from the voice app's gpud units, each step leaving a working system:
 2. **the voice app gains a `manageUnit` option** (default true, so nothing changes for anyone else). Its `gpu_unit` setting becomes configurable.
 3. **Host configuration, one generation:** add the gpud input, a new `home/gpud.nix` with `services.gpud.enable = true`, set the voice app's `manageUnit = false` and `gpu_unit = "gpud.service"`, declare the voice app's guest by hand for now. Two units never bind the same socket path because the switch happens in one activation. Proof: the user manager reports the `MemoryMax` cap on `gpud.slice`, and a voice app job and a hypodj sentence both complete.
 4. **the voice app's module declares its own guest entry** and drops the unit definitions; the hand-written guest in the host configuration is deleted.
-5. **hypodj's module declares its guest entry**; its client prefers `GPUD_SOCKET`, falls back to the legacy path.
+5. **hypodj's module declares its guest entry**; its client reads `HYPODJ_GPU_SOCKET`, else `$XDG_RUNTIME_DIR/gpud/gpud.sock`; the host configuration points `HYPODJ_GPU_SOCKET` at the legacy path until gpud serves the new one.
 6. **gpud drops the legacy `ListenStream`** once both guests ship step 4 and 5, and the voice app's old gpud state directory is removed.
 
 ### 4.5 MTP (gpud track, out of acquire v1)
@@ -587,7 +587,7 @@ gpud as its own package (independent of 1 to 8; can start today):
 
 9. [gpud] **Module with guests, dual socket, own slice and caps** (4.4 step 1).
 10. [voice] **`manageUnit` option** (step 2). [os] **the one-generation switch**: gpud input, `home/gpud.nix`, the voice app pointed at `gpud.service` (step 3).
-11. [voice] guest declaration, unit definitions removed (step 4). [hypodj] guest declaration, `GPUD_SOCKET` (step 5). [gpud] legacy path dropped (step 6).
+11. [voice] guest declaration, unit definitions removed (step 4). [hypodj] guest declaration, `HYPODJ_GPU_SOCKET` (step 5). [gpud] legacy path dropped (step 6).
 12. [gpud] `class` scheduling and `onBattery` policy.
 
 Optional or deferred:
@@ -646,7 +646,7 @@ Only the ones that are his; everything else above is decided, and the executor h
 - Throwaway ed25519 key, `restrict,command="/run/current-system/sw/bin/bash /tmp/acq-stub.sh"` entry in a newly created `~/.ssh/authorized_keys` on the media server (the file did not exist; sshd also reads `/etc/ssh/authorized_keys.d/%u`). The stub reads one line and answers one JSON line, so this times the transport, not the real door (a real door adds jq or Python start, a few hundred ms). Options: `IdentitiesOnly=yes IdentityAgent=none BatchMode=yes`. Both key and entry are removed (see the end of this section).
 - Tailnet (100.80.162.123, direct path, `tailscale ping` 82 ms), 20 submits, one new ssh session each: min 0.946 s, median 1.021 s, p90 1.282 s, max 1.487 s. Under 2 s on every one.
 - Contention matters: the same 20 submits while the 55 MB NFS copy of S2 saturated the uplink gave min 3.400, median 4.832, p90 9.681, max 11.767 s. A submit queued behind a large upload on the same link is slow.
-- LAN: the media server has a LAN address, but this laptop is currently on a different 192.168.1.0/24 (`ping` 100% loss, `No route to host`), so the LAN number cannot be taken from here.
+- LAN: the media server has a LAN address in 192.168.1.0/24, but this laptop is currently on a different 192.168.1.0/24 network (`ping` 100% loss, `No route to host`), so the LAN number cannot be taken from here.
 - ControlMaster (`ControlPersist=20`): first call (setup) 1.816 s, then 20 submits median 0.257 s, p90 0.324 s, max 0.339 s. The falsifier "connection setup dominates" is TRUE on this path (about 0.76 s of the 1.02 s is setup), but the criterion (under 2 s) holds without it.
 - Idle follow, `ServerAliveInterval=15 ServerAliveCountMax=3`: run 1 died at 890 s with `Timeout, server 100.80.162.123 not responding.` (the tailnet path was unreachable for the 45 s window around 21:21:48, during heavy slskd searching). That is also a measured dead-detection time: 45 s, inside the 60 s target. Run 2 (21:30:54 to 22:00:54): one line at start, no traffic for 1800 s, the line `{"state":"done"}` arrived exactly 1800 s later and ssh exited cleanly, so a 30-minute idle follow survives. Keepalives are what make the dead case visible; without them a dead follow would hang silently.
 - Suspend and detect-dead-after-suspend: NOT MEASURED (the laptop was in use and was not suspended).
