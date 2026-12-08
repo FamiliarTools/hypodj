@@ -1016,6 +1016,43 @@ mod tests {
         }
     }
 
+    /// THE AGENT-SURFACE INVARIANT for remove-from-library (`hypodj_core::trash`):
+    /// no tool is named for it, and no source line emits a `restore` wire line or
+    /// a top-level `remove`. The one `remove` this crate speaks is the plan DSL's
+    /// QUEUE removal (`remove id <qid>`), and it only ever travels inside
+    /// `plan add`. Needles built at run time so this text does not match itself.
+    #[test]
+    fn no_tool_reaches_remove_from_library_or_restore() {
+        for t in catalog() {
+            let name = t["name"].as_str().unwrap_or_default().to_ascii_lowercase();
+            for w in ["restore", "trash", "library", "delete", "file"] {
+                assert!(!name.split('_').any(|p| p == w), "tool {name} names {w}");
+            }
+        }
+        let crate_src = [
+            ("tools.rs", include_str!("tools.rs")),
+            ("wire.rs", include_str!("wire.rs")),
+            ("rpc.rs", include_str!("rpc.rs")),
+            ("main.rs", include_str!("main.rs")),
+        ];
+        let restore = ["re", "store"].concat();
+        let remove = ["re", "move "].concat();
+        let plan_remove = format!("{remove}id {{qid}}");
+        for (file, src) in crate_src {
+            let body = src.split("mod tests {").next().unwrap_or(src);
+            for q in ['"', '\'', '`'] {
+                assert!(!body.contains(&format!("{q}{restore}")), "{file} emits a restore wire line");
+                for (i, _) in body.match_indices(&format!("{q}{remove}")) {
+                    let rest = &body[i + 1..];
+                    assert!(rest.starts_with(&plan_remove), "{file} emits a top-level remove: {}", &rest[..rest.len().min(40)]);
+                }
+            }
+        }
+        // And that one queue removal goes through the plan path.
+        let tools = include_str!("tools.rs");
+        assert!(tools.contains(&format!("write_plan(dj, origin, &format!(\"{plan_remove}\"))")));
+    }
+
     #[test]
     fn arc_rows_keep_their_handles_and_the_empty_sentence_is_a_note() {
         let p = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();

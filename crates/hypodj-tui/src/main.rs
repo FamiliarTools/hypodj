@@ -436,6 +436,13 @@ fn update_viz(state: &mut TuiState, workers: &Workers, dt: f64) {
 /// after them (so a held-key burst costs N cheap commands + a single refresh). The
 /// confirm/cancel handshake is applied to local state here but relies on the worker
 /// running `nl confirm`/`nl cancel` on the ONE command socket, in order.
+/// Is this confirm a remove-from-library: the direct `remove song/<id>` line, or
+/// a held `nl` token whose echo is the daemon's "remove ... from the library".
+fn is_library_remove(p: &state::Pending) -> bool {
+    p.command.as_deref().is_some_and(|c| c.starts_with("remove "))
+        || (p.token.is_some() && p.steps.first().is_some_and(|s| s.starts_with("remove ") && s.contains("from the library")))
+}
+
 fn dispatch(
     tx: &Sender<Req>,
     cc_tx: &Sender<Req>,
@@ -449,6 +456,8 @@ fn dispatch(
     for intent in intents {
         match intent {
             Intent::Command(line) => {
+                // Any other command ends "right after a remove".
+                state.restore_on_undo = false;
                 let _ = tx.send(Req::Command(line));
                 sent_mutation = true;
             }
@@ -496,6 +505,9 @@ fn dispatch(
                 let pending = state.pending.take();
                 state.mode = Mode::Normal;
                 if let Some(p) = pending {
+                    // A confirmed remove-from-library (the direct verb or a held `nl`
+                    // one, whose echo starts the same way): `u` now restores it.
+                    state.restore_on_undo = is_library_remove(&p);
                     let _ = tx.send(Req::Arm(p));
                 }
             }
@@ -1731,6 +1743,46 @@ mod tests {
                 assert!(flat.contains(&part.text()), "missing {}:\n{flat}", part.text());
             }
         }
+    }
+
+    /// `u` right after a confirmed remove-from-library sends `restore`; once, and
+    /// only until another command goes out.
+    #[test]
+    fn u_right_after_a_library_remove_restores_it() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (tx, rx) = mpsc::channel::<Req>();
+        let (cc_tx, _cc_rx) = mpsc::channel::<Req>();
+        let (find_tx, _find_rx) = mpsc::channel::<Req>();
+        let (info_tx, _info_rx) = mpsc::channel::<Req>();
+        let (more_tx, _more_rx) = mpsc::channel::<Req>();
+        let mut state = TuiState::new();
+        state.now.file = Some("song/abc".into());
+        state.now.title = Some("Ether".into());
+        state.now.artist = Some("Thomas Vaquie".into());
+        state.input = "remove".into();
+        state.mode = Mode::Command;
+        let i = state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(i, None, "remove only opens the confirm");
+        let p = state.pending.as_ref().expect("a confirm");
+        assert_eq!(p.command.as_deref(), Some("remove song/abc"));
+        assert!(p.steps[0].contains("\"Ether\" by Thomas Vaquie from the library"), "{:?}", p.steps);
+        dispatch(&tx, &cc_tx, &find_tx, &info_tx, &more_tx, &mut state, vec![Intent::ConfirmArm]);
+        assert!(state.restore_on_undo);
+        let u = || KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE);
+        let i = state.handle_key(u());
+        assert_eq!(i, Some(Intent::Command("restore".into())));
+        let i = state.handle_key(u());
+        assert_eq!(i, Some(Intent::Command("undo".into())), "only once");
+        // Another command in between ends it.
+        state.restore_on_undo = true;
+        dispatch(&tx, &cc_tx, &find_tx, &info_tx, &more_tx, &mut state, vec![Intent::Command("next".into())]);
+        assert_eq!(state.handle_key(u()), Some(Intent::Command("undo".into())));
+        drop(rx);
+        // A held nl remove counts too; a plan confirm does not.
+        let held = state::Pending { token: Some("nl-1".into()), steps: vec!["remove \"Ether\" from the library (A/b.flac) | via rules".into()], ..Default::default() };
+        assert!(is_library_remove(&held));
+        let plan = state::Pending { token: Some("nl-2".into()), steps: vec!["remove 2 tracks from the queue".into()], ..Default::default() };
+        assert!(!is_library_remove(&plan));
     }
 
     /// Pressing `y` on the DJ confirm echoes "> y" into the chat immediately AND still

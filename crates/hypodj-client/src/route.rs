@@ -17,6 +17,10 @@ pub enum Action {
     Command(String),
     /// `clear`, but gated behind a default-No y/N confirm (destructive).
     ClearConfirm,
+    /// `remove`: the PLAYING song's file into the library trash, gated behind a
+    /// default-No y/N confirm that names the song (and, in djc, the file). The
+    /// client resolves the current song, like [`Action::FavoriteCurrent`].
+    RemoveConfirm,
     /// Print help (reuses the NotUnderstood supported-shapes hint).
     Help,
     /// Favorite (star) the CURRENTLY playing track. Not a static command line -
@@ -210,6 +214,8 @@ pub const ROUTED_VERBS: &[VerbSpec] = &[
     // is not yet a command, and this table promises every listed word routes.
     VerbSpec { word: "arc", args: &["all", "limit", "saved", "play", "forget"], help: "listening sessions as arcs: name, save, replay" },
     VerbSpec { word: "clear", args: &[], help: "clear the queue (asks first)" },
+    VerbSpec { word: "remove", args: &[], help: "remove the playing song from the library (asks first; to the trash)" },
+    VerbSpec { word: "restore", args: &["list"], help: "put the last removed song back (restore list: the trash)" },
     VerbSpec { word: "help", args: &[], help: "show help" },
     VerbSpec { word: "sleep", args: &["off", "cancel", "status", "list"], help: "sleep timer status" },
     VerbSpec { word: "wake", args: &["off", "cancel", "status", "list"], help: "wake alarm status" },
@@ -318,6 +324,10 @@ fn route_one(verb: &str, args: &[String]) -> Action {
         // `:heard` work on the TUI command line.
         "heard" => Action::Command("heard".into()),
         "clear" => Action::ClearConfirm,
+        // The library remove. Bare only: "remove the 2nd track" stays an NL queue
+        // edit, and "remove this from the library" reaches the daemon's held verb.
+        "remove" => Action::RemoveConfirm,
+        "restore" => Action::Command("restore".into()),
         "help" => Action::Help,
         // The bare scheduling verbs REPORT: the daemon answers `sleep`/`wake` with
         // what is armed. Arming stays NL ("sleep in 30 minutes", "wake me at 7").
@@ -343,6 +353,7 @@ fn is_filler_noun(w: &str) -> bool {
 
 fn route_two(verb: &str, arg: &str, args: &[String]) -> Action {
     match verb {
+        "restore" if arg == "list" => Action::Command("restore list".into()),
         "vol" | "volume" => match arg.parse::<u32>() {
             Ok(n) if n <= 100 => Action::Command(format!("setvol {n}")),
             // Out-of-range / non-numeric -> the whole phrase is natural language.
@@ -516,6 +527,10 @@ mod tests {
         assert_eq!(r("prev"), Action::Command("previous".into()));
         assert_eq!(r("previous"), Action::Command("previous".into()));
         assert_eq!(r("clear"), Action::ClearConfirm);
+        assert_eq!(r("remove"), Action::RemoveConfirm);
+        assert_eq!(r("restore"), Action::Command("restore".into()));
+        assert_eq!(r("restore list"), Action::Command("restore list".into()));
+        assert!(matches!(r("remove the 2nd track"), Action::Nl(_)));
         assert_eq!(r("help"), Action::Help);
     }
 

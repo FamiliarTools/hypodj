@@ -50,6 +50,7 @@ pub mod beyond;
 pub mod station_identity;
 pub mod station_resolve;
 pub mod acquire;
+pub mod trash;
 pub mod station_meta;
 pub mod store;
 pub mod subsonic;

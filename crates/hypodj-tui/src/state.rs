@@ -977,6 +977,10 @@ pub struct TuiState {
     pub mode: Mode,
     pub input: String,
     pub pending: Option<Pending>,
+    /// The last thing confirmed was a remove-from-library: `u` restores it rather
+    /// than asking the journal (which never holds a file move). Cleared by any
+    /// other command.
+    pub restore_on_undo: bool,
     pub status_msg: Option<String>,
     /// Set only when `status_msg` is a plan or daemon reply. Local notices leave it
     /// empty, so the bar does not invent a state for them.
@@ -1268,6 +1272,7 @@ impl Default for TuiState {
             mode: Mode::Normal,
             input: String::new(),
             pending: None,
+            restore_on_undo: false,
             status_msg: None,
             status_state: None,
             status_parts: Vec::new(),
@@ -2014,6 +2019,7 @@ impl TuiState {
             // the daemon: the refusal is the daemon's to make (it checks the world
             // key), and every refusal it makes is loud, so a stale offer answers with
             // a sentence rather than with silence.
+            Act::Undo if std::mem::take(&mut self.restore_on_undo) => Some(Intent::Command("restore".into())),
             Act::Undo => Some(Intent::Command("undo".into())),
             Act::Journal => Some(Intent::Command("journal".into())),
             // Read-only: the daemon's witnessed reason for its newest entry.
@@ -2809,7 +2815,43 @@ impl TuiState {
             MenuAction::RemoveFromQueue(p) => {
                 self.guard_pos(p).map(|p| Intent::Command(format!("delete {p}")))
             }
+            MenuAction::RemoveFromLibrary(u) => {
+                let label = self.menu_label();
+                self.confirm_library_remove(&u, &label);
+                None
+            }
         }
+    }
+
+    /// `remove` on the command line: the PLAYING song, behind the same confirm the
+    /// menu row opens.
+    fn remove_current(&mut self) -> Option<Intent> {
+        match self.now.file.clone() {
+            Some(uri) if uri.starts_with("song/") => {
+                let label = match (&self.now.title, &self.now.artist) {
+                    (Some(t), Some(a)) => format!("\"{t}\" by {a}"),
+                    (Some(t), None) => format!("\"{t}\""),
+                    _ => uri.clone(),
+                };
+                self.confirm_library_remove(&uri, &label);
+            }
+            _ => self.set_status("nothing (library) is playing to remove"),
+        }
+        None
+    }
+
+    /// The default-No confirm for a remove-from-library. What is confirmed is the
+    /// exact `remove song/<id>` line; the daemon names the file in its answer.
+    fn confirm_library_remove(&mut self, uri: &str, label: &str) {
+        self.enter_confirm(Pending {
+            command: Some(format!("remove {uri}")),
+            token: None,
+            steps: vec![format!(
+                "remove {label} from the library (into the trash for 30 days; u or `restore` brings it back)"
+            )],
+            note: None,
+            trust: None,
+        });
     }
 
     /// The open menu's target label, for status wording.
@@ -3251,6 +3293,7 @@ impl TuiState {
                 });
                 None
             }
+            Action::RemoveConfirm => self.remove_current(),
             Action::FavoriteCurrent => self.favorite_current(),
             Action::Unfavorite { previous } => self.unfavorite(previous),
             Action::ToggleMode(m) => self.toggle_mode(m),
@@ -3539,6 +3582,7 @@ impl TuiState {
                         });
                         None
                     }
+                    Action::RemoveConfirm => self.remove_current(),
                     Action::NowPlaying | Action::Queue => Some(Intent::Refresh),
                     Action::Help => {
                         self.push_dj_log(not_understood_hint());

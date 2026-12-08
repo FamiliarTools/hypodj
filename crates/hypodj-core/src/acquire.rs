@@ -163,10 +163,23 @@ impl HeldStation {
     }
 }
 
+/// A held, echoed, unconfirmed remove-from-library or restore (see
+/// [`crate::trash`]). The command is fully resolved at echo time (a song id, a
+/// named trash entry), so the confirm runs exactly what was echoed.
+#[derive(Debug, Clone)]
+pub struct HeldLibrary {
+    pub cmd: crate::mpd::LibraryCmd,
+    owner: u64,
+    created: Instant,
+}
+
 /// The held-verb registry. Its own map, so nothing that handles plans can reach it.
 #[derive(Default)]
 pub struct AcquireDesk {
     held: Mutex<HashMap<String, HeldStation>>,
+    /// Held library verbs: the same registry rules, a second map so a station
+    /// confirm and a file move can never be mistaken for each other.
+    held_library: Mutex<HashMap<String, HeldLibrary>>,
     /// Confirms executed (each one is one `station add`). For the invariant tests.
     confirmed: AtomicU64,
     /// Test seam: a fixed resolution instead of the network.
@@ -274,15 +287,40 @@ impl AcquireDesk {
         }
     }
 
+    /// Hold a resolved library verb under `token` (the `nl` arm, after its echo).
+    pub fn hold_library(&self, token: String, cmd: crate::mpd::LibraryCmd, owner: u64) {
+        let mut g = self.held_library.lock().unwrap();
+        g.retain(|_, h| h.created.elapsed() < HELD_TTL);
+        g.insert(token, HeldLibrary { cmd, owner, created: Instant::now() });
+    }
+
+    /// Take the held library verb for `token` if it is live and `owner`'s.
+    /// Called only from the `nl confirm` wire arm.
+    pub fn take_library(&self, token: &str, owner: u64) -> Option<HeldLibrary> {
+        let mut g = self.held_library.lock().unwrap();
+        g.retain(|_, h| h.created.elapsed() < HELD_TTL);
+        match g.get(token) {
+            Some(h) if h.owner == owner => {
+                self.confirmed.fetch_add(1, Ordering::Relaxed);
+                g.remove(token)
+            }
+            _ => None,
+        }
+    }
+
     /// Drop `token` if it is `owner`'s (`nl cancel`). True when it was held here.
     pub fn cancel(&self, token: &str, owner: u64) -> bool {
+        let lib = {
+            let mut g = self.held_library.lock().unwrap();
+            matches!(g.get(token), Some(h) if h.owner == owner) && g.remove(token).is_some()
+        };
         let mut g = self.held.lock().unwrap();
-        matches!(g.get(token), Some(h) if h.owner == owner) && g.remove(token).is_some()
+        lib || (matches!(g.get(token), Some(h) if h.owner == owner) && g.remove(token).is_some())
     }
 
     /// Is `token` still pending here?
     pub fn is_pending(&self, token: &str) -> bool {
-        self.held.lock().unwrap().contains_key(token)
+        self.held.lock().unwrap().contains_key(token) || self.held_library.lock().unwrap().contains_key(token)
     }
 
     /// Confirms executed so far.

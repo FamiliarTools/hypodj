@@ -397,6 +397,13 @@ pub enum MpdCommand {
     /// See [`StationCmd`] and [`parse_station`].
     Station(StationCmd),
 
+    /// `remove [preview] [<song id>]` / `restore [list|<what>]` - move one song's
+    /// FILE out of the library into `<library>/.trash/<date>/` and back. A HUMAN
+    /// verb: never a `plan::Action`, never on `dj-mcp`, reachable from `nl` only as
+    /// a held token confirmed by `nl confirm` (see [`crate::trash`]). Not the MPD
+    /// queue `delete`. See [`LibraryCmd`] and [`parse_library`].
+    Library(LibraryCmd),
+
     /// A command we do not model yet. Dispatch decides ACK vs empty-OK; note
     /// that the ncmpcpp-blocking commands above are deliberately NOT here.
     Unsupported(String),
@@ -474,6 +481,38 @@ fn parse_station(args: &[String], line: &str) -> MpdCommand {
         }
         _ => MpdCommand::Unsupported(line.to_string()),
     }
+}
+
+/// A parsed `remove` / `restore` (the human remove-from-library surface).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LibraryCmd {
+    /// `remove [<song id>]` moves the file to the trash; `remove preview [<id>]`
+    /// only resolves it and names the file, for a client's confirm. No id = the
+    /// playing song.
+    Remove { id: Option<String>, preview: bool },
+    /// `restore [<what>]`: the newest trashed entry, or the newest one `what`
+    /// names (a song id, its original path, or `<date>/<path>`).
+    Restore { sel: Option<String> },
+    /// `restore list`: what the trash holds, newest first.
+    List,
+}
+
+/// Parse `remove` / `restore`. Exact arities; anything else is a loud
+/// [`MpdCommand::Unsupported`], because every shape but `preview` and `list`
+/// moves a file. A `song/<id>` uri is taken as its id.
+fn parse_library(verb: &str, args: &[String], line: &str) -> MpdCommand {
+    let id = |s: &String| s.strip_prefix("song/").unwrap_or(s).to_string();
+    let cmd = match (verb, args) {
+        ("remove", []) => LibraryCmd::Remove { id: None, preview: false },
+        ("remove", [p]) if p == "preview" => LibraryCmd::Remove { id: None, preview: true },
+        ("remove", [p, x]) if p == "preview" => LibraryCmd::Remove { id: Some(id(x)), preview: true },
+        ("remove", [x]) => LibraryCmd::Remove { id: Some(id(x)), preview: false },
+        ("restore", []) => LibraryCmd::Restore { sel: None },
+        ("restore", [l]) if l == "list" => LibraryCmd::List,
+        ("restore", [x]) => LibraryCmd::Restore { sel: Some(x.clone()) },
+        _ => return MpdCommand::Unsupported(line.to_string()),
+    };
+    MpdCommand::Library(cmd)
 }
 
 /// What a `radio` start seeds FROM. Deliberately tiny: one seed per gesture, mirroring
@@ -1841,6 +1880,7 @@ pub fn parse(line: &str) -> MpdCommand {
         // `stations` is the plural a human types for the read-only `suggest`; the
         // write shapes (`add`/`rm`) keep their singular verb.
         "station" => parse_station(&args, line),
+        "remove" | "restore" => parse_library(&name, &args, line),
         "stations" if args.first().is_some_and(|a| a == "suggest") => parse_station(&args, line),
         "sticker" => MpdCommand::Sticker(parse_sticker(&args)),
         "albumart" => MpdCommand::AlbumArt(arg(0).unwrap_or_default(), arg(1).and_then(|s| s.parse().ok()).unwrap_or(0)),
@@ -1859,6 +1899,25 @@ pub fn parse(line: &str) -> MpdCommand {
 #[cfg(test)]
 mod parse_tests {
     use super::*;
+
+    #[test]
+    fn remove_and_restore_parse_exact_arities() {
+        let lib = |l: &str| match parse(l) {
+            MpdCommand::Library(c) => Some(c),
+            _ => None,
+        };
+        assert_eq!(lib("remove"), Some(LibraryCmd::Remove { id: None, preview: false }));
+        assert_eq!(lib("remove song/abc"), Some(LibraryCmd::Remove { id: Some("abc".into()), preview: false }));
+        assert_eq!(lib("remove preview"), Some(LibraryCmd::Remove { id: None, preview: true }));
+        assert_eq!(lib("remove preview abc"), Some(LibraryCmd::Remove { id: Some("abc".into()), preview: true }));
+        assert_eq!(lib("restore"), Some(LibraryCmd::Restore { sel: None }));
+        assert_eq!(lib("restore list"), Some(LibraryCmd::List));
+        assert_eq!(lib("restore \"2026-12-08/A/b.flac\""), Some(LibraryCmd::Restore { sel: Some("2026-12-08/A/b.flac".into()) }));
+        assert_eq!(lib("remove a b"), None);
+        assert_eq!(lib("restore a b"), None);
+        // The plan DSL's `remove` is the QUEUE removal, a different thing entirely.
+        assert!(matches!(parse_plan_action(&["remove".into(), "id".into(), "3".into()]), Some(crate::plan::Action::Remove { .. })));
+    }
 
     #[test]
     fn queue_edit_commands_parse_positions_and_ranges() {

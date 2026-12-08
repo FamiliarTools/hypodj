@@ -139,6 +139,7 @@ pub enum MenuItem {
     Radio,
     Favorite,
     RemoveFromQueue,
+    RemoveFromLibrary,
 }
 
 impl MenuItem {
@@ -153,6 +154,7 @@ impl MenuItem {
             MenuItem::Radio => 5,
             MenuItem::Favorite => 6,
             MenuItem::RemoveFromQueue => 7,
+            MenuItem::RemoveFromLibrary => 8,
         }
     }
 
@@ -167,6 +169,7 @@ impl MenuItem {
             MenuItem::Radio => "start a radio from here",
             MenuItem::Favorite => "star",
             MenuItem::RemoveFromQueue => "remove from queue",
+            MenuItem::RemoveFromLibrary => "remove from library (trash, asks first)",
         }
     }
 
@@ -182,6 +185,7 @@ impl MenuItem {
             MenuItem::Radio => 'r',
             MenuItem::Favorite => 's',
             MenuItem::RemoveFromQueue => 'x',
+            MenuItem::RemoveFromLibrary => 'd',
         }
     }
 }
@@ -209,6 +213,9 @@ pub enum MenuAction {
     Unfavorite(String),
     /// `delete <pos>`, guarded against a stale position (see [`Menu`]).
     RemoveFromQueue(usize),
+    /// `remove song/<id>`: the song's FILE into the library trash, behind a y/N
+    /// confirm. Retractable with `restore` (or `u` right after).
+    RemoveFromLibrary(String),
 }
 
 impl MenuAction {
@@ -225,6 +232,7 @@ impl MenuAction {
             MenuAction::Radio(_) => MenuItem::Radio,
             MenuAction::Favorite(_) | MenuAction::Unfavorite(_) => MenuItem::Favorite,
             MenuAction::RemoveFromQueue(_) => MenuItem::RemoveFromQueue,
+            MenuAction::RemoveFromLibrary(_) => MenuItem::RemoveFromLibrary,
         }
     }
 
@@ -473,6 +481,12 @@ pub fn rows_for(t: &Target) -> Vec<MenuRow> {
     if let Origin::Queue { pos } = t.origin {
         v.push(MenuRow::live(MenuAction::RemoveFromQueue(pos)));
     }
+    // Remove from library: a library song only, by its own uri.
+    if t.kind == TargetKind::LibrarySong {
+        if let Some(u) = uri.as_ref().filter(|u| u.starts_with("song/")) {
+            v.push(MenuRow::live(MenuAction::RemoveFromLibrary(u.clone())));
+        }
+    }
     // Canonical order is a property of the code ABOVE, not of a hand-written `ALL`
     // array that could silently disagree with it. This is what makes [`MenuItem::ord`]
     // load-bearing rather than decorative: reordering a block here trips in dev before
@@ -544,6 +558,7 @@ mod tests {
                 (MenuItem::Radio, false),
                 (MenuItem::Favorite, false),
                 (MenuItem::RemoveFromQueue, false),
+                (MenuItem::RemoveFromLibrary, false),
             ]
         );
         let rows = rows_for(&t);
@@ -670,6 +685,7 @@ mod tests {
                 (MenuItem::GoToArtist, false),
                 (MenuItem::Radio, false),
                 (MenuItem::Favorite, false),
+                (MenuItem::RemoveFromLibrary, false),
             ]
         );
     }
@@ -764,6 +780,7 @@ mod tests {
                 (MenuItem::GoToArtist, false),
                 (MenuItem::Radio, false),
                 (MenuItem::Favorite, false),
+                (MenuItem::RemoveFromLibrary, false),
             ],
             "playing it again is not an action"
         );
@@ -858,6 +875,7 @@ mod tests {
             MenuItem::Radio,
             MenuItem::Favorite,
             MenuItem::RemoveFromQueue,
+            MenuItem::RemoveFromLibrary,
         ];
         let mut seen: Vec<char> = Vec::new();
         for i in items {
@@ -896,7 +914,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen.len(), 8, "an item is never produced live: {seen:?}");
+        assert_eq!(seen.len(), 9, "an item is never produced live: {seen:?}");
         assert!(load_playlist && artist_by_uri && artist_by_name);
     }
 

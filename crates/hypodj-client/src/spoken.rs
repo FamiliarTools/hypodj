@@ -242,6 +242,35 @@ pub fn command_spoken(line: &str, pairs: &[(String, String)]) -> Option<Spoken> 
     if let Some((_, sentence)) = pairs.iter().find(|(k, _)| k == "mark_result") {
         return Some(live_text(sentence.clone()));
     }
+    // remove / restore: the daemon's own sentence, then (restore list) the trash.
+    if matches!(line.split_whitespace().next(), Some("remove" | "restore")) {
+        let mut lines: Vec<String> =
+            pairs.iter().filter(|(k, _)| k == "result").map(|(_, v)| v.clone()).collect();
+        let mut row: Option<String> = None;
+        for (k, v) in pairs {
+            match k.as_str() {
+                "Trashed" => {
+                    lines.extend(row.take());
+                    row = Some(format!("  {v}"));
+                }
+                "Title" => {
+                    if let Some(r) = row.as_mut() {
+                        r.push_str(&format!("  \"{v}\""));
+                    }
+                }
+                "Artist" if !v.is_empty() => {
+                    if let Some(r) = row.as_mut() {
+                        r.push_str(&format!(" by {v}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        lines.extend(row);
+        if !lines.is_empty() {
+            return Some(Spoken::new(State::Live, lines));
+        }
+    }
     let act = act_from_command(line);
     if noted(pairs, act).is_some() {
         return Some(from_reply(pairs, act));

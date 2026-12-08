@@ -75,6 +75,20 @@ pub struct Config {
     /// something calls `voice say`).
     #[serde(default)]
     pub voice: VoiceConfig,
+    /// `[acquire]`: where the music library lives on disk (`docs/design/acquire.md`).
+    /// Today only `library_dir`, which the human `remove` / `restore` verbs move
+    /// files within. Optional; without it those verbs answer that it is not set.
+    #[serde(default)]
+    pub acquire: AcquireConfig,
+}
+
+/// `[acquire]`. `library_dir` is the library root as THIS host sees it
+/// (`/mnt/nas/Music` on bubble-gum, a soft NFS mount). It must be disjoint from
+/// `[store].dir`; `remove` re-checks that on every call against the live store.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AcquireConfig {
+    #[serde(default)]
+    pub library_dir: Option<PathBuf>,
 }
 
 /// THE VOICE LAYER's tunables. The voice plays on its own mpv context with its own

@@ -404,6 +404,13 @@ async fn main() -> anyhow::Result<()> {
     // posture - never fatal). Opened and REGISTERED BEFORE resume::load/restore
     // below, so a restored queue can already resolve to local bytes, and the
     // reconciler is spawned next to the checkpoint loop.
+    // `remove` / `restore` move files inside [acquire].library_dir; they re-check
+    // disjointness from the store dir (configured, whether or not it opens) on
+    // every call.
+    handler.set_library(
+        cfg.acquire.library_dir.clone(),
+        cfg.store.dir.clone().or_else(|| state_dir.as_ref().map(|d| d.join("store"))),
+    );
     if cfg.store.enable {
         let store_root = cfg
             .store

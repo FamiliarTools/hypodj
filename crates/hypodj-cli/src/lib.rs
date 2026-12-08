@@ -431,6 +431,7 @@ fn run(raw: Vec<String>) -> Result<(), MpdError> {
                 println!("cancelled");
             }
         }
+        Action::RemoveConfirm => remove_current(&mut conn)?,
         Action::FavoriteCurrent => favorite_current(&mut conn)?,
         Action::Unfavorite { previous } => unfavorite(&mut conn, previous)?,
         Action::ToggleMode(m) => {
@@ -550,6 +551,27 @@ fn run_verb(conn: &mut MpdConn, line: &str) -> Result<(), MpdError> {
         println!("{spoken}");
     }
     print_card(conn)
+}
+
+/// `djc remove`: the daemon resolves the playing song to its library FILE first
+/// (`remove preview`, which changes nothing), that exact song is confirmed
+/// default-No, and only then is `remove song/<id>` sent.
+fn remove_current(conn: &mut MpdConn) -> Result<(), MpdError> {
+    let pairs = conn.command("remove preview")?;
+    let get = |k: &str| pairs.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.clone());
+    let Some(id) = get("X-SongId") else {
+        println!("nothing (library) is playing to remove");
+        return Ok(());
+    };
+    if let Some(what) = get("result") {
+        println!("{what}");
+    }
+    if confirm("remove it? (into the trash for 30 days, `djc restore` brings it back)") {
+        run_verb(conn, &format!("remove {}", nl::quote_arg(&format!("song/{id}"))))
+    } else {
+        println!("cancelled");
+        Ok(())
+    }
 }
 
 /// Fetch status + currentsong on the SAME connection and print the card.

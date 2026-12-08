@@ -3323,6 +3323,11 @@ pub struct HypodjHandler {
     /// token. Its own registry: only the `nl confirm` wire arm reaches it, never a
     /// plan, the executor or `run_action_outcome` (see [`crate::acquire`]).
     acquire: crate::acquire::AcquireDesk,
+    /// `[acquire].library_dir` and the configured store dir it must stay disjoint
+    /// from, for the human `remove` / `restore` verbs ([`crate::trash`]).
+    library: Mutex<Option<(PathBuf, Option<PathBuf>)>>,
+    /// Library files moved (removes + restores) so far. For the invariant tests.
+    library_moves: AtomicU64,
     /// The witnessed ask behind each DEFERRED plan an `nl confirm` armed, by plan id,
     /// so the journal entry its trigger produces later still carries his words.
     /// In memory only: a plan restored after a restart fires without one, and its
@@ -4420,6 +4425,8 @@ impl HypodjHandler {
             translator: OnceLock::new(),
             nl_pending: Mutex::new(HashMap::new()),
             acquire: crate::acquire::AcquireDesk::new(),
+            library: Mutex::new(None),
+            library_moves: AtomicU64::new(0),
             plan_asks: Mutex::new(HashMap::new()),
             next_nl_token: AtomicU64::new(0),
             nl_token_hasher: RandomState::new(),
@@ -7656,6 +7663,11 @@ impl HypodjHandler {
     /// NEVER arms (that is `nl confirm`, which re-validates against the CURRENT
     /// snapshot).
     async fn nl_translate(&self, req: String, owner: u64) -> MpdResponse {
+        // Remove-from-library / restore sentences are held human verbs, read from
+        // the RAW request before any translator or model sees it.
+        if let Some(intent) = crate::trash::parse_nl(&req) {
+            return self.nl_library(intent, owner).await;
+        }
         // A URL in the sentence is decisive: the acquire parser reads the RAW
         // request and answers before any translator or model sees it.
         let stations = async { self.client.get_internet_radio_stations().await.map_err(|_| ()) };
@@ -7842,6 +7854,10 @@ impl HypodjHandler {
     /// outcome comes back as a `result` pair right after its `plan_id`, so a plain-NL
     /// ask that resolves to nothing reads "added 0 - no matches for X", not "armed".
     async fn nl_confirm(&self, token: &str, owner: u64) -> MpdResponse {
+        // A held library verb: exactly the remove / restore the echo named.
+        if let Some(held) = self.acquire.take_library(token, owner) {
+            return self.handle_library(held.cmd, "nl").await;
+        }
         // A held acquire verb: the existing `station add`, answered as one `result`.
         if let Some(held) = self.acquire.take(token, owner) {
             let resp = self.handle_station(held.station_cmd()).await;
@@ -17521,6 +17537,7 @@ impl MpdHandler for HypodjHandler {
             MpdCommand::Continuation(cmd) => self.handle_continuation(cmd).await,
             MpdCommand::Radio(cmd) => self.handle_radio(cmd).await,
             MpdCommand::Station(cmd) => self.handle_station(cmd).await,
+            MpdCommand::Library(cmd) => self.handle_library(cmd, "wire").await,
 
             // ── queue ─────────────────────────────────────────────────────
             MpdCommand::Add(uri) => match self.enqueue_uri(&uri).await {
@@ -20129,6 +20146,277 @@ fn push_song_tags(p: &mut Vec<(String, String)>, s: &Song, now_unix: u64) {
     }
     if let Some(n) = s.channel_count {
         p.push(("X-Channels".to_string(), n.to_string()));
+    }
+}
+
+// ── remove from library / restore ───────────────────────────────────────────
+
+/// A removal resolved down to one file, not yet done.
+struct PreparedRemoval {
+    song: Song,
+    root: PathBuf,
+    rel: String,
+}
+
+fn song_label(song: &Song) -> String {
+    match song.artist.as_deref() {
+        Some(a) if !a.is_empty() => format!("\"{}\" by {a}", song.title),
+        _ => format!("\"{}\"", song.title),
+    }
+}
+
+impl HypodjHandler {
+    /// Plumb `[acquire].library_dir` and the configured store dir (whether or not
+    /// the store opened) once at startup. `None` leaves `remove` answering that
+    /// it is not configured.
+    pub fn set_library(&self, dir: Option<PathBuf>, store_dir: Option<PathBuf>) {
+        *self.library.lock().unwrap() = dir.map(|d| (d, store_dir));
+    }
+
+    /// Library files moved by `remove` / `restore` so far.
+    pub fn library_moves(&self) -> u64 {
+        self.library_moves.load(Ordering::Relaxed)
+    }
+
+    /// The library root and the store dir to keep disjoint from it: the LIVE
+    /// store's root when one is open, else the configured one.
+    fn library_paths(&self) -> Result<(PathBuf, Option<PathBuf>), crate::trash::TrashError> {
+        let (dir, configured) = self.library.lock().unwrap().clone().ok_or(crate::trash::TrashError::NotConfigured)?;
+        let store = self.audio_store().map(|s| s.root().to_path_buf()).or(configured);
+        Ok((dir, store))
+    }
+
+    /// Resolve `id` (or the playing song) to one file in the library. Reads the
+    /// server, then does all disk work off the runtime; no lock is held across
+    /// either await.
+    async fn prepare_removal(&self, id: Option<String>) -> Result<PreparedRemoval, String> {
+        let id = match id {
+            Some(i) => SongId(i),
+            None => self.current_song().map(|s| s.id).ok_or("nothing (library) is playing to remove")?,
+        };
+        let (lib, store) = self.library_paths().map_err(|e| e.to_string())?;
+        let (song, reported) = self
+            .client
+            .song_file(&id)
+            .await
+            .map_err(|e| format!("could not read song {} from the server: {e}", id.0))?;
+        let (size, suffix) = (song.size, song.suffix.clone());
+        let (root, rel) = tokio::task::spawn_blocking(move || {
+            let root = crate::trash::check_root(&lib, store.as_deref())?;
+            let rel = crate::trash::locate(&root, &reported, size, suffix.as_deref())?;
+            // Write access is checked here, before the unstar, so a folder this
+            // account cannot write changes nothing at all.
+            crate::trash::preflight(&root, &rel)?;
+            Ok::<_, crate::trash::TrashError>((root, rel))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        Ok(PreparedRemoval { song, root, rel })
+    }
+
+    /// `remove` / `restore`. A HUMAN verb: reached from the wire and from a
+    /// confirmed `nl` token, never from a plan (see [`crate::trash`]).
+    async fn handle_library(&self, cmd: crate::mpd::LibraryCmd, origin: &str) -> MpdResponse {
+        use crate::mpd::LibraryCmd;
+        match cmd {
+            LibraryCmd::Remove { id, preview } => {
+                let prep = match self.prepare_removal(id).await {
+                    Ok(p) => p,
+                    Err(m) => return ack(ACK_ERROR_UNKNOWN, "remove", &m),
+                };
+                if preview {
+                    return MpdResponse::pairs()
+                        .pair(PAIR_RESULT, format!("remove {} from the library: {}", song_label(&prep.song), prep.rel))
+                        .pair("X-SongId", prep.song.id.0.clone())
+                        .pair("X-Path", prep.rel.clone())
+                        .pair("X-Starred", if prep.song.starred { "1" } else { "0" })
+                        .build();
+                }
+                self.do_remove(prep, origin).await
+            }
+            LibraryCmd::Restore { sel } => self.do_restore(sel).await,
+            LibraryCmd::List => {
+                let items = match self.library_paths() {
+                    Err(e) => return ack(ACK_ERROR_UNKNOWN, "restore", &e.to_string()),
+                    Ok((lib, store)) => tokio::task::spawn_blocking(move || {
+                        let root = crate::trash::check_root(&lib, store.as_deref())?;
+                        crate::trash::list(&root)
+                    })
+                    .await
+                    .map_err(|e| crate::trash::TrashError::Io(e.to_string()))
+                    .and_then(|r| r),
+                };
+                let items = match items {
+                    Ok(i) => i,
+                    Err(e) => return ack(ACK_ERROR_UNKNOWN, "restore", &e.to_string()),
+                };
+                let mut b = MpdResponse::pairs();
+                if items.is_empty() {
+                    b = b.pair(PAIR_RESULT, "the trash is empty");
+                }
+                for t in items {
+                    b = b
+                        .pair("Trashed", format!("{}/{}", t.date, t.entry.original))
+                        .pair("Title", t.entry.title.clone())
+                        .pair("Artist", t.entry.artist.clone().unwrap_or_default())
+                        .pair("X-SongId", t.entry.song_id.clone())
+                        .pair("X-Time", t.entry.time.clone());
+                }
+                b.build()
+            }
+        }
+    }
+
+    async fn do_remove(&self, prep: PreparedRemoval, origin: &str) -> MpdResponse {
+        let id = prep.song.id.clone();
+        let starred = prep.song.starred;
+        // Unstar FIRST: a star on a song that is about to leave would otherwise
+        // stay on the server, and the store would keep pinning it.
+        if starred {
+            if let Err(e) = self.client.unstar(&Favorite::Song(id.clone())).await {
+                return ack(ACK_ERROR_UNKNOWN, "remove", &format!("could not unstar it first ({e}) - nothing was moved"));
+            }
+            self.state.lock().unwrap().last_starred_order.retain(|s| *s != id);
+            self.bust_star_caches();
+            self.set_queue_starred(&id, false);
+        }
+        let r = crate::trash::Removal {
+            song_id: id.0.clone(),
+            title: prep.song.title.clone(),
+            artist: prep.song.artist.clone(),
+            starred,
+            origin: origin.to_string(),
+        };
+        let (root, rel) = (prep.root.clone(), prep.rel.clone());
+        let now = chrono::Local::now().fixed_offset();
+        let moved = tokio::task::spawn_blocking(move || crate::trash::trash(&root, &rel, &r, now))
+            .await
+            .map_err(|e| crate::trash::TrashError::Io(e.to_string()))
+            .and_then(|r| r);
+        let t = match moved {
+            Ok(t) => t,
+            Err(e) => {
+                // Put back only what this verb took away: the star.
+                if starred {
+                    self.star_song(&id).await;
+                }
+                self.notify_change();
+                return ack(ACK_ERROR_UNKNOWN, "remove", &e.to_string());
+            }
+        };
+        self.library_moves.fetch_add(1, Ordering::Relaxed);
+        tracing::info!(song = %id.0, path = %t.trash_rel(), origin, "remove: moved to the library trash");
+        // Out of the queue: every row of this song, named by qid now and re-located
+        // before each delete (each delete awaits).
+        let qids: Vec<u64> = {
+            let st = self.state.lock().unwrap();
+            st.queue
+                .iter()
+                .filter(|it| matches!(&it.entry, QueueEntry::Song(s) if s.id == id))
+                .map(|it| it.id)
+                .collect()
+        };
+        for qid in qids.into_iter().rev() {
+            let pos = self.state.lock().unwrap().queue.iter().position(|it| it.id == qid);
+            if let Some(pos) = pos {
+                self.delete_at(pos).await;
+            }
+        }
+        // Out of the offline store's index (and its bytes).
+        if let Some(store) = self.audio_store() {
+            let sid = id.clone();
+            let _ = tokio::task::spawn_blocking(move || store.remove_entry(&sid)).await;
+        }
+        self.notify_change();
+        let scan = self.client.start_scan().await.map_err(|e| e.to_string());
+        MpdResponse::pairs()
+            .pair(PAIR_RESULT, crate::trash::removed_line(&t, scan))
+            .pair("X-Trashed", t.trash_rel())
+            .pair("X-SongId", id.0)
+            .build()
+    }
+
+    async fn do_restore(&self, sel: Option<String>) -> MpdResponse {
+        let (lib, store) = match self.library_paths() {
+            Ok(p) => p,
+            Err(e) => return ack(ACK_ERROR_UNKNOWN, "restore", &e.to_string()),
+        };
+        let done = tokio::task::spawn_blocking(move || {
+            let root = crate::trash::check_root(&lib, store.as_deref())?;
+            crate::trash::restore(&root, sel.as_deref())
+        })
+        .await
+        .map_err(|e| crate::trash::TrashError::Io(e.to_string()))
+        .and_then(|r| r);
+        let t = match done {
+            Ok(t) => t,
+            Err(e) => return ack(ACK_ERROR_UNKNOWN, "restore", &e.to_string()),
+        };
+        self.library_moves.fetch_add(1, Ordering::Relaxed);
+        tracing::info!(song = %t.entry.song_id, path = %t.entry.original, "restore: moved back from the library trash");
+        // Rescan first so the song is back in the index, then re-star it only if
+        // the remove took a star away.
+        let scan = self.client.start_scan().await.map_err(|e| e.to_string());
+        let starred = if t.entry.starred {
+            if self.star_song(&SongId(t.entry.song_id.clone())).await {
+                Ok(true)
+            } else {
+                Err("the server refused".to_string())
+            }
+        } else {
+            Ok(false)
+        };
+        MpdResponse::pairs()
+            .pair(PAIR_RESULT, crate::trash::restored_line(&t, starred, scan))
+            .pair("X-Restored", t.entry.original.clone())
+            .pair("X-SongId", t.entry.song_id.clone())
+            .build()
+    }
+
+    /// An `nl` remove / restore sentence: resolve it now, echo exactly what the
+    /// confirm will do, and hold it under a token only `nl confirm` can spend.
+    async fn nl_library(&self, intent: crate::trash::LibraryIntent, owner: u64) -> MpdResponse {
+        use crate::mpd::LibraryCmd;
+        use crate::trash::LibraryIntent;
+        let (echo, cmd) = match intent {
+            LibraryIntent::Refuse(line) => return ack(ACK_ERROR_UNKNOWN, "nl", &line),
+            LibraryIntent::Remove => match self.prepare_removal(None).await {
+                Err(m) => return ack(ACK_ERROR_UNKNOWN, "nl", &m),
+                Ok(p) => (
+                    format!(
+                        "remove {} from the library ({}), into the trash for {} days | via rules",
+                        song_label(&p.song),
+                        p.rel,
+                        crate::trash::KEEP_DAYS
+                    ),
+                    LibraryCmd::Remove { id: Some(p.song.id.0), preview: false },
+                ),
+            },
+            LibraryIntent::Restore => {
+                let newest = match self.library_paths() {
+                    Err(e) => Err(e),
+                    Ok((lib, store)) => tokio::task::spawn_blocking(move || {
+                        let root = crate::trash::check_root(&lib, store.as_deref())?;
+                        crate::trash::list(&root)
+                    })
+                    .await
+                    .map_err(|e| crate::trash::TrashError::Io(e.to_string()))
+                    .and_then(|r| r),
+                };
+                match newest.map(|v| v.into_iter().next()) {
+                    Err(e) => return ack(ACK_ERROR_UNKNOWN, "nl", &e.to_string()),
+                    Ok(None) => return ack(ACK_ERROR_UNKNOWN, "nl", &crate::trash::TrashError::NothingToRestore.to_string()),
+                    Ok(Some(t)) => (
+                        format!("restore {} to {} | via rules", t.label(), t.entry.original),
+                        LibraryCmd::Restore { sel: Some(format!("{}/{}", t.date, t.entry.original)) },
+                    ),
+                }
+            }
+        };
+        let token = self.mint_nl_token();
+        self.acquire.hold_library(token.clone(), cmd, owner);
+        MpdResponse::pairs().pair("nl_echo", echo).pair("nl_token", token).build()
     }
 }
 
@@ -25908,6 +26196,132 @@ mod tests {
         h.handle(nl_confirm(&token, 1)).await;
         assert_eq!(h.acquire.confirmed(), 1);
         assert!(!h.acquire.is_pending(&token));
+    }
+
+    /// THE AGENT-SURFACE INVARIANT for remove-from-library (`crate::trash`): a held
+    /// library token cannot be spent by any plan. Every `Action` variant, carrying
+    /// the token and the words `remove`, `restore` and `nl confirm`, runs through
+    /// `run_action_outcome`; the token stays pending, no file moves. Only the wire
+    /// `nl confirm` of the owning connection takes it.
+    #[tokio::test(start_paused = true)]
+    async fn no_plan_can_remove_or_restore_a_library_file() {
+        use crate::plan::{ClearScope, CurateFilter, MoveDest, PlayMode, QueueSelector};
+        let Some((h, _e)) = handler_with_null_player() else { return };
+        let lib = std::env::temp_dir().join(format!("hypodj-lib-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&lib);
+        std::fs::create_dir_all(lib.join("A")).unwrap();
+        std::fs::write(lib.join("A/x.flac"), b"x").unwrap();
+        let day = lib.join(".trash/2026-12-08/B");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join("y.flac"), b"y").unwrap();
+        std::fs::write(
+            lib.join(".trash/2026-12-08/manifest.jsonl"),
+            r#"{"original":"B/y.flac","song_id":"sy","title":"Y","artist":null,"starred":false,"time":"2026-12-08T10:00:00+00:00","origin":"wire"}"#,
+        )
+        .unwrap();
+        h.set_library(Some(lib.clone()), None);
+        let token = "nl-lib-1".to_string();
+        h.acquire.hold_library(token.clone(), crate::mpd::LibraryCmd::Restore { sel: None }, 1);
+        let words = format!("nl confirm {token} remove restore song/sx");
+        let qs = QueueSelector::QueryMatch(words.clone());
+        let mut actions = vec![
+            Action::Fade(FadeIntentIr::To { vol: 40, secs: 1.0 }),
+            Action::Stop,
+            Action::Pause,
+            Action::SetVolume(30),
+            Action::Remove { sel: qs.clone() },
+            Action::Remove { sel: QueueSelector::Qid(0) },
+            Action::Move { sel: qs.clone(), dest: MoveDest::Position(1) },
+            Action::Clear { scope: ClearScope::All },
+            Action::Play { sel: qs.clone() },
+            Action::Noop,
+            Action::SetMode { mode: PlayMode::Random, on: true },
+            Action::Allow { filter: Some(CurateFilter::Artist(words.clone())) },
+            Action::Wake { selector: None, count: 1 },
+        ];
+        for s in [Selector::Query(words.clone()), Selector::Query(token.clone()), Selector::Station(Some(words.clone()))] {
+            actions.push(Action::Enqueue { selector: s.clone(), count: 1 });
+            actions.push(Action::PlayNow { selector: s.clone(), count: 1 });
+            actions.push(Action::Wake { selector: Some(s), count: 1 });
+        }
+        // A new Action variant must be added above: this match fails to compile.
+        for a in &actions {
+            match a {
+                Action::Fade(_)
+                | Action::Stop
+                | Action::Pause
+                | Action::SetVolume(_)
+                | Action::Enqueue { .. }
+                | Action::Wake { .. }
+                | Action::Remove { .. }
+                | Action::Move { .. }
+                | Action::Clear { .. }
+                | Action::Play { .. }
+                | Action::PlayNow { .. }
+                | Action::Noop
+                | Action::SetMode { .. }
+                | Action::Allow { .. } => {}
+            }
+            let _ = h.run_action_outcome(a, &format!("mcp:{token}")).await;
+        }
+        assert!(h.acquire.is_pending(&token), "no plan consumed the held verb");
+        assert_eq!(h.library_moves(), 0, "no file moved");
+        assert!(lib.join("A/x.flac").exists());
+        assert!(lib.join(".trash/2026-12-08/B/y.flac").exists());
+        // Another connection cannot spend it; the owner can, once, and that moves the file.
+        h.handle(nl_confirm(&token, 2)).await;
+        assert_eq!(h.library_moves(), 0);
+        let resp = h.handle(nl_confirm(&token, 1)).await;
+        assert_eq!(h.library_moves(), 1, "{resp:?}");
+        assert!(lib.join("B/y.flac").exists(), "restored to its exact original path");
+        assert!(!h.acquire.is_pending(&token));
+        let _ = std::fs::remove_dir_all(&lib);
+        // And by construction: nothing in the plan layer can even name the module.
+        for (file, src) in [
+            ("plan.rs", include_str!("plan.rs")),
+            ("executor.rs", include_str!("executor.rs")),
+            ("journal.rs", include_str!("journal.rs")),
+        ] {
+            for needle in ["trash::", "LibraryCmd", "handle_library", "take_library"] {
+                assert!(!src.contains(needle), "{file} names {needle}");
+            }
+        }
+    }
+
+    /// The wire verbs end to end against a temp library: a restore conflict is
+    /// refused with nothing moved, `restore list` lists, an unconfigured daemon
+    /// says what to set.
+    #[tokio::test]
+    async fn restore_on_the_wire_refuses_a_conflict_and_lists_the_trash() {
+        let Some((h, _e)) = handler_with_null_player() else { return };
+        let r = h.handle(MpdCommand::Library(crate::mpd::LibraryCmd::Restore { sel: None })).await;
+        let MpdResponse::Ack { message, .. } = r else { panic!("{r:?}") };
+        assert!(message.contains("library_dir"), "{message}");
+        let lib = std::env::temp_dir().join(format!("hypodj-lib-wire-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&lib);
+        std::fs::create_dir_all(lib.join(".trash/2026-12-08/B")).unwrap();
+        std::fs::write(lib.join(".trash/2026-12-08/B/y.flac"), b"old").unwrap();
+        std::fs::write(
+            lib.join(".trash/2026-12-08/manifest.jsonl"),
+            r#"{"original":"B/y.flac","song_id":"sy","title":"Y","artist":"Z","starred":false,"time":"2026-12-08T10:00:00+00:00","origin":"wire"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(lib.join("B")).unwrap();
+        std::fs::write(lib.join("B/y.flac"), b"new").unwrap();
+        h.set_library(Some(lib.clone()), None);
+        let r = h.handle(MpdCommand::Library(crate::mpd::LibraryCmd::List)).await;
+        assert_eq!(pair(&r, "Trashed"), Some("2026-12-08/B/y.flac"));
+        let r = h.handle(MpdCommand::Library(crate::mpd::LibraryCmd::Restore { sel: None })).await;
+        let MpdResponse::Ack { message, .. } = r else { panic!("{r:?}") };
+        assert_eq!(message, "refused: B/y.flac already exists - nothing was moved");
+        assert_eq!(std::fs::read(lib.join("B/y.flac")).unwrap(), b"new");
+        assert_eq!(h.library_moves(), 0);
+        // The store dir may never overlap the library.
+        h.set_library(Some(lib.clone()), Some(lib.join("store")));
+        let r = h.handle(MpdCommand::Library(crate::mpd::LibraryCmd::List)).await;
+        let MpdResponse::Ack { message, .. } = r else { panic!("{r:?}") };
+        assert!(message.contains("overlap"), "{message}");
+        let _ = std::fs::remove_dir_all(&lib);
     }
 
     /// A refused URL answers one plain line and mints nothing.

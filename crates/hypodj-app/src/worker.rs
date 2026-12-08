@@ -312,6 +312,21 @@ fn ask(c: &mut MpdConn, text: &str, msgs: &mut Vec<Msg>) -> Result<(), MpdError>
             });
             Ok(())
         }
+        // Remove from library: the daemon names the file first (changes nothing),
+        // then the exact `remove song/<id>` is what gets confirmed.
+        Action::RemoveConfirm => {
+            let p = c.command("remove preview")?;
+            let id = hypodj_client::model::find(&p, "X-SongId").map(str::to_string);
+            let what = hypodj_client::model::find(&p, "result").unwrap_or("remove the playing song").to_string();
+            match id {
+                Some(id) => msgs.push(Msg::ConfirmCommand {
+                    command: format!("remove {}", quote_arg(&format!("song/{id}"))),
+                    question: format!("{what}? It goes to the trash for 30 days; restore brings it back."),
+                }),
+                None => msgs.push(Msg::Say("Nothing (library) is playing to remove.".into())),
+            }
+            Ok(())
+        }
         Action::Help => {
             msgs.push(Msg::Say(hypodj_client::nl::not_understood_hint()));
             Ok(())

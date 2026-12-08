@@ -900,6 +900,30 @@ impl SubsonicClient {
         Ok(LibraryPage { listed, entries })
     }
 
+    /// One song as a file: the domain [`Song`] plus the `path` the server reports
+    /// (UNVALIDATED wire data, often synthesized; see [`LibraryEntry::path`]).
+    /// For `remove`, which locates the real file from it under its own root.
+    pub async fn song_file(&self, id: &SongId) -> Result<(Song, String), SubsonicError> {
+        let c = self
+            .inner
+            .get_song(&id.0)
+            .await
+            .map_err(|e| SubsonicError::Request(e.to_string()))?;
+        let path = c.path.clone().unwrap_or_default();
+        Ok((map_song(c), path))
+    }
+
+    /// `startScan`: ask the server to rescan the library now, so a removed or
+    /// restored file leaves or rejoins it without waiting for the watcher.
+    /// Reachable only from the human `remove` / `restore` verbs.
+    pub async fn start_scan(&self) -> Result<(), SubsonicError> {
+        self.inner
+            .start_scan()
+            .await
+            .map(|_| ())
+            .map_err(|e| SubsonicError::Request(e.to_string()))
+    }
+
     /// `getScanStatus` as (scanning, item count). The count moving is how the fuzzy
     /// index learns a rescan changed the library without re-fetching it to compare.
     pub async fn scan_status(&self) -> Result<(bool, Option<i64>), SubsonicError> {
