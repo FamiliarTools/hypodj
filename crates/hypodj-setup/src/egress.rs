@@ -960,7 +960,27 @@ fn state_word_of(on: bool, source: &str) -> String {
 /// The status a front shows: the running daemon's own view when it answered the
 /// `egress` command (it includes the opt-ins it started with), else the file alone.
 pub fn status_preferring(daemon: Option<Vec<(String, String)>>, gk: &Gatekeeper) -> Status {
-    daemon.and_then(|p| Status::from_pairs(&p)).unwrap_or_else(|| gk.status("file"))
+    let Some(mut st) = daemon.and_then(|p| Status::from_pairs(&p)) else {
+        return gk.status("file");
+    };
+    // The daemon's view is right for the paths the daemon enforces. A path the
+    // client enforces (`claude`) is decided by the client's own consent file, so its
+    // row comes from the local gatekeeper; otherwise a daemon reading another file
+    // would report `claude` off while the client sends words to Anthropic.
+    let local = gk.status("file");
+    for row in st.rows.iter_mut() {
+        let client_side = CATALOGUE.iter().any(|p| p.id == row.id && p.runs_in == RunsIn::Client);
+        if client_side {
+            if let Some(l) = local.rows.iter().find(|l| l.id == row.id) {
+                row.on = l.on;
+                row.source = l.source.clone();
+                row.state = l.state.clone();
+                row.at = l.at.clone();
+                row.by = l.by.clone();
+            }
+        }
+    }
+    st
 }
 
 /// Whether a switch just written reaches the running daemon.
@@ -1293,5 +1313,18 @@ mod tests {
         assert_eq!(dir_for(&e), Some(PathBuf::from("/t/egress")));
         let e = |k: &str| (k == "HOME").then(|| "/home/u".to_string());
         assert_eq!(dir_for(&e), Some(PathBuf::from("/home/u/.config/hypodj")));
+    }
+
+    #[test]
+    fn client_run_rows_come_from_the_local_file_even_when_a_daemon_answers() {
+        let daemon_file = tmp("pref-daemon");
+        let local_file = tmp("pref-local");
+        switch_at_time(&local_file, CLAUDE, true, BY_DJC, "2026-12-07T12:00:00Z").unwrap();
+        let daemon = status_at(Some(&daemon_file), &Legacy::default(), "daemon").to_pairs();
+        let st = status_preferring(Some(daemon), &Gatekeeper::at(&local_file));
+        let claude = st.rows.iter().find(|r| r.id == CLAUDE).unwrap();
+        assert!(claude.on, "the client decides claude from its own file");
+        let lb = st.rows.iter().find(|r| r.id == LISTENBRAINZ).unwrap();
+        assert!(!lb.on, "daemon-run paths keep the daemon's view");
     }
 }
