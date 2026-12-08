@@ -18368,29 +18368,31 @@ impl HypodjHandler {
         // library song. D-Bus is a private session surface, not the plaintext MPD socket,
         // so the baked credential does not leak the way it would in an `X-CoverArt` pair.
         // `cover_art_url` is sync, so this is not a lock-across-await.
-        let cover_url = if is_stream {
-            stream_cover_source(&st, qid).and_then(|src| match src {
-                // THE EGRESS GATE for the desktop: the shell fetches `mpris:artUrl`
-                // itself, so a third-party picture is handed over only while its path
-                // is on (the same rule as the `albumart` path).
-                StreamCoverSource::Remote(u) => match self.remote_cover_path_in(&st, &u) {
-                    Some(id) if self.egress_gate(id).is_err() => None,
-                    _ => Some(u),
-                },
-                StreamCoverSource::File(p) => Some(format!("file://{}", p.display())),
-                StreamCoverSource::Library { cover_id, .. } => {
-                    self.client.cover_art_url(&cover_id).ok().map(|u| u.to_string())
+        // THE EGRESS GATE for the desktop: the shell fetches `mpris:artUrl` itself, so
+        // a third-party picture is handed over only while its path is on (the same rule
+        // as the `albumart` path). Which path it belongs to is decided HERE, under the
+        // lock; the gate reads the consent file, so it runs only after the lock is gone.
+        let (cover_url, cover_path) = if is_stream {
+            match stream_cover_source(&st, qid) {
+                Some(StreamCoverSource::Remote(u)) => {
+                    let path = self.remote_cover_path_in(&st, &u);
+                    (Some(u), path)
                 }
-            })
+                Some(StreamCoverSource::File(p)) => (Some(format!("file://{}", p.display())), None),
+                Some(StreamCoverSource::Library { cover_id, .. }) => {
+                    (self.client.cover_art_url(&cover_id).ok().map(|u| u.to_string()), None)
+                }
+                None => (None, None),
+            }
         } else {
-            None
+            (None, None)
         };
-        Some(CurrentItem {
-            mpd_id: it.id,
-            entry: it.entry.clone(),
-            stream_meta,
-            cover_url,
-        })
+        let mut item = CurrentItem { mpd_id: it.id, entry: it.entry.clone(), stream_meta, cover_url };
+        drop(st);
+        if cover_path.is_some_and(|id| self.egress_gate(id).is_err()) {
+            item.cover_url = None;
+        }
+        Some(item)
     }
 
     /// Current volume (0..=100), for the MPRIS `Volume` property. Derived from the
