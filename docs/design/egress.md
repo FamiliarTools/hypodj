@@ -42,7 +42,7 @@ building an HTTP client or spawning a networked tool without being listed.
 
 `hypodj-nl`'s `llm-llama` backend runs a GGUF file in process (`HYPODJ_NL_MODEL` is
 a file path, never a URL). `llm-gpud` talks to the local GPU daemon over a Unix socket
-(`SPIRIVIA_GPU_SOCKET` or `$XDG_RUNTIME_DIR`); a Unix socket cannot reach another
+(`HYPODJ_GPU_SOCKET` or `$XDG_RUNTIME_DIR`); a Unix socket cannot reach another
 host. `HYPODJ_NL_TRANSLATOR` only pins which of the local paths (or `claude`) a
 client prefers. All three are local.
 
