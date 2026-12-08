@@ -36,7 +36,7 @@ gpud:
 - Before the asks: `ActiveState=inactive` (idle really is zero processes). After: `MemoryCurrent` 4.11 GB with granite-4.2-3b loaded.
 - **`<voice-app>.slice` reports `MemoryHigh=infinity`, `MemoryMax=infinity` while active.** The module option's default says 8G / 12G; the live slice has no cap. This is a gap the "core" work must close.
 - Config defaults: `idle_s` 300, `exit_s` 600, `reserve_mb` 1024. Documented cost of a warm generate: 0.16 CPU-s, about 6 GPU-s, 6.5 s wall; reload 4 to 5 CPU-s; first-ever pack about 53 CPU-s. GPU slices 4 ms typical, 50 ms hard stop.
-- gpud is already its own repo (`~/familiartools/gpud`, github.com/gui-wf/gpud, AGPL-3.0) with a flake that exports packages only, no module.
+- gpud, a separate local GPU inference daemon (AGPL-3.0), already has its own repo with a flake that exports packages only, no module.
 - hypodj's Nix package already builds with `hypodj-daemon/llm-gpud` (`nix/package.nix` line 45); `crates/hypodj-nl/src/gpud.rs` is the own-written client, 25 s deadline, `status` read before `generate`.
 
 Rules vs model on the stated examples (throwaway regex prototype, 11 sentences):
@@ -355,7 +355,7 @@ No new listening port in either option. No new resident process: units exist onl
 
 Three packages, three flakes, three modules. None imports another's code.
 
-- **gpud** (github.com/gui-wf/gpud, AGPL-3.0). Ships: the daemon, the client crate, the protocol doc, and its own home-manager module `services.gpud`. Owns: the GPU, the socket, the slice and its caps, eviction, scheduling, the guest table. Knows nothing about the voice app or hypodj beyond what they declare as guests.
+- **gpud**, a separate local GPU inference daemon (AGPL-3.0). Ships: the daemon, the client crate, the protocol doc, and its own home-manager module `services.gpud`. Owns: the GPU, the socket, the slice and its caps, eviction, scheduling, the guest table. Knows nothing about the voice app or hypodj beyond what they declare as guests.
 - **the voice app**. Ships its app, daemon, jobs service and module. A guest of gpud: declares its speech and text models and that its work is batch class. Stops defining gpud's units.
 - **hypodj** (github:FamiliarTools/hypodj). ONE self-contained package: daemon, clients, `hypodj-fetch`, and its own modules (home-manager for the user service, NixOS for the sandbox template and its start rule). Its closure carries yt-dlp, the JS solver and runtime, ffmpeg and flac, pinned and tested by hypodj's own flake checks; they enter the closure only when `acquire.enable` is set. No dependency on `~/.claude` skills or the media-get scripts, no dependency on the voice app of any kind, no gpud flake input. A guest of gpud: it declares what it needs through gpud's option tree and talks to gpud only over the socket with its own wire client.
 - **The host configuration** composes: imports the three modules, sets host facts (library path, slskd URL, secrets), and nothing else.
