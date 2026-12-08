@@ -234,9 +234,15 @@ struct NtsLiveDetails {
 }
 
 /// Resolve the show now on live `channel` from the `/api/v2/live` JSON: the identity
-/// (name = `embeds.details.name`, else `broadcast_title`; image = the show's 400x400
-/// picture) and the show's END as unix seconds, when the body carries a parseable one.
-/// PURE, unit-tested against a captured fixture.
+/// (name = `NTS <channel> - <show>`, the show being `embeds.details.name`, else
+/// `broadcast_title`; image = the show's 400x400 picture) and the show's END as unix
+/// seconds, when the body carries a parseable one. PURE, unit-tested against a captured
+/// fixture.
+///
+/// The name LEADS with the channel because it lands in `Name:`, which every client reads
+/// as the STATION ("on <Name>"). A bare show title is ambiguous there: NTS 2 aired a show
+/// called "Movietone", so a recognized Can track rendered "on Movietone" beside the show
+/// art and read as the previous track's album leaking through.
 pub fn match_nts_live(live_json: &str, channel: &str) -> Option<(StationIdentity, Option<i64>)> {
     let parsed: NtsLiveResponse = serde_json::from_str(live_json).ok()?;
     let now = parsed
@@ -246,15 +252,16 @@ pub fn match_nts_live(live_json: &str, channel: &str) -> Option<(StationIdentity
         .now?;
     let details = now.embeds.and_then(|e| e.details);
     let nonblank = |s: Option<String>| s.filter(|t| !t.trim().is_empty());
-    let name = nonblank(details.as_ref().and_then(|d| d.name.clone())).or_else(|| nonblank(now.broadcast_title));
+    let show = nonblank(details.as_ref().and_then(|d| d.name.clone())).or_else(|| nonblank(now.broadcast_title));
+    let name = Some(match show {
+        Some(show) => format!("NTS {channel} - {}", show.trim()),
+        None => format!("NTS {channel}"),
+    });
     let image_url = nonblank(
         details
             .and_then(|d| d.media)
             .and_then(|md| md.picture_medium.or(md.picture_large)),
     );
-    if name.is_none() && image_url.is_none() {
-        return None;
-    }
     let end = now
         .end_timestamp
         .as_deref()
@@ -453,13 +460,13 @@ mod tests {
     #[test]
     fn nts_live_resolves_name_image_and_end() {
         let (id, end) = match_nts_live(NTS_LIVE_FIXTURE, "1").expect("channel 1");
-        assert_eq!(id.name.as_deref(), Some("Body Motion W/ SEEP"));
+        assert_eq!(id.name.as_deref(), Some("NTS 1 - Body Motion W/ SEEP"));
         assert_eq!(id.image_url.as_deref(), Some("https://media.ntslive.co.uk/resize/400x400/a.png"));
         assert_eq!(id.source, StationIdentitySource::NtsLive);
         assert_eq!(end, Some(1_795_482_000));
         // A blank details name falls back to the broadcast title; a bad end is None.
         let (id2, end2) = match_nts_live(NTS_LIVE_FIXTURE, "2").expect("channel 2");
-        assert_eq!(id2.name.as_deref(), Some("miss(ed) connections"));
+        assert_eq!(id2.name.as_deref(), Some("NTS 2 - miss(ed) connections"));
         assert_eq!(end2, None);
         assert!(match_nts_live(NTS_LIVE_FIXTURE, "3").is_none());
         assert!(match_nts_live("<html>portal</html>", "1").is_none());
