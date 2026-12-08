@@ -620,7 +620,14 @@ impl SwitchError {
                 format!("{id} is not a path HypoDJ can switch; the ones that can be switched are: {}", ids.join(", "))
             }
             SwitchError::NotGated(p) => match p.class {
-                Class::YourServer => format!("{} is your music server: it is the product, and is never switched off here", p.id),
+                // Worded from the path, not the class alone: the music server is the
+                // product, and the trash door is a machine of yours you configured.
+                Class::YourServer if p.needs.is_none() => {
+                    format!("{} is your music server: it is the product, and is never switched off here", p.id)
+                }
+                Class::YourServer => {
+                    format!("{} ({}) is yours, configured by you: it is never switched off here", p.id, p.name)
+                }
                 _ => format!("{} ({}) goes only where you send it, so there is nothing to switch", p.id, p.name),
             },
             SwitchError::Io(e) => format!("the consent file could not be saved: {e}"),
@@ -1317,6 +1324,25 @@ mod tests {
         switch_at(&f, LISTENBRAINZ, true, "djc").unwrap();
         legacy.off.insert(LISTENBRAINZ, Source::Environment);
         assert_eq!(row(&status_at(Some(&f), &legacy, "daemon"), LISTENBRAINZ).state, "off (from environment)");
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_switched_is_refused_in_its_own_words() {
+        let say = |id: &str| switchable(id).unwrap_err().sentence();
+        assert_eq!(say("server"), "server is your music server: it is the product, and is never switched off here");
+        assert_eq!(
+            say(TRASH_DOOR),
+            "trash-door (the NAS trash door) is yours, configured by you: it is never switched off here"
+        );
+        assert!(!say(TRASH_DOOR).contains("music server"));
+        assert!(say("streams").contains("goes only where you send it"));
+        // The switch itself refuses with the same sentence and writes nothing.
+        let f = tmp("noswitch");
+        for on in [true, false] {
+            let e = switch_at(&f, TRASH_DOOR, on, "djc").unwrap_err();
+            assert_eq!(e.sentence(), say(TRASH_DOOR));
+        }
+        assert!(!f.exists());
     }
 
     #[test]
