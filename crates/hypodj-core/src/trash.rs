@@ -421,12 +421,38 @@ pub fn check_root(root: &Path, store_dir: Option<&Path>) -> Result<PathBuf, Tras
     fs::read_dir(root).map_err(|e| TrashError::Unreachable(format!("{}: {e}", root.display())))?;
     let canon = fs::canonicalize(root).map_err(|e| TrashError::Unreachable(format!("{}: {e}", root.display())))?;
     if let Some(s) = store_dir {
-        let s = fs::canonicalize(s).unwrap_or_else(|_| s.to_path_buf());
+        // The store dir need not exist yet. Resolve the deepest part that does,
+        // then put the rest back, so a symlinked ancestor (macOS /var is
+        // /private/var) reads the same on both sides of the comparison.
+        let s = canonical_or_nearest(s);
         if s.starts_with(&canon) || canon.starts_with(&s) {
             return Err(TrashError::StoreOverlap(format!("{} and {}", canon.display(), s.display())));
         }
     }
     Ok(canon)
+}
+
+/// `p` canonicalised; when `p` does not exist, its deepest existing ancestor
+/// canonicalised with the missing tail appended. Falls back to `p` as given.
+fn canonical_or_nearest(p: &Path) -> PathBuf {
+    let mut tail: Vec<OsString> = Vec::new();
+    let mut cur = p;
+    loop {
+        if let Ok(c) = fs::canonicalize(cur) {
+            let mut out = c;
+            for part in tail.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (cur.file_name(), cur.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
 }
 
 /// `root/rel` with every directory resolved and proven inside `root` (no `..`, no
@@ -828,6 +854,25 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+
+    // A store that does not exist yet, reached through a symlinked ancestor, is
+    // still inside the library. This is the macOS case: TMPDIR sits under /var,
+    // which is a symlink to /private/var.
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_store_under_a_symlinked_ancestor_still_overlaps() {
+        let root = tmp("symlink-store");
+        let real = root.join("real");
+        let lib = real.join("lib");
+        fs::create_dir_all(&lib).unwrap();
+        std::os::unix::fs::symlink(&real, root.join("alias")).unwrap();
+        let store = root.join("alias/lib/store");
+        assert!(!store.exists());
+        assert!(matches!(check_root(&lib, Some(&store)), Err(TrashError::StoreOverlap(_))), "{store:?}");
+        // Outside the library, missing, is still fine.
+        assert!(check_root(&lib, Some(&root.join("alias/elsewhere/store"))).is_ok());
+        let _ = fs::remove_dir_all(&root);
+    }
     #[cfg(unix)]
     #[test]
     fn symlink_escapes_are_refused_before_any_request_exists() {
