@@ -1671,6 +1671,57 @@ mod tests {
         }
     }
 
+    /// PARITY of the trash door's row: the daemon's view of `[acquire.door]` (not
+    /// configured, then configured) reaches `djc egress` (text and `--json`) and the
+    /// dj-gui page through the worker pump as the same row and the same words.
+    #[test]
+    fn the_trash_door_row_is_the_daemons_view_on_djc_and_dj_gui() {
+        use hypodj_setup::egress;
+        for has in [false, true] {
+            let f = egress_tmp(&format!("door-{has}"));
+            let mut dgk = egress::Gatekeeper::at(&f);
+            dgk.configured.insert(egress::TRASH_DOOR, has);
+            let pairs = dgk.status("daemon").to_pairs();
+            // djc, text and JSON.
+            let djc = |args: &[&str]| -> String {
+                let mut out = Vec::new();
+                let p = pairs.clone();
+                let daemon = move || Some(p.clone());
+                let code = {
+                    let mut io = hypodj_cli::egress::Io {
+                        out: &mut out,
+                        ansi: hypodj_style::Ansi::off(),
+                        daemon: &daemon,
+                        gatekeeper: egress::Gatekeeper::at(&f),
+                        now: None,
+                    };
+                    hypodj_cli::egress::run(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &mut io)
+                };
+                assert_eq!(code, 0);
+                String::from_utf8(out).unwrap()
+            };
+            let j: serde_json::Value = serde_json::from_str(djc(&["--json"]).trim()).unwrap();
+            let djc_row = j["paths"].as_array().unwrap().iter().find(|p| p["id"] == egress::TRASH_DOOR).unwrap().clone();
+            let text = djc(&[]);
+            let djc_line = text.lines().find(|l| l.starts_with(egress::TRASH_DOOR)).unwrap().to_string();
+            // dj-gui: the page, then the worker's reply as the pump delivers it.
+            let (tx, _rx) = mpsc::channel::<Req>();
+            let (cc, _cc_rx) = mpsc::channel::<Req>();
+            let mut st = gui_state(&f);
+            press(&mut st, &tx, &cc, 'E');
+            let status = egress::Status::from_pairs(&pairs).unwrap();
+            let epoch = st.epoch;
+            apply_inbound(&tx, &mut st, Inbound::Resp { epoch, kind: RespKind::Egress { status: status.clone(), note: Vec::new(), switched: None } });
+            let gui_line = st.heard_lines.iter().find(|l| l.trim_start().starts_with(egress::TRASH_DOOR)).unwrap().trim_start().to_string();
+            assert_eq!(gui_line, djc_line, "has={has}");
+            let gui_row = status.to_json()["paths"].as_array().unwrap().iter().find(|p| p["id"] == egress::TRASH_DOOR).unwrap().clone();
+            assert_eq!(gui_row, djc_row, "has={has}");
+            let want = if has { "configured" } else { "not configured" };
+            assert_eq!(djc_row["state"], want);
+            assert!(djc_line.contains(want) && djc_line.contains("[acquire.door] ssh"), "{djc_line}");
+        }
+    }
+
     /// PARITY of the daemon check: after the same switch against the same running
     /// daemon, djc, the dj-gui page and the djg/djq page (hypodj-app) show the same
     /// notes, for a daemon that reads another file and for one whose environment

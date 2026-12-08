@@ -37,6 +37,10 @@ pub const CLAUDE: &str = "claude";
 pub const STATIONS: &str = "stations";
 pub const STATION_IDENTITY: &str = "station-identity";
 
+/// The catalogue id of the NAS trash door (`[acquire.door]`): your own machine, not
+/// gated, but it exists only when configured, so its row says whether it is.
+pub const TRASH_DOOR: &str = "trash-door";
+
 /// Who a destination belongs to, relative to the person listening.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
@@ -95,6 +99,10 @@ pub struct PathInfo {
     /// Exactly what leaves.
     pub data: &'static str,
     pub runs_in: RunsIn,
+    /// The config that makes the path exist at all (`None`: it always exists). Only
+    /// the daemon reads that config, so a row for such a path says "configured" or
+    /// "not configured" from the daemon's view, and "unknown" from a file alone.
+    pub needs: Option<&'static str>,
 }
 
 impl PathInfo {
@@ -129,6 +137,7 @@ pub const CATALOGUE: &[PathInfo] = &[
         owner: "MetaBrainz Foundation",
         data: "the MusicBrainz ids of the seed song and its artist, and your IP address",
         runs_in: RunsIn::Daemon,
+        needs: None,
     },
     PathInfo {
         id: IDENTIFY,
@@ -139,6 +148,7 @@ pub const CATALOGUE: &[PathInfo] = &[
         owner: "Apple, through the songrec tool",
         data: "an audio fingerprint of 12 seconds of the playing stream, a random request id, the time and a time zone, and your IP address; after a match, a request for the cover image",
         runs_in: RunsIn::Daemon,
+        needs: None,
     },
     PathInfo {
         id: CLAUDE,
@@ -149,6 +159,7 @@ pub const CATALOGUE: &[PathInfo] = &[
         owner: "Anthropic",
         data: "your words, the queue length, whether something is playing, up to 20 matching artist, album and track names from your library, your genre list, and whatever the claude command sends under your Anthropic login for that request (usage data and error reports are switched off for it)",
         runs_in: RunsIn::Client,
+        needs: None,
     },
     PathInfo {
         id: STATIONS,
@@ -159,6 +170,7 @@ pub const CATALOGUE: &[PathInfo] = &[
         owner: "Radio Browser, NTS Radio, MetaBrainz Foundation and the stations",
         data: "the genre words of the lane, an artist name for the genre lookup, and your IP address",
         runs_in: RunsIn::Daemon,
+        needs: None,
     },
     PathInfo {
         id: STATION_IDENTITY,
@@ -169,6 +181,7 @@ pub const CATALOGUE: &[PathInfo] = &[
         owner: "NTS Radio and the station",
         data: "which NTS channel or mixtape is playing, the station homepage you saved, and your IP address",
         runs_in: RunsIn::Daemon,
+        needs: None,
     },
     PathInfo {
         id: "server",
@@ -179,6 +192,18 @@ pub const CATALOGUE: &[PathInfo] = &[
         owner: "you",
         data: "your username, a salted token, and requests for your own library",
         runs_in: RunsIn::Daemon,
+        needs: None,
+    },
+    PathInfo {
+        id: TRASH_DOOR,
+        class: Class::YourServer,
+        name: "the NAS trash door",
+        trigger: "when you ask to remove a song from your library or restore one from its trash, and only when [acquire.door] sets both ssh and key",
+        destinations: &["the host you set in [acquire.door] ssh"],
+        owner: "you",
+        data: "the song's path in your library and the remove or restore request, over ssh with the key you configured",
+        runs_in: RunsIn::Daemon,
+        needs: Some("[acquire.door] ssh and key"),
     },
     PathInfo {
         id: "streams",
@@ -189,6 +214,7 @@ pub const CATALOGUE: &[PathInfo] = &[
         owner: "the station",
         data: "an ordinary stream request and your IP address",
         runs_in: RunsIn::Daemon,
+        needs: None,
     },
     PathInfo {
         id: "pasted-url",
@@ -199,6 +225,7 @@ pub const CATALOGUE: &[PathInfo] = &[
         owner: "that site",
         data: "an ordinary page or stream request and your IP address",
         runs_in: RunsIn::Daemon,
+        needs: None,
     },
     PathInfo {
         id: "stream-logo",
@@ -209,6 +236,7 @@ pub const CATALOGUE: &[PathInfo] = &[
         owner: "that site",
         data: "an image request and your IP address",
         runs_in: RunsIn::Daemon,
+        needs: None,
     },
     PathInfo {
         id: "mir-pull",
@@ -219,6 +247,7 @@ pub const CATALOGUE: &[PathInfo] = &[
         owner: "that site",
         data: "a listing request, file downloads and your IP address",
         runs_in: RunsIn::Tool,
+        needs: None,
     },
     PathInfo {
         id: "links",
@@ -229,6 +258,7 @@ pub const CATALOGUE: &[PathInfo] = &[
         owner: "you",
         data: "nothing from HypoDJ; your browser or mail client sends what you choose",
         runs_in: RunsIn::Client,
+        needs: None,
     },
 ];
 
@@ -376,6 +406,13 @@ pub enum Source {
     Always,
     /// The consent file could not be read, so the path is off.
     Unreadable,
+    /// A path that exists only when configured ([`PathInfo::needs`]), and the running
+    /// daemon's config has it: it goes when its trigger happens.
+    Configured,
+    /// The same kind of path, and the daemon's config does not have it: it cannot go.
+    NotConfigured,
+    /// The same kind of path, seen without the daemon (it alone reads the config).
+    Unknown,
 }
 
 impl Source {
@@ -387,6 +424,9 @@ impl Source {
             Source::Environment => "environment",
             Source::Always => "always",
             Source::Unreadable => "unreadable",
+            Source::Configured => "configured",
+            Source::NotConfigured => "not-configured",
+            Source::Unknown => "unknown",
         }
     }
 }
@@ -412,27 +452,34 @@ pub struct Decision {
 }
 
 impl Decision {
-    /// "on", "off", "on (from config)", "off (from environment)", ...
+    /// "on", "off", "on (from config)", "off (from environment)", "configured", ...
     pub fn state_word(&self) -> String {
-        let base = if self.on { "on" } else { "off" };
-        match self.source {
-            Source::Default | Source::Always => base.to_string(),
-            Source::File => base.to_string(),
-            Source::Config => format!("{base} (from config)"),
-            Source::Environment => format!("{base} (from environment)"),
-            Source::Unreadable => format!("{base} (consent file unreadable)"),
-        }
+        state_word_of(self.on, self.source.as_str())
     }
 }
 
-/// Decide every catalogued path. `consent` is the file (or why it could not be read).
-pub fn decide(consent: &Result<Consent, String>, legacy: &Legacy) -> Vec<Decision> {
-    CATALOGUE.iter().map(|p| decide_one(p, consent, legacy)).collect()
+/// Decide every catalogued path. `consent` is the file (or why it could not be read);
+/// `configured` is what the process knows of the paths that need config
+/// ([`Gatekeeper::configured`]).
+pub fn decide(consent: &Result<Consent, String>, legacy: &Legacy, configured: &BTreeMap<&'static str, bool>) -> Vec<Decision> {
+    CATALOGUE.iter().map(|p| decide_one(p, consent, legacy, configured)).collect()
 }
 
-fn decide_one(p: &'static PathInfo, consent: &Result<Consent, String>, legacy: &Legacy) -> Decision {
+fn decide_one(
+    p: &'static PathInfo,
+    consent: &Result<Consent, String>,
+    legacy: &Legacy,
+    configured: &BTreeMap<&'static str, bool>,
+) -> Decision {
     let d = |on, source, at: Option<String>, by: Option<String>| Decision { path: p, on, source, at, by };
     if !p.gated() {
+        if p.needs.is_some() {
+            return match configured.get(p.id) {
+                Some(true) => d(true, Source::Configured, None, None),
+                Some(false) => d(false, Source::NotConfigured, None, None),
+                None => d(false, Source::Unknown, None, None),
+            };
+        }
         return d(true, Source::Always, None, None);
     }
     if let Some(src) = legacy.off.get(p.id) {
@@ -462,17 +509,21 @@ fn decide_one(p: &'static PathInfo, consent: &Result<Consent, String>, legacy: &
 pub struct Gatekeeper {
     pub file: Option<PathBuf>,
     pub legacy: Legacy,
+    /// For each path that exists only when configured ([`PathInfo::needs`]), whether
+    /// this process's config has it. Only the daemon reads that config, so it alone
+    /// fills this; a client leaves it empty and such a row reads "unknown".
+    pub configured: BTreeMap<&'static str, bool>,
 }
 
 impl Gatekeeper {
     /// The consent file the environment names, no old opt-ins.
     pub fn from_env() -> Self {
-        Gatekeeper { file: file_from_env(), legacy: Legacy::default() }
+        Gatekeeper { file: file_from_env(), ..Default::default() }
     }
 
     /// A gatekeeper on an explicit file.
     pub fn at(file: impl Into<PathBuf>) -> Self {
-        Gatekeeper { file: Some(file.into()), legacy: Legacy::default() }
+        Gatekeeper { file: Some(file.into()), ..Default::default() }
     }
 
     /// Whether third-party path `id` may make a connection right now. Reads the
@@ -484,7 +535,7 @@ impl Gatekeeper {
         if !p.gated() {
             return Ok(());
         }
-        if decide_one(p, &self.load(), &self.legacy).on {
+        if decide_one(p, &self.load(), &self.legacy, &self.configured).on {
             Ok(())
         } else {
             refuse()
@@ -494,7 +545,7 @@ impl Gatekeeper {
     /// The status this gatekeeper would enforce.
     pub fn status(&self, origin: &str) -> Status {
         let consent = self.load();
-        let rows = decide(&consent, &self.legacy).iter().map(Row::from_decision).collect();
+        let rows = decide(&consent, &self.legacy, &self.configured).iter().map(Row::from_decision).collect();
         Status { origin: origin.to_string(), file: self.file.clone(), error: consent.err(), rows }
     }
 
@@ -538,7 +589,7 @@ pub fn refusal_sentence(id: &str) -> String {
 
 /// [`Gatekeeper::gate`] on an explicit file, no old opt-ins.
 pub fn gate_at(file: Option<&Path>, id: &str) -> Result<(), Refusal> {
-    Gatekeeper { file: file.map(Path::to_path_buf), legacy: Legacy::default() }.gate(id)
+    Gatekeeper { file: file.map(Path::to_path_buf), ..Default::default() }.gate(id)
 }
 
 /// THE check a client's third-party call passes first: [`Gatekeeper::from_env`].
@@ -795,7 +846,7 @@ impl Row {
 
 /// The status from the file at `file` and the given legacy opt-ins.
 pub fn status_at(file: Option<&Path>, legacy: &Legacy, origin: &str) -> Status {
-    Gatekeeper { file: file.map(Path::to_path_buf), legacy: legacy.clone() }.status(origin)
+    Gatekeeper { file: file.map(Path::to_path_buf), legacy: legacy.clone(), ..Default::default() }.status(origin)
 }
 
 /// The status a client computes alone (no daemon): the file, no legacy.
@@ -918,10 +969,10 @@ impl Status {
         let mut out = Vec::new();
         let on: Vec<&Row> = self.rows.iter().filter(|r| r.gated && r.on).collect();
         out.push(if on.is_empty() {
-            "Nothing leaves your machine except to your music server and the places you choose.".to_string()
+            "Nothing leaves your machine except to your own servers and the places you choose.".to_string()
         } else {
             format!(
-                "Besides your music server and the places you choose, {} {} turned on.",
+                "Besides your own servers and the places you choose, {} {} turned on.",
                 on.iter().map(|r| r.id.as_str()).collect::<Vec<_>>().join(", "),
                 if on.len() == 1 { "is" } else { "are" }
             )
@@ -940,6 +991,8 @@ impl Status {
 /// One status row as words.
 pub fn row_line(r: &Row) -> String {
     let state = match (r.gated, r.applies.as_str()) {
+        // A path that needs config says whether it has it (the daemon's view).
+        (false, _) if ["configured", "not-configured", "unknown"].contains(&r.source.as_str()) => r.state.clone(),
         (false, _) => "always".to_string(),
         (true, "next-stream") => format!("{}, next stream", r.state),
         (true, _) => r.state.clone(),
@@ -953,6 +1006,9 @@ fn state_word_of(on: bool, source: &str) -> String {
         "config" => format!("{base} (from config)"),
         "environment" => format!("{base} (from environment)"),
         "unreadable" => format!("{base} (consent file unreadable)"),
+        "configured" => "configured".to_string(),
+        "not-configured" => "not configured".to_string(),
+        "unknown" => "unknown without the daemon".to_string(),
         _ => base.to_string(),
     }
 }
@@ -1091,7 +1147,7 @@ pub const BY_DJQ: &str = "djq";
 
 /// The one line `djc setup` and the first-run surfaces print about egress.
 pub const SETUP_LINE: &str =
-    "Nothing leaves your machine except to your music server until you turn something on: djc egress.";
+    "Nothing leaves your machine except to your own servers until you turn something on: djc egress.";
 
 #[cfg(test)]
 mod tests {
@@ -1127,10 +1183,13 @@ mod tests {
             assert_eq!(r.sentence, refusal_sentence(id));
         }
         let st = status_at(Some(&f), &Legacy::default(), "file");
-        for r in &st.rows {
+        for r in st.rows.iter().filter(|r| r.id != TRASH_DOOR) {
             assert_eq!(r.on, !r.gated, "{}", r.id);
             assert_eq!(r.source, if r.gated { "default" } else { "always" });
         }
+        // A path that needs the daemon's config is not claimed on from a file alone.
+        let door = st.rows.iter().find(|r| r.id == TRASH_DOOR).unwrap();
+        assert_eq!((door.on, door.source.as_str()), (false, "unknown"));
         assert!(!f.exists(), "reading must never create the file");
     }
 
@@ -1255,6 +1314,35 @@ mod tests {
         switch_at(&f, LISTENBRAINZ, true, "djc").unwrap();
         legacy.off.insert(LISTENBRAINZ, Source::Environment);
         assert_eq!(row(&status_at(Some(&f), &legacy, "daemon"), LISTENBRAINZ).state, "off (from environment)");
+    }
+
+    #[test]
+    fn the_trash_door_row_says_whether_the_daemon_has_it() {
+        let f = tmp("door");
+        let row = |gk: &Gatekeeper| gk.status("daemon").rows.into_iter().find(|r| r.id == TRASH_DOOR).unwrap();
+        let p = info(TRASH_DOOR).unwrap();
+        assert_eq!((p.class, p.gated(), p.needs.is_some()), (Class::YourServer, false, true));
+        // Without the daemon's config: unknown, never a guess.
+        let mut gk = Gatekeeper::at(&f);
+        let r = row(&gk);
+        assert_eq!((r.on, r.source.as_str(), r.state.as_str()), (false, "unknown", "unknown without the daemon"));
+        // The daemon's view, both ways, survives the MPD pairs and reads the same words.
+        for (has, source, state) in [(false, "not-configured", "not configured"), (true, "configured", "configured")] {
+            gk.configured.insert(TRASH_DOOR, has);
+            let r = row(&gk);
+            assert_eq!((r.on, r.source.as_str(), r.state.as_str()), (has, source, state));
+            assert!(row_line(&r).contains(state) && !row_line(&r).contains("always"), "{}", row_line(&r));
+            let st = gk.status("daemon");
+            let back = Status::from_pairs(&st.to_pairs()).unwrap();
+            assert_eq!(back.to_json(), st.to_json());
+            assert_eq!(back.lines(), st.lines());
+            // A client merging the daemon's view keeps the daemon's word for it.
+            let merged = status_preferring(Some(st.to_pairs()), &Gatekeeper::at(&f));
+            assert_eq!(merged.rows.iter().find(|r| r.id == TRASH_DOOR).unwrap().state, state);
+        }
+        // Not switchable: it is yours, never gated.
+        assert!(matches!(switchable(TRASH_DOOR), Err(SwitchError::NotGated(_))));
+        assert!(gate_at(Some(&f), TRASH_DOOR).is_ok());
     }
 
     #[test]

@@ -267,9 +267,12 @@ reads the new config after `systemctl --user restart hypodj.service` (Linux) or
 
 ## What leaves your machine
 
-Nothing, except to your music server, until you turn something on. Your server is
-the product, so it is never switched off here; a stream you add, a URL you paste
-or a link you open goes only where you sent it. Everything that would go to a
+Nothing, except to your own servers, until you turn something on. Your music
+server is the product, so it is never switched off here, and neither is the NAS
+trash door, which runs `ssh` to the host you set in `[acquire.door]` only when you
+remove or restore a song (`djc egress` says whether the running daemon has one
+configured); a stream you add, a URL you paste or a link you open goes only where
+you sent it. Everything that would go to a
 third party is **off by default**, one switch each, and every surface shows what
 would leave, to whom and when before it turns anything on:
 

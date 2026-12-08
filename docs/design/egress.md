@@ -1,7 +1,8 @@
 # What leaves your machine (egress)
 
 HypoDJ is local-first. Nothing leaves the machine without an explicit, echoed
-opt-in, except traffic to your music server, which is the product itself.
+opt-in, except traffic to your own servers: your music server, which is the
+product itself, and, when you configure it, your NAS's trash door.
 
 This document is the inventory every outbound path is checked against. A new
 outbound path is added here, to the catalogue in
@@ -11,9 +12,11 @@ building an HTTP client or spawning a networked tool without being listed.
 
 ## Classes
 
-- **your-server**: the OpenSubsonic server you configured (`[server] url`). This is
-  the product: browsing, searching, streaming, cover art, stars, scrobbles, saved
-  stations and offline downloads all go there. Listed, never gated.
+- **your-server**: a machine of yours that you configured. The OpenSubsonic server
+  (`[server] url`) is the product: browsing, searching, streaming, cover art,
+  stars, scrobbles, saved stations and offline downloads all go there. The NAS
+  trash door (`[acquire.door]`) moves a removed or restored song on the machine
+  that holds your library. Listed, never gated.
 - **user-directed**: you typed or clicked the destination yourself (a radio stream
   you added, a URL you pasted, a link you opened). Listed, not gated.
 - **third-party**: HypoDJ chooses the destination on your behalf (a recognition
@@ -31,6 +34,7 @@ building an HTTP client or spawning a networked tool without being listed.
 | `stations` | third-party | `stations suggest [lane]` | `all.api.radio-browser.info` (Radio Browser community), `www.nts.live` (NTS Radio), `musicbrainz.org` (MetaBrainz Foundation), and a header-only probe of each candidate stream host | the lane tags (genre words), an artist name for the MusicBrainz lane lookup; your IP address | on | off | `djc egress enable stations`, panes as above | `stations suggest` ACKs with the refusal sentence; no connection |
 | `station-identity` | third-party | a raw stream starts playing and no `[[stream]]` entry names it fully | `www.nts.live` (NTS Radio) for NTS streams; the saved station's own homepage host for its favicon | which NTS channel or mixtape plays; your IP address | on | off | `djc egress enable station-identity`, panes as above | the station keeps its `[[stream]]` or saved name and no picture; no connection |
 | `server` | your-server | everything the music library does: browse, search, play, cover art, star, scrobble, saved stations, the offline store, `djc setup`'s connection test | your `[server] url` (you) | your username and a salted token, requests for your library | on | on, never gated | `djc setup` | not applicable |
+| `trash-door` | your-server | `remove` a song from your library, or `restore` one from its trash, and only when `[acquire.door]` sets both `ssh` and `key` | the host you set in `[acquire.door] ssh` (you), reached with `ssh -i <key> ... <ssh> music-trash-door` | the song's path in your library and the remove or restore request (one JSON line), over ssh with the key you configured | on when configured | on when configured, not gated; the row says `configured` or `not configured` (the daemon's view) | you write `[acquire.door]` | without `[acquire.door]`, `remove` answers that the door is not configured and nothing is moved or sent |
 | `streams` | user-directed | playing a radio stream URL you added or chose from a suggestion | that stream's host (the station) | an ordinary stream request; your IP address. If `yt-dlp` is installed, mpv may ask it to resolve a URL it cannot open, which contacts that same site | on | on, not gated | you add the station | not applicable |
 | `pasted-url` | user-directed | a URL you paste into a sentence ("play this radio https://...") | the host you pasted, the hosts it redirects to (at most 3 hops, global addresses only), and for BBC Sounds pages the BBC networks API | an ordinary page or stream request; your IP address | on | on, not gated | you paste it | not applicable |
 | `stream-logo` | user-directed | a `[[stream]]` entry with `logo = "https://..."` in your config | the host you wrote | an image request; your IP address | on | on, not gated | you write it | not applicable |
@@ -130,7 +134,7 @@ says so.
 - djg and djq: the same page from the menu, a switch per third-party row, the
   same echo, and the two choices `Turn it on` / `Keep it off`.
 - `djc setup` ends its summary on one line: "Nothing leaves your machine except to
-  your music server until you turn something on: djc egress."
+  your own servers until you turn something on: djc egress."
 
 All of them render the words the core produces; none composes its own.
 
@@ -142,6 +146,23 @@ daemon hands over such a URL only while its path (`identify` or
 `station-identity`) is on, the same rule the `albumart` path follows; a `[[stream]]`
 logo you configured is always handed over. A desktop that already cached a picture
 may keep showing it until the next track.
+
+## Paths that exist only when configured
+
+`trash-door` is never gated, but it exists only when `[acquire.door]` sets both
+`ssh` and `key`. Only the daemon reads that config, so its row carries the
+daemon's view in the existing fields, on every surface (djc text and `--json`,
+the MPD `egress` reply, dj-gui, djg and djq):
+
+| `source` | `on` | state words | meaning |
+|---|---|---|---|
+| `configured` | true | `configured` | the running daemon has `[acquire.door]`; a remove or restore goes there |
+| `not-configured` | false | `not configured` | the running daemon has no door; nothing can go |
+| `unknown` | false | `unknown without the daemon` | no daemon answered, and a client cannot know the daemon's config |
+
+These three `source` values were added within schema `hypodj.egress.v1`, like
+the new row itself: additions keep the schema version. An older client reading a
+newer daemon shows the row with its own fallback words.
 
 ## When a switch applies
 

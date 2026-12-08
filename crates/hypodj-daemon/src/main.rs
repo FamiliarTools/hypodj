@@ -46,7 +46,7 @@ ENV:
                         default: next to the default config.toml
 
 EGRESS:
-    Nothing leaves the machine except to your music server and the places you
+    Nothing leaves the machine except to your own servers and the places you
     choose until you turn a path on: `djc egress` lists them, and the `egress`
     MPD command reports what this running daemon may reach.
     RUST_LOG        tracing filter (default: info)
@@ -411,7 +411,11 @@ async fn main() -> anyhow::Result<()> {
         if cfg.recognize.auto == Some(true) {
             legacy.on.insert(egress::IDENTIFY, Source::Config);
         }
-        let gk = egress::Gatekeeper { file: egress::file_from_env(), legacy };
+        // The paths that exist only when configured: the daemon alone reads the config,
+        // so its view is the one every surface shows.
+        let mut configured = std::collections::BTreeMap::new();
+        configured.insert(egress::TRASH_DOOR, hypodj_core::trash::Door::from_config(&cfg.acquire.door).is_some());
+        let gk = egress::Gatekeeper { file: egress::file_from_env(), legacy, configured };
         let st = gk.status("daemon");
         let on: Vec<&str> = st.rows.iter().filter(|r| r.gated && r.on).map(|r| r.id.as_str()).collect();
         tracing::info!(file = ?st.file, on = ?on, "egress: third-party paths turned on");
