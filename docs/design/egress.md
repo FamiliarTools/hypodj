@@ -7,8 +7,9 @@ product itself, and, when you configure it, your NAS's trash door.
 This document is the inventory every outbound path is checked against. A new
 outbound path is added here, to the catalogue in
 `crates/hypodj-setup/src/egress.rs`, and behind the gate, in the same change. The
-guard test `crates/hypodj-setup/tests/egress_guard.rs` fails when a file starts
-building an HTTP client or spawning a networked tool without being listed.
+guard test `crates/hypodj-setup/tests/egress_guard.rs` enforces it as far as a
+source scan can (see "What the guard enforces" below), and the live proof
+`scripts/egress-live-proof` backs it where a scan cannot see.
 
 ## Classes
 
@@ -80,8 +81,69 @@ reporting, analytics and licence calls. There are none:
 - `build.rs` files run `git` for the version string and the Qt/cxx code
   generators; none open a network connection.
 
-The guard test keeps it that way: a file that starts building an HTTP client or
-spawning `claude` or `songrec` fails the test until it is catalogued here.
+## What the guard enforces
+
+`crates/hypodj-setup/tests/egress_guard.rs` reads the CODE of every
+`crates/*/src/**/*.rs` (comments and the contents of string and char literals are
+masked out, so a doc comment neither counts nor hides anything) and every
+`Cargo.toml` and `Cargo.lock`. Each finding must be in its allow-list with the
+file, the exact count, a catalogue id or `local` / `test`, and a one-line reason;
+a third-party entry must also call its gate. A new site, or one more in a listed
+file, fails the test until it is reviewed. It finds:
+
+- every process spawn, `Command::new(..)` from `std::process` or
+  `tokio::process`, written as `Command::new`, `process::Command::new`,
+  `std::process::Command::new`, or through a renamed or grouped import (`use
+  std::process::Command as Proc;`), whose program is not a literal on the guard's
+  local-tool list: a program held in a variable or read from config or the
+  environment (the trash door's `argv[0]`, `[mpris] raise_command`,
+  `HYPODJ_TERMINAL`), a shell (`sh -c`), a networked tool (`claude`, `songrec`,
+  `ssh`, `xdg-open`, ...), or any literal it does not know;
+- every reqwest client construction (`Client::new`, `Client::builder`,
+  `Client::default`, `ClientBuilder::new`, `reqwest::get`) written as a full path
+  or reached through any import or rename (`use reqwest::Client;`, `use
+  reqwest::blocking::Client;`, `use reqwest::{self, Client as Http};`, `use reqwest
+  as rq;`, `use reqwest::blocking;`);
+- every code reference to another network client crate (`ureq`, `hyper`,
+  `hyper-util`, `isahc`, `surf`, `attohttpc`, `curl`, `tungstenite` and its
+  async forms, `h2`, `h3`, `quinn`, `tonic`, `socket2`, the DNS resolvers,
+  `libp2p`, `lettre`, `ssh2`, `russh`, `hf-hub`, `opensubsonic`; one list in the
+  test);
+- every socket and name lookup: `TcpStream::connect` and `connect_timeout`,
+  `TcpListener::bind`, `UdpSocket`, `TcpSocket`, anything from `tokio::net`
+  (also through imports), `lookup_host`, `to_socket_addrs`, and raw `libc`
+  sockets and exec;
+- every `Cargo.toml` (workspace and members, every dependency section, renamed
+  with `package =` or not) that depends on a crate from that list, and the set of
+  workspace crates that reach one through `Cargo.lock`, directly or through
+  another dependency: a new crate or a new dependency edge fails until its reason
+  is written down.
+
+Every site found today is classified in the test. None reaches a third party
+without its gate; the ones that are not your server, a place you chose, or a
+gated path are `local` (loopback sockets, local tools, your own configured
+commands) or `test` (loopback fakes).
+
+What a source scan CANNOT see, and so the guard does not claim:
+
+- whether a listed bind or connect stays on loopback (its reason says so, review
+  checks it, the live proof observes it);
+- a spawn written in a form it does not recognise as one: a `type` alias of
+  `Command`, a macro that expands to one, a program reached by a path the scan
+  does not resolve;
+- a URL a person hands to mpv or ffmpeg (mpv opens what it is given, and may ask
+  `yt-dlp` to resolve it);
+- what a spawned tool, or a dependency, does inside itself beyond the crates on
+  the list;
+- code loaded at run time (a dynamic library, an mpv script, a model file).
+
+The second line of defence is `scripts/egress-live-proof`: it runs the daemon,
+`djc` and `dj-gui` in a network namespace that has only loopback, traces every
+`connect(2)` with `strace`, puts fake `claude`, `songrec` and `ssh` first on
+`PATH` so a spawn is observed rather than assumed, and fails if anything tried to
+reach an address that is not loopback. It drives every third-party refusal, the
+switches, and the trash door (`remove` against a fake destination: exactly one
+`ssh` call, to the configured host with the configured key).
 
 ## The consent file
 
@@ -129,8 +191,15 @@ says so.
   `--yes` and still echoes.
 - dj-gui: the page `What leaves this machine` (`E`, or `:egress`): the same rows,
   numbered; a digit switches one, an enable shows the same echo and waits for
-  `y`. The DJ View asks for `claude` once ever (a decline is recorded as an explicit off in the consent file, changeable on the Egress page and with `djc egress`), at the moment a plain-words ask
-  would need it, and afterwards answers with the refusal sentence.
+  `y`. The DJ View asks for `claude` at the moment a plain-words ask would need
+  it, and only until someone answers: `y` saves on through `egress::switch_at`
+  (after the echo), `n`, `N` or `Esc` saves an explicit off (changeable on the
+  Egress page and with `djc egress`), and any other key (`Enter` included) leaves
+  it unanswered: nothing is written, `claude` stays off, and the next launch asks
+  again. Within one run it is asked once; after that, answered or not, the
+  refusal sentence is the whole answer, so it never nags. dj-gui reads keys only,
+  so a click or a lost focus is no answer either. djg and djq never call Claude
+  Code (below), so they have no such ask.
 - djg and djq: the same page from the menu, a switch per third-party row, the
   same echo, and the two choices `Turn it on` / `Keep it off`.
 - `djc setup` ends its summary on one line: "Nothing leaves your machine except to

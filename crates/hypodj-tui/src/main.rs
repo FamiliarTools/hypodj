@@ -1671,6 +1671,84 @@ mod tests {
         }
     }
 
+    /// The DJ View's one-time `claude` ask has three answers, and only an explicit
+    /// one is saved. `y` (lowercase, the one confirm key) saves on and sends the
+    /// phrase on; `n`, `N` and `Esc` save an explicit off; any other key (a stray
+    /// letter, `Enter`, which is not the confirm key) writes nothing, keeps Claude
+    /// off, shows only the refusal sentence, is not asked again this run, and is
+    /// asked again in a fresh state (the next launch).
+    #[test]
+    fn the_claude_ask_saves_only_an_explicit_answer() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use hypodj_setup::egress;
+        let sentence = egress::refusal_sentence(egress::CLAUDE);
+        let need = |st: &mut TuiState, tx: &mpsc::Sender<Req>, phrase: &str| {
+            apply_inbound(tx, st, Inbound::EgressNeeded { id: egress::CLAUDE.into(), phrase: phrase.into() });
+        };
+        let key = |st: &mut TuiState, tx: &mpsc::Sender<Req>, cc: &mpsc::Sender<Req>, k: KeyEvent| {
+            if let Some(i) = st.handle_key(k) {
+                let (f, a, b) = (mpsc::channel().0, mpsc::channel().0, mpsc::channel().0);
+                dispatch(tx, cc, &f, &a, &b, st, vec![i]);
+            }
+        };
+        let fresh = |file: &std::path::Path| {
+            let mut st = gui_state(file);
+            st.screen = Screen::Dj;
+            st
+        };
+        let k = |c: KeyCode, m: KeyModifiers| KeyEvent::new(c, m);
+        // Explicit answers.
+        for (tag, ev, on) in [
+            ("y", k(KeyCode::Char('y'), KeyModifiers::NONE), Some(true)),
+            ("n", k(KeyCode::Char('n'), KeyModifiers::NONE), Some(false)),
+            ("shift-n", k(KeyCode::Char('N'), KeyModifiers::SHIFT), Some(false)),
+            ("esc", k(KeyCode::Esc, KeyModifiers::NONE), Some(false)),
+            ("stray", k(KeyCode::Char('x'), KeyModifiers::NONE), None),
+            ("enter", k(KeyCode::Enter, KeyModifiers::NONE), None),
+            ("space", k(KeyCode::Char(' '), KeyModifiers::NONE), None),
+        ] {
+            let file = egress_tmp(&format!("ask3-{tag}"));
+            let (tx, _rx) = mpsc::channel::<Req>();
+            let (cc, cc_rx) = mpsc::channel::<Req>();
+            let mut st = fresh(&file);
+            need(&mut st, &tx, "something mellow");
+            assert!(st.egress_ask.is_some(), "{tag}: the first need asks");
+            // The ask names all three answers, in the core's words.
+            for w in [egress::CHOICE_ON, egress::CHOICE_OFF, egress::CHOICE_LATER] {
+                assert!(st.heard_lines.iter().any(|l| l.ends_with(w)), "{tag}: {w} missing from {:?}", st.heard_lines);
+            }
+            key(&mut st, &tx, &cc, ev);
+            assert!(st.egress_ask.is_none() && !st.heard_open, "{tag}: the ask closes");
+            match on {
+                Some(on) => {
+                    let e = &egress::load(&file).unwrap().entries[egress::CLAUDE];
+                    assert_eq!((e.enabled, e.by.as_str()), (on, egress::BY_DJ_GUI), "{tag}");
+                    assert_eq!(matches!(cc_rx.try_recv(), Ok(Req::Cc { .. })), on, "{tag}: only a yes reaches Claude Code");
+                    // Decided: a fresh launch does not ask again.
+                    let mut again = fresh(&file);
+                    need(&mut again, &tx, "later");
+                    assert!(again.egress_ask.is_none(), "{tag}: an explicit answer is not asked again");
+                }
+                None => {
+                    assert!(!file.exists(), "{tag}: an unanswered ask writes no file");
+                    assert!(egress::gate_at(Some(&file), egress::CLAUDE).is_err(), "{tag}: Claude stays off");
+                    assert!(cc_rx.try_recv().is_err(), "{tag}: nothing goes to Claude Code");
+                    assert!(st.dj_log.iter().any(|l| l.contains(&sentence)), "{tag}: {:?}", st.dj_log);
+                    // Not asked again this run: the refusal sentence is the whole answer.
+                    let before = st.dj_log.len();
+                    need(&mut st, &tx, "again");
+                    assert!(st.egress_ask.is_none() && !st.heard_open, "{tag}: no nagging within a run");
+                    assert!(st.dj_log[before..].iter().any(|l| l.contains(&sentence)), "{tag}");
+                    assert!(!file.exists(), "{tag}");
+                    // A fresh state (the next launch) asks again.
+                    let mut next = fresh(&file);
+                    need(&mut next, &tx, "next launch");
+                    assert!(next.egress_ask.is_some() && next.heard_open, "{tag}: asked again next launch");
+                }
+            }
+        }
+    }
+
     /// PARITY of the trash door's row: the daemon's view of `[acquire.door]` (not
     /// configured, then configured) reaches `djc egress` (text and `--json`) and the
     /// dj-gui page through the worker pump as the same row and the same words.

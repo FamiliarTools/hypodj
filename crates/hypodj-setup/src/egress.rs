@@ -1135,6 +1135,9 @@ pub fn check_daemon(daemon: Option<&Status>, ours: Option<&Path>, id: &str, enab
 /// keys. Shared so djg, djq and dj-gui say the same thing.
 pub const CHOICE_ON: &str = "Turn it on";
 pub const CHOICE_OFF: &str = "Keep it off";
+/// The third answer to the one-time ask (dj-gui's DJ View): neither yes nor no.
+/// Nothing is written, the path stays off, and the next launch asks again.
+pub const CHOICE_LATER: &str = "Not now: ask again next time";
 
 /// The heading every surface gives the egress list.
 pub const TITLE: &str = "What leaves this machine";

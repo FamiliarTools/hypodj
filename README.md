@@ -293,8 +293,11 @@ djc egress disable identify        # off again (no --yes needed)
 ```
 
 In `dj-gui` press `E` (or type `:egress`); `djg` and `djq` have the same page in
-their menu. The DJ View asks for `claude` once ever, at the moment a plain-words ask
-would need it, and never before. The choices live in `egress.toml` next to
+their menu. The DJ View asks for `claude` at the moment a plain-words ask would
+need it, and never before: `y` turns it on (after the echo), `n` or `Esc` keeps it
+off for good, and any other key leaves the question open, so nothing is saved,
+Claude stays off, and the next launch asks again (within one run it asks only
+once). The choices live in `egress.toml` next to
 `config.toml` (or in `$HYPODJ_EGRESS_DIR`), written by every surface, read by the
 daemon at every call, so a switch applies at once. An older explicit opt-in
 (`HYPODJ_SIMILAR_ON=listenbrainz`, `[recognize] auto = true`) is honoured and

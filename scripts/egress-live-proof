@@ -13,7 +13,9 @@
 # `strace -f -e trace=connect`, and the proof fails if any of them tried to reach
 # an address that is not loopback or a Unix socket. A fake `claude` and a fake
 # `songrec` sit first on PATH and log any call, so "never spawned" is observed,
-# not assumed.
+# not assumed. A fake `ssh` does the same for the NAS trash door: with
+# [acquire.door] set to a fake destination, `remove` makes exactly one ssh call,
+# to that destination, and nothing else leaves loopback.
 #
 # Run from the repo root, inside the devshell, with LD_LIBRARY_PATH unset (the
 # daemon needs the devshell's libmpv):
@@ -92,10 +94,20 @@ cat >"$TMP/fake/songrec" <<EOF
 echo "songrec \$*" >>"$TMP/songrec-calls"
 exit 1
 EOF
-chmod +x "$TMP/fake/claude" "$TMP/fake/songrec"
+# The trash door's ssh: logs its arguments and the one request line, answers as
+# the door does after a move. It moves nothing: the test library stays intact.
+cat >"$TMP/fake/ssh" <<EOF
+#!/usr/bin/env bash
+echo "ssh \$*" >>"$TMP/ssh-calls"
+IFS= read -r line || true
+printf '%s\n' "\$line" >>"$TMP/ssh-requests"
+echo '{"ok":true,"moved_to":".trash/fake/moved"}'
+EOF
+chmod +x "$TMP/fake/claude" "$TMP/fake/songrec" "$TMP/fake/ssh"
 export PATH="$TMP/fake:$PATH"
 : >"$TMP/claude-calls"
 : >"$TMP/songrec-calls"
+: >"$TMP/ssh-calls"
 
 # A local stream: ten minutes of a quiet tone, served on loopback.
 mkdir -p "$TMP/www"
@@ -148,6 +160,8 @@ grep -q '"origin":"daemon"' "$OUT/1-status.json" || fail "status did not come fr
 for id in listenbrainz identify claude stations station-identity; do
   grep -Eq "^$id +third-party +off[ ,]" "$OUT/1-status.txt" || fail "$id is not off in a fresh state"
 done
+grep -Eq "^trash-door +your-server +not configured " "$OUT/1-status.txt" || fail "trash-door does not say not configured"
+echo "trash-door without [acquire.door]: not configured"
 [ ! -e "$HYPODJ_EGRESS_DIR/egress.toml" ] && echo "no consent file yet: ok"
 
 step "2. a plain-words ask the rules do not know: refused, claude never asked for a plan"
@@ -254,7 +268,64 @@ grep -A1 'path.listenbrainz' "$HYPODJ_EGRESS_DIR/egress.toml"
 traced djc-disable-envoff "$BIN/djc" egress disable listenbrainz --json >"$OUT/10-envoff-disable.json"
 echo "disable against it: exit 0 (the daemon agrees: off)"
 
-step "11. no connection left loopback (strace, every process above)"
+step "11. the NAS trash door: configured at a fake destination, remove makes exactly one ssh call to it"
+stop_daemon
+DOOR_DEST="music-door@nas.invalid"
+: >"$TMP/door_key"
+chmod 600 "$TMP/door_key"
+cp "$TMP/daemon.toml" "$TMP/daemon-door.toml"
+cat >>"$TMP/daemon-door.toml" <<EOF
+
+[acquire]
+library_dir = "$TEST_NAVIDROME_DIR/music"
+
+[acquire.door]
+ssh = "$DOOR_DEST"
+key = "$TMP/door_key"
+EOF
+RUST_LOG=info traced daemon-door "$BIN/hypodj" "$TMP/daemon-door.toml" >"$OUT/daemon-door.log" 2>&1 &
+DPID=$!
+for _ in $(seq 1 80); do
+  "$BIN/djc" status >/dev/null 2>&1 && break
+  sleep 0.5
+done
+"$BIN/djc" status >/dev/null 2>&1 || { tail -n 30 "$OUT/daemon-door.log" >&2; fail "the door daemon did not answer"; }
+traced djc-door-status "$BIN/djc" egress | tee "$OUT/11-status.txt" | grep '^trash-door'
+grep -Eq "^trash-door +your-server +configured " "$OUT/11-status.txt" || fail "trash-door does not say configured"
+"$BIN/djc" egress --json | python3 -c '
+import json, sys
+r = {p["id"]: p for p in json.load(sys.stdin)["paths"]}["trash-door"]
+assert r["on"] and r["source"] == "configured" and not r["gated"] and r["class"] == "your-server", r
+print("djc egress --json trash-door:", r["state"], r["source"])'
+# One song id from the test server (the throwaway password stays in python).
+SONG=$(python3 - <<'PY'
+import hashlib, json, os, secrets, urllib.parse, urllib.request
+pw = open(os.environ["TEST_NAVIDROME_PASSWORD_FILE"]).read().strip()
+salt = secrets.token_hex(6)
+q = urllib.parse.urlencode({"u": os.environ["TEST_NAVIDROME_USER"], "t": hashlib.md5((pw + salt).encode()).hexdigest(),
+    "s": salt, "v": "1.16.1", "c": "hypodj-egress-proof", "f": "json", "size": "1"})
+r = json.load(urllib.request.urlopen(os.environ["TEST_NAVIDROME_URL"].rstrip("/") + "/rest/getRandomSongs?" + q))
+print(r["subsonic-response"]["randomSongs"]["song"][0]["id"])
+PY
+)
+[ -n "$SONG" ] || fail "no song id from the test server"
+mpd "remove $SONG" | tee "$OUT/11-remove.txt"
+grep -qE '^OK' "$OUT/11-remove.txt" || fail "remove did not complete against the fake door"
+echo "ssh calls:"
+cat "$TMP/ssh-calls"
+[ "$(wc -l <"$TMP/ssh-calls")" = 1 ] || fail "expected exactly one ssh call, got $(wc -l <"$TMP/ssh-calls")"
+grep -qE -- "-i $TMP/door_key .* $DOOR_DEST music-trash-door\$" "$TMP/ssh-calls" || fail "the ssh call did not go to the configured destination with the configured key"
+python3 - "$TMP/ssh-requests" "$SONG" <<'PY'
+import json, sys
+lines = [l for l in open(sys.argv[1]) if l.strip()]
+assert len(lines) == 1, lines
+r = json.loads(lines[0])
+assert r["op"] == "trash" and r["meta"]["song_id"] == sys.argv[2] and r["path"], r
+print("what left (to the fake door): op", r["op"], "path", r["path"], "song", r["meta"]["song_id"])
+PY
+cp "$TMP/ssh-calls" "$OUT/11-ssh-calls.txt"
+
+step "12. no connection left loopback (strace, every process above)"
 stop_daemon
 bad=$(cat "$OUT"/strace-*.txt | grep -E 'connect\(' | grep -vE 'sa_family=AF_(UNIX|NETLINK|UNSPEC)' \
   | grep -vE 'inet_addr\("127\.0\.0\.1"\)|inet_pton\(AF_INET6, "::1"' | grep -v 'resumed>' || true)
