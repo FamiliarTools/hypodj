@@ -1,7 +1,9 @@
 //! THE EGRESS GUARD: a new outbound path cannot land without being catalogued.
 //!
 //! What this test ENFORCES, over the CODE (comments and string contents are masked
-//! out) of every `crates/*/src/**/*.rs`, and over every `Cargo.toml` and `Cargo.lock`.
+//! out) of every `.rs` file under `crates/*/src`, `crates/*/tests`, `crates/*/benches`
+//! and `crates/*/examples`, and every `crates/*/build.rs`, and over every
+//! `Cargo.toml` and `Cargo.lock`.
 //! Names are resolved WITHIN ONE FILE through its `use` statements (plain,
 //! renamed, grouped, glob `::*`, and a crate rename `use reqwest as rq;`) and its
 //! `type Name = path;` aliases (chains included):
@@ -243,6 +245,11 @@ const ALLOWED: &[Allowed] = &[
         "git describe on the local checkout for the build info"),
     a("crates/hypodj-nl/src/lib.rs", "spawn \"cargo\"", 1, "test", &[],
         "cargo tree --offline --locked over the local workspace in a test: never fetches the index"),
+    // ---- Integration tests (crates/*/tests).
+    a("crates/hypodj-cli/tests/broken_pipe.rs", "spawn computed", 1, "test", &[], "runs the built djc and dj binaries into a closed pipe"),
+    a("crates/hypodj-mcp/tests/stdio.rs", "spawn computed", 1, "test", &[], "runs the built dj-mcp binary against a loopback fake daemon"),
+    a("crates/hypodj-mcp/tests/stdio.rs", "TcpListener::bind", 3, "test", &[], "loopback fake daemons on 127.0.0.1"),
+    a("crates/hypodj-sense/tests/synthetic.rs", "spawn computed", 2, "test", &[], "ffmpeg (DJ_SENSE_FFMPEG) writes and probes a local synthetic video"),
     a("crates/hypodj-cli/src/support.rs", "spawn \"sh\"", 1, "local", &[], "opens the feedback draft in your $EDITOR"),
     a("crates/hypodj-tui/src/main.rs", "spawn \"sh\"", 1, "local", &[], "opens the feedback draft in your $EDITOR"),
     a("crates/hypodj-tui/src/pump.rs", "spawn \"sh\"", 2, "local", &[], "the exec step of a pump script you wrote"),
@@ -834,7 +841,15 @@ fn rel(p: &Path) -> String {
 fn sources() -> Vec<(String, String)> {
     let mut files = Vec::new();
     for c in std::fs::read_dir(root().join("crates")).unwrap().flatten() {
-        rust_files(&c.path().join("src"), &mut files);
+        // The library and binaries, integration tests, benches and examples, and the
+        // build script (which runs at build time, on the builder's network).
+        for d in ["src", "tests", "benches", "examples"] {
+            rust_files(&c.path().join(d), &mut files);
+        }
+        let build = c.path().join("build.rs");
+        if build.is_file() {
+            files.push(build);
+        }
     }
     files.sort();
     files.into_iter().map(|p| (rel(&p), std::fs::read_to_string(&p).unwrap())).collect()

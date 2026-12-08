@@ -200,7 +200,8 @@ Hard-won from the player/fade work; they apply to all player/state code:
   `egress::refusal_sentence`, never a new sentence. Switching goes through
   `egress::switch_at` only (echo before arm; `djc egress enable` without `--yes`
   changes nothing). `crates/hypodj-setup/tests/egress_guard.rs` reads CODE only
-  (comments and strings masked) and fails until each of these is in its
+  (comments and strings masked) in every crate's `src`, `tests`, `benches`,
+  `examples` and `build.rs`, and fails until each of these is in its
   allow-list with file, exact count, a catalogue id or `local`/`test`, and a
   reason (names resolved within one file through `use`, including renames,
   groups and globs, and `type` aliases): every `Command::new` (std or tokio) whose

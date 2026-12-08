@@ -83,8 +83,10 @@ reporting, analytics and licence calls. There are none:
 
 ## What the guard enforces
 
-`crates/hypodj-setup/tests/egress_guard.rs` reads the CODE of every
-`crates/*/src/**/*.rs` (comments and the contents of string and char literals are
+`crates/hypodj-setup/tests/egress_guard.rs` reads the CODE of every `.rs` file
+under `crates/*/src`, `crates/*/tests`, `crates/*/benches` and
+`crates/*/examples`, and every `crates/*/build.rs` (comments and the contents of
+string and char literals are
 masked out, so a doc comment neither counts nor hides anything) and every
 `Cargo.toml` and `Cargo.lock`. Each finding must be in its allow-list with the
 file, the exact count, a catalogue id or `local` / `test`, and a one-line reason;
@@ -131,6 +133,8 @@ commands) or `test` (loopback fakes).
 
 What a source scan CANNOT see, and so the guard does not claim:
 
+- anything outside those Rust files: the shell scripts under `scripts/` and the
+  Nix expressions under `nix/` are reviewed, not scanned;
 - whether a listed bind or connect stays on loopback (its reason says so, review
   checks it, the live proof observes it);
 - a name that comes from another file: a `pub use` re-export or a `type` alias
