@@ -889,7 +889,8 @@ fn every_third_party_path_is_gated_somewhere() {
         let call = format!("egress::{konst}");
         let callers: Vec<&str> = src
             .iter()
-            .filter(|(f, t)| !f.ends_with("hypodj-setup/src/egress.rs") && t.contains(&call))
+            // Code only: a comment that names the gate is not a call to it.
+            .filter(|(f, t)| !f.ends_with("hypodj-setup/src/egress.rs") && code_only(t).contains(&call))
             .map(|(f, _)| f.as_str())
             .collect();
         assert!(!callers.is_empty(), "{} is catalogued third-party but nothing calls its gate ({call})", p.id);
