@@ -106,6 +106,7 @@ impl Page {
         said.extend(self.write(p.id, false));
         self.said = said;
         self.refresh();
+        self.check(p.id, false);
     }
 
     /// The yes under an enable echo: write it, say the armed line.
@@ -113,6 +114,14 @@ impl Page {
         let Some(p) = self.pending.take() else { return };
         self.said = self.write(&p.id, true);
         self.refresh();
+        self.check(&p.id, true);
+    }
+
+    /// After a switch: the shared daemon check's notes (the same words djc and
+    /// dj-gui show), when the running daemon does not agree.
+    fn check(&mut self, id: &str, enabled: bool) {
+        let c = egress::check_daemon(Some(&self.status), self.gk.file.as_deref(), id, enabled);
+        self.said.extend(c.notes);
     }
 
     /// The no under an enable echo: nothing changes.

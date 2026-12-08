@@ -107,7 +107,7 @@ pub enum Req {
     InfoMore(String),
     /// Read the running daemon's `egress` view for the Egress page (`note` rides
     /// along to the reply). A daemon that does not answer leaves the file's view.
-    Egress { note: Vec<String> },
+    Egress { note: Vec<String>, switched: Option<(String, bool)> },
     /// Drain and stop the worker (quit teardown).
     Shutdown,
 }
@@ -186,7 +186,8 @@ pub enum RespKind {
     /// The arcs picker: (play target, line) rows and the unkeyed notes.
     Arcs { rows: Vec<(String, String)>, notes: Vec<String> },
     /// The Egress page's status, the daemon's own view (it answered `egress`).
-    Egress { status: hypodj_setup::egress::Status, note: Vec<String> },
+    /// `switched`: the path just switched and to what, for the shared daemon check.
+    Egress { status: hypodj_setup::egress::Status, note: Vec<String>, switched: Option<(String, bool)> },
     /// An old daemon ACKed `unknown command "knob"`; render computes a setvol
     /// fallback from the last-known volume.
     KnobUnknown(String),
@@ -839,12 +840,12 @@ fn handle_req(conn: &mut MpdConn, tx: &Sender<Inbound>, cc: &Sender<Req>, epoch:
                 Err(_) => true,
             }
         }
-        Req::Egress { note } => {
+        Req::Egress { note, switched } => {
             // Only the daemon's own view is sent: the render thread already shows the
             // file's, and an old daemon (no `egress` verb) or an ACK leaves it be.
             if let Ok(pairs) = conn.command("egress") {
                 if let Some(status) = hypodj_setup::egress::Status::from_pairs(&pairs) {
-                    send(RespKind::Egress { status, note });
+                    send(RespKind::Egress { status, note, switched });
                 }
             }
             false

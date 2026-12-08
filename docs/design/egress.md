@@ -167,6 +167,21 @@ The daemon and the clients find the file the same way (`HYPODJ_EGRESS_DIR`, else
 next to the default `config.toml`), so a user service and the person's shell agree
 by default. Where they do not (a daemon under another account, as the NixOS
 system-service flavour with `DynamicUser`, or a different `XDG_CONFIG_HOME`),
-`djc egress` shows the daemon's own `file`, and `enable` or `disable` exits 5 with a
-sentence saying the switch does not reach the daemon.
+`djc egress` shows the daemon's own `file`.
+
+After every switch, each surface runs the same check against the running daemon's
+view (`egress::check_daemon`) and shows the same notes:
+
+| verdict | meaning | `djc` exit |
+|---|---|---|
+| `agrees` | the daemon reads this file and now decides the same | 0 |
+| `no-daemon` | no daemon answered; it reads the file when it starts | 0 |
+| `not-daemon` | the path runs in the client (`claude`), the daemon does not enforce it | 0 |
+| `elsewhere` | the daemon reads a different consent file: the switch does not reach it | 5 |
+| `refuses` | the daemon reads this file but a setting it started with wins (`HYPODJ_SIMILAR_OFF`) | 6 |
+
+`djc egress enable|disable --json` carries the result as a `daemon` object:
+`verdict`, the daemon's own `on`, `source` and `state` for the path, the consent
+`file` it reads, and the `notes` the text mode prints. dj-gui shows the notes on the
+page after the daemon's view arrives; djg and djq add them to what the page says.
 

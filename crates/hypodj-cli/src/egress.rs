@@ -10,7 +10,11 @@
 //! Exit codes (stable): 0 ok, 2 usage (unknown option or id, a path that is never
 //! switched), 3 not armed (`enable` without `--yes`), 4 the consent file could not
 //! be read or written, 5 the switch was saved but the running daemon reads a
-//! different consent file.
+//! different consent file, 6 the switch was saved but the running daemon still
+//! decides otherwise (a setting it started with, such as `HYPODJ_SIMILAR_OFF`,
+//! wins). After a switch, `--json` carries a `daemon` object: `verdict` (agrees,
+//! no-daemon, not-daemon, elsewhere, refuses), the daemon's `on`/`source`/`state`
+//! for the path, its consent `file`, and the `notes` text mode prints.
 
 use std::io::Write;
 
@@ -56,6 +60,12 @@ FILES:
 EXIT CODES:
   0 ok   2 usage   3 not armed (enable without --yes)   4 consent file unreadable
   or not writable   5 saved, but the running daemon reads a different consent file
+  6 saved, but the running daemon still decides otherwise (a setting it started
+  with, such as HYPODJ_SIMILAR_OFF, wins)
+
+  After a switch, --json has a daemon object: verdict (agrees, no-daemon,
+  not-daemon, elsewhere, refuses), the daemon's on/source/state for the path,
+  its consent file, and the notes the text mode prints.
 ";
 
 pub const EXIT_OK: i32 = 0;
@@ -63,6 +73,7 @@ pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_NOT_ARMED: i32 = 3;
 pub const EXIT_FILE: i32 = 4;
 pub const EXIT_DAEMON_ELSEWHERE: i32 = 5;
+pub const EXIT_DAEMON_REFUSES: i32 = 6;
 
 /// The surface name written into the consent file.
 pub const SURFACE: &str = egress::BY_DJC;
@@ -234,32 +245,27 @@ fn switch(io: &mut Io, id: &str, enable: bool, yes: bool, json: bool) -> i32 {
     match egress::switch_at_time(&file, p.id, enable, SURFACE, &at) {
         Ok(done) => {
             let armed = egress::armed(p, done.enabled);
+            // The running daemon must read the file just written and agree, or the
+            // switch does not reach it: the shared check says so, and the exit code
+            // and the JSON carry it so an agent cannot miss it.
+            let daemon = (io.daemon)().and_then(|p| Status::from_pairs(&p));
+            let check = egress::check_daemon(daemon.as_ref(), io.gatekeeper.file.as_deref(), p.id, done.enabled);
+            let code = match check.verdict {
+                egress::Verdict::Elsewhere => EXIT_DAEMON_ELSEWHERE,
+                egress::Verdict::Refuses => EXIT_DAEMON_REFUSES,
+                _ => EXIT_OK,
+            };
             if json {
                 let mut lines = echo.lines.clone();
                 lines.extend(armed.lines.iter().cloned());
-                let _ = writeln!(io.out, "{}", switch_json(p.id, enable, true, done.changed, &lines, None));
+                let mut j = switch_json(p.id, enable, true, done.changed, &lines, None);
+                j["daemon"] = check.to_json();
+                let _ = writeln!(io.out, "{j}");
             } else {
                 let _ = writeln!(io.out, "{}", io.ansi.render(&echo));
                 let _ = writeln!(io.out, "{}", io.ansi.render(&armed));
-            }
-            // The running daemon must read the file just written, or the switch does
-            // not reach it: say so, and exit non-zero so an agent cannot miss it.
-            let mut code = EXIT_OK;
-            if let Some(st) = (io.daemon)().and_then(|p| Status::from_pairs(&p)) {
-                let mut notes = Vec::new();
-                if st.file.is_some() && st.file != io.gatekeeper.file {
-                    notes.push(format!(
-                        "The running daemon reads {}, not this file: the switch does not reach it. \
-                         Run djc with the daemon's HYPODJ_EGRESS_DIR, or give the daemon this one.",
-                        st.file.as_ref().map(|f| f.display().to_string()).unwrap_or_default()
-                    ));
-                    code = EXIT_DAEMON_ELSEWHERE;
-                } else if let Some(r) = st.rows.iter().find(|r| r.id == p.id && r.on != enable) {
-                    // A daemon started with an old environment opt-out still refuses.
-                    notes.push(format!("The running daemon still reports {} {}.", r.id, r.state));
-                }
-                if !notes.is_empty() && !json {
-                    let note = hypodj_style::Spoken::new(hypodj_style::State::Note, notes);
+                if !check.notes.is_empty() {
+                    let note = hypodj_style::Spoken::new(hypodj_style::State::Note, check.notes.clone());
                     let _ = writeln!(io.out, "{}", io.ansi.render(&note));
                 }
             }
@@ -285,6 +291,8 @@ fn switch_json(id: &str, enable: bool, armed: bool, changed: bool, lines: &[Stri
         "changed": changed,
         "lines": lines,
         "error": error,
+        // Filled after a switch landed (`egress::check_daemon`); null otherwise.
+        "daemon": serde_json::Value::Null,
     })
 }
 
@@ -377,9 +385,55 @@ mod tests {
             let mut io = Io { out: &mut out, ansi: Ansi::off(), daemon: &daemon, gatekeeper: egress::Gatekeeper::at(&f), now: None };
             run(&["enable".into(), "claude".into(), "--yes".into()], &mut io)
         };
+        assert_eq!(code, EXIT_OK, "claude runs in the client: the daemon's file does not matter");
+        let mut out = Vec::new();
+        let code = {
+            let mut io = Io { out: &mut out, ansi: Ansi::off(), daemon: &daemon, gatekeeper: egress::Gatekeeper::at(&f), now: None };
+            run(&["enable".into(), "listenbrainz".into(), "--yes".into()], &mut io)
+        };
         assert_eq!(code, EXIT_DAEMON_ELSEWHERE);
         assert!(String::from_utf8(out).unwrap().contains("does not reach it"));
-        assert!(egress::gate_at(Some(&f), "claude").is_ok(), "the switch itself was saved");
+        assert!(egress::gate_at(Some(&f), "listenbrainz").is_ok(), "the switch itself was saved");
+    }
+
+    /// The JSON carries the daemon's own view after a switch, for both mismatches.
+    fn switch_json_against(daemon_file: &std::path::Path, ours: &std::path::Path, legacy: egress::Legacy) -> (i32, serde_json::Value) {
+        let daemon_file = daemon_file.to_path_buf();
+        let daemon = move || Some(egress::status_at(Some(&daemon_file), &legacy, "daemon").to_pairs());
+        let mut out = Vec::new();
+        let code = {
+            let mut io = Io { out: &mut out, ansi: Ansi::off(), daemon: &daemon, gatekeeper: egress::Gatekeeper::at(ours), now: None };
+            run(&["enable".into(), "listenbrainz".into(), "--yes".into(), "--json".into()], &mut io)
+        };
+        (code, serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap())
+    }
+
+    #[test]
+    fn json_carries_the_daemon_for_elsewhere_and_refuses() {
+        let f = tmp("json-elsewhere");
+        let other = tmp("json-elsewhere-daemon");
+        let (code, j) = switch_json_against(&other, &f, egress::Legacy::default());
+        assert_eq!(code, EXIT_DAEMON_ELSEWHERE);
+        assert_eq!(j["armed"], true);
+        assert_eq!(j["daemon"]["verdict"], "elsewhere");
+        assert_eq!(j["daemon"]["on"], false);
+        assert_eq!(j["daemon"]["file"], other.display().to_string());
+        assert!(j["daemon"]["notes"][0].as_str().unwrap().contains("does not reach it"));
+
+        let f = tmp("json-refuses");
+        let mut off = egress::Legacy::default();
+        off.off.insert(egress::LISTENBRAINZ, egress::Source::Environment);
+        let (code, j) = switch_json_against(&f, &f, off);
+        assert_eq!(code, EXIT_DAEMON_REFUSES);
+        assert_eq!(j["daemon"]["verdict"], "refuses");
+        assert_eq!(j["daemon"]["on"], false);
+        assert_eq!(j["daemon"]["source"], "environment");
+        assert!(j["daemon"]["notes"][0].as_str().unwrap().contains("still reports listenbrainz off"));
+
+        let f = tmp("json-agrees");
+        let (code, j) = switch_json_against(&f, &f, egress::Legacy::default());
+        assert_eq!((code, j["daemon"]["verdict"].as_str()), (EXIT_OK, Some("agrees")));
+        assert_eq!(j["daemon"]["notes"].as_array().unwrap().len(), 0);
     }
 
     #[test]

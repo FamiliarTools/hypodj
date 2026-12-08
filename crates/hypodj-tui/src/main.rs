@@ -543,7 +543,7 @@ fn dispatch(
             Intent::EgressOpen(note) => {
                 let st = state.egress_gk.status("file");
                 state.open_egress(&st, note.clone());
-                let _ = tx.send(Req::Egress { note });
+                let _ = tx.send(Req::Egress { note, switched: None });
             }
             Intent::EgressSwitch { id, enable, retry } => egress_switch(tx, cc_tx, state, &id, enable, retry),
             // The interactive loop runs these itself (`run_local`): they need the
@@ -603,7 +603,7 @@ fn egress_switch(
             let mut note = if done.enabled { Vec::new() } else { egress::echo(done.path, false).lines };
             note.extend(armed);
             state.open_egress(&gk.status("file"), note.clone());
-            let _ = tx.send(Req::Egress { note });
+            let _ = tx.send(Req::Egress { note, switched: Some((id.to_string(), done.enabled)) });
         }
     }
 }
@@ -1007,10 +1007,15 @@ fn apply_resp(tx: &Sender<Req>, state: &mut TuiState, kind: RespKind) {
             // still in flight reads as a broken key.
             state.open_journal(lines);
         }
-        RespKind::Egress { status, note } => {
+        RespKind::Egress { status, mut note, switched } => {
             // The daemon's view replaces the file's, but only while the page is still
-            // up and not showing an echo that waits for `y`.
+            // up and not showing an echo that waits for `y`. After a switch, the shared
+            // check says whether the daemon agrees (the same notes djc, djg and djq show).
             if state.heard_open && state.panel == state::Panel::Egress && state.egress_ask.is_none() {
+                if let Some((id, enabled)) = switched {
+                    let check = hypodj_setup::egress::check_daemon(Some(&status), state.egress_gk.file.as_deref(), &id, enabled);
+                    note.extend(check.notes);
+                }
                 state.open_egress(&status, note);
             }
         }
@@ -1639,6 +1644,106 @@ mod tests {
         match cc_rx.try_recv() {
             Ok(Req::Cc { phrase, .. }) => assert_eq!(phrase, "something mellow"),
             _ => panic!("the ask that needed it goes on to Claude Code"),
+        }
+    }
+
+    /// PARITY of the daemon check: after the same switch against the same running
+    /// daemon, djc, the dj-gui page and the djg/djq page (hypodj-app) show the same
+    /// notes, for a daemon that reads another file and for one whose environment
+    /// opt-out still wins.
+    #[test]
+    fn the_daemon_check_notes_are_the_same_on_every_surface() {
+        use hypodj_setup::egress::{self, Legacy, Source};
+        let mut env_off = Legacy::default();
+        env_off.off.insert(egress::LISTENBRAINZ, Source::Environment);
+        for (tag, elsewhere, legacy) in [("elsewhere", true, Legacy::default()), ("refuses", false, env_off)] {
+            let ours = |surface: &str| egress_tmp(&format!("notes-{tag}-{surface}"));
+            let daemon_file = |own: &std::path::Path| {
+                if elsewhere { egress_tmp(&format!("notes-{tag}-daemon")) } else { own.to_path_buf() }
+            };
+            // djc
+            let f = ours("djc");
+            let df = daemon_file(&f);
+            let lg = legacy.clone();
+            let daemon = move || Some(egress::status_at(Some(&df), &lg, "daemon").to_pairs());
+            let mut out = Vec::new();
+            {
+                let mut io = hypodj_cli::egress::Io {
+                    out: &mut out,
+                    ansi: hypodj_style::Ansi::off(),
+                    daemon: &daemon,
+                    gatekeeper: egress::Gatekeeper::at(&f),
+                    now: None,
+                };
+                let code = hypodj_cli::egress::run(&["enable".into(), "listenbrainz".into(), "--yes".into()], &mut io);
+                assert_eq!(code, if elsewhere { 5 } else { 6 });
+            }
+            let djc_out = String::from_utf8(out).unwrap();
+            let want = egress::check_daemon(
+                Some(&egress::status_at(Some(&daemon_file(&f)), &legacy, "daemon")),
+                Some(&f),
+                egress::LISTENBRAINZ,
+                true,
+            )
+            .notes;
+            assert_eq!(want.len(), 1, "{tag}");
+            assert!(djc_out.contains(&want[0]), "djc {tag}: {djc_out}");
+            // dj-gui: the keys, then the worker's reply carrying the daemon's view.
+            let f = ours("gui");
+            let (tx, rx) = mpsc::channel::<Req>();
+            let (cc, _cc_rx) = mpsc::channel::<Req>();
+            let mut st = gui_state(&f);
+            for k in ['E', '1', 'y'] {
+                press(&mut st, &tx, &cc, k);
+            }
+            let (note, switched) = rx
+                .try_iter()
+                .filter_map(|r| match r {
+                    Req::Egress { note, switched: Some(s) } => Some((note, Some(s))),
+                    _ => None,
+                })
+                .last()
+                .expect("the switch asks for the daemon's view");
+            let status = egress::status_at(Some(&daemon_file(&f)), &legacy, "daemon");
+            let epoch = st.epoch;
+            apply_inbound(&tx, &mut st, Inbound::Resp { epoch, kind: RespKind::Egress { status, note, switched } });
+            let want_gui = egress::check_daemon(
+                Some(&egress::status_at(Some(&daemon_file(&f)), &legacy, "daemon")),
+                Some(&f),
+                egress::LISTENBRAINZ,
+                true,
+            )
+            .notes;
+            let gui_notes: Vec<String> = st.heard_lines.iter().filter(|l| want_gui.contains(l)).cloned().collect();
+            assert_eq!(gui_notes, want_gui, "dj-gui {tag}: {:?}", st.heard_lines);
+            // djg / djq (hypodj-app).
+            let f = ours("app");
+            let df = daemon_file(&f);
+            let lg = legacy.clone();
+            let mut page = hypodj_app::egress::Page::open(
+                egress::Gatekeeper::at(&f),
+                egress::BY_DJG,
+                Box::new(move || Some(egress::status_at(Some(&df), &lg, "daemon").to_pairs())),
+            );
+            page.toggle(egress::LISTENBRAINZ, true);
+            page.confirm();
+            let want_app = egress::check_daemon(
+                Some(&egress::status_at(Some(&daemon_file(&f)), &legacy, "daemon")),
+                Some(&f),
+                egress::LISTENBRAINZ,
+                true,
+            )
+            .notes;
+            assert!(page.said.ends_with(&want_app), "app {tag}: {:?}", page.said);
+            // Same words everywhere once the per-surface file names are set aside.
+            let strip = |v: &[String], f: &std::path::Path, d: &std::path::Path| -> Vec<String> {
+                v.iter().map(|l| l.replace(&d.display().to_string(), "<daemon>").replace(&f.display().to_string(), "<ours>")).collect()
+            };
+            let fd = ours("djc");
+            let fg = ours("gui");
+            let fa = ours("app");
+            assert_eq!(strip(&want, &fd, &daemon_file(&fd)), strip(&want_gui, &fg, &daemon_file(&fg)), "{tag}");
+            assert_eq!(strip(&want, &fd, &daemon_file(&fd)), strip(&want_app, &fa, &daemon_file(&fa)), "{tag}");
         }
     }
 

@@ -953,6 +953,98 @@ pub fn status_preferring(daemon: Option<Vec<(String, String)>>, gk: &Gatekeeper)
     daemon.and_then(|p| Status::from_pairs(&p)).unwrap_or_else(|| gk.status("file"))
 }
 
+/// Whether a switch just written reaches the running daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// The daemon reads this file and now reports the path as switched.
+    Agrees,
+    /// No daemon answered (it will read the file when it starts).
+    NoDaemon,
+    /// The path runs in the client (`claude`): the daemon does not enforce it.
+    NotDaemon,
+    /// The daemon reads a different consent file: the switch does not reach it.
+    Elsewhere,
+    /// The daemon reads this file but still reports the path otherwise (an
+    /// environment opt-out such as `HYPODJ_SIMILAR_OFF` wins over the file).
+    Refuses,
+}
+
+impl Verdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verdict::Agrees => "agrees",
+            Verdict::NoDaemon => "no-daemon",
+            Verdict::NotDaemon => "not-daemon",
+            Verdict::Elsewhere => "elsewhere",
+            Verdict::Refuses => "refuses",
+        }
+    }
+}
+
+/// What the running daemon says about one path after a switch: its own decision for
+/// the path, the consent file it reads, the note lines every surface shows, and the
+/// verdict. The one check djc, dj-gui, djg and djq make after a switch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonCheck {
+    pub verdict: Verdict,
+    /// The daemon's own on/off for the path (`None` with no daemon or no row).
+    pub on: Option<bool>,
+    pub source: Option<String>,
+    pub state: Option<String>,
+    /// The consent file the daemon reads.
+    pub file: Option<PathBuf>,
+    /// The words to show (empty when there is nothing to say).
+    pub notes: Vec<String>,
+}
+
+impl DaemonCheck {
+    /// The `daemon` object of a switch's JSON.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "verdict": self.verdict.as_str(),
+            "on": self.on,
+            "source": self.source,
+            "state": self.state,
+            "file": self.file.as_ref().map(|f| f.display().to_string()),
+            "notes": self.notes,
+        })
+    }
+}
+
+/// Check a switch of `id` to `enabled`, written to `ours`, against the daemon's view
+/// (`daemon`: its `egress` status, when one answered with `origin` "daemon").
+pub fn check_daemon(daemon: Option<&Status>, ours: Option<&Path>, id: &str, enabled: bool) -> DaemonCheck {
+    let mut c = DaemonCheck { verdict: Verdict::NoDaemon, on: None, source: None, state: None, file: None, notes: Vec::new() };
+    let Some(st) = daemon.filter(|s| s.origin == "daemon") else { return c };
+    c.file = st.file.clone();
+    if let Some(r) = st.rows.iter().find(|r| r.id == id) {
+        c.on = Some(r.on);
+        c.source = Some(r.source.clone());
+        c.state = Some(r.state.clone());
+    }
+    if info(id).is_some_and(|p| p.runs_in == RunsIn::Client) {
+        c.verdict = Verdict::NotDaemon;
+        return c;
+    }
+    if st.file.is_some() && st.file.as_deref() != ours {
+        c.verdict = Verdict::Elsewhere;
+        c.notes.push(format!(
+            "The running daemon reads {}, not this file: the switch does not reach it. \
+             Run with the daemon's HYPODJ_EGRESS_DIR, or give the daemon this one.",
+            st.file.as_ref().map(|f| f.display().to_string()).unwrap_or_default()
+        ));
+    } else if c.on.is_some_and(|on| on != enabled) {
+        c.verdict = Verdict::Refuses;
+        c.notes.push(format!(
+            "The running daemon still reports {id} {}: a setting it started with wins over this file.",
+            c.state.clone().unwrap_or_default()
+        ));
+    } else {
+        c.verdict = Verdict::Agrees;
+    }
+    c
+}
+
 /// The words of the two choices under an enable echo, for a surface with buttons or
 /// keys. Shared so djg, djq and dj-gui say the same thing.
 pub const CHOICE_ON: &str = "Turn it on";
@@ -1053,6 +1145,30 @@ mod tests {
         // No temp file left behind.
         let left: Vec<_> = std::fs::read_dir(f.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(left, [std::ffi::OsString::from(FILE)]);
+    }
+
+    #[test]
+    fn check_daemon_names_every_verdict() {
+        let f = tmp("check");
+        let other = tmp("check-other");
+        switch_at(&f, LISTENBRAINZ, true, "djc").unwrap();
+        let view = |file: &Path, legacy: &Legacy| status_at(Some(file), legacy, "daemon");
+        let none = Legacy::default();
+        let c = check_daemon(Some(&view(&f, &none)), Some(&f), LISTENBRAINZ, true);
+        assert_eq!((c.verdict, c.on, c.notes.len()), (Verdict::Agrees, Some(true), 0));
+        let c = check_daemon(Some(&view(&other, &none)), Some(&f), LISTENBRAINZ, true);
+        assert_eq!(c.verdict, Verdict::Elsewhere);
+        assert!(c.notes[0].contains("does not reach it"));
+        let mut off = Legacy::default();
+        off.off.insert(LISTENBRAINZ, Source::Environment);
+        let c = check_daemon(Some(&view(&f, &off)), Some(&f), LISTENBRAINZ, true);
+        assert_eq!((c.verdict, c.on, c.source.as_deref()), (Verdict::Refuses, Some(false), Some("environment")));
+        assert!(c.notes[0].contains("still reports listenbrainz off (from environment)"), "{:?}", c.notes);
+        assert_eq!(check_daemon(None, Some(&f), LISTENBRAINZ, true).verdict, Verdict::NoDaemon);
+        assert_eq!(check_daemon(Some(&view(&other, &none)), Some(&f), CLAUDE, true).verdict, Verdict::NotDaemon);
+        let j = check_daemon(Some(&view(&f, &off)), Some(&f), LISTENBRAINZ, true).to_json();
+        assert_eq!(j["verdict"], "refuses");
+        assert_eq!(j["on"], false);
     }
 
     #[test]
