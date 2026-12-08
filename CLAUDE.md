@@ -96,11 +96,11 @@ nix develop --command cargo test  -j4 --workspace
 ## Deploy (an agent CAN finish it on the dev workstation)
 
 hypodj is the `hypodj` flake input (`github:FamiliarTools/hypodj`) in
-`~/os-configurations`. An agent can run all three steps. `sudo` is dead in an
+the host configuration repo. An agent can run all three steps. `sudo` is dead in an
 agent process (no-new-privileges), but the switch does not need it - see
 `hosts/<workstation>/agent-operations.nix`.
 
-1. push `master`, then in `~/os-configurations`: `nix flake update hypodj` and
+1. push `master`, then in the host configuration repo: `nix flake update hypodj` and
    commit the bump scoped (`git commit -m "..." -- flake.lock`, message BEFORE
    the `--`), leaving unrelated lock churn unstaged.
 2. `nixos-rebuild build --flake .#<workstation> --cores 4 --max-jobs 1`

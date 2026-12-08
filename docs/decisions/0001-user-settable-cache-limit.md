@@ -71,7 +71,7 @@ worth printing. The cache becomes tunable without a system rebuild, at the momen
 the user notices the problem rather than the next time they edit Nix.
 
 **Harder.** The effective cache size is no longer derivable from the Nix
-configuration alone. A machine rebuilt from `os-configurations` does not
+configuration alone. A machine rebuilt from the host configuration does not
 reproduce a user-set limit, and this is a real departure from the rule that
 configuration on this machine is declarative. The justification is that a cache
 size is a runtime decision about the current state of a disk, in the same family

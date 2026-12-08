@@ -6,7 +6,7 @@
 # Runtime tools for on-demand now-playing recognition (task f7vnd3i): ffmpeg
 # captures a short side-band clip of the stream, songrec (open-source Shazam)
 # fingerprints it. Put on the daemon's PATH by the wrapper below so the feature is
-# self-contained (no os-configurations change). ffmpeg-headless is the leaner
+# self-contained (no host configuration change). ffmpeg-headless is the leaner
 # closure and is sufficient - only wav capture is used.
 , songrec
 , ffmpeg-headless

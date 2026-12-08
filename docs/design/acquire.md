@@ -358,7 +358,7 @@ Three packages, three flakes, three modules. None imports another's code.
 - **gpud** (github.com/gui-wf/gpud, AGPL-3.0). Ships: the daemon, the client crate, the protocol doc, and its own home-manager module `services.gpud`. Owns: the GPU, the socket, the slice and its caps, eviction, scheduling, the guest table. Knows nothing about the voice app or hypodj beyond what they declare as guests.
 - **the voice app**. Ships its app, daemon, jobs service and module. A guest of gpud: declares its speech and text models and that its work is batch class. Stops defining gpud's units.
 - **hypodj** (github:FamiliarTools/hypodj). ONE self-contained package: daemon, clients, `hypodj-fetch`, and its own modules (home-manager for the user service, NixOS for the sandbox template and its start rule). Its closure carries yt-dlp, the JS solver and runtime, ffmpeg and flac, pinned and tested by hypodj's own flake checks; they enter the closure only when `acquire.enable` is set. No dependency on `~/.claude` skills or the media-get scripts, no dependency on the voice app of any kind, no gpud flake input. A guest of gpud: it declares what it needs through gpud's option tree and talks to gpud only over the socket with its own wire client.
-- **os-configurations** composes: imports the three modules, sets host facts (library path, slskd URL, secrets), and nothing else.
+- **The host configuration** composes: imports the three modules, sets host facts (library path, slskd URL, secrets), and nothing else.
 
 How a guest declares without depending on the host package: the guest module sets `services.gpud.guests.<name>` only when that option exists (`lib.optionalAttrs (options.services ? gpud)`), the pattern the voice app's host module already uses with `options`. If gpud's module is not imported, the guest declares nothing and its gpud-backed feature reports "engine not installed" at run time.
 
@@ -395,8 +395,8 @@ Migration from the voice app's gpud units, each step leaving a working system:
 
 1. **gpud ships the module.** The socket unit listens on BOTH `%t/gpud/gpud.sock` (new, `GPUD_SOCKET`) and the voice app's legacy socket path; one socket unit can hold two `ListenStream` lines, so old clients keep working untouched. Units are `gpud.socket` / `gpud.service` in `gpud.slice`. State moves to `%S/gpud`; blobs are content-addressed and rebuilt on first use (about 53 CPU-s per model, once), or `stateDir` points at the old directory to skip that.
 2. **the voice app gains a `manageUnit` option** (default true, so nothing changes for anyone else). Its `gpu_unit` setting becomes configurable.
-3. **os-configurations, one generation:** add the gpud input, a new `home/gpud.nix` with `services.gpud.enable = true`, set the voice app's `manageUnit = false` and `gpu_unit = "gpud.service"`, declare the voice app's guest by hand for now. Two units never bind the same socket path because the switch happens in one activation. Proof: the user manager reports the `MemoryMax` cap on `gpud.slice`, and a voice app job and a hypodj sentence both complete.
-4. **the voice app's module declares its own guest entry** and drops the unit definitions; the hand-written guest in os-configurations is deleted.
+3. **Host configuration, one generation:** add the gpud input, a new `home/gpud.nix` with `services.gpud.enable = true`, set the voice app's `manageUnit = false` and `gpu_unit = "gpud.service"`, declare the voice app's guest by hand for now. Two units never bind the same socket path because the switch happens in one activation. Proof: the user manager reports the `MemoryMax` cap on `gpud.slice`, and a voice app job and a hypodj sentence both complete.
+4. **the voice app's module declares its own guest entry** and drops the unit definitions; the hand-written guest in the host configuration is deleted.
 5. **hypodj's module declares its guest entry**; its client prefers `GPUD_SOCKET`, falls back to the legacy path.
 6. **gpud drops the legacy `ListenStream`** once both guests ship step 4 and 5, and the voice app's old gpud state directory is removed.
 
@@ -461,7 +461,7 @@ Local (option A, and the inside of option B):
 
 Door (option B only): `ssh -T -i <identity> -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o ConnectTimeout=5 -o UserKnownHostsFile=<pinned> -o StrictHostKeyChecking=yes <ssh_target>`, spawned by argv. The key's `authorized_keys` entry is `command="<store path>/bin/hypodj-fetch door",restrict`. One JSON line on stdin, at most 4 KB, then EOF: the request above with `"op":"submit"`, or `status`, `follow` (one line per change, ends at a terminal state), `cancel`, `remove`, `finish_release`. The door writes the same request file and starts the same unit, locally on the media server, and moves the result into the library itself.
 
-slskd: its documented HTTP API with an `X-API-Key` header over TLS (`https://slskd.skyisnt.blue` here). Calls used: create search, read search responses, enqueue files for a user, read that user's transfers, cancel. No other slskd surface is touched.
+slskd: its documented HTTP API with an `X-API-Key` header over TLS (the configured slskd URL). Calls used: create search, read search responses, enqueue files for a user, read that user's transfers, cancel. No other slskd surface is touched.
 
 ### 5.3 Wire: gpud extraction
 
@@ -549,7 +549,7 @@ Ids S1 to S7 keep their meaning so results recorded under "Spike results" still 
 **S4 - The door's latency and the follow stream.** No longer on the critical path of option A; it is now one of the inputs that decide A against B, and is obsolete only if A is picked outright. Question as before: submit under 1 s on LAN and 2 s on the tailnet; a follow session survives 30 idle minutes and a dead one is noticed within 60 s of a suspend.
 
 **S10 (new) - slskd over its API from hypodj.**
-- Question: with an API key, search, responses, enqueue, transfer state and cancel all work against `https://slskd.skyisnt.blue`, and the in-process ranking picks the same folder as `slskd-search.sh` on 10 recorded searches.
+- Question: with an API key, search, responses, enqueue, transfer state and cancel all work against the configured slskd URL, and the in-process ranking picks the same folder as `slskd-search.sh` on 10 recorded searches.
 - Falsified if: the API key route is not enabled in his slskd config or a needed call is only reachable with the web token.
 
 **S11 (new) - gpud guest plumbing.**
@@ -563,7 +563,7 @@ Ids S1 to S7 keep their meaning so results recorded under "Spike results" still 
 
 ## 7. Implementation units (each lands on its own)
 
-Owner tags: [hypodj] = the hypodj lead session, in the hypodj repo; [gpud] = the gpud repo; [voice] = the voice app's repo; [os] = os-configurations, this side.
+Owner tags: [hypodj] = the hypodj lead session, in the hypodj repo; [gpud] = the gpud repo; [voice] = the voice app's repo; [os] = the host configuration, this side.
 
 Common to both executor options:
 

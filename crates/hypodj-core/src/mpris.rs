@@ -150,7 +150,7 @@ pub fn state_to_status(state: PlayState) -> PlaybackStatus {
 /// Build an MPRIS object-path `mpris:trackid` for a queue item's MPD id. The
 /// path must be a valid D-Bus object path, so we namespace under the hypodj tree.
 fn track_id(mpd_id: u64) -> TrackId {
-    TrackId::try_from(format!("/blue/skyisnt/hypodj/track/{mpd_id}"))
+    TrackId::try_from(format!("/tech/familiartools/hypodj/track/{mpd_id}"))
         .unwrap_or(TrackId::NO_TRACK)
 }
 
@@ -632,7 +632,7 @@ mod tests {
         assert_eq!(m.length(), Some(Time::from_secs(372)));
         // trackid present and namespaced under the hypodj tree.
         let tid = m.trackid().expect("trackid present");
-        assert!(tid.as_str().contains("/hypodj/track/7"));
+        assert_eq!(tid.as_str(), "/tech/familiartools/hypodj/track/7");
         // artUrl is a getCoverArt URL for the cover id, with auth baked in.
         let art = m.art_url().expect("artUrl present for a library song");
         assert!(art.contains("getCoverArt"), "artUrl must be getCoverArt: {art}");
