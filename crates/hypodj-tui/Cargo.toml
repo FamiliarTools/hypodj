@@ -55,3 +55,5 @@ libc = "0.2"
 # and in-memory keyring, and asserts the same config and secret.
 hypodj-setup = { path = "../hypodj-setup", features = ["testing"] }
 hypodj-cli = { path = "../hypodj-cli" }
+# The egress parity test compares `djc egress --json` objects.
+serde_json = "1"

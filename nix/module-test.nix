@@ -54,7 +54,18 @@ let
   daemonOptIn = eval (lib.recursiveUpdate daemonBase { services.hypodj.similar.listenbrainz = true; });
   daemonEnv = c: c.systemd.services.hypodj.serviceConfig.Environment;
 
+  egressOn = eval (lib.recursiveUpdate daemonBase { services.hypodj.egress.stations = true; });
+
   checks = [
+    (expect "the system daemon reads its own consent dir in its state directory"
+      (lib.elem "HYPODJ_EGRESS_DIR=/var/lib/hypodj/egress" (daemonEnv daemonDefault)))
+    (expect "the system daemon installs its consent file at start"
+      (lib.hasInfix "/var/lib/hypodj/egress/egress.toml"
+        (lib.concatStringsSep "\n" (lib.toList daemonDefault.systemd.services.hypodj.serviceConfig.ExecStartPre))))
+    (expect "egress.stations is off by default"
+      (!(daemonDefault.services.hypodj.egress.stations)))
+    (expect "egress.stations can be turned on"
+      (egressOn.services.hypodj.egress.stations))
     (expect "ListenBrainz is off by default" (!(daemonDefault.services.hypodj.similar.listenbrainz)))
     (expect "default daemon env carries no similar opt-in"
       (!(lib.any (lib.hasPrefix "HYPODJ_SIMILAR_ON") (daemonEnv daemonDefault))))

@@ -11,6 +11,7 @@
 //! widgets. The words come from `view` (pure, tested) and from hypodj-client, the
 //! same functions the TUI and `djc` use, so the three cannot disagree.
 
+mod egress;
 mod setup;
 mod support;
 mod ui;

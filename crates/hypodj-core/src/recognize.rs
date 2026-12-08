@@ -179,6 +179,9 @@ pub enum RecognizeError {
     /// it is logged as suspicion, never as certainty - there is no timing inference
     /// anywhere in this module.
     Timeout,
+    /// The third-party path `identify` is off (egress consent): songrec was never run.
+    /// Carries the refusal sentence.
+    Off(String),
 }
 
 impl RecognizeError {
@@ -187,6 +190,7 @@ impl RecognizeError {
         match self {
             RecognizeError::Transport { rate_limited: true } => "rate_limited",
             RecognizeError::Timeout => "timeout",
+            RecognizeError::Off(_) => "off",
             _ => "transport",
         }
     }
@@ -205,6 +209,7 @@ impl std::fmt::Display for RecognizeError {
             }
             RecognizeError::Unknown => write!(f, "recognition failed for an unknown reason"),
             RecognizeError::Timeout => write!(f, "recognition timed out"),
+            RecognizeError::Off(sentence) => f.write_str(sentence),
         }
     }
 }
@@ -527,7 +532,15 @@ async fn capture_and_recognize(sample: &Path, wav: &Path) -> Result<SongrecOutco
 /// caller, who owns its own guard.
 pub async fn recognize_local_sample(
     sample: &Path,
+    egress: &hypodj_setup::egress::Gatekeeper,
 ) -> Result<Option<Recognition>, RecognizeError> {
+    // THE EGRESS CHOKE POINT for songrec (docs/design/egress.md): every recognition
+    // reaches Shazam through this function, and nothing is cut or spawned while
+    // `identify` is off. The handler checks first; this is the check that cannot be
+    // forgotten by a new caller.
+    if let Err(r) = egress.gate(hypodj_setup::egress::IDENTIFY) {
+        return Err(RecognizeError::Off(r.sentence));
+    }
     let wav = temp_wav_path();
     run_bounded(wav.clone(), RECOGNIZE_TIMEOUT, capture_and_recognize(sample, &wav)).await
 }

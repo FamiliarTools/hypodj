@@ -105,6 +105,9 @@ pub enum Req {
     /// head-of-line-block the card the user is waiting to see, which is the same
     /// mistake as putting either of them on the command socket.
     InfoMore(String),
+    /// Read the running daemon's `egress` view for the Egress page (`note` rides
+    /// along to the reply). A daemon that does not answer leaves the file's view.
+    Egress { note: Vec<String>, switched: Option<(String, bool)> },
     /// Drain and stop the worker (quit teardown).
     Shutdown,
 }
@@ -146,6 +149,10 @@ pub enum Inbound {
     /// Only constructed under `feature = "cc"`; the variant stays for match parity.
     #[cfg_attr(not(feature = "cc"), allow(dead_code))]
     CcConfirm(Pending),
+    /// A DJ View ask needed a third-party egress path that is off (`claude`): the
+    /// render thread asks once, or shows the refusal sentence. Nothing was sent.
+    #[cfg_attr(not(feature = "cc"), allow(dead_code))]
+    EgressNeeded { id: String, phrase: String },
 }
 
 /// The parsed payload of a command-worker response. The worker parses via the pure
@@ -178,6 +185,9 @@ pub enum RespKind {
     Why(Vec<String>),
     /// The arcs picker: (play target, line) rows and the unkeyed notes.
     Arcs { rows: Vec<(String, String)>, notes: Vec<String> },
+    /// The Egress page's status, the daemon's own view (it answered `egress`).
+    /// `switched`: the path just switched and to what, for the shared daemon check.
+    Egress { status: hypodj_setup::egress::Status, note: Vec<String>, switched: Option<(String, bool)> },
     /// An old daemon ACKed `unknown command "knob"`; render computes a setvol
     /// fallback from the last-known volume.
     KnobUnknown(String),
@@ -392,6 +402,15 @@ fn cc_worker(rx: Receiver<Req>, tx: Sender<Inbound>, host: &str, port: u16, stop
         let Req::Cc { phrase, queue_len, is_playing } = req else {
             continue;
         };
+        // THE EGRESS GATE, before the spinner: Claude Code is a third party. Off,
+        // nothing is spawned and the render thread asks once (the echo, then `y`).
+        #[cfg(feature = "cc")]
+        if hypodj_setup::egress::gate(hypodj_setup::egress::CLAUDE).is_err() {
+            if tx.send(Inbound::EgressNeeded { id: hypodj_setup::egress::CLAUDE.to_string(), phrase }).is_err() {
+                break;
+            }
+            continue;
+        }
         if tx.send(Inbound::CcProgress("thinking...".into())).is_err() {
             break;
         }
@@ -820,6 +839,16 @@ fn handle_req(conn: &mut MpdConn, tx: &Sender<Inbound>, cc: &Sender<Req>, epoch:
                 }
                 Err(_) => true,
             }
+        }
+        Req::Egress { note, switched } => {
+            // Only the daemon's own view is sent: the render thread already shows the
+            // file's, and an old daemon (no `egress` verb) or an ACK leaves it be.
+            if let Ok(pairs) = conn.command("egress") {
+                if let Some(status) = hypodj_setup::egress::Status::from_pairs(&pairs) {
+                    send(RespKind::Egress { status, note, switched });
+                }
+            }
+            false
         }
         Req::Cancel(token) => {
             if let Some(tok) = token {

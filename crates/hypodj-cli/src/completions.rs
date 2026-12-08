@@ -16,6 +16,11 @@ pub const CLI_VERBS: &[VerbSpec] = &[
         help: "connect hypodj to your music server (djc setup --help)",
     },
     VerbSpec {
+        word: "egress",
+        args: &["status", "enable", "disable"],
+        help: "what may leave this machine, and the switches",
+    },
+    VerbSpec {
         word: "stations",
         args: &["import", "rm", "list"],
         help: "manage radio stations (.pls import)",

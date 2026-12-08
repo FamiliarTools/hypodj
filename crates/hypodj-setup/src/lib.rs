@@ -18,6 +18,7 @@
 //! [`secret::resolve_password`] is the one function the daemon calls at startup.
 
 pub mod error;
+pub mod egress;
 pub mod firstrun;
 pub mod paths;
 pub mod plan;

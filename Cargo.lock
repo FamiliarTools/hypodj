@@ -928,6 +928,7 @@ dependencies = [
  "image",
  "libc",
  "ratatui",
+ "serde_json",
  "thiserror 2.0.18",
  "unicode-width 0.2.0",
 ]
@@ -1684,6 +1685,9 @@ dependencies = [
  "async-channel",
  "hypodj-build-info",
  "hypodj-client",
+ "hypodj-setup",
+ "hypodj-style",
+ "serde_json",
 ]
 
 [[package]]
@@ -1793,6 +1797,7 @@ version = "0.3.2"
 dependencies = [
  "chrono",
  "hypodj-core",
+ "hypodj-setup",
  "llama-cpp-2",
  "schemars",
  "serde",
@@ -1842,6 +1847,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hypodj-style",
  "keyring",
+ "libc",
  "md-5",
  "reqwest",
  "serde",

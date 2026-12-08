@@ -12,3 +12,7 @@ description = "The toolkit-free half of the HypoDJ desktop apps (djg, djq): view
 hypodj-client = { path = "../hypodj-client" }
 hypodj-build-info = { path = "../hypodj-build-info" }
 async-channel = "2"
+# The egress page: the consent core shared with djc and dj-gui (no libmpv).
+hypodj-setup = { path = "../hypodj-setup" }
+hypodj-style = { path = "../hypodj-style" }
+serde_json = "1"

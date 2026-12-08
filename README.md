@@ -186,7 +186,10 @@ A raw internet-radio stream often arrives with no name and no art. hypodj resolv
 one off the playback path, merging tiers field by field (a higher tier wins, a
 lower one only fills a gap): your own `[[stream]]` entries, then NTS (live channel
 or mixtape catalogue), then the name of the matching Navidrome saved station, then
-that station's homepage `/favicon.ico`. ICY `icy-name` sits below all of them.
+that station's homepage `/favicon.ico`. ICY `icy-name` sits below all of them. The
+NTS and favicon tiers ask third parties, so they run only with
+`djc egress enable station-identity`; your `[[stream]]` entries and your saved
+stations always apply.
 
 ```toml
 [[stream]]
@@ -261,6 +264,40 @@ your user service (systemd on Linux, launchd on macOS); a daemon that already ru
 reads the new config after `systemctl --user restart hypodj.service` (Linux) or
 `launchctl kickstart -k gui/$(id -u)/tech.familiartools.HypoDJ` (macOS); or run
 `hypodj` by hand.
+
+## What leaves your machine
+
+Nothing, except to your music server, until you turn something on. Your server is
+the product, so it is never switched off here; a stream you add, a URL you paste
+or a link you open goes only where you sent it. Everything that would go to a
+third party is **off by default**, one switch each, and every surface shows what
+would leave, to whom and when before it turns anything on:
+
+| id | what it does | where it goes | what is sent |
+|---|---|---|---|
+| `listenbrainz` | similar picks when your library has none | labs.api.listenbrainz.org | MusicBrainz ids of the seed song and artist |
+| `identify` | names what a stream plays (on an ask, and every 5 minutes on a stream with no title) | Shazam, through `songrec` | an audio fingerprint of 12 seconds |
+| `claude` | the Claude Code planner, for plain words the built-in rules do not know | Anthropic, through the `claude` command | your words and up to 20 matching library names |
+| `stations` | `stations suggest` | Radio Browser, NTS, MusicBrainz, the suggested stations | genre words, an artist name |
+| `station-identity` | names and pictures for a radio stream | NTS, the saved station's homepage | which NTS channel plays |
+
+```
+djc egress                         # every path, on or off, and why
+djc egress --json                  # the same, schema hypodj.egress.v1
+djc egress enable identify         # shows what leaves; changes nothing (exit 3)
+djc egress enable identify --yes   # turns it on
+djc egress disable identify        # off again (no --yes needed)
+```
+
+In `dj-gui` press `E` (or type `:egress`); `djg` and `djq` have the same page in
+their menu. The DJ View asks for `claude` once ever, at the moment a plain-words ask
+would need it, and never before. The choices live in `egress.toml` next to
+`config.toml` (or in `$HYPODJ_EGRESS_DIR`), written by every surface, read by the
+daemon at every call, so a switch applies at once. An older explicit opt-in
+(`HYPODJ_SIMILAR_ON=listenbrainz`, `[recognize] auto = true`) is honoured and
+shown as "on (from environment)" or "on (from config)". There are no update
+checks, no telemetry and no crash reports. The full inventory, with every path
+and how each fails when off, is `docs/design/egress.md`.
 
 ## Install and run (Nix)
 
@@ -349,17 +386,19 @@ library. Only the ListenBrainz rung talks to anyone else, so **it is off by
 default**. Nothing about what is playing leaves your machine unless you switch it
 on:
 
-- `HYPODJ_SIMILAR_ON=listenbrainz` (daemon environment) turns the ListenBrainz
-  rung on. With the Nix module, set `services.hypodj.similar.listenbrainz = true;`
-  (default `false`), which sets that variable for you.
+- `djc egress enable listenbrainz --yes` turns the ListenBrainz rung on (see
+  "What leaves your machine"). The older switch still works:
+  `HYPODJ_SIMILAR_ON=listenbrainz` in the daemon environment, or with the Nix
+  module `services.hypodj.similar.listenbrainz = true;` (default `false`), which
+  sets that variable for you.
 - When it is on, it is asked only after the Navidrome list and the embedding
   lookup both came up empty. It sends the MusicBrainz ids of the playing
   recording and its artist (no account, no email, no listening history) to
   `labs.api.listenbrainz.org` over HTTPS, redirects are not followed, and each
   answer is cached for a week under the state directory.
 - `HYPODJ_SIMILAR_OFF=navidrome,embedding,listenbrainz` switches rungs off, and
-  wins over `HYPODJ_SIMILAR_ON`. The daemon logs a warning at start when the
-  ListenBrainz rung is on.
+  wins over `HYPODJ_SIMILAR_ON` and the egress switch. The daemon logs which
+  third-party paths are on when it starts.
 
 ## Layout
 

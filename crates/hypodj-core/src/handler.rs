@@ -3454,6 +3454,11 @@ pub struct HypodjHandler {
     /// ON); read locklessly at every arm/rearm so a mid-session toggle-off disarms at
     /// the next reschedule and never arms again.
     recognize_auto: AtomicBool,
+    /// THE EGRESS GATEKEEPER (docs/design/egress.md): the consent file this process
+    /// reads and the old opt-ins it started with. Every third-party call in the handler
+    /// passes [`Self::egress_gate`] first. Cloned out of the std lock, never held
+    /// across an await.
+    egress: std::sync::RwLock<hypodj_setup::egress::Gatekeeper>,
     /// The auto-identify re-identify cadence in seconds (`[recognize].interval_secs`,
     /// floor-clamped to `RECOGNIZE_MIN_INTERVAL_SECS`). Read locklessly at rearm time so
     /// a live config reload could retune it without touching an armed slot.
@@ -4168,6 +4173,9 @@ impl crate::similar::Rungs for HandlerRungs<'_> {
     }
 
     async fn listenbrainz(&self, seed: &SongId, want: usize) -> crate::similar::RungResult {
+        // THE EGRESS GATE, before the seed lookup: off is a skipped rung with the
+        // refusal sentence as its evidence, never an "offline" backoff.
+        self.h.egress_gate(hypodj_setup::egress::LISTENBRAINZ).map_err(|r| r.sentence)?;
         let Some(lb) = self.h.listenbrainz.lock().unwrap().clone() else {
             return Err("not configured".into());
         };
@@ -4472,6 +4480,13 @@ impl HypodjHandler {
             // (default-ON) config via set_recognize_config, so tests without a config
             // never arm a capture. The interval seeds at the default (>= the floor).
             recognize_auto: AtomicBool::new(false),
+            // A unit test never reads the person's real consent file: off unless the
+            // test installs its own (`egress_on`).
+            egress: std::sync::RwLock::new(if cfg!(test) {
+                hypodj_setup::egress::Gatekeeper::default()
+            } else {
+                hypodj_setup::egress::Gatekeeper::from_env()
+            }),
             recognize_interval_secs: AtomicU64::new(
                 crate::config::DEFAULT_RECOGNIZE_INTERVAL_SECS,
             ),
@@ -8228,13 +8243,17 @@ impl HypodjHandler {
                 return;
             }
         }
+        // THE EGRESS GATE (docs/design/egress.md): the NTS tiers and the favicon go to
+        // third parties, so they run only while `station-identity` is on. The config
+        // tier above and the saved-station NAME below (your own server) always run.
+        let third_party = self.egress_gate(hypodj_setup::egress::STATION_IDENTITY).is_ok();
         // An NTS LIVE channel rotates per show: its own provider (task r7ql64x P4),
         // which loops for the life of the entry, so it is the last tier for that url.
-        if let Some(channel) = nts_live_channel(&url) {
+        if let Some(channel) = nts_live_channel(&url).filter(|_| third_party) {
             self.resolve_nts_live(gen, qid, channel, cfg).await;
             return;
         }
-        let nts = if is_nts_stream_url(&url) { self.nts_mixtape_identity(&url).await } else { None };
+        let nts = if third_party && is_nts_stream_url(&url) { self.nts_mixtape_identity(&url).await } else { None };
         let mut merged = crate::station_identity::merge(cfg, nts);
         if merged.as_ref().is_some_and(|m| m.name.is_some() && m.has_image()) {
             self.set_station_identity(gen, qid, merged.expect("checked"));
@@ -8249,7 +8268,7 @@ impl HypodjHandler {
                 source: crate::station_identity::StationIdentitySource::SavedStation,
             };
             merged = crate::station_identity::merge(merged, Some(saved).filter(|s| s.name.is_some()));
-            if !merged.as_ref().is_some_and(|m| m.has_image()) {
+            if third_party && !merged.as_ref().is_some_and(|m| m.has_image()) {
                 if let Some(fav) = crate::station_identity::favicon_url(station.home_page_url.as_deref()) {
                     // One bounded fetch through the remote cover guards; it also warms
                     // the cover cache under the key `albumart` will ask for.
@@ -8329,7 +8348,7 @@ impl HypodjHandler {
                 st.station_identity_gen == gen
                     && st.current().and_then(|i| st.queue.get(i)).map(|it| it.id) == Some(qid.0)
             };
-            if !still_ours {
+            if !still_ours || self.egress_gate(hypodj_setup::egress::STATION_IDENTITY).is_err() {
                 return;
             }
             let body = match self.station_identity_http.get(NTS_LIVE_URL).send().await {
@@ -8458,6 +8477,7 @@ impl HypodjHandler {
             IdentifyOutcome::Busy => MpdResponse::pairs()
                 .pair("identify", "already identifying")
                 .build(),
+            IdentifyOutcome::Off(sentence) => ack(ACK_ERROR_UNKNOWN, "identify", &sentence),
         }
     }
 
@@ -8891,7 +8911,14 @@ impl HypodjHandler {
         // The result lands as its OWN row later; this row is never rewritten (the file
         // is append-only, which is what keeps the write path fsync-free).
         if matches!(subject, MarkSubject::Moment) {
+            let off = self.egress_gate(hypodj_setup::egress::IDENTIFY).err();
             match (self.recognizing.load(Ordering::Acquire), self.arc_self()) {
+                // Identify is OFF (egress): the moment is recorded, nothing is sent, and
+                // the reply says why and how to turn it on.
+                _ if off.is_some() => {
+                    row.outcome = Some("off".to_string());
+                    sentence.push_str(&format!(" - not identified: {}", off.expect("checked")));
+                }
                 (false, Some(this)) => {
                     let after = row.at_unix;
                     tokio::spawn(async move {
@@ -10126,6 +10153,17 @@ impl HypodjHandler {
     /// this rearm runs for the MANUAL path too, a manual completion converges the auto
     /// clock (a hit resets it), so auto can never fire right after a manual hit.
     async fn identify_inner(&self, auto: Option<TimerId>, after_mark: Option<u64>) -> IdentifyOutcome {
+        // THE EGRESS GATE (docs/design/egress.md), before the debounce and before any
+        // capture: identify OFF means no sample is cut and songrec never runs. The auto
+        // cadence keeps ticking one interval out (a timer, nothing sent), so turning
+        // identify on reaches a playing stream without a restart.
+        if let Err(r) = self.egress_gate(hypodj_setup::egress::IDENTIFY) {
+            if let Some(id) = auto {
+                tracing::debug!("auto-identify: skipped, identify is off (egress); nothing captured or sent");
+                self.rearm_auto_identify_after_skip(id);
+            }
+            return IdentifyOutcome::Off(r.sentence);
+        }
         // Debounce: one recognition at a time (protects the Shazam endpoint).
         if self.recognizing.swap(true, Ordering::AcqRel) {
             // Busy: the in-flight attempt populates the same surfaces. For the auto path,
@@ -10226,7 +10264,7 @@ impl HypodjHandler {
         // Declared without an initializer deliberately: every other arm below returns, so
         // there is exactly one path that reads this and it is the one that assigns it.
         let offset_secs: Option<f64>;
-        let track = match crate::recognize::recognize_local_sample(&sample.0).await {
+        let track = match crate::recognize::recognize_local_sample(&sample.0, &self.egress()).await {
             Ok(Some(hit)) => {
                 offset_secs = hit.offset_secs;
                 hit.track
@@ -10242,6 +10280,14 @@ impl HypodjHandler {
                 });
                 self.rearm_auto_identify_after_attempt(qid, AttemptOutcome::ContentMiss, None);
                 return IdentifyOutcome::NoMatch;
+            }
+            // Identify was turned off between the gate above and the spawn: a skip,
+            // not a miss (no ledger row, no backoff).
+            Err(crate::recognize::RecognizeError::Off(sentence)) => {
+                if let Some(id) = auto {
+                    self.rearm_auto_identify_after_skip(id);
+                }
+                return IdentifyOutcome::Off(sentence);
             }
             Err(e) => {
                 // TRANSPORT failure (capture, network, rate-limit, timeout, or an
@@ -11633,6 +11679,17 @@ impl HypodjHandler {
     /// The scan runs to completion BEFORE the answer (on the blocking pool, never
     /// a tokio worker): a background refresh would make this verb report the
     /// snapshot from before a batch or pull that just landed.
+    /// `egress`: the running process's own view of what may leave the machine. The
+    /// consent file is re-read here, as at every gate, so the answer is what the next
+    /// third-party call would meet.
+    fn egress_status(&self) -> MpdResponse {
+        let mut b = MpdResponse::pairs();
+        for (k, v) in self.egress().status("daemon").to_pairs() {
+            b = b.pair(&k, &v);
+        }
+        b.build()
+    }
+
     async fn features_status(&self) -> MpdResponse {
         let store = self.feature_store();
         let scan = store.clone();
@@ -11685,6 +11742,22 @@ impl HypodjHandler {
     }
 
     /// Install the ListenBrainz client behind the similar walk's third rung.
+    /// Install the egress gatekeeper (the daemon: its consent file and old opt-ins).
+    pub fn set_egress(&self, gk: hypodj_setup::egress::Gatekeeper) {
+        *self.egress.write().unwrap_or_else(|e| e.into_inner()) = gk;
+    }
+
+    /// The egress gatekeeper this handler enforces.
+    pub fn egress(&self) -> hypodj_setup::egress::Gatekeeper {
+        self.egress.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The egress gate for third-party path `id`: re-reads the consent file, so a
+    /// switch applies to this running process at once.
+    pub(crate) fn egress_gate(&self, id: &str) -> Result<(), hypodj_setup::egress::Refusal> {
+        self.egress().gate(id)
+    }
+
     pub fn set_listenbrainz(&self, lb: Arc<crate::listenbrainz::ListenBrainz>) {
         *self.listenbrainz.lock().unwrap() = Some(lb);
     }
@@ -12154,6 +12227,9 @@ impl HypodjHandler {
     /// `Err` only when NO source answered, which the verb ACKs - an empty OK would read
     /// as "nothing in this lane".
     pub(crate) async fn suggest_stations(&self, asked: Option<&str>) -> Result<SuggestReport, String> {
+        // THE EGRESS GATE (docs/design/egress.md): Radio Browser, NTS, MusicBrainz and
+        // the candidate probes are all third parties; off means no connection at all.
+        self.egress_gate(hypodj_setup::egress::STATIONS).map_err(|r| r.sentence)?;
         let lane = self.resolve_lane(asked).await?;
         let (rb_base, nts_url) = self.discovery_urls.lock().unwrap().clone();
         let (nts, (rb, rb_err), saved) = tokio::join!(
@@ -16654,6 +16730,9 @@ enum IdentifyOutcome {
     Nothing,
     /// A recognition was already in flight (single-flight); this attempt was skipped.
     Busy,
+    /// The third-party path `identify` is off: nothing was captured or sent. Carries
+    /// the egress refusal sentence.
+    Off(String),
 }
 
 /// How a completed attempt should move the auto-identify cadence. The split between the
@@ -17435,6 +17514,7 @@ impl MpdHandler for HypodjHandler {
             MpdCommand::Field(cmd) => self.handle_field(cmd),
             MpdCommand::Identify => self.identify().await,
             MpdCommand::Features => self.features_status().await,
+            MpdCommand::Egress => self.egress_status(),
             MpdCommand::Mark(target) => self.mark(target).await,
             MpdCommand::Heard(q) => self.heard(q).await,
             MpdCommand::Arc(cmd) => self.handle_arc(cmd).await,
@@ -18319,23 +18399,31 @@ impl HypodjHandler {
         // library song. D-Bus is a private session surface, not the plaintext MPD socket,
         // so the baked credential does not leak the way it would in an `X-CoverArt` pair.
         // `cover_art_url` is sync, so this is not a lock-across-await.
-        let cover_url = if is_stream {
-            stream_cover_source(&st, qid).and_then(|src| match src {
-                StreamCoverSource::Remote(u) => Some(u),
-                StreamCoverSource::File(p) => Some(format!("file://{}", p.display())),
-                StreamCoverSource::Library { cover_id, .. } => {
-                    self.client.cover_art_url(&cover_id).ok().map(|u| u.to_string())
+        // THE EGRESS GATE for the desktop: the shell fetches `mpris:artUrl` itself, so
+        // a third-party picture is handed over only while its path is on (the same rule
+        // as the `albumart` path). Which path it belongs to is decided HERE, under the
+        // lock; the gate reads the consent file, so it runs only after the lock is gone.
+        let (cover_url, cover_path) = if is_stream {
+            match stream_cover_source(&st, qid) {
+                Some(StreamCoverSource::Remote(u)) => {
+                    let path = self.remote_cover_path_in(&st, &u);
+                    (Some(u), path)
                 }
-            })
+                Some(StreamCoverSource::File(p)) => (Some(format!("file://{}", p.display())), None),
+                Some(StreamCoverSource::Library { cover_id, .. }) => {
+                    (self.client.cover_art_url(&cover_id).ok().map(|u| u.to_string()), None)
+                }
+                None => (None, None),
+            }
         } else {
-            None
+            (None, None)
         };
-        Some(CurrentItem {
-            mpd_id: it.id,
-            entry: it.entry.clone(),
-            stream_meta,
-            cover_url,
-        })
+        let mut item = CurrentItem { mpd_id: it.id, entry: it.entry.clone(), stream_meta, cover_url };
+        drop(st);
+        if cover_path.is_some_and(|id| self.egress_gate(id).is_err()) {
+            item.cover_url = None;
+        }
+        Some(item)
     }
 
     /// Current volume (0..=100), for the MPRIS `Volume` property. Derived from the
@@ -19087,6 +19175,14 @@ impl HypodjHandler {
                 None => return ack(ACK_ERROR_NO_EXIST, "albumart", "No file exists"),
             },
             StreamCoverSource::Remote(cover_url) => {
+                // THE EGRESS GATE by origin: a logo url you wrote in `[[stream]]` is
+                // yours to fetch; a recognised cover belongs to `identify`; any other
+                // remote image came from the station-identity tiers.
+                if let Some(id) = self.remote_cover_path(&cover_url) {
+                    if self.egress_gate(id).is_err() {
+                        return ack(ACK_ERROR_NO_EXIST, "albumart", "No file exists");
+                    }
+                }
                 let cache_key = format!("remote/{cover_url}");
                 match self
                     .cover_bytes(&cache_key, || self.fetch_remote_cover_kept(&cover_url))
@@ -19136,6 +19232,26 @@ impl HypodjHandler {
         }
         self.cover_cache.put(key, buf.clone());
         Some(buf)
+    }
+
+    /// The egress path a remote cover url belongs to, or `None` when it is a
+    /// user-directed `[[stream]]` logo url (never gated).
+    fn remote_cover_path(&self, url: &str) -> Option<&'static str> {
+        let st = self.state.lock().unwrap();
+        self.remote_cover_path_in(&st, url)
+    }
+
+    /// [`Self::remote_cover_path`] with the state lock already held (lock order:
+    /// state, then the short `stream_configs` lock, which never takes state).
+    fn remote_cover_path_in(&self, st: &State, url: &str) -> Option<&'static str> {
+        let configured = self.stream_configs.lock().unwrap().iter().any(|e| {
+            matches!(e.parsed_logo(), Some(crate::config::StreamLogo::Url(u)) if u == url)
+        });
+        if configured {
+            return None;
+        }
+        let recognised = st.recognized_cover.as_ref().is_some_and(|(_, u)| u == url);
+        Some(if recognised { hypodj_setup::egress::IDENTIFY } else { hypodj_setup::egress::STATION_IDENTITY })
     }
 
     /// Bounded, defensive remote cover fetch (task kmrhj8m). https-only (plus http
@@ -20945,6 +21061,24 @@ mod tests {
         }
         assert!(!matches!(h.lsinfo(Some("Lists")).await, MpdResponse::Ack { .. }));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Turn the given third-party egress paths ON for this handler only, through a
+    /// throwaway consent file (the same `switch_at` every surface uses).
+    fn egress_on(h: &HypodjHandler, ids: &[&str]) -> std::path::PathBuf {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "hypodj-handler-egress-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join(hypodj_setup::egress::FILE);
+        for id in ids {
+            hypodj_setup::egress::switch_at(&file, id, true, "test").unwrap();
+        }
+        h.set_egress(hypodj_setup::egress::Gatekeeper::at(&file));
+        file
     }
 
     fn handler_with_null_player(
@@ -27732,6 +27866,7 @@ mod tests {
         // refusal exactly like an unreachable endpoint: a `[transport]` ledger row plus the
         // full exponential out to `interval * 8`, because the human pressed a key.
         let Some((h, _events, probe)) = handler_with_probe_player() else { return };
+        egress_on(&h, &[hypodj_setup::egress::IDENTIFY]);
         let (ledger, ldir) = ledger_rig("tape-cadence");
         h.set_heard_ledger(ledger, ldir.clone(), 1800);
         let qid = h.enqueue_stream_for_test(NTS).await;
@@ -28716,6 +28851,7 @@ mod tests {
         let qid = h.enqueue_stream_for_test(NTS).await;
         h.play_for_test(0).await;
         h.state.lock().unwrap().station_identity = Some((QueueId(qid), nts_identity()));
+        egress_on(&h, &[hypodj_setup::egress::STATION_IDENTITY]);
 
         let item = h.current_item().expect("a current item");
         let meta = item.stream_meta.expect("station identity folded into the overlay");
@@ -28739,6 +28875,7 @@ mod tests {
         // WITHOUT capturing (no ffmpeg/songrec subprocess) and leaves stream_meta
         // untouched, returning the 'already known' response.
         let Some((h, _events)) = handler_with_null_player() else { return };
+        egress_on(&h, &[hypodj_setup::egress::IDENTIFY]);
         h.enqueue_song_for_test(playlist_test_song("lib")).await;
         h.play_for_test(0).await;
 
@@ -28760,6 +28897,7 @@ mod tests {
     async fn identify_nothing_playing_is_a_clean_ack() {
         // Nothing playing / stopped: a clear response, no capture attempted.
         let Some((h, _events)) = handler_with_null_player() else { return };
+        egress_on(&h, &[hypodj_setup::egress::IDENTIFY]);
         let resp = h.handle(MpdCommand::Identify).await;
         match resp {
             MpdResponse::Pairs(p) => assert!(
@@ -28768,6 +28906,86 @@ mod tests {
             ),
             other => panic!("expected Pairs, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn egress_off_identify_acks_the_refusal_and_captures_nothing() {
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let _qid = h.enqueue_stream_for_test(NTS).await;
+        h.play_for_test(0).await;
+        match h.handle(MpdCommand::Identify).await {
+            MpdResponse::Ack { message, .. } => {
+                assert_eq!(message, hypodj_setup::egress::refusal_sentence(hypodj_setup::egress::IDENTIFY));
+            }
+            other => panic!("expected the egress refusal, got {other:?}"),
+        }
+        assert!(!h.recognizing.load(Ordering::Acquire), "no capture may start while identify is off");
+    }
+
+    #[tokio::test]
+    async fn egress_off_recognised_cover_is_not_served_even_from_cache() {
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let qid = h.enqueue_stream_for_test(NTS).await;
+        h.play_for_test(0).await;
+        let url = "https://is1.example/off.jpg".to_string();
+        h.set_recognized_cover(QueueId(qid), url.clone());
+        h.cover_cache.put(format!("remote/{url}"), FAKE_PNG.to_vec());
+        assert!(matches!(h.handle(MpdCommand::AlbumArt(NTS.into(), 0)).await, MpdResponse::Ack { .. }));
+        egress_on(&h, &[hypodj_setup::egress::IDENTIFY]);
+        assert!(matches!(h.handle(MpdCommand::AlbumArt(NTS.into(), 0)).await, MpdResponse::Binary { .. }));
+    }
+
+    #[tokio::test]
+    async fn egress_off_recognised_cover_is_not_handed_to_mpris() {
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let qid = h.enqueue_stream_for_test(NTS).await;
+        h.play_for_test(0).await;
+        let url = "https://is1.example/mpris.jpg".to_string();
+        h.set_recognized_cover(QueueId(qid), url.clone());
+        assert_eq!(h.current_item().and_then(|c| c.cover_url), None, "off: the desktop must not be handed it");
+        egress_on(&h, &[hypodj_setup::egress::IDENTIFY]);
+        assert_eq!(h.current_item().and_then(|c| c.cover_url), Some(url));
+    }
+
+    #[tokio::test]
+    async fn egress_off_stations_suggest_acks_the_refusal() {
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        match h.handle(MpdCommand::Station(StationCmd::Suggest { lane: Some("jazz".into()) })).await {
+            MpdResponse::Ack { message, .. } => {
+                assert_eq!(message, hypodj_setup::egress::refusal_sentence(hypodj_setup::egress::STATIONS));
+            }
+            other => panic!("expected the egress refusal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn egress_command_reports_the_running_view_and_follows_the_file_live() {
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let pairs = |r: MpdResponse| match r {
+            MpdResponse::Pairs(p) => p,
+            other => panic!("expected Pairs, got {other:?}"),
+        };
+        let row = |p: &[(String, String)], id: &str| -> (String, String) {
+            let i = p.iter().position(|(k, v)| k == "id" && v == id).expect("row");
+            let get = |k: &str| p[i + 1..].iter().take_while(|(k2, _)| k2 != "id").find(|(k2, _)| k2 == k).map(|(_, v)| v.clone());
+            (get("on").unwrap(), get("source").unwrap())
+        };
+        let p = pairs(h.handle(MpdCommand::Egress).await);
+        assert!(p.iter().any(|(k, v)| k == "schema" && v == hypodj_setup::egress::SCHEMA));
+        for id in hypodj_setup::egress::gated_ids() {
+            assert_eq!(row(&p, id).0, "0", "{id} must be off by default");
+        }
+        assert_eq!(row(&p, "server"), ("1".to_string(), "always".to_string()));
+        // A switch in the file reaches the running handler with no restart.
+        let file = egress_on(&h, &[hypodj_setup::egress::LISTENBRAINZ]);
+        assert_eq!(row(&pairs(h.handle(MpdCommand::Egress).await), "listenbrainz"), ("1".into(), "file".into()));
+        hypodj_setup::egress::switch_at(&file, hypodj_setup::egress::LISTENBRAINZ, false, "test").unwrap();
+        assert_eq!(row(&pairs(h.handle(MpdCommand::Egress).await), "listenbrainz"), ("0".into(), "file".into()));
+        // An old explicit opt-in is reported with its source.
+        let mut gk = h.egress();
+        gk.legacy.on.insert(hypodj_setup::egress::IDENTIFY, hypodj_setup::egress::Source::Config);
+        h.set_egress(gk);
+        assert_eq!(row(&pairs(h.handle(MpdCommand::Egress).await), "identify"), ("1".into(), "config".into()));
     }
 
     #[tokio::test]
@@ -29438,6 +29656,7 @@ mod tests {
         // served as MpdResponse::Binary for the current stream's `albumart` request,
         // with NO network: proves the gate + cache path + shared binary framing.
         let Some((h, _events)) = handler_with_null_player() else { return };
+        egress_on(&h, &[hypodj_setup::egress::IDENTIFY]);
         let qid = h.enqueue_stream_for_test(NTS).await;
         h.play_for_test(0).await;
         let cover_url = "https://is1.example/hq.jpg";
@@ -29474,6 +29693,7 @@ mod tests {
         // Content-Type image/png; the daemon fetches + caches it, then a second
         // request is served from cache with the listener already dead.
         let Some((h, _events)) = handler_with_null_player() else { return };
+        egress_on(&h, &[hypodj_setup::egress::IDENTIFY]);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {

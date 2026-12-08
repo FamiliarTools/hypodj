@@ -26,6 +26,8 @@ ApplicationWindow {
     readonly property var words: backend.words ? JSON.parse(backend.words) : ({})
     // First-run setup (hypodj-setup's words, verbatim), or null when not needed.
     readonly property var setupv: backend.setup ? JSON.parse(backend.setup) : null
+    // What may leave this machine (hypodj_app::egress, every word hypodj-setup's).
+    readonly property var egressv: backend.egress ? JSON.parse(backend.egress) : null
     // The room's lightness, read from the colour the host style actually paints the
     // window with (Fusion and Breeze take it from the palette; Material sets it from
     // its own theme without touching the palette): the instrument follows it.
@@ -88,6 +90,7 @@ ApplicationWindow {
                 y: menuButton.height
                 MenuItem { text: win.words.menuSupport; onTriggered: supportDialog.open() }
                 MenuItem { text: win.words.menuFeedback; onTriggered: win.openFeedback() }
+                MenuItem { text: win.words.menuEgress || ""; onTriggered: { backend.egressOpen(); egressDialog.open() } }
                 MenuSeparator {}
                 MenuItem { text: "About HypoDJ"; onTriggered: aboutDialog.open() }
             }
@@ -658,6 +661,83 @@ ApplicationWindow {
             Button { text: "Cancel"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole }
             Button { text: "Clear"; DialogButtonBox.buttonRole: DialogButtonBox.DestructiveRole; onClicked: { backend.command(clearDialog.command); clearDialog.close() } }
         }
+    }
+
+    // What leaves this machine: the core's headline, one row per path with a switch
+    // for each third-party one, and the echo with the core's two choices before
+    // anything is turned on (docs/design/egress.md).
+    Dialog {
+        id: egressDialog
+        title: win.egressv ? win.egressv.title : ""
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(620, win.width - 24)
+        readonly property var pending: win.egressv ? win.egressv.pending : null
+        ColumnLayout {
+            width: parent.width
+            spacing: 10
+            Label {
+                visible: !!(win.egressv && win.egressv.said.length)
+                text: win.egressv ? win.egressv.said.join("\n") : ""
+                font.bold: true
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+                Layout.fillWidth: true
+            }
+            Label {
+                text: win.egressv && win.egressv.lines.length ? win.egressv.lines[0] : ""
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+                Layout.fillWidth: true
+            }
+            Repeater {
+                model: win.egressv ? win.egressv.rows : []
+                RowLayout {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    Label {
+                        text: modelData.line
+                        font.family: "monospace"
+                        elide: Text.ElideRight
+                        textFormat: Text.PlainText
+                        Layout.fillWidth: true
+                    }
+                    Switch {
+                        visible: modelData.switchable
+                        checked: modelData.on
+                        enabled: !egressDialog.pending
+                        Accessible.name: modelData.name
+                        onToggled: backend.egressToggle(modelData.id, checked)
+                    }
+                }
+            }
+            // The echo: what would leave, to whom, when. Nothing is written until
+            // the first choice is pressed.
+            Label {
+                visible: !!egressDialog.pending
+                text: egressDialog.pending ? egressDialog.pending.lines.join("\n") : ""
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+                Layout.fillWidth: true
+            }
+            RowLayout {
+                visible: !!egressDialog.pending
+                Layout.alignment: Qt.AlignRight
+                Button { text: win.egressv ? win.egressv.choiceOff : ""; onClicked: backend.egressCancel() }
+                Button { text: win.egressv ? win.egressv.choiceOn : ""; highlighted: true; onClicked: backend.egressConfirm() }
+            }
+            Label {
+                text: win.egressv && win.egressv.lines.length ? win.egressv.lines[win.egressv.lines.length - 1] : ""
+                opacity: 0.7
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+                Layout.fillWidth: true
+            }
+        }
+        footer: DialogButtonBox {
+            standardButtons: DialogButtonBox.Close
+        }
+        onClosed: backend.egressCancel()
     }
 
     // Support HypoDJ: the page in pieces, the two links, feedback, and the

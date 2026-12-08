@@ -37,11 +37,18 @@ ARGS:
 
 ENV:
     HYPODJ_AUDIO    \"null\" (default, headless ao=null) or \"device\" (real output)
-    HYPODJ_SIMILAR_ON   opt in to a similar source that sends ids off the machine:
-                        listenbrainz (OFF by default; sends MusicBrainz ids to
-                        labs.api.listenbrainz.org)
+    HYPODJ_SIMILAR_ON   the old opt-in to ListenBrainz similar picks (sends
+                        MusicBrainz ids to labs.api.listenbrainz.org); still
+                        honoured, but `djc egress enable listenbrainz` is the switch
     HYPODJ_SIMILAR_OFF  similar sources to skip: navidrome,embedding,listenbrainz
-                        (wins over HYPODJ_SIMILAR_ON)
+                        (wins over HYPODJ_SIMILAR_ON and the consent file)
+    HYPODJ_EGRESS_DIR   directory of the egress consent file (egress.toml);
+                        default: next to the default config.toml
+
+EGRESS:
+    Nothing leaves the machine except to your music server and the places you
+    choose until you turn a path on: `djc egress` lists them, and the `egress`
+    MPD command reports what this running daemon may reach.
     RUST_LOG        tracing filter (default: info)
 
 OPTIONS:
@@ -163,10 +170,13 @@ async fn main() -> anyhow::Result<()> {
     handler.set_continuation_mode(cfg.continuation.mode, cfg.continuation.autofill_count);
     handler.set_lookahead(cfg.continuation.lookahead);
     // Auto-identify (task bspk8v5): plumb the `[recognize]` config (auto toggle +
-    // floor-clamped re-identify interval). Default ON, so a no-ICY Shazam-matchable
-    // stream names itself; ICY still wins when present, and the backoff + single-flight
-    // keep the Shazam endpoint safe. The plan-timer wheel it arms on is wired below.
-    handler.set_recognize_config(cfg.recognize.auto, cfg.recognize.interval_secs);
+    // floor-clamped re-identify interval). Recognition sends an audio fingerprint to
+    // Shazam, so it is the catalogued third-party path `identify`, OFF until turned on
+    // (egress consent, or an explicit `auto = true`, mapped below). `auto` unset means
+    // "auto-identify whenever identify is on"; `auto = false` keeps it to asks only.
+    // ICY still wins when present, and the backoff + single-flight keep the Shazam
+    // endpoint safe. The plan-timer wheel it arms on is wired below.
+    handler.set_recognize_config(cfg.recognize.auto != Some(false), cfg.recognize.interval_secs);
     handler.set_stream_configs(cfg.streams.clone());
     handler.set_discovery(&cfg.discovery);
     handler.set_mood_volume(cfg.mood_volume.clone());
@@ -371,9 +381,13 @@ async fn main() -> anyhow::Result<()> {
 
     // THE SIMILAR LADDER (hypodj_core::similar): rung 3 is ListenBrainz, cached per
     // seed under <state_dir>/listenbrainz. It is the one rung that sends data off the
-    // machine (a MusicBrainz id per ask), so it is OFF unless HYPODJ_SIMILAR_ON names
-    // it. HYPODJ_SIMILAR_OFF switches rungs off (`navidrome`, `embedding`,
-    // `listenbrainz`) and wins over the opt-in.
+    // machine (a MusicBrainz id per ask), so it is a catalogued third-party path
+    // (`listenbrainz`, docs/design/egress.md): the rung passes the egress gate at
+    // every ask, so `djc egress enable listenbrainz` reaches this process without a
+    // restart. The client is always built (building it sends nothing).
+    // HYPODJ_SIMILAR_ON=listenbrainz is the OLD opt-in: honoured, reported as "on
+    // (from environment)". HYPODJ_SIMILAR_OFF switches rungs off (`navidrome`,
+    // `embedding`, `listenbrainz`) and wins over everything, the consent file included.
     let (off, unknown) =
         hypodj_core::similar::Off::parse(&std::env::var("HYPODJ_SIMILAR_OFF").unwrap_or_default());
     if !unknown.is_empty() {
@@ -384,20 +398,36 @@ async fn main() -> anyhow::Result<()> {
     if !unknown.is_empty() {
         tracing::warn!(?unknown, "HYPODJ_SIMILAR_ON: only `listenbrainz` can be opted in; others ignored");
     }
-    let off = off.with_opt_in(on);
+    {
+        use hypodj_setup::egress::{self, Source};
+        let mut legacy = egress::Legacy::default();
+        if off.listenbrainz {
+            legacy.off.insert(egress::LISTENBRAINZ, Source::Environment);
+        } else if on.listenbrainz {
+            legacy.on.insert(egress::LISTENBRAINZ, Source::Environment);
+        }
+        // `[recognize] auto = true` written OUT LOUD is an old opt-in to identify;
+        // the old default (no `[recognize]`, or no `auto` key) is not.
+        if cfg.recognize.auto == Some(true) {
+            legacy.on.insert(egress::IDENTIFY, Source::Config);
+        }
+        let gk = egress::Gatekeeper { file: egress::file_from_env(), legacy };
+        let st = gk.status("daemon");
+        let on: Vec<&str> = st.rows.iter().filter(|r| r.gated && r.on).map(|r| r.id.as_str()).collect();
+        tracing::info!(file = ?st.file, on = ?on, "egress: third-party paths turned on");
+        if let Some(e) = &st.error {
+            tracing::warn!(error = %e, "egress: consent file unreadable; every third-party path is off");
+        }
+        handler.set_egress(gk);
+    }
     if off != hypodj_core::similar::Off::default() {
         tracing::info!(?off, "similar rungs switched off");
     }
     handler.set_similar_off(off);
-    if !off.listenbrainz {
-        tracing::warn!(
-            "ListenBrainz similar source is ON (HYPODJ_SIMILAR_ON): MusicBrainz ids of the playing \
-             song and artist are sent to labs.api.listenbrainz.org when other sources are empty"
-        );
-        handler.set_listenbrainz(Arc::new(hypodj_core::listenbrainz::ListenBrainz::new(
-            state_dir.as_ref().map(|d| d.join("listenbrainz")),
-        )));
-    }
+    handler.set_listenbrainz(Arc::new(hypodj_core::listenbrainz::ListenBrainz::new(
+        state_dir.as_ref().map(|d| d.join("listenbrainz")),
+        handler.egress(),
+    )));
 
     // OFFLINE AUDIO STORE. Root: an explicit [store].dir wins, else
     // <state_dir>/store; with neither, the store is disabled with a warn (resume's

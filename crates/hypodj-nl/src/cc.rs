@@ -65,6 +65,8 @@ impl CcPhase {
 /// when this is false, so a machine without `claude` keeps working unchanged.
 pub fn cc_available() -> bool {
     Command::new("claude")
+        // Same as the plan call: the probe must not send usage data or error reports.
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .arg("--version")
         .output()
         .map(|o| o.status.success())
@@ -372,12 +374,19 @@ pub fn run_claude(
     is_playing: bool,
     ctx: &LibraryContext,
 ) -> Result<RawPlan, String> {
+    // THE EGRESS CHOKE POINT for Claude Code (docs/design/egress.md): this is the one
+    // place a plan request is spawned to `claude`, which sends the words and library
+    // labels to Anthropic. Off means `claude` is never started.
+    hypodj_setup::egress::gate(hypodj_setup::egress::CLAUDE).map_err(|r| r.sentence)?;
     let prompt = build_prompt(utterance, queue_len, is_playing, ctx);
     let (model, budget) = cc_limits(
         std::env::var("HYPODJ_CC_MODEL").ok().as_deref(),
         std::env::var("HYPODJ_CC_MAX_BUDGET_USD").ok().as_deref(),
     )?;
     let mut child = Command::new("claude")
+        // The claude command also sends its own usage data and error reports. Asking
+        // for a plan is not consent to that, so switch it off for this child only.
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .arg("-p")
         .arg(&prompt)
         .arg("--model")

@@ -140,7 +140,7 @@ impl App {
     }
 }
 
-fn dialog(title: &str, body: &impl IsA<gtk::Widget>, width: i32) -> adw::Dialog {
+pub(crate) fn dialog(title: &str, body: &impl IsA<gtk::Widget>, width: i32) -> adw::Dialog {
     let header = adw::HeaderBar::new();
     let tv = adw::ToolbarView::new();
     tv.add_top_bar(&header);
@@ -153,7 +153,7 @@ fn dialog(title: &str, body: &impl IsA<gtk::Widget>, width: i32) -> adw::Dialog 
     adw::Dialog::builder().title(title).content_width(width).child(&tv).build()
 }
 
-fn column() -> gtk::Box {
+pub(crate) fn column() -> gtk::Box {
     let col = gtk::Box::new(gtk::Orientation::Vertical, 18);
     col.set_margin_top(12);
     col.set_margin_bottom(24);
