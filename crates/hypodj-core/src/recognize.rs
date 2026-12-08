@@ -164,7 +164,7 @@ pub enum RecognizeError {
     Capture,
     /// `songrec` ran but could not REACH Shazam, as it said on its own stderr. Carries
     /// whether the message was specifically a rate-limit ("Your IP has been
-    /// rate-limited"), which songrec 0.7.4 prints with no retry and whose limiter is
+    /// rate-limited"). songrec 0.7.4 logs that and then hangs (see capture_and_recognize), and the limiter is
     /// IP-keyed - so it is worth naming in a log even though the backoff treats it as
     /// any other transport failure.
     Transport { rate_limited: bool },
@@ -175,7 +175,7 @@ pub enum RecognizeError {
     Unknown,
     /// The whole capture+recognition exceeded [`RECOGNIZE_TIMEOUT`]; the child was
     /// killed on the way out. Note that a timeout with an EMPTY stderr is the ONLY
-    /// remaining 429 SUSPICION (songrec prints nothing and hangs on a genuine 429), and
+    /// remaining 429 SUSPICION (the 429 line is now caught as it streams, so this is rarer), and
     /// it is logged as suspicion, never as certainty - there is no timing inference
     /// anywhere in this module.
     Timeout,
@@ -461,6 +461,7 @@ async fn cut_exact_sample(sample: &Path, wav: &Path) -> Result<(), RecognizeErro
 /// classifier but is never on its own a hard error.
 async fn capture_and_recognize(sample: &Path, wav: &Path) -> Result<SongrecOutcome, RecognizeError> {
     use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
     use tokio::process::Command;
 
     // 1. The EXACT cut, from bytes already on disk, verified before a single call is
@@ -471,18 +472,47 @@ async fn capture_and_recognize(sample: &Path, wav: &Path) -> Result<SongrecOutco
     // OUTCOME on stderr. Both are captured, because the stderr IS the taxonomy that
     // splits a content miss from a transport failure at the source. Null stdin so it
     // never blocks.
-    let out = Command::new("songrec")
+    let mut child = Command::new("songrec")
         .args(["recognize", "--json"])
         .arg(wav)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .output()
-        .await
+        .spawn()
         .map_err(|e| RecognizeError::Spawn("songrec", e))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    Ok(classify_songrec(out.status.code(), &stdout, &stderr))
+    let mut out_pipe = child.stdout.take().expect("stdout piped");
+    let mut err_pipe = child.stderr.take().expect("stderr piped");
+    // songrec 0.7.4 does NOT exit on an HTTP 429: it logs the response on stderr and then
+    // waits silently until killed (measured: 3 of 11 back-to-back runs on one wav each hung
+    // to a 60 s kill with `429 Too Many Requests` as the only stderr line). So stderr is
+    // read AS IT ARRIVES and a rate-limit line ends the attempt at once, instead of being
+    // discovered (and lost) when RECOGNIZE_TIMEOUT kills the child.
+    let stdout_task = tokio::spawn(async move {
+        let mut b = Vec::new();
+        let _ = out_pipe.read_to_end(&mut b).await;
+        b
+    });
+    let mut stderr_buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match err_pipe.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                stderr_buf.extend_from_slice(&chunk[..n]);
+                let seen = String::from_utf8_lossy(&stderr_buf).to_lowercase();
+                if RATE_LIMIT_MARKERS.iter().any(|m| seen.contains(m)) {
+                    let _ = child.kill().await;
+                    return Ok(SongrecOutcome::Transport { rate_limited: true });
+                }
+            }
+        }
+    }
+    let status = child.wait().await.map_err(|e| RecognizeError::Spawn("songrec", e))?;
+    let stdout_bytes = stdout_task.await.unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_buf);
+    Ok(classify_songrec(status.code(), &stdout, &stderr))
 }
 
 /// Recognize the audio in a LOCAL `sample` (a bounded window the caller already dumped
@@ -1192,7 +1222,7 @@ mod tests {
             .split("Command::new(\"songrec\")")
             .nth(1)
             .expect("the songrec child");
-        let chain = &songrec[..songrec.find(".output()").expect("the output call")];
+        let chain = &songrec[..songrec.find(".spawn()").expect("the spawn call")];
         assert!(
             chain.contains(".stderr(Stdio::piped())"),
             "songrec's stderr must be PIPED; its outcome taxonomy lives there"
