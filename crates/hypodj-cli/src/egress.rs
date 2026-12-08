@@ -357,7 +357,11 @@ mod tests {
         assert_eq!(j["schema"], egress::SCHEMA);
         assert_eq!(j["origin"], "file");
         assert_eq!(j["paths"].as_array().unwrap().len(), egress::CATALOGUE.len());
-        assert!(j["paths"].as_array().unwrap().iter().all(|p| p["on"] == !p["gated"].as_bool().unwrap()));
+        let paths = j["paths"].as_array().unwrap();
+        assert!(paths.iter().filter(|p| p["id"] != egress::TRASH_DOOR).all(|p| p["on"] == !p["gated"].as_bool().unwrap()));
+        // The trash door needs the daemon's config; without a daemon it is unknown, not on.
+        let door = paths.iter().find(|p| p["id"] == egress::TRASH_DOOR).unwrap();
+        assert_eq!((door["on"].as_bool(), door["source"].as_str()), (Some(false), Some("unknown")));
     }
 
     #[test]
