@@ -145,8 +145,8 @@ What a source scan CANNOT see, and so the guard does not claim:
   scan does not see the call;
 - a macro that expands to a spawn or a client, and `Command::new` passed as a
   function rather than called;
-- a URL handed to mpv or ffmpeg, by a person or by the code (mpv opens what it is given, and may ask
-  `yt-dlp` to resolve it);
+- a URL handed to mpv or ffmpeg, by a person or by the code (mpv opens what it
+  is given, and may ask `yt-dlp` to resolve it);
 - what a spawned tool, or a dependency, does inside itself beyond the crates on
   the list;
 - code loaded at run time (a dynamic library, an mpv script, a model file).

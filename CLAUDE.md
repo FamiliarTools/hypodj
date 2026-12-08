@@ -216,10 +216,9 @@ Hard-won from the player/fade work; they apply to all player/state code:
   reason says so, review checks it), a name from another file (a `pub use`
   re-export or `type` alias in another module, `Self::new` on one), a crate
   renamed in `Cargo.toml` (the edge is caught, the call is not), a macro,
-  `Command::new` passed as a function, URLs
-  handed to mpv or ffmpeg by a person or by the code,
-  what a spawned tool or a dependency does internally, and code loaded at run
-  time. `scripts/egress-live-proof` (a loopback-only network namespace plus
+  `Command::new` passed as a function, URLs handed to mpv or ffmpeg by a person
+  or by the code, what a spawned tool or a dependency does internally, code
+  loaded at run time, and anything outside the crates (`scripts/`, `nix/`). `scripts/egress-live-proof` (a loopback-only network namespace plus
   `strace` of every connect, with fake `claude`, `songrec` and `ssh`) is the
   second line. Unit tests never read the real consent file: a test handler
   starts with every third-party path off and turns one on with `egress_on`.
