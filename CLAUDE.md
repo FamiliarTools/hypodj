@@ -201,16 +201,16 @@ Hard-won from the player/fade work; they apply to all player/state code:
   `egress::switch_at` only (echo before arm; `djc egress enable` without `--yes`
   changes nothing). `crates/hypodj-setup/tests/egress_guard.rs` reads CODE only
   (comments and strings masked) in every crate's `src`, `tests`, `benches`,
-  `examples` and `build.rs`, and fails until each of these is in its
-  allow-list with file, exact count, a catalogue id or `local`/`test`, and a
-  reason (names resolved within one file through `use`, including renames,
-  groups and globs, and `type` aliases): every `Command::new` (std or tokio) whose
-  program is not a literal on its local-tool list (a computed program, config's
-  `argv[0]`, a shell, a networked or unknown tool); every reqwest client
-  construction, full path or through an import or alias; any reference to another
-  network client crate; every `TcpStream::connect`, `TcpListener::bind`,
-  `UdpSocket`, `tokio::net`, DNS lookup and raw `libc` socket or exec. It also
-  fails on a new `Cargo.toml` edge to a network client crate, or a new workspace
+  `examples` and `build.rs`, and fails until each of these is in its allow-list
+  with file, exact count, a catalogue id or `local`/`test`, and a reason (names
+  resolved within one file through `use`, including renames, groups and globs,
+  and `type` aliases): every `Command::new` (std or tokio) whose program is not
+  a literal on its local-tool list (a computed program, config's `argv[0]`, a
+  shell, a networked or unknown tool); every reqwest client construction, full
+  path or through an import or alias; any reference to another network client
+  crate; every `TcpStream::connect`, `TcpListener::bind`, `UdpSocket`,
+  `tokio::net`, DNS lookup and raw `libc` socket or exec. It also fails on a new
+  `Cargo.toml` edge to a network client crate, or a new workspace
   crate reaching one through `Cargo.lock`. A third-party entry must call its
   gate. It CANNOT see: whether a listed bind or connect stays on loopback (the
   reason says so, review checks it), a name from another file (a `pub use`
