@@ -146,7 +146,7 @@ traced djc-status "$BIN/djc" egress | tee "$OUT/1-status.txt"
 traced djc-json "$BIN/djc" egress --json >"$OUT/1-status.json"
 grep -q '"origin":"daemon"' "$OUT/1-status.json" || fail "status did not come from the daemon"
 for id in listenbrainz identify claude stations station-identity; do
-  grep -Eq "^$id +third-party +off " "$OUT/1-status.txt" || fail "$id is not off in a fresh state"
+  grep -Eq "^$id +third-party +off[ ,]" "$OUT/1-status.txt" || fail "$id is not off in a fresh state"
 done
 [ ! -e "$HYPODJ_EGRESS_DIR/egress.toml" ] && echo "no consent file yet: ok"
 
@@ -224,7 +224,37 @@ else
   echo "dj-gui not built in $BIN; skipped"
 fi
 
-step "10. no connection left loopback (strace, every process above)"
+step "10. a daemon whose environment still says no: enable --yes --json is saved, exit 6, the daemon object says why"
+stop_daemon
+HYPODJ_SIMILAR_OFF=listenbrainz RUST_LOG=info traced daemon-envoff "$BIN/hypodj" "$TMP/daemon.toml" >"$OUT/daemon-envoff.log" 2>&1 &
+DPID=$!
+for _ in $(seq 1 80); do
+  "$BIN/djc" status >/dev/null 2>&1 && break
+  sleep 0.5
+done
+"$BIN/djc" status >/dev/null 2>&1 || { tail -n 30 "$OUT/daemon-envoff.log" >&2; fail "the second daemon did not answer"; }
+set +e
+traced djc-enable-envoff "$BIN/djc" egress enable listenbrainz --yes --json >"$OUT/10-envoff.json"
+code=$?
+set -e
+echo "exit $code"
+[ "$code" = 6 ] || fail "expected exit 6, got $code"
+python3 - "$OUT/10-envoff.json" "$HYPODJ_EGRESS_DIR/egress.toml" <<'PY'
+import json, sys
+j = json.load(open(sys.argv[1]))
+d = j["daemon"]
+assert j["armed"] is True, j
+assert d["verdict"] == "refuses", d
+assert d["on"] is False and d["source"] == "environment", d
+assert d["file"] == sys.argv[2], (d["file"], sys.argv[2])
+assert d["notes"] and "still reports listenbrainz off (from environment)" in d["notes"][0], d["notes"]
+print("daemon:", json.dumps(d))
+PY
+grep -A1 'path.listenbrainz' "$HYPODJ_EGRESS_DIR/egress.toml"
+traced djc-disable-envoff "$BIN/djc" egress disable listenbrainz --json >"$OUT/10-envoff-disable.json"
+echo "disable against it: exit 0 (the daemon agrees: off)"
+
+step "11. no connection left loopback (strace, every process above)"
 stop_daemon
 bad=$(cat "$OUT"/strace-*.txt | grep -E 'connect\(' | grep -vE 'sa_family=AF_(UNIX|NETLINK|UNSPEC)' \
   | grep -vE 'inet_addr\("127\.0\.0\.1"\)|inet_pton\(AF_INET6, "::1"' | grep -v 'resumed>' || true)
