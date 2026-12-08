@@ -102,6 +102,16 @@ impl PathInfo {
         self.class == Class::ThirdParty
     }
 
+    /// When a switch reaches the running daemon: `now` (at the next call) or
+    /// `next-stream` (station identity is decided when a stream starts).
+    pub fn applies(&self) -> &'static str {
+        if self.id == STATION_IDENTITY {
+            "next-stream"
+        } else {
+            "now"
+        }
+    }
+
     /// The destinations joined for a sentence.
     pub fn to_whom(&self) -> String {
         format!("{} ({})", self.destinations.join(", "), self.owner)
@@ -746,6 +756,8 @@ pub struct Row {
     pub data: String,
     pub trigger: String,
     pub runs_in: String,
+    /// When a switch applies to the running daemon: `now` or `next-stream`.
+    pub applies: String,
 }
 
 impl Row {
@@ -766,6 +778,7 @@ impl Row {
             data: p.data.to_string(),
             trigger: p.trigger.to_string(),
             runs_in: p.runs_in.as_str().to_string(),
+            applies: p.applies().to_string(),
         }
     }
 }
@@ -791,10 +804,10 @@ impl Status {
         if let Some(e) = &self.error {
             v.push(("error".into(), e.clone()));
         }
-        v.push(("applies".into(), "now".into()));
         for r in &self.rows {
             v.push(("id".into(), r.id.clone()));
             v.push(("class".into(), r.class.clone()));
+            v.push(("applies".into(), r.applies.clone()));
             v.push(("on".into(), if r.on { "1" } else { "0" }.into()));
             v.push(("source".into(), r.source.clone()));
             if let Some(a) = &r.at {
@@ -836,6 +849,7 @@ impl Status {
                         data: p.map(|p| p.data).unwrap_or("").to_string(),
                         trigger: p.map(|p| p.trigger).unwrap_or("").to_string(),
                         runs_in: p.map(|p| p.runs_in.as_str()).unwrap_or("daemon").to_string(),
+                        applies: p.map(|p| p.applies()).unwrap_or("now").to_string(),
                     });
                 }
                 _ => {
@@ -846,6 +860,7 @@ impl Status {
                             r.class = v.clone();
                         }
                         "on" => r.on = v == "1",
+                        "applies" => r.applies = v.clone(),
                         "source" => r.source = v.clone(),
                         "at" => r.at = Some(v.clone()),
                         "by" => r.by = Some(v.clone()),
@@ -882,6 +897,7 @@ impl Status {
                 "data": r.data,
                 "trigger": r.trigger,
                 "runs_in": r.runs_in,
+                "applies": r.applies,
             })).collect::<Vec<_>>(),
         })
     }
@@ -913,7 +929,11 @@ impl Status {
 
 /// One status row as words.
 pub fn row_line(r: &Row) -> String {
-    let state = if r.gated { r.state.clone() } else { "always".to_string() };
+    let state = match (r.gated, r.applies.as_str()) {
+        (false, _) => "always".to_string(),
+        (true, "next-stream") => format!("{}, next stream", r.state),
+        (true, _) => r.state.clone(),
+    };
     format!("{:<17} {:<14} {:<26} {}", r.id, r.class, state, r.destinations.join(", "))
 }
 
@@ -1100,6 +1120,12 @@ mod tests {
         let st = status_at(Some(&f), &legacy, "daemon");
         let back = Status::from_pairs(&st.to_pairs()).unwrap();
         assert_eq!(back.to_json(), st.to_json());
+        // `applies` is per path, in the pairs, the JSON and the words alike.
+        let row = |id: &str| back.rows.iter().find(|r| r.id == id).unwrap().clone();
+        assert_eq!(row(STATION_IDENTITY).applies, "next-stream");
+        assert_eq!(row(LISTENBRAINZ).applies, "now");
+        assert!(st.to_pairs().iter().any(|(k, v)| k == "applies" && v == "next-stream"));
+        assert!(row_line(&row(STATION_IDENTITY)).contains("off, next stream"));
         assert!(Status::from_pairs(&[("schema".into(), "other".into())]).is_none());
     }
 
@@ -1109,7 +1135,7 @@ mod tests {
         let j = st.to_json();
         assert_eq!(j["schema"], SCHEMA);
         let row = &j["paths"][0];
-        for k in ["id", "class", "name", "on", "gated", "source", "state", "at", "by", "destinations", "owner", "data", "trigger", "runs_in"] {
+        for k in ["id", "class", "name", "on", "gated", "source", "state", "at", "by", "destinations", "owner", "data", "trigger", "runs_in", "applies"] {
             assert!(row.get(k).is_some(), "missing {k}");
         }
     }

@@ -145,6 +145,13 @@ may keep showing it until the next track.
 
 ## When a switch applies
 
+Every row carries `applies`: `now` or `next-stream`, in the MPD `egress` reply
+(after each `id`), in `djc egress --json`, and in the text status (", next
+stream"). The field was added within schema `hypodj.egress.v1`: additions keep the
+schema version, only a removed or redefined field bumps it. (The one reply-level
+`applies: now` line of the unreleased first draft was replaced by the per-path
+field.)
+
 The daemon reads the consent file at every gate, so `listenbrainz`, `identify`,
 `stations` and `claude` follow a switch at the next call. `station-identity` is
 decided when a stream starts: a switch applies from the next stream (a running NTS
