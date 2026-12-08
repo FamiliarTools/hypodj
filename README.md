@@ -290,7 +290,7 @@ djc egress disable identify        # off again (no --yes needed)
 ```
 
 In `dj-gui` press `E` (or type `:egress`); `djg` and `djq` have the same page in
-their menu. The DJ View asks for `claude` once, at the moment a plain-words ask
+their menu. The DJ View asks for `claude` once ever, at the moment a plain-words ask
 would need it, and never before. The choices live in `egress.toml` next to
 `config.toml` (or in `$HYPODJ_EGRESS_DIR`), written by every surface, read by the
 daemon at every call, so a switch applies at once. An older explicit opt-in

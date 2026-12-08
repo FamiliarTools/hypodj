@@ -125,7 +125,7 @@ says so.
   `--yes` and still echoes.
 - dj-gui: the page `What leaves this machine` (`E`, or `:egress`): the same rows,
   numbered; a digit switches one, an enable shows the same echo and waits for
-  `y`. The DJ View asks for `claude` once per run, at the moment a plain-words ask
+  `y`. The DJ View asks for `claude` once ever (a decline is recorded as an explicit off in the consent file, changeable on the Egress page and with `djc egress`), at the moment a plain-words ask
   would need it, and afterwards answers with the refusal sentence.
 - djg and djq: the same page from the menu, a switch per third-party row, the
   same echo, and the two choices `Turn it on` / `Keep it off`.
