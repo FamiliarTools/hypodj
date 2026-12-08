@@ -806,21 +806,26 @@ pub(crate) mod tests {
 
     /// A fake door: a shell script standing in for `ssh`. It ignores the ssh
     /// arguments, saves the request line next to itself, and runs `body`.
+    ///
+    /// The door's program is `/bin/sh` with the script as its first argument,
+    /// never the script itself: the script was just written, and a process that
+    /// another test thread forks while it is open for writing keeps that write
+    /// descriptor until its own exec, so exec'ing the script fails with ETXTBSY.
+    /// `sh` only opens it for reading, which a writer does not block.
     #[cfg(unix)]
     pub(crate) fn fake_door(dir: &Path, body: &str, timeout_secs: Option<f64>) -> Door {
-        use std::os::unix::fs::PermissionsExt;
         let script = dir.join("door.sh");
         let req = dir.join("request.json");
-        fs::write(&script, format!("#!/bin/sh\nIFS= read -r line\nprintf '%s\\n' \"$line\" > '{}'\n{body}\n", req.display()))
-            .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        Door::from_config(&crate::config::DoorConfig {
+        fs::write(&script, format!("IFS= read -r line\nprintf '%s\\n' \"$line\" > '{}'\n{body}\n", req.display())).unwrap();
+        let mut door = Door::from_config(&crate::config::DoorConfig {
             ssh: Some("music-trash@nas".into()),
             key: Some(dir.join("key")),
-            program: Some(script),
+            program: Some(PathBuf::from("/bin/sh")),
             timeout_secs,
         })
-        .unwrap()
+        .unwrap();
+        door.argv.insert(1, script.into());
+        door
     }
 
     #[test]
