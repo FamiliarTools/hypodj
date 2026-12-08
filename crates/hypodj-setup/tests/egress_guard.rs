@@ -242,7 +242,7 @@ const ALLOWED: &[Allowed] = &[
     a("crates/hypodj-build-info/src/lib.rs", "spawn \"git\"", 1, "local", &[],
         "git describe on the local checkout for the build info"),
     a("crates/hypodj-nl/src/lib.rs", "spawn \"cargo\"", 1, "test", &[],
-        "cargo tree over the local workspace in a test"),
+        "cargo tree --offline --locked over the local workspace in a test: never fetches the index"),
     a("crates/hypodj-cli/src/support.rs", "spawn \"sh\"", 1, "local", &[], "opens the feedback draft in your $EDITOR"),
     a("crates/hypodj-tui/src/main.rs", "spawn \"sh\"", 1, "local", &[], "opens the feedback draft in your $EDITOR"),
     a("crates/hypodj-tui/src/pump.rs", "spawn \"sh\"", 2, "local", &[], "the exec step of a pump script you wrote"),

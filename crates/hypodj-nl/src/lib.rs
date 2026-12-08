@@ -1539,13 +1539,15 @@ mod tests {
     fn default_build_is_model_free() {
         // Assert `cargo tree` on the DEFAULT feature set of hypodj-daemon contains
         // no llama-cpp / candle / ort crate. Skips gracefully if cargo is absent.
+        // `--offline --locked`: this runs in every default test run, so it must never
+        // fetch the crates.io index (a third party); with a cold cache it skips.
         let manifest = env!("CARGO_MANIFEST_DIR");
         let ws_root = std::path::Path::new(manifest)
             .parent()
             .and_then(|p| p.parent())
             .expect("workspace root");
         let out = std::process::Command::new("cargo")
-            .args(["tree", "-e", "normal", "-p", "hypodj-daemon"])
+            .args(["tree", "--offline", "--locked", "-e", "normal", "-p", "hypodj-daemon"])
             .current_dir(ws_root)
             .output();
         let out = match out {
