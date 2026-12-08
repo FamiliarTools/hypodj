@@ -446,7 +446,7 @@ fn canonical_or_nearest(p: &Path) -> PathBuf {
             return out;
         }
         match (cur.file_name(), cur.parent()) {
-            (Some(name), Some(parent)) => {
+            (Some(name), Some(parent)) if name != ".." => {
                 tail.push(name.to_os_string());
                 cur = parent;
             }
