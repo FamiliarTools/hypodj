@@ -2173,11 +2173,19 @@ impl TuiState {
         self.egress_ask = Some((id.to_string(), retry));
     }
 
-    /// A DJ View ask needed a third-party path that is off. The first time this run,
-    /// the page asks (the echo, then `y`); after that, and never before, the refusal
-    /// sentence is the whole answer.
+    /// A DJ View ask needed a third-party path that is off. The first time ever (no
+    /// explicit entry for it in the consent file, and not asked this run), the page
+    /// asks (the echo, then `y`); after that, and never before, the refusal sentence
+    /// is the whole answer. A decline is recorded as an explicit off, so a later
+    /// launch does not ask again; the Egress page and `djc egress` can change it.
     pub fn egress_needed(&mut self, id: &str, phrase: String) {
-        if self.egress_asked.insert(id.to_string()) {
+        let decided = self
+            .egress_gk
+            .file
+            .as_deref()
+            .is_some_and(|f| hypodj_setup::egress::decided_at(f, id));
+        let first = self.egress_asked.insert(id.to_string());
+        if first && !decided {
             self.ask_egress(id, Some(phrase));
         } else {
             let sentence = hypodj_setup::egress::refusal_sentence(id);
@@ -2209,7 +2217,11 @@ impl TuiState {
                 self.push_dj_log(sentence.clone());
             }
             self.set_status(sentence);
-            return Some(None);
+            // Only the DJ View ask is remembered for good (an explicit off in the
+            // consent file); declining an enable on the Egress page writes nothing.
+            // The switch intent carries the ask's phrase only as the mark "this was
+            // the DJ View ask"; `egress_switch` records the off without reopening the page.
+            return Some(retry.clone().map(|phrase| Intent::EgressSwitch { id, enable: false, retry: Some(phrase) }));
         }
         if !key.modifiers.is_empty() {
             return None;

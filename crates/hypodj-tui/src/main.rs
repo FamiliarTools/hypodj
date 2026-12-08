@@ -584,6 +584,7 @@ fn egress_switch(
         }
     };
     let armed = egress::armed(done.path, done.enabled).lines;
+    let declined_ask = retry.is_some() && !done.enabled;
     match retry.filter(|_| done.enabled) {
         // The DJ View ask that needed it goes on to Claude Code now.
         Some(phrase) => {
@@ -598,6 +599,9 @@ fn egress_switch(
                 queue_len: state.queue.len(),
                 is_playing: state.now.state.as_deref() == Some("play"),
             });
+        }
+        None if declined_ask => {
+            // Declined the DJ View ask: the off is recorded, and the DJ View stays as it is.
         }
         None => {
             let mut note = if done.enabled { Vec::new() } else { egress::echo(done.path, false).lines };
@@ -1628,14 +1632,22 @@ mod tests {
         assert!(st.egress_ask.is_some(), "the first need asks");
         assert!(st.heard_lines.iter().any(|l| l.contains("Anthropic")));
         press(&mut st, &tx, &cc, 'n');
-        assert!(!file.exists());
+        assert!(file.exists(), "the decline is remembered");
+        let e = &hypodj_setup::egress::load(&file).unwrap().entries["claude"];
+        assert!(!e.enabled);
         assert!(cc_rx.try_recv().is_err(), "declined: nothing goes to Claude Code");
         // The second need this run does not ask again: the refusal sentence is the answer.
         apply_inbound(&tx, &mut st, Inbound::EgressNeeded { id: "claude".into(), phrase: "again".into() });
         assert!(st.egress_ask.is_none() && !st.heard_open);
         let sentence = hypodj_setup::egress::refusal_sentence("claude");
         assert!(st.dj_log.iter().any(|l| l.contains(&sentence)), "{:?}", st.dj_log);
-        // A fresh run asks once more; `y` arms and the ask goes on to Claude Code.
+        // A fresh run does not ask again: the decline was remembered (once ever).
+        let mut st = gui_state(&file);
+        st.screen = Screen::Dj;
+        apply_inbound(&tx, &mut st, Inbound::EgressNeeded { id: "claude".into(), phrase: "third".into() });
+        assert!(st.egress_ask.is_none() && !st.heard_open, "asked once ever");
+        // With the remembered decline cleared, a fresh run asks, and `y` arms.
+        std::fs::remove_file(&file).unwrap();
         let mut st = gui_state(&file);
         st.screen = Screen::Dj;
         apply_inbound(&tx, &mut st, Inbound::EgressNeeded { id: "claude".into(), phrase: "something mellow".into() });

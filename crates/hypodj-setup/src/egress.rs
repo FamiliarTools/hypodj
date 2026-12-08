@@ -719,6 +719,16 @@ impl DirLock {
     }
 }
 
+/// True when the consent file at `file` holds an explicit entry for `id` (on or
+/// off): someone decided, on the Egress page, with `djc egress`, or by answering
+/// the ask. An unreadable file counts as decided (nothing is asked).
+pub fn decided_at(file: &Path, id: &str) -> bool {
+    match load(file) {
+        Ok(c) => c.entries.contains_key(id),
+        Err(_) => true,
+    }
+}
+
 /// [`switch_at`] on the consent file the environment names.
 pub fn switch(id: &str, enabled: bool, by: &str) -> Result<Switched, SwitchError> {
     let file = file_from_env().ok_or_else(|| SwitchError::Io("no config directory (set HOME or HYPODJ_EGRESS_DIR)".into()))?;

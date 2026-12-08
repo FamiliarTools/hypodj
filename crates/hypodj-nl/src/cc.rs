@@ -65,6 +65,8 @@ impl CcPhase {
 /// when this is false, so a machine without `claude` keeps working unchanged.
 pub fn cc_available() -> bool {
     Command::new("claude")
+        // Same as the plan call: the probe must not send usage data or error reports.
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .arg("--version")
         .output()
         .map(|o| o.status.success())
