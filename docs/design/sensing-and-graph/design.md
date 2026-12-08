@@ -14,7 +14,7 @@ Ground truth this rests on (checked today, not assumed):
   selection seam (`pull_rerank` in `plan_enqueue`).
 - `features.rs` reads measured bpm, key, beats, arousal/valence, voice and a 1280-d
   effnet embedding, written by the `mir` bin. **But `~/.local/state/hypodj/features`
-  does not exist on bubble-gum: live coverage is zero.** `reconcile.rs` reads no
+  does not exist on the dev workstation: live coverage is zero.** `reconcile.rs` reads no
   feature at all (no bpm, key or beat reference in the file).
 - Both parts below depend on that one missing artifact. It is the real blocker.
 
@@ -22,7 +22,7 @@ Ground truth this rests on (checked today, not assumed):
 
 ## What hardware is actually here
 
-Measured on bubble-gum, not guessed:
+Measured on the dev workstation, not guessed:
 
 | Sensor | Present | Note |
 |---|---|---|
@@ -224,7 +224,7 @@ was 10-12% of one core, at the budget's edge; at 10 fps Nyquist is still 5 Hz,
 covering 2x of 120 bpm. Consequence: above 135 bpm the 2x band leaves the
 analysed range and only 0.5x and 1x are tested.
 
-### Measured results (bubble-gum, release build, `taskset -c 3`)
+### Measured results (the dev workstation, release build, `taskset -c 3`)
 
 Synthetic fixtures, rendered in `tests/synthetic.rs` (runs in the Nix check
 phase, which provides ffmpeg and the model): the public-domain face
@@ -465,7 +465,7 @@ so the printed `seeds evaluated` is the real denominator.
 
 - The two open decisions from `docs/design/audio-features/design.md` that gate
   the batch: accepting the CC BY-NC-SA Essentia models for personal use, and
-  running it on bubble-gum over the mirror first (that doc estimated about 2.5 h
+  running it on the dev workstation over the mirror first (that doc estimated about 2.5 h
   for 422 tracks; the mirror is now roughly twice that), capped at 4 cores.
 - His listening witness of the transition engine (01m85g3y) before any change to
   blend lengths.

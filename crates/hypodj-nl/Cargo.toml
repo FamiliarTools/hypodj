@@ -21,9 +21,9 @@ llm = ["dep:schemars", "hypodj-core/schema", "dep:tracing"]
 # because llama-cpp-sys compiles llama.cpp via bindgen (needs libclang + a C++
 # toolchain) and a model file - a deployment/ops artifact, not a default/CI build.
 llm-llama = ["llm", "dep:llama-cpp-2"]
-# The SHARED local engine: asks spirivia-gpud (granite-4.2-3b) over its Unix
-# socket. No model runtime and no weights in this process, and no spirivia code:
-# the small wire client in src/gpud.rs is written from spirivia's published
+# The SHARED local engine: asks the shared local GPU inference daemon, gpud (granite-4.2-3b),
+# over its Unix socket. No model runtime and no weights in this process, and no gpud
+# code: the small wire client in src/gpud.rs is written from gpud's published
 # protocol spec, so this builds anywhere the default build does.
 llm-gpud = ["llm", "dep:tracing"]
 # The CLIENT-SIDE Claude Code CLI backend (feature = "cc"): shells out to the

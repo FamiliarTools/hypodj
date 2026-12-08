@@ -20,7 +20,7 @@
 //!
 //! ## Streaming
 //!
-//! A line is a sequence of chunks (spirivia's `speak` op streams sentence by
+//! A line is a sequence of chunks (the voice daemon's `speak` op streams sentence by
 //! sentence). [`VoiceHandle::say`] while the deck is speaking APPENDS: each chunk is
 //! one mpv playlist entry played back to back with `gapless-audio`, so a chunk that
 //! arrives before the previous one ends joins without a seam. In-memory PCM is written

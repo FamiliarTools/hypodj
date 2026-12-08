@@ -43,7 +43,7 @@ flatpak-builder --user --install --force-clean --jobs=4 \
   build-dir flatpak/tech.familiartools.HypoDJ.yml
 ```
 
-Cost on first build (measured 2026-11-25 on bubble-gum): the runtimes are a
+Cost on first build (measured 2026-11-25 on the dev workstation): the runtimes are a
 one-time download of about 1.9 GB (Platform 434 MB, Sdk 876 MB, rust-stable
 557 MB, plus GL/codec extensions), 5.3 GB installed, 3m19s to install. The app
 build itself takes about 1 minute at `--jobs=4` (cargo release build 53s).

@@ -6,7 +6,7 @@ Status: accepted
 
 The badge tells the user that favourites did not fit in the offline mirror. It
 offers no way to do anything about it. `store.max_bytes` is a config key, and on
-bubble-gum the config is rendered by home-manager, so changing the cache size
+the dev workstation the config is rendered by home-manager, so changing the cache size
 means editing a Nix expression and rebuilding the system.
 
 That makes the one actionable fact on the surface unactionable in practice. A
@@ -71,7 +71,7 @@ worth printing. The cache becomes tunable without a system rebuild, at the momen
 the user notices the problem rather than the next time they edit Nix.
 
 **Harder.** The effective cache size is no longer derivable from the Nix
-configuration alone. A machine rebuilt from `os-configurations` does not
+configuration alone. A machine rebuilt from the host configuration does not
 reproduce a user-set limit, and this is a real departure from the rule that
 configuration on this machine is declarative. The justification is that a cache
 size is a runtime decision about the current state of a disk, in the same family

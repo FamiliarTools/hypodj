@@ -17,7 +17,7 @@ NO `coverArt` (the `unwrap_or(song id)` fallback in `albumart` and the prefetch)
 
 ## Premise tested: "the coverArt id is versioned by the art"
 
-NOT VERIFIED, live against navidrome.skyisnt.blue on 2026-12-03:
+NOT VERIFIED, live against the Navidrome server on 2026-12-03:
 
 - "Chamber Music Society" had cover.jpg rewritten and rescanned at ~20:10. At
   20:28 `getAlbum` still returns song coverArt
