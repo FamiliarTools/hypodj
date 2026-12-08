@@ -220,9 +220,10 @@ const ALLOWED: &[Allowed] = &[
     a("crates/hypodj-setup/src/testing.rs", "TcpListener::bind", 1, "test", &[], "the loopback test Navidrome helpers"),
     a("crates/hypodj-setup/src/testing.rs", "TcpStream::connect", 1, "test", &[], "waits for the loopback test server"),
     a("crates/hypodj-setup/src/testing.rs", "reqwest Client::builder", 1, "test", &[], "talks to the loopback test server"),
-    a("crates/hypodj-core/src/station_identity.rs", "reqwest Client::builder", 1, "test", &[],
-        "an #[ignore] test that, run with --ignored (which `-p hypodj-core -- --ignored` also does), \
-         fetches https://www.nts.live/api/v2/mixtapes, ungated: run only when you mean to reach NTS"),
+    a("crates/hypodj-core/src/station_identity.rs", "reqwest Client::builder", 1, "station-identity",
+        &["egress::STATION_IDENTITY"],
+        "an #[ignore] live test of the NTS mixtapes catalogue; it passes the station-identity gate \
+         (from an explicit HYPODJ_EGRESS_DIR, never the person's own file) and skips when it is off"),
     // ---- Local: spawns whose program is computed, or a shell.
     a("crates/hypodj-core/src/mpris.rs", "spawn computed", 1, "local", &[],
         "the [mpris] raise_command you wrote, run with no argument from HypoDJ"),

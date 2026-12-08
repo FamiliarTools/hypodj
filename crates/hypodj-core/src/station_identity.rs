@@ -566,13 +566,31 @@ mod tests {
         assert!(!is_nts_stream_url("https://ice.somafm.com/groovesalad"));
     }
 
-    /// LIVE proof against the REAL NTS mixtapes catalogue (network; run manually with
-    /// `cargo test -p hypodj-core -- --ignored nts_mixtapes_live`). Proves the endpoint
+    /// LIVE proof against the REAL NTS mixtapes catalogue (network). Proves the endpoint
     /// shape this module parses is still current: mixtape5 resolves to a non-empty name
     /// and an https image URL. Ignored by default so the offline suite stays hermetic.
+    ///
+    /// It reaches NTS, a third party, so it passes the `station-identity` egress gate
+    /// first, like every other station-identity call, and skips (printing why, making
+    /// no connection) when the path is off. It never reads the person's own consent
+    /// file: point `HYPODJ_EGRESS_DIR` at a directory whose `egress.toml` turns the
+    /// path on, for example
+    /// `HYPODJ_EGRESS_DIR=$d djc egress enable station-identity --yes`, then
+    /// `HYPODJ_EGRESS_DIR=$d cargo test -p hypodj-core -- --ignored nts_mixtapes_live`.
     #[tokio::test]
-    #[ignore = "hits the live NTS /api/v2/mixtapes endpoint"]
+    #[ignore = "hits the live NTS /api/v2/mixtapes endpoint, only when station-identity is on"]
     async fn nts_mixtapes_live_resolves_mixtape5() {
+        if std::env::var_os(hypodj_setup::egress::DIR_ENV).is_none() {
+            eprintln!(
+                "skipping: set {} to a consent directory with station-identity on; nothing was sent",
+                hypodj_setup::egress::DIR_ENV
+            );
+            return;
+        }
+        if let Err(r) = hypodj_setup::egress::Gatekeeper::from_env().gate(hypodj_setup::egress::STATION_IDENTITY) {
+            eprintln!("skipping: {r}");
+            return;
+        }
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(5))
             .build()
