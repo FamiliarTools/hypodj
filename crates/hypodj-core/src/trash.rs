@@ -1250,7 +1250,7 @@ pub(crate) mod tests {
                 let stop = stop.clone();
                 std::thread::spawn(move || {
                     while !stop.load(Ordering::Relaxed) {
-                        let _ = std::process::Command::new("true").status();
+                        let _ = std::process::Command::new("false").status();
                     }
                 })
             })
