@@ -433,26 +433,31 @@ pub fn check_root(root: &Path, store_dir: Option<&Path>) -> Result<PathBuf, Tras
 }
 
 /// `p` canonicalised; when `p` does not exist, its deepest existing ancestor
-/// canonicalised with the missing tail appended. Falls back to `p` as given.
+/// canonicalised with the missing tail appended.
+///
+/// Walks forward one component at a time and keeps the prefix canonical for as
+/// long as it exists. A `..` is then always a plain `pop`: on an existing prefix
+/// it is canonical, so its parent is the real parent; on a missing tail no
+/// symlink can exist, so `miss/..` cancels by text. This is what keeps
+/// `/w/alias/miss/../lib/store` equal to `/w/real/lib/store` and stops
+/// `/lib/miss/../../elsewhere` from reading as inside `/lib`.
 fn canonical_or_nearest(p: &Path) -> PathBuf {
-    let mut tail: Vec<OsString> = Vec::new();
-    let mut cur = p;
-    loop {
-        if let Ok(c) = fs::canonicalize(cur) {
-            let mut out = c;
-            for part in tail.iter().rev() {
-                out.push(part);
+    let p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                out.pop();
+                continue;
             }
-            return out;
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => out.push(c),
         }
-        match (cur.file_name(), cur.parent()) {
-            (Some(name), Some(parent)) if name != ".." => {
-                tail.push(name.to_os_string());
-                cur = parent;
-            }
-            _ => return p.to_path_buf(),
+        if let Ok(canon) = fs::canonicalize(&out) {
+            out = canon;
         }
     }
+    out
 }
 
 /// `root/rel` with every directory resolved and proven inside `root` (no `..`, no
@@ -854,7 +859,6 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-
     // A store that does not exist yet, reached through a symlinked ancestor, is
     // still inside the library. This is the macOS case: TMPDIR sits under /var,
     // which is a symlink to /private/var.
@@ -873,6 +877,28 @@ pub(crate) mod tests {
         assert!(check_root(&lib, Some(&root.join("alias/elsewhere/store"))).is_ok());
         let _ = fs::remove_dir_all(&root);
     }
+
+    // A `..` after a missing directory cancels that directory, and only that one.
+    #[cfg(unix)]
+    #[test]
+    fn dotdot_in_a_missing_store_tail_resolves_before_comparing() {
+        let root = tmp("dotdot-store");
+        let real = root.join("real");
+        let lib = real.join("lib");
+        fs::create_dir_all(&lib).unwrap();
+        std::os::unix::fs::symlink(&real, root.join("alias")).unwrap();
+        // A real overlap through a symlink and a missing directory is still seen.
+        let store = root.join("alias/miss/../lib/store");
+        assert!(matches!(check_root(&lib, Some(&store)), Err(TrashError::StoreOverlap(_))), "{store:?}");
+        // A path that only starts with the library as written is not inside it.
+        let store = lib.join("miss/../../elsewhere");
+        assert!(check_root(&lib, Some(&store)).is_ok(), "{store:?}");
+        // And a `..` that climbs back into the library is.
+        let store = root.join("real/miss/../lib/x/../store");
+        assert!(matches!(check_root(&lib, Some(&store)), Err(TrashError::StoreOverlap(_))), "{store:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[cfg(unix)]
     #[test]
     fn symlink_escapes_are_refused_before_any_request_exists() {
