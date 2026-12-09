@@ -178,7 +178,11 @@ mod tests {
         assert_eq!(p.lines(), egress::status_at(Some(&f), &egress::Legacy::default(), "file").lines());
         let gated: Vec<String> = p.rows().into_iter().filter(|r| r.switchable).map(|r| r.id).collect();
         assert_eq!(gated, egress::gated_ids().collect::<Vec<_>>());
-        assert!(p.rows().iter().all(|r| r.on != r.switchable));
+        assert!(p.rows().iter().filter(|r| r.id != egress::TRASH_DOOR).all(|r| r.on != r.switchable));
+        // The trash door needs the daemon's config: without a daemon it is neither
+        // on nor switchable, and its line says so in the core's words.
+        let door = p.rows().into_iter().find(|r| r.id == egress::TRASH_DOOR).unwrap();
+        assert!(!door.on && !door.switchable && door.line.contains("unknown without the daemon"), "{}", door.line);
         assert_eq!(p.title(), egress::TITLE);
     }
 

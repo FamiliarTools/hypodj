@@ -191,18 +191,38 @@ Hard-won from the player/fade work; they apply to all player/state code:
 
 - **Nothing leaves the machine unasked (egress).** Every outbound path is in the
   catalogue (`hypodj_setup::egress::CATALOGUE`) and in `docs/design/egress.md`,
-  classed `your-server` (the configured music server: never gated),
+  classed `your-server` (the configured music server, and the NAS trash door
+  when `[acquire.door]` is set: never gated),
   `user-directed` (the person typed or clicked the destination: listed, not gated)
   or `third-party` (gated, OFF by default). A third-party call passes the gate
   first (`HypodjHandler::egress_gate` in the daemon, `egress::gate` in a client)
   and makes NO connection when it is off; the refusal is
   `egress::refusal_sentence`, never a new sentence. Switching goes through
   `egress::switch_at` only (echo before arm; `djc egress enable` without `--yes`
-  changes nothing). A new HTTP client, raw socket, or spawn of a networked tool
-  fails `crates/hypodj-setup/tests/egress_guard.rs` until it is catalogued and,
-  if third-party, gated. Unit tests never read the real consent file: a test
-  handler starts with every third-party path off and turns one on with
-  `egress_on`.
+  changes nothing). `crates/hypodj-setup/tests/egress_guard.rs` reads CODE only
+  (comments and strings masked) in every crate's `src`, `tests`, `benches`,
+  `examples` and `build.rs`, and fails until each of these is in its allow-list
+  with file, exact count, a catalogue id or `local`/`test`, and a reason (names
+  resolved within one file through `use`, including renames, groups and globs,
+  and `type` aliases): every `Command::new` (std or tokio) whose program is not
+  a literal on its local-tool list (a computed program, config's `argv[0]`, a
+  shell, a networked or unknown tool); every reqwest client construction, full
+  path or through an import or alias; any reference to another network client
+  crate; every `TcpStream::connect`, `TcpListener::bind`, `UdpSocket`,
+  `tokio::net`, DNS lookup and raw `libc` socket or exec. It also fails on a new
+  `Cargo.toml` edge to a network client crate, or a new workspace
+  crate reaching one through `Cargo.lock`. A third-party entry must call its
+  gate. It CANNOT see: whether a listed bind or connect stays on loopback (the
+  reason says so, review checks it), a name from another file (a `pub use`
+  re-export or `type` alias in another module, `Self::new` on one), a crate
+  renamed in `Cargo.toml` (the edge is caught, the call is not), a macro,
+  `Command::new` passed as a function, URLs handed to mpv or ffmpeg by a person
+  or by the code, what a spawned tool or a dependency does internally, code
+  loaded at run time, and anything outside the crates (`scripts/`, `nix/`).
+  `scripts/egress-live-proof` (a loopback-only network namespace plus `strace`
+  of every connect, with fake `claude`, `songrec` and `ssh`) is the second
+  line. Unit tests never read the real consent file: a test handler
+  starts with every third-party path off and turns one on with `egress_on`.
 
 ## Conventions
 

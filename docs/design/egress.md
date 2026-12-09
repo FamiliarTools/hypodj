@@ -1,19 +1,23 @@
 # What leaves your machine (egress)
 
 HypoDJ is local-first. Nothing leaves the machine without an explicit, echoed
-opt-in, except traffic to your music server, which is the product itself.
+opt-in, except traffic to your own servers: your music server, which is the
+product itself, and, when you configure it, your NAS's trash door.
 
 This document is the inventory every outbound path is checked against. A new
 outbound path is added here, to the catalogue in
 `crates/hypodj-setup/src/egress.rs`, and behind the gate, in the same change. The
-guard test `crates/hypodj-setup/tests/egress_guard.rs` fails when a file starts
-building an HTTP client or spawning a networked tool without being listed.
+guard test `crates/hypodj-setup/tests/egress_guard.rs` enforces it as far as a
+source scan can (see "What the guard enforces" below), and the live proof
+`scripts/egress-live-proof` backs it where a scan cannot see.
 
 ## Classes
 
-- **your-server**: the OpenSubsonic server you configured (`[server] url`). This is
-  the product: browsing, searching, streaming, cover art, stars, scrobbles, saved
-  stations and offline downloads all go there. Listed, never gated.
+- **your-server**: a machine of yours that you configured. The OpenSubsonic server
+  (`[server] url`) is the product: browsing, searching, streaming, cover art,
+  stars, scrobbles, saved stations and offline downloads all go there. The NAS
+  trash door (`[acquire.door]`) moves a removed or restored song on the machine
+  that holds your library. Listed, never gated.
 - **user-directed**: you typed or clicked the destination yourself (a radio stream
   you added, a URL you pasted, a link you opened). Listed, not gated.
 - **third-party**: HypoDJ chooses the destination on your behalf (a recognition
@@ -31,6 +35,7 @@ building an HTTP client or spawning a networked tool without being listed.
 | `stations` | third-party | `stations suggest [lane]` | `all.api.radio-browser.info` (Radio Browser community), `www.nts.live` (NTS Radio), `musicbrainz.org` (MetaBrainz Foundation), and a header-only probe of each candidate stream host | the lane tags (genre words), an artist name for the MusicBrainz lane lookup; your IP address | on | off | `djc egress enable stations`, panes as above | `stations suggest` ACKs with the refusal sentence; no connection |
 | `station-identity` | third-party | a raw stream starts playing and no `[[stream]]` entry names it fully | `www.nts.live` (NTS Radio) for NTS streams; the saved station's own homepage host for its favicon | which NTS channel or mixtape plays; your IP address | on | off | `djc egress enable station-identity`, panes as above | the station keeps its `[[stream]]` or saved name and no picture; no connection |
 | `server` | your-server | everything the music library does: browse, search, play, cover art, star, scrobble, saved stations, the offline store, `djc setup`'s connection test | your `[server] url` (you) | your username and a salted token, requests for your library | on | on, never gated | `djc setup` | not applicable |
+| `trash-door` | your-server | `remove` a song from your library, or `restore` one from its trash, and only when `[acquire.door]` sets both `ssh` and `key` | the host you set in `[acquire.door] ssh` (you), reached with `ssh -i <key> ... <ssh> music-trash-door` | the song's path in your library and the remove or restore request (one JSON line), over ssh with the key you configured | on when configured | on when configured, not gated; the row says `configured` or `not configured` (the daemon's view) | you write `[acquire.door]` | without `[acquire.door]`, `remove` answers that the door is not configured and nothing is moved or sent |
 | `streams` | user-directed | playing a radio stream URL you added or chose from a suggestion | that stream's host (the station) | an ordinary stream request; your IP address. If `yt-dlp` is installed, mpv may ask it to resolve a URL it cannot open, which contacts that same site | on | on, not gated | you add the station | not applicable |
 | `pasted-url` | user-directed | a URL you paste into a sentence ("play this radio https://...") | the host you pasted, the hosts it redirects to (at most 3 hops, global addresses only), and for BBC Sounds pages the BBC networks API | an ordinary page or stream request; your IP address | on | on, not gated | you paste it | not applicable |
 | `stream-logo` | user-directed | a `[[stream]]` entry with `logo = "https://..."` in your config | the host you wrote | an image request; your IP address | on | on, not gated | you write it | not applicable |
@@ -76,8 +81,83 @@ reporting, analytics and licence calls. There are none:
 - `build.rs` files run `git` for the version string and the Qt/cxx code
   generators; none open a network connection.
 
-The guard test keeps it that way: a file that starts building an HTTP client or
-spawning `claude` or `songrec` fails the test until it is catalogued here.
+## What the guard enforces
+
+`crates/hypodj-setup/tests/egress_guard.rs` reads the CODE of every `.rs` file
+under `crates/*/src`, `crates/*/tests`, `crates/*/benches` and
+`crates/*/examples`, and every `crates/*/build.rs` (comments and the contents of
+string and char literals are
+masked out, so a doc comment neither counts nor hides anything) and every
+`Cargo.toml` and `Cargo.lock`. Each finding must be in its allow-list with the
+file, the exact count, a catalogue id or `local` / `test`, and a one-line reason;
+a third-party entry must also call its gate. A new site, or one more in a listed
+file, fails the test until it is reviewed. Names are resolved within one file,
+through its `use` statements (plain, renamed, grouped, glob `::*`, and a crate
+rename `use reqwest as rq;`) and its `type Name = path;` aliases, chains
+included. It finds:
+
+- every process spawn, `Command::new(..)` from `std::process` or
+  `tokio::process`, written as `Command::new`, `process::Command::new`,
+  `std::process::Command::new`, or through a renamed, grouped or glob import
+  (`use std::process::Command as Proc;`) or a `type` alias, whose program is not
+  a literal on the guard's
+  local-tool list: a program held in a variable or read from config or the
+  environment (the trash door's `argv[0]`, `[mpris] raise_command`,
+  `HYPODJ_TERMINAL`), a shell (`sh -c`), a networked tool (`claude`, `songrec`,
+  `ssh`, `xdg-open`, ...), or any literal it does not know;
+- every reqwest client construction (`Client::new`, `Client::builder`,
+  `Client::default`, `ClientBuilder::new`, `reqwest::get`) written as a full path
+  or reached through an import or alias in the same file (`use reqwest::Client;`,
+  `use reqwest::blocking::Client;`, `use reqwest::{self, Client as Http};`, `use
+  reqwest as rq;`, `use reqwest::blocking;`, `use reqwest::*;`, `use
+  reqwest::blocking::*;`, `type Http = reqwest::Client;`);
+- every code reference to another network client crate (`ureq`, `hyper`,
+  `hyper-util`, `isahc`, `surf`, `attohttpc`, `curl`, `tungstenite` and its
+  async forms, `h2`, `h3`, `quinn`, `tonic`, `socket2`, the DNS resolvers,
+  `libp2p`, `lettre`, `ssh2`, `russh`, `hf-hub`, `opensubsonic`; one list in the
+  test);
+- every socket and name lookup: `TcpStream::connect` and `connect_timeout`,
+  `TcpListener::bind`, `UdpSocket`, `TcpSocket`, anything from `tokio::net`
+  (also through imports), `lookup_host`, `to_socket_addrs`, and raw `libc`
+  sockets and exec;
+- every `Cargo.toml` (workspace and members, every dependency section, renamed
+  with `package =` or not) that depends on a crate from that list, and the set of
+  workspace crates that reach one through `Cargo.lock`, directly or through
+  another dependency: a new crate or a new dependency edge fails until its reason
+  is written down.
+
+Every site found today is classified in the test. None reaches a third party
+without its gate; the ones that are not your server, a place you chose, or a
+gated path are `local` (loopback sockets, local tools, your own configured
+commands) or `test` (loopback fakes).
+
+What a source scan CANNOT see, and so the guard does not claim:
+
+- anything outside those Rust files: the shell scripts under `scripts/` and the
+  Nix expressions under `nix/` are reviewed, not scanned;
+- whether a listed bind or connect stays on loopback (its reason says so, review
+  checks it, the live proof observes it);
+- a name that comes from another file: a `pub use` re-export or a `type` alias
+  defined in another module (`crate::net::Http::new()`), or `Self::new()` inside
+  an impl on such a type;
+- a crate renamed in `Cargo.toml` (`http = { package = "reqwest" }`, then
+  `http::Client::new()`): the dependency check fails on the edge, but the code
+  scan does not see the call;
+- a macro that expands to a spawn or a client, and `Command::new` passed as a
+  function rather than called;
+- a URL handed to mpv or ffmpeg, by a person or by the code (mpv opens what it
+  is given, and may ask `yt-dlp` to resolve it);
+- what a spawned tool, or a dependency, does inside itself beyond the crates on
+  the list;
+- code loaded at run time (a dynamic library, an mpv script, a model file).
+
+The second line of defence is `scripts/egress-live-proof`: it runs the daemon,
+`djc` and `dj-gui` in a network namespace that has only loopback, traces every
+`connect(2)` with `strace`, puts fake `claude`, `songrec` and `ssh` first on
+`PATH` so a spawn is observed rather than assumed, and fails if anything tried to
+reach an address that is not loopback. It drives every third-party refusal, the
+switches, and the trash door (`remove` against a fake destination: exactly one
+`ssh` call, to the configured host with the configured key).
 
 ## The consent file
 
@@ -125,12 +205,19 @@ says so.
   `--yes` and still echoes.
 - dj-gui: the page `What leaves this machine` (`E`, or `:egress`): the same rows,
   numbered; a digit switches one, an enable shows the same echo and waits for
-  `y`. The DJ View asks for `claude` once ever (a decline is recorded as an explicit off in the consent file, changeable on the Egress page and with `djc egress`), at the moment a plain-words ask
-  would need it, and afterwards answers with the refusal sentence.
+  `y`. The DJ View asks for `claude` at the moment a plain-words ask would need
+  it, and only until someone answers: `y` saves on through `egress::switch_at`
+  (after the echo), `n`, `N` or `Esc` saves an explicit off (changeable on the
+  Egress page and with `djc egress`), and any other key (`Enter` included) leaves
+  it unanswered: nothing is written, `claude` stays off, and the next launch asks
+  again. Within one run it is asked once; after that, answered or not, the
+  refusal sentence is the whole answer, so it never nags. dj-gui reads keys only,
+  so a click or a lost focus is no answer either. djg and djq never call Claude
+  Code (below), so they have no such ask.
 - djg and djq: the same page from the menu, a switch per third-party row, the
   same echo, and the two choices `Turn it on` / `Keep it off`.
 - `djc setup` ends its summary on one line: "Nothing leaves your machine except to
-  your music server until you turn something on: djc egress."
+  your own servers until you turn something on: djc egress."
 
 All of them render the words the core produces; none composes its own.
 
@@ -142,6 +229,23 @@ daemon hands over such a URL only while its path (`identify` or
 `station-identity`) is on, the same rule the `albumart` path follows; a `[[stream]]`
 logo you configured is always handed over. A desktop that already cached a picture
 may keep showing it until the next track.
+
+## Paths that exist only when configured
+
+`trash-door` is never gated, but it exists only when `[acquire.door]` sets both
+`ssh` and `key`. Only the daemon reads that config, so its row carries the
+daemon's view in the existing fields, on every surface (djc text and `--json`,
+the MPD `egress` reply, dj-gui, djg and djq):
+
+| `source` | `on` | state words | meaning |
+|---|---|---|---|
+| `configured` | true | `configured` | the running daemon has `[acquire.door]`; a remove or restore goes there |
+| `not-configured` | false | `not configured` | the running daemon has no door; nothing can go |
+| `unknown` | false | `unknown without the daemon` | no daemon answered, and a client cannot know the daemon's config |
+
+These three `source` values were added within schema `hypodj.egress.v1`, like
+the new row itself: additions keep the schema version. An older client reading a
+newer daemon shows the row with its own fallback words.
 
 ## When a switch applies
 

@@ -267,9 +267,12 @@ reads the new config after `systemctl --user restart hypodj.service` (Linux) or
 
 ## What leaves your machine
 
-Nothing, except to your music server, until you turn something on. Your server is
-the product, so it is never switched off here; a stream you add, a URL you paste
-or a link you open goes only where you sent it. Everything that would go to a
+Nothing, except to your own servers, until you turn something on. Your music
+server is the product, so it is never switched off here, and neither is the NAS
+trash door, which runs `ssh` to the host you set in `[acquire.door]` only when you
+remove or restore a song (`djc egress` says whether the running daemon has one
+configured); a stream you add, a URL you paste or a link you open goes only where
+you sent it. Everything that would go to a
 third party is **off by default**, one switch each, and every surface shows what
 would leave, to whom and when before it turns anything on:
 
@@ -290,8 +293,11 @@ djc egress disable identify        # off again (no --yes needed)
 ```
 
 In `dj-gui` press `E` (or type `:egress`); `djg` and `djq` have the same page in
-their menu. The DJ View asks for `claude` once ever, at the moment a plain-words ask
-would need it, and never before. The choices live in `egress.toml` next to
+their menu. The DJ View asks for `claude` at the moment a plain-words ask would
+need it, and never before: `y` turns it on (after the echo), `n` or `Esc` keeps it
+off for good, and any other key leaves the question open, so nothing is saved,
+Claude stays off, and the next launch asks again (within one run it asks only
+once). The choices live in `egress.toml` next to
 `config.toml` (or in `$HYPODJ_EGRESS_DIR`), written by every surface, read by the
 daemon at every call, so a switch applies at once. An older explicit opt-in
 (`HYPODJ_SIMILAR_ON=listenbrainz`, `[recognize] auto = true`) is honoured and

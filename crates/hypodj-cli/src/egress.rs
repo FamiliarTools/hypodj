@@ -34,9 +34,11 @@ USAGE:
   djc egress disable <id> [--json]
                                  turn it off (no --yes needed)
 
-  Your music server is never switched here: it is the product. Paths you direct
-  yourself (a stream you add, a URL you paste, a link you open) are listed but
-  not switched. Every third-party path is off until you turn it on:
+  Your music server is never switched here: it is the product. Nor is the NAS
+  trash door (trash-door): ssh to the host in [acquire.door], only on remove or
+  restore; its row says whether the running daemon has it configured. Paths you
+  direct yourself (a stream you add, a URL you paste, a link you open) are
+  listed but not switched. Every third-party path is off until you turn it on:
     listenbrainz      similar picks from ListenBrainz
     identify          name what a stream plays (audio fingerprint to Shazam)
     claude            the Claude Code planner for plain-words asks
@@ -355,7 +357,11 @@ mod tests {
         assert_eq!(j["schema"], egress::SCHEMA);
         assert_eq!(j["origin"], "file");
         assert_eq!(j["paths"].as_array().unwrap().len(), egress::CATALOGUE.len());
-        assert!(j["paths"].as_array().unwrap().iter().all(|p| p["on"] == !p["gated"].as_bool().unwrap()));
+        let paths = j["paths"].as_array().unwrap();
+        assert!(paths.iter().filter(|p| p["id"] != egress::TRASH_DOOR).all(|p| p["on"] == !p["gated"].as_bool().unwrap()));
+        // The trash door needs the daemon's config; without a daemon it is unknown, not on.
+        let door = paths.iter().find(|p| p["id"] == egress::TRASH_DOOR).unwrap();
+        assert_eq!((door["on"].as_bool(), door["source"].as_str()), (Some(false), Some("unknown")));
     }
 
     #[test]
