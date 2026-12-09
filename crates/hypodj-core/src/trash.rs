@@ -806,21 +806,26 @@ pub(crate) mod tests {
 
     /// A fake door: a shell script standing in for `ssh`. It ignores the ssh
     /// arguments, saves the request line next to itself, and runs `body`.
+    ///
+    /// The door's program is `/bin/sh` with the script as its first argument,
+    /// never the script itself: the script was just written, and a process that
+    /// another test thread forks while it is open for writing keeps that write
+    /// descriptor until its own exec, so exec'ing the script fails with ETXTBSY.
+    /// `sh` only opens it for reading, which a writer does not block.
     #[cfg(unix)]
     pub(crate) fn fake_door(dir: &Path, body: &str, timeout_secs: Option<f64>) -> Door {
-        use std::os::unix::fs::PermissionsExt;
         let script = dir.join("door.sh");
         let req = dir.join("request.json");
-        fs::write(&script, format!("#!/bin/sh\nIFS= read -r line\nprintf '%s\\n' \"$line\" > '{}'\n{body}\n", req.display()))
-            .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        Door::from_config(&crate::config::DoorConfig {
+        fs::write(&script, format!("IFS= read -r line\nprintf '%s\\n' \"$line\" > '{}'\n{body}\n", req.display())).unwrap();
+        let mut door = Door::from_config(&crate::config::DoorConfig {
             ssh: Some("music-trash@nas".into()),
             key: Some(dir.join("key")),
-            program: Some(script),
+            program: Some(PathBuf::from("/bin/sh")),
             timeout_secs,
         })
-        .unwrap()
+        .unwrap();
+        door.argv.insert(1, script.into());
+        door
     }
 
     #[test]
@@ -1037,6 +1042,45 @@ pub(crate) mod tests {
         let e = door.call(&req).await.unwrap_err();
         assert_eq!(e, TrashError::DoorFailed("did not answer within 20 s".into()));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A fake door is rewritten and run straight away, while other tests spawn
+    /// processes. A process forked in that moment inherits the script's write
+    /// descriptor until its own exec, so exec'ing the script itself fails with
+    /// ETXTBSY ("Text file busy"); 18 of 2000 calls did before `fake_door` ran
+    /// the script through `/bin/sh` instead.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fake_door_starts_while_other_threads_spawn() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tmp("door-busy");
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let spawners: Vec<_> = (0..2)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = std::process::Command::new("false").status();
+                    }
+                })
+            })
+            .collect();
+        let (req, _) = trash_request("A/b.flac", &removal("s", true), at("2026-12-08T10:00:00+00:00")).unwrap();
+        let mut wrong = std::collections::BTreeMap::<String, u32>::new();
+        let n = 500;
+        for _ in 0..n {
+            let door = fake_door(&dir, "echo '{\"ok\":false,\"error\":\"eacces\",\"detail\":\"Permission denied\"}'", None);
+            match door.call(&req).await {
+                Err(TrashError::Door { code: DoorCode::Eacces, .. }) => {}
+                other => *wrong.entry(format!("{other:?}")).or_default() += 1,
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for s in spawners {
+            s.join().unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(wrong.is_empty(), "{} of {n} calls went wrong: {wrong:#?}", wrong.values().sum::<u32>());
     }
 
     /// A trash line exactly as the door writes it: `meta` is the request's, verbatim.
