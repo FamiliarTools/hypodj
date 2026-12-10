@@ -94,6 +94,11 @@ fn library() -> Vec<(&'static str, &'static str, u32, u32)> {
         ("Q", "alb-9", 2, 8),
         // A longer follower for the paused-restore-past-the-end proof.
         ("L", "alb-10", 1, 30),
+        // Long enough for the audibility proof's whole gesture sequence on each.
+        ("M", "alb-11", 1, 90),
+        ("N", "alb-12", 1, 90),
+        ("O", "alb-13", 1, 90),
+        ("K", "alb-14", 1, 90),
     ]
 }
 
@@ -116,6 +121,15 @@ fn song(id: &str) -> Song {
 /// (honouring a `Range: bytes=N-` so mpv may seek); everything else is a 404, which
 /// the scrobbler and the autofill simply log.
 fn serve_tones() -> u16 {
+    serve_tones_delayed().0
+}
+
+/// [`serve_tones`] whose `stream` answers wait the returned delay (milliseconds, live
+/// adjustable) before the first byte: a cold Navidrome transcode, slower to open than a
+/// crossfade is long.
+fn serve_tones_delayed() -> (u16, Arc<std::sync::atomic::AtomicU64>) {
+    let delay = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let delay_srv = delay.clone();
     let meta: Arc<Map<String, String>> = Arc::new(
         library()
             .into_iter()
@@ -145,6 +159,7 @@ fn serve_tones() -> u16 {
         for conn in listener.incoming().flatten() {
             let lib = lib.clone();
             let meta = meta.clone();
+            let delay = delay_srv.clone();
             std::thread::spawn(move || {
                 let mut rd = BufReader::new(conn.try_clone().expect("clone"));
                 let mut line = String::new();
@@ -182,6 +197,10 @@ fn serve_tones() -> u16 {
                 }
                 match lib.get(id).filter(|_| path.contains("/rest/stream")) {
                     Some(body) => {
+                        let wait = delay.load(std::sync::atomic::Ordering::Relaxed);
+                        if wait > 0 {
+                            std::thread::sleep(Duration::from_millis(wait));
+                        }
                         let from = range_from.min(body.len());
                         let status = if range_from > 0 { "206 Partial Content" } else { "200 OK" };
                         let _ = write!(
@@ -201,7 +220,7 @@ fn serve_tones() -> u16 {
             });
         }
     });
-    port
+    (port, delay)
 }
 
 // ── sampling + classification ───────────────────────────────────────────────
@@ -1968,4 +1987,100 @@ fn voice_layer_live_mix() {
     assert!((music_full - ducked_2 - 10.0).abs() < 1.0, "line 2 ducks too: {ducked_2}");
     assert!(line2_secs < 2.5, "the skip cut line 2 early: {line2_secs} s of 4");
     assert!((a_full - music_full).abs() < 1.0, "the next track plays at the full level: {a_full}");
+}
+
+// ── audibility after skip and seek (t: skip silence) ────────────────────────
+
+/// The head deck's [`crate::player::Audibility`] over `window`, judged on its LOUDEST
+/// post-gain reading (one 64-sample frame per reading, so a single sample can land in
+/// a zero crossing's neighbourhood; the max over a few hundred ms is the level).
+async fn heard(r: &Rig, window: Duration) -> crate::player::Audibility {
+    let end = tokio::time::Instant::now() + window;
+    let mut best: Option<crate::player::Audibility> = None;
+    while tokio::time::Instant::now() < end {
+        if let Some(a) = r.h.player.audibility().await {
+            let louder = best.as_ref().is_none_or(|b| {
+                a.out_db.unwrap_or(f32::NEG_INFINITY) > b.out_db.unwrap_or(f32::NEG_INFINITY)
+            });
+            if louder {
+                best = Some(a);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    best.unwrap_or_default()
+}
+
+/// Settle, then demand the head is AUDIBLE at its level: mpv unpaused, unmuted and
+/// decoding, the commanded gain within a dB of the baseline, and the post-gain meter
+/// (what the deck actually sends on) carrying the tone, not silence.
+async fn assert_audible(r: &Rig, label: &str, settle: Duration) {
+    tokio::time::sleep(settle).await;
+    let a = heard(r, Duration::from_millis(600)).await;
+    let (want_db, fading) = {
+        let st = r.h.state.lock().unwrap();
+        (mpv_volume_to_db(st.target_volume as f64), st.fading)
+    };
+    let head = head_of(&r.h);
+    eprintln!("AUDIBLE {label}: head={head:?} fading={fading} want_db={want_db:.1} {a}");
+    assert!(!a.pause && !a.mute && !a.core_idle, "{label}: the deck is not playing: {a}");
+    assert!((a.gain_db - want_db).abs() < 1.0, "{label}: commanded gain is not the baseline: {a}");
+    // The tone is -11 dBFS RMS at unity; anything near the baseline is far above -40.
+    let out = a.out_db.unwrap_or(f32::NEG_INFINITY);
+    assert!(out as f64 > -40.0 + want_db, "{label}: SILENT after the gesture (post-gain meter): {a}");
+}
+
+// Run (ao=null, silent): cargo test -j1 -p hypodj-core -- --ignored live_skip_and_seek_stay_audible --nocapture
+#[test]
+#[ignore = "needs a real libmpv runtime (ao=null, silent); proves skip and seek end audible"]
+fn live_skip_and_seek_stay_audible() {
+    let (port, delay) = serve_tones_delayed();
+    let cold = |on: bool| delay.store(if on { 2500 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    rt.block_on(async {
+        let r = Rig::new(port, &["M", "N", "O", "K", "M", "N", "O", "K", "M", "N"]).await;
+        r.h.handle(MpdCommand::Play(Some(0))).await;
+        assert_audible(&r, "play", Duration::from_millis(1500)).await;
+
+        // 1. A COLD skip: the incoming stream opens slower than the crossfade is long, so
+        //    every gain command of the overlap reaches a deck whose filter does not exist
+        //    yet. The commanded level must still be what plays once the audio arrives.
+        cold(true);
+        r.h.handle(MpdCommand::Next).await;
+        assert_audible(&r, "cold-skip", Duration::from_millis(5000)).await;
+        cold(false);
+
+        // 2. Rapid skips: three heads inside one crossfade.
+        for _ in 0..3 {
+            r.h.handle(MpdCommand::Next).await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        assert_audible(&r, "rapid-skips", Duration::from_millis(3500)).await;
+
+        // 3. A skip during a fade: a volume glide in flight when the skip lands.
+        r.h.handle(MpdCommand::SetVol(60)).await;
+        r.h.handle(MpdCommand::Next).await;
+        assert_audible(&r, "skip-during-glide", Duration::from_millis(3500)).await;
+        r.h.handle(MpdCommand::SetVol(100)).await;
+
+        // 4. A skip during a pause fade.
+        r.h.handle(MpdCommand::Pause(Some(true))).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        r.h.handle(MpdCommand::Next).await;
+        assert_audible(&r, "skip-during-pause-fade", Duration::from_millis(3500)).await;
+
+        // 5. Seeks: settled, one issued mid-crossfade, one during a cold skip.
+        r.h.handle(MpdCommand::SeekCur { secs: 20.0, relative: false }).await;
+        assert_audible(&r, "seek", Duration::from_millis(1000)).await;
+        r.h.handle(MpdCommand::Next).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        r.h.handle(MpdCommand::SeekCur { secs: 10.0, relative: false }).await;
+        assert_audible(&r, "seek-during-crossfade", Duration::from_millis(2500)).await;
+        cold(true);
+        r.h.handle(MpdCommand::Next).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        r.h.handle(MpdCommand::SeekCur { secs: 15.0, relative: false }).await;
+        assert_audible(&r, "seek-during-cold-skip", Duration::from_millis(5500)).await;
+    });
+    rt.shutdown_timeout(Duration::from_secs(2));
 }

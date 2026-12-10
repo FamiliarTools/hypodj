@@ -1049,6 +1049,7 @@ impl HypodjHandler {
         }
         let _ = retired;
         self.notify_change();
+        self.log_audibility(if cause.is_gesture() { "skip" } else { "advance" });
         // Re-arm the warm behind the freshly current entry.
         self.reschedule_continuation_warm().await;
     }

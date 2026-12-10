@@ -3716,6 +3716,11 @@ fn nl_source_name(src: NlSource) -> &'static str {
 /// How long an echoed `nl` token stays confirmable (single-use + TTL-bounded).
 const NL_TOKEN_TTL: Duration = Duration::from_secs(300);
 
+/// How long after a head change or seek [`HypodjHandler::log_audibility`] reads the
+/// deck: past a skip crossfade (1.5 s by default) and its gain lead, so the reading is
+/// the settled level, not a ramp in flight.
+const AUDIBILITY_PROBE_AFTER: Duration = Duration::from_millis(2500);
+
 /// The dB floor a USER-skip dip bottoms out at (a shallow duck, NOT full
 /// `synth_floor` silence). A deliberate fade costs one >= 250ms step per 3 dB
 /// (the startle-safe minimum step interval), so dipping all the way to the -60 dB
@@ -11179,7 +11184,42 @@ impl HypodjHandler {
     pub(crate) async fn seek_head(&self, secs: f64) -> Result<(), PlayerError> {
         self.cut_voice().await;
         self.settle_transitions().await;
-        self.player.seek(secs).await
+        let r = self.player.seek(secs).await;
+        self.log_audibility("seek");
+        r
+    }
+
+    /// Journal what the head deck SOUNDS like a moment after a head change or a seek,
+    /// once any ramp has had time to land: mpv's pause, mute and idle flags, the level
+    /// commanded and the level the filter rebuilds from, and the pre-/post-gain meters.
+    /// A deck the handler calls playing whose output is silent while its input is not
+    /// is the "no sound until pause and resume" failure, logged as a warning so a
+    /// future occurrence names itself in the journal.
+    pub(crate) fn log_audibility(&self, what: &'static str) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        let player = self.player.clone();
+        let state = self.state.clone();
+        rt.spawn(async move {
+            tokio::time::sleep(AUDIBILITY_PROBE_AFTER).await;
+            let Some(a) = player.audibility().await else { return };
+            let (target_volume, pending_pause, fading) = {
+                let st = state.lock().unwrap();
+                (st.target_volume, st.pending_pause, st.fading)
+            };
+            let raw = player.state();
+            let heard = |v: Option<f32>| v.is_some_and(|v| v > -70.0);
+            let silent_while_playing = raw == PlayState::Playing
+                && !pending_pause
+                && !fading
+                && a.gain_db > -60.0
+                && heard(a.in_db)
+                && !heard(a.out_db);
+            if silent_while_playing || (a.pause && raw == PlayState::Playing) || a.mute {
+                tracing::warn!(what, ?raw, target_volume, "head deck is SILENT while reported playing: {a}");
+            } else {
+                tracing::info!(what, ?raw, target_volume, fading, "head deck audibility: {a}");
+            }
+        });
     }
 
     pub async fn set_pause(&self, want: Option<bool>) -> Result<(), PlayerError> {

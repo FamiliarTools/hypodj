@@ -396,6 +396,8 @@ enum PlayerCommand {
     /// transition witness samples it). Read-only: no property is written.
     #[cfg(test)]
     WitnessProbe(oneshot::Sender<DeckProbe>),
+    /// Read what this deck is audibly doing (see [`Audibility`]). Read-only.
+    Audibility(oneshot::Sender<Audibility>),
     Pause(oneshot::Sender<Result<(), PlayerError>>),
     Resume(oneshot::Sender<Result<(), PlayerError>>),
     Stop(oneshot::Sender<Result<(), PlayerError>>),
@@ -866,6 +868,14 @@ impl PlayerHandle {
         self.request(PlayerCommand::Stop).await
     }
 
+    /// The ACTIVE deck's [`Audibility`], `None` when it does not answer. For the
+    /// journal: a transport act logs what the deck that carries the head sounds like.
+    pub(crate) async fn audibility(&self) -> Option<Audibility> {
+        let (tx, rx) = oneshot::channel();
+        self.deck().send(PlayerCommand::Audibility(tx)).await.ok()?;
+        rx.await.ok()
+    }
+
     /// Seek to absolute position in seconds.
     pub async fn seek(&self, secs: f64) -> Result<(), PlayerError> {
         self.request(|reply| PlayerCommand::Seek { secs, reply }).await
@@ -1242,6 +1252,9 @@ impl NullPlayer {
                     #[cfg(test)]
                     PlayerCommand::WitnessProbe(reply) => {
                         let _ = reply.send(DeckProbe::default());
+                    }
+                    PlayerCommand::Audibility(reply) => {
+                        let _ = reply.send(Audibility::default());
                     }
                     #[cfg(test)]
                     PlayerCommand::TestEof => {
@@ -1983,7 +1996,7 @@ fn handle_cmd(
             // All best-effort in the chain.
             // mpv >= 0.38 syntax: `loadfile <url> <flags> <index> <options>`.
             if gain.enabled {
-                gain.before_load(mpv);
+                gain.before_load(mpv, start.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(0.0));
             }
             let start_opt = start.filter(|s| s.is_finite() && *s > 0.0).map(|s| format!("start={s:.3}"));
             // A FROZEN load pauses BEFORE the file opens (mpv's `pause` persists across
@@ -2324,6 +2337,9 @@ fn handle_cmd(
             let volume: f64 = if gain.enabled { *cur_vol } else { mpv.get_property("volume").unwrap_or(0.0) };
             let _ = reply.send(DeckProbe { path, core_idle, volume });
         }
+        PlayerCommand::Audibility(reply) => {
+            let _ = reply.send(read_audibility(mpv, gain, *cur_vol));
+        }
     }
     false
 }
@@ -2337,6 +2353,63 @@ pub(crate) struct DeckProbe {
     pub path: Option<String>,
     pub core_idle: bool,
     pub volume: f64,
+}
+
+/// What one deck is AUDIBLY doing, read from mpv and the gain line at one instant: the
+/// things that can each silence a deck the handler believes is playing. `out_db` is
+/// the post-gain output meter, so a gain command the filter never received shows up
+/// as `gain_db` high with `out_db` silent while `in_db` (the pre-gain tap) is not.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Audibility {
+    pub pause: bool,
+    pub core_idle: bool,
+    pub mute: bool,
+    /// mpv's softvol (parked at 100 while the gain filter owns the level).
+    pub volume: f64,
+    /// The level last commanded to the deck, dB (`-inf` silent).
+    pub gain_db: f64,
+    /// The level the filter's option string holds: what any rebuild starts at.
+    pub opt_db: f64,
+    /// Pre-gain and post-gain RMS of the last frame, dBFS; `None` with no reading.
+    pub in_db: Option<f32>,
+    pub out_db: Option<f32>,
+}
+
+impl std::fmt::Display for Audibility {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let db = |v: Option<f32>| v.map_or("-".to_string(), |v| format!("{v:.1}"));
+        write!(
+            f,
+            "pause={} idle={} mute={} volume={:.1} gain_db={:.1} opt_db={:.1} in_db={} out_db={}",
+            self.pause,
+            self.core_idle,
+            self.mute,
+            self.volume,
+            self.gain_db,
+            self.opt_db,
+            db(self.in_db),
+            db(self.out_db)
+        )
+    }
+}
+
+fn read_audibility(mpv: &libmpv2::Mpv, gain: &GainLine, cur_vol: f64) -> Audibility {
+    let rms = |label: &str| {
+        mpv.get_property::<libmpv2::mpv_node::MpvNode>(&format!("af-metadata/{label}"))
+            .ok()
+            .and_then(parse_astats_levels)
+            .map(|(rms, _)| rms)
+    };
+    Audibility {
+        pause: mpv.get_property("pause").unwrap_or(false),
+        core_idle: mpv.get_property("core-idle").unwrap_or(true),
+        mute: mpv.get_property("mute").unwrap_or(false) || mpv.get_property("ao-mute").unwrap_or(false),
+        volume: mpv.get_property("volume").unwrap_or(0.0),
+        gain_db: if gain.enabled { gain.level_db } else { vol_to_gain_db(cur_vol) },
+        opt_db: if gain.enabled { gain.opt_level_db } else { vol_to_gain_db(cur_vol) },
+        in_db: rms("viz"),
+        out_db: rms("out"),
+    }
 }
 
 // ── the sample-accurate gain line ───────────────────────────────────────────
@@ -2477,6 +2550,35 @@ fn same_db(a: f64, b: f64) -> bool {
     (a.is_infinite() && b.is_infinite()) || (a - b).abs() < 0.05
 }
 
+/// The slice of mpv the [`GainLine`] drives, so its bookkeeping can be proven against
+/// a model of the one thing that matters here: WHEN the filter graph exists and what
+/// it is rebuilt from.
+trait GainMpv {
+    fn f64_prop(&self, name: &str) -> Option<f64>;
+    fn bool_prop(&self, name: &str) -> Option<bool>;
+    /// Rewrite the `af` chain (the running graph is rebuilt from it). `false`: refused.
+    fn set_af(&self, chain: &str) -> bool;
+    /// Send the gain filter a new expression. Best-effort, as mpv's own is.
+    fn af_command(&self, expr: &str);
+}
+
+impl GainMpv for libmpv2::Mpv {
+    fn f64_prop(&self, name: &str) -> Option<f64> {
+        self.get_property(name).ok()
+    }
+    fn bool_prop(&self, name: &str) -> Option<bool> {
+        self.get_property(name).ok()
+    }
+    fn set_af(&self, chain: &str) -> bool {
+        self.set_property("af", chain).is_ok()
+    }
+    fn af_command(&self, expr: &str) {
+        // The lavfi graph holds two filters and only `volume` takes the command, so
+        // mpv reports an error even when it applied: not a failure signal.
+        let _ = self.command("af-command", &["gain", "volume", &quote(expr)]);
+    }
+}
+
 impl GainLine {
     fn new() -> Self {
         GainLine {
@@ -2537,14 +2639,25 @@ impl GainLine {
         )
     }
 
+    /// The whole `af` chain around a gain expression, richest first: the viz tap
+    /// (pre-gain, the HUD meter), the gain, and the OUTPUT meter (post-gain, what the
+    /// deck actually sends on - the one place a lost gain command is visible). Each
+    /// fallback drops a meter, never the gain.
+    fn chains(expr: &str) -> [String; 3] {
+        let viz = "@viz:astats=metadata=1:reset=1";
+        let out = "@out:astats=metadata=1:reset=1";
+        let g = gain_filter_string(expr);
+        [format!("{viz},{g},{out}"), format!("{viz},{g}"), g]
+    }
+
     /// Install the filter (plus the viz tap) on a fresh core; the softvol is then
     /// parked at unity.
     fn install(&mut self, mpv: &libmpv2::Mpv) {
         let viz = "@viz:astats=metadata=1:reset=1";
-        let g = gain_filter_string(&Self::const_expr(self.level_db));
-        if mpv.set_property("af", format!("{viz},{g}").as_str()).is_ok() {
+        let [full, no_out, bare] = Self::chains(&Self::const_expr(self.level_db));
+        if mpv.set_property("af", full.as_str()).is_ok() || mpv.set_property("af", no_out.as_str()).is_ok() {
             self.enabled = true;
-        } else if mpv.set_property("af", g.as_str()).is_ok() {
+        } else if mpv.set_property("af", bare.as_str()).is_ok() {
             tracing::warn!("viz astats filter unavailable; playback continues without the HUD level meter");
             self.enabled = true;
         } else {
@@ -2559,16 +2672,12 @@ impl GainLine {
     }
 
     /// Rewrite the option string (the filter is rebuilt from it at once).
-    fn write_option(&mut self, mpv: &libmpv2::Mpv) {
+    fn write_option(&mut self, mpv: &impl GainMpv) {
         self.write_option_expr(mpv, self.option_expr());
     }
 
-    fn write_option_expr(&mut self, mpv: &libmpv2::Mpv, expr: String) {
-
-        let viz = "@viz:astats=metadata=1:reset=1";
-        let g = gain_filter_string(&expr);
-        let ok = mpv.set_property("af", format!("{viz},{g}").as_str()).is_ok()
-            || mpv.set_property("af", g.as_str()).is_ok();
+    fn write_option_expr(&mut self, mpv: &impl GainMpv, expr: String) {
+        let ok = Self::chains(&expr).iter().any(|c| mpv.set_af(c));
         if ok {
             self.opt_level_db = self.level_db;
             self.opt_written = Some(std::time::Instant::now());
@@ -2578,7 +2687,7 @@ impl GainLine {
         }
     }
 
-    fn send(&mut self, mpv: &libmpv2::Mpv, flowing: bool) {
+    fn send(&mut self, mpv: &impl GainMpv, flowing: bool) {
         if !flowing {
             // Nothing is decoding (idle, paused): the option string IS what the
             // next audio meets, and a rebuild costs nothing audible.
@@ -2591,17 +2700,15 @@ impl GainLine {
         if expr == self.live_expr {
             return;
         }
-        // The lavfi graph holds two filters and only `volume` takes the command, so
-        // mpv reports an error even when it applied: not a failure signal.
-        let _ = mpv.command("af-command", &["gain", "volume", &quote(&expr)]);
+        mpv.af_command(&expr);
         self.live_expr = expr;
     }
 
     /// Command a new level. A flowing deck ramps to it along stream time; a deck
     /// that is not decoding takes it at once (nothing audible to smooth).
-    fn set_vol(&mut self, mpv: &libmpv2::Mpv, vol: f64, flowing: bool) {
+    fn set_vol(&mut self, mpv: &impl GainMpv, vol: f64, flowing: bool) {
         let db = vol_to_gain_db(vol);
-        let pts: Option<f64> = if flowing { mpv.get_property("audio-pts").ok() } else { None };
+        let pts: Option<f64> = if flowing { mpv.f64_prop("audio-pts") } else { None };
         match pts.filter(|p| p.is_finite()) {
             None => {
                 self.knots.clear();
@@ -2658,14 +2765,14 @@ impl GainLine {
     /// From the actor loop (every <= 100 ms): collapse a line whose ramp has fully
     /// played into its constant, and near the file's end keep the option string a
     /// gapless rebuild starts from in step with the level, rate-limited.
-    fn tick(&mut self, mpv: &libmpv2::Mpv, flowing: bool) {
+    fn tick(&mut self, mpv: &impl GainMpv, flowing: bool) {
         if !self.enabled || !flowing {
             return;
         }
-        let pos: Option<f64> = mpv.get_property("audio-pts").ok().filter(|p: &f64| p.is_finite());
+        let pos: Option<f64> = mpv.f64_prop("audio-pts").filter(|p: &f64| p.is_finite());
         let Some(pos) = pos else { return };
         if let Some((target, at)) = self.seek_pending {
-            let idle: bool = mpv.get_property("core-idle").unwrap_or(true);
+            let idle: bool = mpv.bool_prop("core-idle").unwrap_or(true);
             if (!idle && pos > target + GAIN_SEEK_SETTLED_SECS) || at.elapsed() > GAIN_SEEK_GIVE_UP {
                 // The rebuilt graph is playing: whatever was commanded while it did not
                 // exist reaches it now.
@@ -2683,7 +2790,18 @@ impl GainLine {
             self.last_at = None;
             self.send(mpv, flowing);
         }
-        let dur: f64 = mpv.get_property("duration").unwrap_or(f64::INFINITY);
+        // AT REST the option string holds the level. mpv rebuilds the graph from it on
+        // more than our own loads and seeks (a format change reinitialises the chain),
+        // and a command the running graph never received is invisible from here: an
+        // option string left at an old level is a deck that can fall silent, or jump,
+        // with every state above it saying "playing at the baseline". One rebuild per
+        // settled level change (seamless, measured) closes that for good.
+        let at_rest = self.knots.is_empty() && self.seek_pending.is_none();
+        let due = self.opt_written.is_none_or(|w| w.elapsed() >= GAIN_OPT_MIN_INTERVAL);
+        if at_rest && due && !same_db(self.opt_level_db, self.level_db) {
+            self.write_option(mpv);
+        }
+        let dur: f64 = mpv.f64_prop("duration").unwrap_or(f64::INFINITY);
         // The rebuild happens when the DECODER reaches the end, a lead ahead of `pos`.
         let near_end = dur.is_finite() && dur - pos < GAIN_EOF_SYNC_SECS + GAIN_LEAD_SECS;
         let due = self.opt_written.is_none_or(|w| w.elapsed() >= GAIN_OPT_MIN_INTERVAL);
@@ -2694,7 +2812,7 @@ impl GainLine {
 
     /// The stream timeline restarted (the next file of a gapless advance): the knots belong to the
     /// old one. Hold the latest level.
-    fn rebase(&mut self, mpv: &libmpv2::Mpv, flowing: bool) {
+    fn rebase(&mut self, mpv: &impl GainMpv, flowing: bool) {
         self.knots.clear();
         self.last_at = None;
         self.live_expr.clear();
@@ -2712,7 +2830,7 @@ impl GainLine {
     /// graph first and seeks once the duck is what plays; the rebuilt instance then
     /// holds the latest level, reached by a short rise from its own first sample.
     /// Blocks this deck's actor for the duck (about a quarter second).
-    fn seek(&mut self, mpv: &libmpv2::Mpv, secs: f64, flowing: bool) {
+    fn seek(&mut self, mpv: &impl GainMpv, secs: f64, flowing: bool) {
         self.knots.clear();
         self.last_at = None;
         if !flowing {
@@ -2726,18 +2844,18 @@ impl GainLine {
         // level is a splice from one waveform into another (a click every time, on
         // the listen rig). The duck runs on the live graph, anchored past what is
         // already decoded, and the seek waits until it is what plays.
-        if let Some(pos) = mpv.get_property::<f64>("audio-pts").ok().filter(|p| p.is_finite()) {
+        if let Some(pos) = mpv.f64_prop("audio-pts").filter(|p| p.is_finite()) {
             let a = pos + GAIN_LEAD_SECS;
             let b = a + GAIN_SEEK_DUCK_SECS;
             // Linear in AMPLITUDE: a linear-in-dB duck spends its length inaudible and
             // is heard as a cut (measured: clicks at the duck's edge).
             let duck = format!("if(lt(t,{a:.4}),{lvl},if(lt(t,{b:.4}),{lvl}*({b:.4}-t)/{GAIN_SEEK_DUCK_SECS},0))");
-            let _ = mpv.command("af-command", &["gain", "volume", &quote(&duck)]);
+            mpv.af_command(&duck);
             // Wait on the PLAYBACK clock, not a fixed sleep: what has been heard is
             // the honest signal (a fixed 240 ms still cut some seeks mid-duck).
             let t0 = std::time::Instant::now();
             while t0.elapsed() < GAIN_SEEK_DUCK_MAX {
-                let p: f64 = mpv.get_property("audio-pts").unwrap_or(f64::NAN);
+                let p: f64 = mpv.f64_prop("audio-pts").unwrap_or(f64::NAN);
                 if !p.is_finite() || p >= b + GAIN_SEEK_DUCK_MARGIN_SECS {
                     break;
                 }
@@ -2759,10 +2877,17 @@ impl GainLine {
         self.write_option_expr(mpv, expr);
     }
 
-    fn before_load(&mut self, mpv: &libmpv2::Mpv) {
+    ///
+    /// The new file's graph does not exist until its audio arrives, which on a cold
+    /// stream is SECONDS after the load returns: every `af-command` sent meanwhile (a
+    /// whole crossfade's rise on the incoming deck) reaches no filter, and the graph is
+    /// then built from this option string - the silence that deck was armed at. So the
+    /// load is a pending rebuild exactly like a seek: once the file is seen playing,
+    /// [`Self::tick`] re-sends whatever was commanded in between.
+    fn before_load(&mut self, mpv: &impl GainMpv, start: f64) {
         self.knots.clear();
         self.last_at = None;
-        self.seek_pending = None;
+        self.seek_pending = Some((start, std::time::Instant::now()));
         if !same_db(self.opt_level_db, self.level_db) || self.opt_written.is_none() {
             self.write_option(mpv);
         }
@@ -2992,6 +3117,148 @@ where
 mod tests {
     use super::*;
     use crate::model::SongId;
+
+    // ── the gain line against a model of WHEN mpv's filter graph exists ──────
+
+    /// mpv as the gain line meets it: the `af` option string, and the RUNNING graph,
+    /// which exists only once a file's audio has arrived. Until then an `af-command`
+    /// reaches nothing; when the audio arrives, or the chain reinitialises (a format
+    /// change), the graph is built from the option string. That is the whole race.
+    #[derive(Default)]
+    struct GraphModel {
+        opt: std::cell::RefCell<String>,
+        graph: std::cell::RefCell<Option<String>>,
+        pts: std::cell::Cell<Option<f64>>,
+    }
+
+    impl GraphModel {
+        fn gain_expr(chain: &str) -> String {
+            let i = chain.find("volume=volume='").expect("gain filter in chain") + "volume=volume='".len();
+            chain[i..].split('\'').next().unwrap().to_string()
+        }
+        /// `loadfile`: the old graph goes, the new one waits for the audio.
+        fn load(&self) {
+            *self.graph.borrow_mut() = None;
+            self.pts.set(None);
+        }
+        /// The file's audio arrives (or the chain reinitialises): build from the option.
+        fn build(&self, pos: f64) {
+            *self.graph.borrow_mut() = Some(Self::gain_expr(&self.opt.borrow()));
+            self.pts.set(Some(pos));
+        }
+        /// Every constant gain the running graph can evaluate to (the expressions here
+        /// are piecewise, so a settled line is all-equal constants).
+        fn levels(&self) -> Vec<f64> {
+            let g = self.graph.borrow().clone().expect("a running graph");
+            g.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .filter(|t| t.split('.').nth(1).is_some_and(|d| d.len() == 9))
+                .map(|t| t.parse().unwrap())
+                .collect()
+        }
+    }
+
+    impl GainMpv for GraphModel {
+        fn f64_prop(&self, name: &str) -> Option<f64> {
+            match name {
+                "audio-pts" => self.pts.get(),
+                "duration" => Some(90.0),
+                _ => None,
+            }
+        }
+        fn bool_prop(&self, name: &str) -> Option<bool> {
+            (name == "core-idle").then(|| self.graph.borrow().is_none())
+        }
+        fn set_af(&self, chain: &str) -> bool {
+            *self.opt.borrow_mut() = chain.to_string();
+            if self.graph.borrow().is_some() {
+                *self.graph.borrow_mut() = Some(Self::gain_expr(chain));
+            }
+            true
+        }
+        fn af_command(&self, expr: &str) {
+            if self.graph.borrow().is_some() {
+                *self.graph.borrow_mut() = Some(expr.to_string());
+            }
+        }
+    }
+
+    fn enabled_line() -> GainLine {
+        let mut g = GainLine::new();
+        g.enabled = true;
+        g
+    }
+
+    fn assert_unity(m: &GraphModel, what: &str) {
+        let levels = m.levels();
+        assert!(!levels.is_empty() && levels.iter().all(|l| (l - 1.0).abs() < 1e-6), "{what}: graph plays {levels:?}, not unity");
+    }
+
+    // THE SKIP SILENCE (live: "no sound after a skip until pause and resume"). A crossfade
+    // arms the spare deck silent, loads the target, then rises it by commands. On a COLD
+    // stream every one of those commands lands before the file's audio, so on no graph;
+    // the graph is then built from the option string, still at the arming silence, and
+    // nothing after the rise ever commands that deck again.
+    #[test]
+    fn a_rise_commanded_before_a_cold_file_opens_is_what_it_plays() {
+        let m = GraphModel::default();
+        let mut g = enabled_line();
+        g.set_vol(&m, 0.0, false); // crossfade_arm: silent while the deck is idle
+        g.before_load(&m, 0.0);
+        m.load();
+        for v in [5.0, 20.0, 50.0, 80.0, 100.0] {
+            g.set_vol(&m, v, true); // the overlap's rise, then land_overlap's re-assert
+        }
+        m.build(0.0); // the stream's first bytes, seconds late
+        for pos in [0.05, 0.1, 0.2, 0.3, 0.5] {
+            m.pts.set(Some(pos));
+            g.tick(&m, true);
+        }
+        assert_unity(&m, "after a cold open");
+    }
+
+    // The same silence by another door: mpv rebuilds a RUNNING graph from the option
+    // string (a format change reinitialises the chain), so a level reached by commands
+    // must also be in the option string once the line is at rest.
+    #[test]
+    fn a_rebuilt_graph_comes_back_at_the_commanded_level() {
+        let m = GraphModel::default();
+        let mut g = enabled_line();
+        g.set_vol(&m, 0.0, false);
+        g.before_load(&m, 0.0);
+        m.load();
+        m.build(0.0);
+        g.tick(&m, true);
+        for (pos, v) in [(0.1, 30.0), (0.2, 70.0), (0.3, 100.0)] {
+            m.pts.set(Some(pos));
+            g.set_vol(&m, v, true);
+        }
+        assert!(m.levels().contains(&1.0), "the rise reached the running graph");
+        // Long after the ramp: the line collapses to rest; the option-write rate limit
+        // is a wall interval, so age it rather than sleep.
+        m.pts.set(Some(2.0));
+        g.opt_written = Some(std::time::Instant::now() - Duration::from_secs(1));
+        g.tick(&m, true);
+        m.build(2.1); // a reinit: rebuilt from the option string
+        assert_unity(&m, "after a mid-file rebuild");
+    }
+
+    // A deck that is never played cold keeps exactly today's behaviour: a warm load
+    // whose commands land is untouched by the re-send (no extra graph churn).
+    #[test]
+    fn a_warm_load_needs_no_resend() {
+        let m = GraphModel::default();
+        let mut g = enabled_line();
+        g.before_load(&m, 0.0);
+        m.load();
+        m.build(0.0);
+        g.set_vol(&m, 100.0, false);
+        for pos in [0.1, 0.2, 0.3] {
+            m.pts.set(Some(pos));
+            g.tick(&m, true);
+        }
+        assert_unity(&m, "warm load");
+        assert!(g.seek_pending.is_none(), "the load's pending rebuild resolved once audio flowed");
+    }
 
     // Locks the FOUNDATION contract: the NullPlayer actor is drivable purely
     // through the `&self` PlayerHandle, state is observable via the watch, and
