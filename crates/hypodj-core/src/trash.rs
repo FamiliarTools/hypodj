@@ -484,22 +484,39 @@ fn is_regular(p: &Path) -> Option<u64> {
     fs::symlink_metadata(p).ok().filter(|m| m.file_type().is_file()).map(|m| m.len())
 }
 
+/// Find the song's file under the canonical `root`, as a library-relative path,
+/// with a throwaway index (every call walks). The daemon keeps one
+/// [`LibraryIndex`] and calls [`locate_indexed`] instead.
+pub fn locate(root: &Path, reported: &str, size: Option<u64>, suffix: Option<&str>) -> Result<String, TrashError> {
+    locate_indexed(&LibraryIndex::new(Duration::ZERO), root, reported, size, suffix)
+}
+
 /// Find the song's file under the canonical `root`, as a library-relative path.
 ///
 /// 1. The server's `reported` path, confined, when it is a regular file of the
-///    reported size (true when Navidrome's "report real path" is on).
-/// 2. Else the ONE regular file of that size and suffix in the library (a walk
-///    that skips dot-directories and never follows a symlink); among several,
-///    the ONE with the reported basename. Anything else is refused: this is a
-///    delete, so nothing is guessed. Measured on bubble-gum 2026-12-08: the
-///    library walk is 2766 files in 1.6 s over the tailnet.
-pub fn locate(root: &Path, reported: &str, size: Option<u64>, suffix: Option<&str>) -> Result<String, TrashError> {
-    if let Ok(p) = confine(root, reported) {
-        if let Some(len) = is_regular(&p) {
-            if size.is_none_or(|s| s == len) {
-                return Ok(reported.to_string());
-            }
-        }
+///    reported size (true when Navidrome's "report real path" is on). Navidrome
+///    then reports the path on ITS disk (`/mnt/storage/Music/A/B.flac`), so each
+///    tail of it (`Music/A/B.flac`, `A/B.flac`, ...) is tried too: a handful of
+///    stats, no walk. A tail is only taken at the exact reported size.
+/// 2. Else the ONE regular file of that size and suffix in the library, from
+///    `index` (one walk that skips dot-directories and never follows a symlink,
+///    kept for its TTL); among several, the ONE with the reported basename.
+///    Anything else is refused: this is a delete, so nothing is guessed. Every
+///    candidate is re-checked on disk; an index built before this call is
+///    rebuilt once before it may answer "none" or drop a dead candidate. A
+///    duplicate that arrived inside the TTL is what the short TTL, and the
+///    invalidation after every move, bound. Measured live 2026-12-10: the walk of
+///    `/mnt/nas/Music` over NFS takes about 36 s, so it is done once, not per
+///    remove.
+pub fn locate_indexed(
+    index: &LibraryIndex,
+    root: &Path,
+    reported: &str,
+    size: Option<u64>,
+    suffix: Option<&str>,
+) -> Result<String, TrashError> {
+    if let Some(rel) = reported_tail(root, reported, size) {
+        return Ok(rel);
     }
     let Some(size) = size else { return Err(TrashError::NotFound(reported.to_string())) };
     let ext = suffix
@@ -507,13 +524,14 @@ pub fn locate(root: &Path, reported: &str, size: Option<u64>, suffix: Option<&st
         .or_else(|| Path::new(reported).extension().map(|e| e.to_string_lossy().into_owned()))
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let mut cands = Vec::new();
-    walk(root, root, &mut |rel, len| {
-        let e = Path::new(rel).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-        if len == size && e == ext {
-            cands.push(rel.to_string());
-        }
-    })?;
+    let live = |c: &String| confine(root, c).ok().and_then(|p| is_regular(&p)) == Some(size);
+    let (mut cands, fresh) = index.lookup(root, size, &ext)?;
+    let all_live = cands.iter().all(live);
+    if !fresh && (cands.is_empty() || !all_live) {
+        // Built before this question: a file may have arrived or gone since.
+        cands = index.rebuild(root, size, &ext)?;
+    }
+    cands.retain(live);
     match cands.len() {
         0 => Err(TrashError::NotFound(reported.to_string())),
         1 => Ok(cands.remove(0)),
@@ -526,6 +544,87 @@ pub fn locate(root: &Path, reported: &str, size: Option<u64>, suffix: Option<&st
             }
         }
     }
+}
+
+/// The reported path, or the longest tail of it, that is a regular file of the
+/// reported size inside `root`. A tail needs a known size: without one only the
+/// path exactly as reported is trusted.
+fn reported_tail(root: &Path, reported: &str, size: Option<u64>) -> Option<String> {
+    let hit = |rel: &str| {
+        confine(root, rel).ok().and_then(|p| is_regular(&p)).is_some_and(|len| size.is_none_or(|s| s == len))
+    };
+    if hit(reported) {
+        return Some(reported.to_string());
+    }
+    size?;
+    let parts: Vec<&str> = reported.split('/').filter(|c| !c.is_empty()).collect();
+    (1..parts.len()).map(|i| parts[i..].join("/")).find(|rel| hit(rel))
+}
+
+type SizeIndex = std::collections::HashMap<(u64, String), Vec<String>>;
+
+struct Built {
+    root: PathBuf,
+    at: std::time::Instant,
+    map: SizeIndex,
+}
+
+/// Every regular file in the library by (size, lowercase suffix), from one walk,
+/// reused for `ttl`. The lock is held through a walk, so concurrent removes wait
+/// for the one walk instead of starting their own. Only ever touched from a
+/// blocking thread.
+pub struct LibraryIndex {
+    ttl: Duration,
+    built: std::sync::Mutex<Option<Built>>,
+}
+
+impl LibraryIndex {
+    pub fn new(ttl: Duration) -> Self {
+        LibraryIndex { ttl, built: std::sync::Mutex::new(None) }
+    }
+
+    /// Forget the index: the next lookup walks. Called after every move.
+    pub fn invalidate(&self) {
+        *self.built.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Whether an index for `root` is held and still inside its TTL.
+    pub fn is_warm(&self, root: &Path) -> bool {
+        let g = self.built.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().is_some_and(|b| b.root == root && b.at.elapsed() < self.ttl)
+    }
+
+    /// The candidates for (size, ext), and whether the index was built by this
+    /// call (so it cannot be stale).
+    fn lookup(&self, root: &Path, size: u64, ext: &str) -> Result<(Vec<String>, bool), TrashError> {
+        let mut g = self.built.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = match g.as_ref() {
+            Some(b) if b.root == root && b.at.elapsed() < self.ttl => false,
+            _ => {
+                *g = Some(build(root)?);
+                true
+            }
+        };
+        let map = &g.as_ref().expect("just built").map;
+        Ok((map.get(&(size, ext.to_string())).cloned().unwrap_or_default(), fresh))
+    }
+
+    fn rebuild(&self, root: &Path, size: u64, ext: &str) -> Result<Vec<String>, TrashError> {
+        let mut g = self.built.lock().unwrap_or_else(|e| e.into_inner());
+        let b = build(root)?;
+        let out = b.map.get(&(size, ext.to_string())).cloned().unwrap_or_default();
+        *g = Some(b);
+        Ok(out)
+    }
+}
+
+fn build(root: &Path) -> Result<Built, TrashError> {
+    let mut map = SizeIndex::new();
+    walk(root, root, &mut |rel, len| {
+        let e = Path::new(rel).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        map.entry((len, e)).or_default().push(rel.to_string());
+    })?;
+    Ok(Built { root: root.to_path_buf(), at: std::time::Instant::now(), map })
 }
 
 /// Every regular file under `dir`, as (path relative to `root`, length). Skips
@@ -920,6 +1019,45 @@ pub(crate) mod tests {
             assert!(trash_request(bad, &removal("s", false), now).is_err(), "{bad}");
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn locate_maps_a_server_absolute_real_path_by_its_tail() {
+        let lib = tmp("tail");
+        write(&lib.join("Thomas Vaquie - Ecume/03 - Ether.flac"), b"0123456789");
+        let server = "/mnt/storage/Music/Thomas Vaquie - Ecume/03 - Ether.flac";
+        // A cold index that a walk would need: the tail answers without one.
+        let idx = LibraryIndex::new(Duration::from_secs(600));
+        assert_eq!(
+            locate_indexed(&idx, &lib, server, Some(10), Some("flac")).unwrap(),
+            "Thomas Vaquie - Ecume/03 - Ether.flac"
+        );
+        assert!(!idx.is_warm(&lib), "a real path must not cost a walk");
+        // A tail of the wrong size is not taken, and with no size no tail is.
+        assert!(locate_indexed(&idx, &lib, server, Some(11), Some("flac")).is_err());
+        assert!(locate(&lib, server, None, Some("flac")).is_err());
+        let _ = fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn index_walks_once_then_answers_from_memory_and_tracks_changes() {
+        let lib = tmp("index");
+        write(&lib.join("A/x.flac"), b"0123456789");
+        let idx = LibraryIndex::new(Duration::from_secs(600));
+        assert_eq!(locate_indexed(&idx, &lib, "syn/x.flac", Some(10), Some("flac")).unwrap(), "A/x.flac");
+        assert!(idx.is_warm(&lib));
+        // A file added after the walk: the warm index has no candidate, so it
+        // rebuilds once rather than answering "not found".
+        write(&lib.join("B/y.mp3"), b"yyy");
+        assert_eq!(locate_indexed(&idx, &lib, "syn/y.mp3", Some(3), Some("mp3")).unwrap(), "B/y.mp3");
+        // A file gone since the walk is never handed out.
+        fs::rename(lib.join("A/x.flac"), lib.join("A/z.flac")).unwrap();
+        assert_eq!(locate_indexed(&idx, &lib, "syn/x.flac", Some(10), Some("flac")).unwrap(), "A/z.flac");
+        fs::remove_file(lib.join("A/z.flac")).unwrap();
+        assert!(matches!(locate_indexed(&idx, &lib, "syn/x.flac", Some(10), Some("flac")), Err(TrashError::NotFound(_))));
+        idx.invalidate();
+        assert!(!idx.is_warm(&lib));
+        let _ = fs::remove_dir_all(&lib);
     }
 
     #[test]

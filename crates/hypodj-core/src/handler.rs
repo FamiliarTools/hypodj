@@ -167,6 +167,13 @@ impl QueueItem {
 /// a constant, in a session of any length.
 const SPENT_KEEP: usize = 25;
 
+/// How long a `remove` waits to locate the file before answering that the
+/// library is still being indexed. Under a 30 s client timeout with room to spare.
+const LOCATE_REPLY_BOUND: Duration = Duration::from_secs(15);
+/// How long the remove fallback's library index is reused. Every move
+/// invalidates it too; this bounds what an outside change (a new album) can hide.
+const LIBRARY_INDEX_TTL: Duration = Duration::from_secs(600);
+
 /// How far ahead the cover PREFETCH warms when no offline audio store is configured
 /// to lend its `queue_ahead`. Covers are tens of KiB, so warming a handful of tracks
 /// ahead is bandwidth the listener will spend anyway, moved off the moment the art
@@ -3346,6 +3353,9 @@ pub struct HypodjHandler {
     library_door: Mutex<Option<crate::trash::Door>>,
     /// Library files moved (removes + restores) so far. For the invariant tests.
     library_moves: AtomicU64,
+    /// The remove fallback's (size, suffix) index of the library; see
+    /// [`crate::trash::locate_indexed`].
+    library_index: Arc<crate::trash::LibraryIndex>,
     /// The witnessed ask behind each DEFERRED plan an `nl confirm` armed, by plan id,
     /// so the journal entry its trigger produces later still carries his words.
     /// In memory only: a plan restored after a restart fires without one, and its
@@ -4455,6 +4465,7 @@ impl HypodjHandler {
             library: Mutex::new(None),
             library_door: Mutex::new(None),
             library_moves: AtomicU64::new(0),
+            library_index: Arc::new(crate::trash::LibraryIndex::new(LIBRARY_INDEX_TTL)),
             plan_asks: Mutex::new(HashMap::new()),
             next_nl_token: AtomicU64::new(0),
             nl_token_hasher: RandomState::new(),
@@ -20418,13 +20429,22 @@ impl HypodjHandler {
             .map_err(|e| format!("could not read song {} from the server: {e}", id.0))?;
         let (size, suffix) = (song.size, song.suffix.clone());
         // Local and read-only: the move itself is the door's.
-        let rel = tokio::task::spawn_blocking(move || {
+        let index = self.library_index.clone();
+        let job = tokio::task::spawn_blocking(move || {
             let root = crate::trash::check_root(&lib, store.as_deref())?;
-            crate::trash::locate(&root, &reported, size, suffix.as_deref())
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+            crate::trash::locate_indexed(&index, &root, &reported, size, suffix.as_deref())
+        });
+        // A cold index is a walk of the whole library over NFS (about 36 s live),
+        // longer than a client waits. Past the bound the reply says so; the walk
+        // keeps going and fills the index, so the retry is instant.
+        let rel = match tokio::time::timeout(LOCATE_REPLY_BOUND, job).await {
+            Ok(r) => r.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?,
+            Err(_) => {
+                return Err("the server does not report this song's real path, so the library is being indexed \
+                     (a walk of the whole library); try again in a minute"
+                    .to_string());
+            }
+        };
         Ok(PreparedRemoval { song, door, rel })
     }
 
@@ -20508,6 +20528,7 @@ impl HypodjHandler {
             }
         };
         self.library_moves.fetch_add(1, Ordering::Relaxed);
+        self.library_index.invalidate();
         tracing::info!(song = %id.0, path = %moved_to, origin, "remove: the NAS door moved it to the library trash");
         // Out of the queue: every row of this song, named by qid now and re-located
         // before each delete (each delete awaits).
@@ -20558,6 +20579,7 @@ impl HypodjHandler {
             Err(e) => return ack(ACK_ERROR_UNKNOWN, "restore", &e.to_string()),
         };
         self.library_moves.fetch_add(1, Ordering::Relaxed);
+        self.library_index.invalidate();
         tracing::info!(song = %t.entry.song_id, path = %t.entry.original, "restore: the NAS door moved it back from the library trash");
         // Rescan first so the song is back in the index, then re-star it only if
         // the remove took a star away.
