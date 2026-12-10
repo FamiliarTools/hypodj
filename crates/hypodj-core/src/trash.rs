@@ -630,19 +630,32 @@ fn build(root: &Path) -> Result<Built, TrashError> {
 /// Every regular file under `dir`, as (path relative to `root`, length). Skips
 /// dot-entries (the trash, acquire's staging) and never follows a symlink. An
 /// error anywhere aborts: a partial walk could make a duplicate look unique.
+/// The one exception is an entry that vanished between its listing and its read
+/// (the library is reorganised live: observed 2026-12-10, an album folder renamed
+/// mid-walk). It is gone, so it cannot be the song or its duplicate.
 fn walk(root: &Path, dir: &Path, f: &mut dyn FnMut(&str, u64)) -> Result<(), TrashError> {
-    let rd = fs::read_dir(dir).map_err(|e| io_err("reading", dir, e))?;
+    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    let rd = match fs::read_dir(dir) {
+        Err(e) if gone(&e) && dir != root => return Ok(()),
+        r => r.map_err(|e| io_err("reading", dir, e))?,
+    };
     for ent in rd {
         let ent = ent.map_err(|e| io_err("reading", dir, e))?;
         if ent.file_name().to_string_lossy().starts_with('.') {
             continue;
         }
-        let ft = ent.file_type().map_err(|e| io_err("reading", &ent.path(), e))?;
+        let ft = match ent.file_type() {
+            Err(e) if gone(&e) => continue,
+            r => r.map_err(|e| io_err("reading", &ent.path(), e))?,
+        };
         let p = ent.path();
         if ft.is_dir() {
             walk(root, &p, f)?;
         } else if ft.is_file() {
-            let len = ent.metadata().map_err(|e| io_err("reading", &p, e))?.len();
+            let len = match ent.metadata() {
+                Err(e) if gone(&e) => continue,
+                r => r.map_err(|e| io_err("reading", &p, e))?.len(),
+            };
             if let Ok(rel) = p.strip_prefix(root) {
                 f(&rel.to_string_lossy(), len);
             }
@@ -1036,6 +1049,19 @@ pub(crate) mod tests {
         // A tail of the wrong size is not taken, and with no size no tail is.
         assert!(locate_indexed(&idx, &lib, server, Some(11), Some("flac")).is_err());
         assert!(locate(&lib, server, None, Some("flac")).is_err());
+        let _ = fs::remove_dir_all(&lib);
+    }
+
+    #[test]
+    fn a_folder_that_vanishes_mid_walk_is_skipped_not_fatal() {
+        let lib = tmp("vanish");
+        write(&lib.join("A/x.flac"), b"0123456789");
+        // As if listed by the parent, then renamed away before it was read.
+        let mut n = 0;
+        walk(&lib, &lib.join("Gone Album"), &mut |_, _| n += 1).unwrap();
+        assert_eq!(n, 0);
+        // A missing ROOT is still an error, never an empty library.
+        assert!(walk(&lib.join("nope"), &lib.join("nope"), &mut |_, _| ()).is_err());
         let _ = fs::remove_dir_all(&lib);
     }
 

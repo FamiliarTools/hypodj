@@ -20432,7 +20432,13 @@ impl HypodjHandler {
         let index = self.library_index.clone();
         let job = tokio::task::spawn_blocking(move || {
             let root = crate::trash::check_root(&lib, store.as_deref())?;
-            crate::trash::locate_indexed(&index, &root, &reported, size, suffix.as_deref())
+            let r = crate::trash::locate_indexed(&index, &root, &reported, size, suffix.as_deref());
+            // Past the reply bound nobody reads this result, so a failed walk
+            // must at least reach the journal.
+            if let Err(e) = &r {
+                tracing::warn!("remove: locating {reported}: {e}");
+            }
+            r
         });
         // A cold index is a walk of the whole library over NFS (about 36 s live),
         // longer than a client waits. Past the bound the reply says so; the walk
