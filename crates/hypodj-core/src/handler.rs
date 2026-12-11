@@ -3319,6 +3319,12 @@ pub struct HypodjHandler {
     voice_cfg: OnceLock<crate::config::VoiceConfig>,
     /// Whether a task is already waiting for the current voice session to end.
     voice_watching: std::sync::atomic::AtomicBool,
+    /// The renderer of `voice say text` lines (gpud), when one is attached.
+    tts: OnceLock<Arc<dyn crate::tts::SpeechSource>>,
+    /// The rendered line in flight: its id and the cancel that stops its rendering.
+    /// At most one; every voice cut fires it. Never held across an await.
+    voice_stream: Mutex<Option<(u64, tokio::sync::oneshot::Sender<()>)>>,
+    voice_stream_seq: AtomicU64,
     /// Monotonic, NEVER-reused plan id source (mirrors the timer `next_id` idiom),
     /// so a stale cancel/replace can never hit a recycled plan.
     next_plan_id: AtomicU64,
@@ -4461,6 +4467,9 @@ impl HypodjHandler {
             voice: OnceLock::new(),
             voice_cfg: OnceLock::new(),
             voice_watching: std::sync::atomic::AtomicBool::new(false),
+            tts: OnceLock::new(),
+            voice_stream: Mutex::new(None),
+            voice_stream_seq: AtomicU64::new(0),
             next_plan_id: AtomicU64::new(0),
             plan_timers: OnceLock::new(),
             plan_immediate: OnceLock::new(),
@@ -20706,6 +20715,11 @@ impl HypodjHandler {
         let _ = self.voice.set(voice);
     }
 
+    /// Attach the renderer of text lines (gpud). Once; a second call is ignored.
+    pub fn set_speech(&self, tts: Arc<dyn crate::tts::SpeechSource>) {
+        let _ = self.tts.set(tts);
+    }
+
     /// What the voice deck is doing (`Idle` when there is none).
     pub fn voice_state(&self) -> crate::voice::VoiceState {
         self.voice.get().map(|v| v.state()).unwrap_or_default()
@@ -20765,6 +20779,158 @@ impl HypodjHandler {
         Ok(jid)
     }
 
+    /// `voice say text`: render `ask` with gpud and speak it as it is rendered. The
+    /// first part starts the line (the dip, the journal record, exactly as
+    /// [`Self::speak`]); the rest stream in behind it on a task of their own, with
+    /// the deck HELD so a renderer running about as fast as speech cannot end the
+    /// line between two parts. Returns the journal id and the time to first audio.
+    ///
+    /// gpud absent, busy or failing is answered as such, in the reply and in the
+    /// journal, and NOTHING is played: there is no fallback voice. Any voice cut
+    /// (`voice stop`, pause, skip, seek, stop) cancels the rendering too.
+    pub async fn speak_text(&self, ask: crate::tts::SpeakAsk, origin: String) -> Result<(u64, Duration), String> {
+        let Some(tts) = self.tts.get().cloned() else {
+            return Err("no voice renderer (gpud) is attached".into());
+        };
+        let Some(voice) = self.voice.get().cloned() else {
+            return Err("no voice deck".into());
+        };
+        if self.reported_play_state() != PlayState::Playing {
+            return Err("nothing is playing; the voice never speaks into silence".into());
+        }
+        let (id, mut cancel) = {
+            let mut g = self.voice_stream.lock().unwrap();
+            if g.is_some() {
+                return Err("a line is still being rendered; voice stop cuts it".into());
+            }
+            let id = self.voice_stream_seq.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            *g = Some((id, tx));
+            (id, rx)
+        };
+        let clear = || {
+            let mut g = self.voice_stream.lock().unwrap();
+            if g.as_ref().is_some_and(|(i, _)| *i == id) {
+                *g = None;
+            }
+        };
+        let asked = Instant::now();
+        let mut stream = tts.speak(ask.clone());
+        let first = tokio::select! {
+            p = stream.recv() => p,
+            _ = &mut cancel => {
+                clear();
+                return Err("cut before the line began".into());
+            }
+        };
+        let part = match first {
+            Some(Ok(p)) => p,
+            failed => {
+                clear();
+                let e = match failed {
+                    Some(Err(e)) => e.to_string(),
+                    _ => "gpud ended the line with no audio".to_string(),
+                };
+                self.journal.push(
+                    Instant::now(),
+                    &origin,
+                    "say",
+                    format!("did not say {}: {e}", hypodj_dsl::quote_display(&ask.text)),
+                    crate::journal::Why::cause("nothing was played: there is no fallback voice"),
+                    None,
+                    self.world_key(),
+                );
+                self.notify_change();
+                return Err(e);
+            }
+        };
+        let ttfa = asked.elapsed();
+        let mut heard = Vec::new();
+        let dump = std::env::var_os("HYPODJ_VOICE_DUMP").map(PathBuf::from);
+        if dump.is_some() {
+            heard.extend_from_slice(&part.samples);
+        }
+        let rate = part.rate;
+        let _ = voice.hold(true).await;
+        let line = VoiceLine { audio: tts_audio(part), origin: origin.clone(), text: Some(ask.text.clone()), at: TalkUp::Now };
+        let jid = match self.speak(line).await {
+            Ok(j) => j,
+            Err(e) => {
+                clear();
+                let _ = voice.hold(false).await;
+                return Err(e);
+            }
+        };
+        // A cut that landed while the first part was handed over found no line yet.
+        if !matches!(cancel.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)) {
+            self.cut_voice().await;
+            return Err("cut as the line began".into());
+        }
+        tracing::info!(jid, first_audio_ms = ttfa.as_millis() as u64, voice = %ask.voice, lang = %ask.lang, "voice line rendering");
+        let Some(me) = self.self_ref.get().and_then(|w| w.upgrade()) else {
+            // No handle to stream on: the line is the first part alone.
+            clear();
+            let _ = voice.hold(false).await;
+            return Ok((jid, ttfa));
+        };
+        tokio::spawn(async move {
+            let mut broke: Option<String> = None;
+            loop {
+                tokio::select! {
+                    _ = &mut cancel => break,
+                    p = stream.recv() => match p {
+                        Some(Ok(part)) => {
+                            if dump.is_some() {
+                                heard.extend_from_slice(&part.samples);
+                            }
+                            if me.speak_more(tts_audio(part)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Err(e)) => {
+                            broke = Some(e.to_string());
+                            break;
+                        }
+                        None => break,
+                    },
+                }
+            }
+            // Dropping the stream hangs up on gpud: whatever was left is not rendered.
+            drop(stream);
+            let ours = {
+                let mut g = me.voice_stream.lock().unwrap();
+                let ours = g.as_ref().is_some_and(|(i, _)| *i == id);
+                if ours {
+                    *g = None;
+                }
+                ours
+            };
+            if ours {
+                let _ = voice.hold(false).await;
+            }
+            if let Some(e) = broke {
+                me.journal.push(
+                    Instant::now(),
+                    &origin,
+                    "say",
+                    format!("line {jid} broke off: {e}"),
+                    crate::journal::Why::cause("the renderer failed mid-line; the rest was not played"),
+                    None,
+                    me.world_key(),
+                );
+                me.notify_change();
+            }
+            if let Some(dir) = dump {
+                let p = dir.join(format!("voice-line-{jid}.wav"));
+                let wav = crate::voice::pcm_wav(rate, 1, &crate::voice::PcmSamples::F32(heard));
+                if let Err(e) = std::fs::write(&p, wav) {
+                    tracing::warn!(error = %e, path = %p.display(), "voice dump not written");
+                }
+            }
+        });
+        Ok((jid, ttfa))
+    }
+
     /// Append the next chunk of the line being spoken (a streamed line, sentence by
     /// sentence). Refused once the line has ended or been cut, so a late chunk of a
     /// cut line can never start talking again.
@@ -20792,6 +20958,10 @@ impl HypodjHandler {
     /// wherever the rise is, a skip lands on the baseline, and a manual level lands on
     /// his value.
     pub(crate) async fn cut_voice(&self) {
+        // The rendering stops with the voice: no orphan work left on the GPU.
+        if let Some((_, cancel)) = self.voice_stream.lock().unwrap().take() {
+            let _ = cancel.send(());
+        }
         let Some(v) = self.voice.get() else { return };
         if v.state() == crate::voice::VoiceState::Speaking {
             let _ = v.stop().await;
@@ -20979,6 +21149,22 @@ impl HypodjHandler {
                 self.voice_stop().await;
                 MpdResponse::ok()
             }
+            crate::mpd::VoiceCmd::SayText { text, lang, voice, origin } => {
+                let lang = match lang.as_deref().map(str::to_lowercase).as_deref() {
+                    None | Some("auto") => crate::tts::guess_lang(&text).to_string(),
+                    Some(l @ ("en" | "pt")) => l.to_string(),
+                    Some(other) => return ack(ACK_ERROR_ARG, "voice", &format!("lang {other}: en, pt or auto")),
+                };
+                let voice = voice.unwrap_or_else(|| self.voice_cfg().default_voice);
+                let ask = crate::tts::SpeakAsk { text, lang, voice };
+                match self.speak_text(ask, origin.unwrap_or_else(|| "wire".to_string())).await {
+                    Ok((jid, ttfa)) => MpdResponse::pairs()
+                        .pair("jid", jid.to_string())
+                        .pair("first_audio_ms", ttfa.as_millis().to_string())
+                        .build(),
+                    Err(e) => ack(ACK_ERROR_UNKNOWN, "voice", &e),
+                }
+            }
             crate::mpd::VoiceCmd::Say { path, origin, text } => {
                 let p = std::path::PathBuf::from(&path);
                 if !crate::voice::wire_path_ok(&p) {
@@ -20997,6 +21183,11 @@ impl HypodjHandler {
             }
         }
     }
+}
+
+/// One rendered part as a chunk for the voice deck (mono f32).
+fn tts_audio(p: crate::tts::SpeechPart) -> crate::voice::VoiceAudio {
+    crate::voice::VoiceAudio::Pcm { rate: p.rate, channels: 1, samples: crate::voice::PcmSamples::F32(p.samples) }
 }
 
 #[cfg(test)]
@@ -21252,6 +21443,153 @@ mod tests {
         assert!((h.live_gain_db() - pre).abs() < 0.2, "back to where it was: {}", h.live_gain_db());
         assert_eq!(h.state.lock().unwrap().target_volume, 100);
         assert!(h.state.lock().unwrap().voice_duck.is_none());
+    }
+
+    fn rendered(secs: f64) -> crate::tts::SpeechPart {
+        crate::tts::SpeechPart { rate: 1000, samples: vec![0.0; (secs * 1000.0) as usize] }
+    }
+
+    fn ask(text: &str) -> crate::tts::SpeakAsk {
+        crate::tts::SpeakAsk { text: text.into(), lang: "en".into(), voice: "auto".into() }
+    }
+
+    fn says(h: &HypodjHandler) -> Vec<String> {
+        h.journal.views(Instant::now(), &h.world_key()).into_iter().filter(|v| v.act == "say").map(|v| v.did).collect()
+    }
+
+    /// A rendered line starts on its FIRST part (time to first audio is the renderer's),
+    /// stays one line across a renderer slower than speech (the deck is held through
+    /// the gap, the dip stays down), and ends, with the music back, once the last
+    /// part has played.
+    #[tokio::test(start_paused = true)]
+    async fn a_rendered_line_streams_holds_through_gaps_and_ends_after_the_last_part() {
+        let Some((h, _ev)) = voiced(1).await else { return };
+        let ms = Duration::from_millis;
+        let tts = crate::tts::CannedTts::new(vec![
+            (ms(1100), Ok(rendered(1.0))),
+            (ms(500), Ok(rendered(1.0))),
+            // The renderer falls behind: 2 s of nothing after 1.5 s of audio.
+            (ms(2000), Ok(rendered(1.0))),
+        ]);
+        h.set_speech(tts.clone());
+        let pre = h.live_gain_db();
+        let t0 = Instant::now();
+        let (jid, ttfa) = h.speak_text(ask("That was Thomas Vaquie."), "test".into()).await.unwrap();
+        assert_eq!(ttfa, ms(1100), "the reply waits for the first audio and no longer");
+        assert_eq!(t0.elapsed(), ms(1100));
+        assert_eq!(tts.asks.lock().unwrap()[0].text, "That was Thomas Vaquie.");
+        assert_eq!(says(&h), vec!["said \"That was Thomas Vaquie.\"".to_string()]);
+        let _ = jid;
+        // 1.1 s in: part 1 plays; 2.6 s in: part 2 arrived at 1.6 s and plays to 2.6;
+        // the renderer delivers part 3 at 3.6 s. In between, the line is held.
+        pump(100, 25).await;
+        assert!(speaking(&h), "parts 1 and 2 back to back");
+        pump(100, 6).await;
+        assert!(speaking(&h), "drained but the renderer is still working: a pause, not the end");
+        assert!(h.live_gain_db() < pre - 5.0, "the dip holds through the gap");
+        pump(100, 12).await;
+        assert!(!speaking(&h), "the last part played out and the line ended");
+        pump(100, 20).await;
+        assert!((h.live_gain_db() - pre).abs() < 0.2, "the music is back");
+        assert_eq!(tts.finished.load(Ordering::SeqCst), 1);
+        assert_eq!(tts.cancelled.load(Ordering::SeqCst), 0);
+        assert!(h.voice_stream.lock().unwrap().is_none());
+    }
+
+    /// `voice stop`, pause, skip and seek cut the rendering with the voice: the
+    /// renderer sees its stream dropped (gpud then drops the request) and no later
+    /// part ever plays.
+    #[tokio::test(start_paused = true)]
+    async fn a_cut_cancels_the_rendering() {
+        let ms = Duration::from_millis;
+        let gestures: Vec<(&str, MpdCommand)> = vec![
+            ("voice stop", MpdCommand::Voice(crate::mpd::VoiceCmd::Stop)),
+            ("pause", MpdCommand::Pause(Some(true))),
+            ("next", MpdCommand::Next),
+            ("seek", MpdCommand::SeekCur { secs: 30.0, relative: false }),
+        ];
+        for (name, cmd) in gestures {
+            let Some((h, _ev)) = voiced(3).await else { return };
+            let tts = crate::tts::CannedTts::new(vec![
+                (ms(1000), Ok(rendered(1.0))),
+                (ms(800), Ok(rendered(1.0))),
+                (ms(800), Ok(rendered(1.0))),
+            ]);
+            h.set_speech(tts.clone());
+            h.speak_text(ask("A long line."), "test".into()).await.unwrap();
+            pump(100, 5).await;
+            assert!(speaking(&h), "{name}");
+            h.handle(cmd).await;
+            assert!(!speaking(&h), "{name}: cut when the gesture returns");
+            pump(100, 40).await;
+            assert!(!speaking(&h), "{name}: no later part starts the line again");
+            assert_eq!(tts.cancelled.load(Ordering::SeqCst), 1, "{name}: the rendering was cancelled");
+            assert_eq!(tts.finished.load(Ordering::SeqCst), 0, "{name}");
+            assert!(h.voice_stream.lock().unwrap().is_none(), "{name}");
+            assert!(h.state.lock().unwrap().voice_duck.is_none(), "{name}: no dip left owing");
+        }
+    }
+
+    /// A cut while gpud is still rendering the FIRST part: nothing plays, the request
+    /// is cancelled, and the ask answers that it was cut.
+    #[tokio::test(start_paused = true)]
+    async fn a_cut_before_the_first_part_plays_nothing() {
+        let Some((h, _ev)) = voiced(1).await else { return };
+        let tts = crate::tts::CannedTts::new(vec![(Duration::from_secs(2), Ok(rendered(1.0)))]);
+        h.set_speech(tts.clone());
+        let h2 = h.clone();
+        let ask_task = tokio::spawn(async move { h2.speak_text(ask("Hello."), "test".into()).await });
+        pump(100, 5).await;
+        h.voice_stop().await;
+        let r = ask_task.await.unwrap();
+        assert!(r.unwrap_err().contains("cut"));
+        pump(100, 30).await;
+        assert!(!speaking(&h));
+        assert_eq!(tts.cancelled.load(Ordering::SeqCst), 1);
+    }
+
+    /// gpud busy or absent: the reply says so, the journal says so, and nothing is
+    /// played - no fallback voice, no dip.
+    #[tokio::test(start_paused = true)]
+    async fn busy_or_absent_gpud_plays_nothing_and_says_why() {
+        let fails = [
+            crate::tts::TtsError::Busy { retry_after_s: 5, why: "memory PSI 23".into() },
+            crate::tts::TtsError::Unavailable("/run/user/1000/gpud/gpud.sock: No such file".into()),
+        ];
+        for f in fails {
+            let Some((h, _ev)) = voiced(1).await else { return };
+            let tts = crate::tts::CannedTts::new(vec![(Duration::from_millis(300), Err(f.clone()))]);
+            h.set_speech(tts);
+            let pre = h.live_gain_db();
+            let e = h.speak_text(ask("Hello."), "test".into()).await.unwrap_err();
+            assert_eq!(e, f.to_string());
+            assert!(e.starts_with("gpud busy") || e.starts_with("gpud unavailable"), "{e}");
+            assert!(!speaking(&h));
+            pump(100, 10).await;
+            assert!(!speaking(&h), "nothing plays later either");
+            assert_eq!(h.live_gain_db(), pre, "no dip for a line that never came");
+            let j = says(&h);
+            assert_eq!(j.len(), 1);
+            assert!(j[0].starts_with("did not say \"Hello.\": gpud"), "{j:?}");
+            assert!(h.voice_stream.lock().unwrap().is_none(), "the next line may ask");
+        }
+    }
+
+    /// The wire form: `voice say text` reports the first-audio time, and a bad
+    /// language is refused before gpud is asked.
+    #[tokio::test(start_paused = true)]
+    async fn wire_say_text_answers_with_the_first_audio_time() {
+        let Some((h, _ev)) = voiced(1).await else { return };
+        let tts = crate::tts::CannedTts::new(vec![(Duration::from_millis(900), Ok(rendered(1.0)))]);
+        h.set_speech(tts.clone());
+        let cmd = crate::mpd::parse("voice say text \"Boa noite, agora uma coisa lenta.\" origin djc");
+        let MpdResponse::Pairs(p) = h.handle(cmd).await else { panic!("not pairs") };
+        assert!(p.iter().any(|(k, v)| k == "first_audio_ms" && v == "900"), "{p:?}");
+        let a = tts.asks.lock().unwrap()[0].clone();
+        assert_eq!((a.lang.as_str(), a.voice.as_str()), ("pt", "auto"), "auto reads Portuguese");
+        let r = h.handle(crate::mpd::parse("voice say text hi lang fr")).await;
+        assert!(matches!(r, MpdResponse::Ack { .. }), "{r:?}");
+        assert_eq!(tts.asks.lock().unwrap().len(), 1);
     }
 
     /// The cancel matrix: every transport and level gesture, and `voice stop`, cuts a

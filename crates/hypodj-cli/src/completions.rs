@@ -53,6 +53,11 @@ pub const CLI_VERBS: &[VerbSpec] = &[
         help: "measured audio-feature coverage, this track included",
     },
     VerbSpec {
+        word: "say",
+        args: &["stop"],
+        help: "the DJ says a line over the music (rendered by gpud)",
+    },
+    VerbSpec {
         word: "journal",
         args: &[],
         help: "what the daemon did, newest first",

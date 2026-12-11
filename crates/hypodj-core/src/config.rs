@@ -150,6 +150,14 @@ pub struct VoiceConfig {
     /// The voice deck's own gain, dB (0 = unity, never above).
     #[serde(default = "d_voice_gain_db")]
     pub gain_db: f64,
+    /// gpud's socket for `voice say text` (the rendered line). Absent: the
+    /// `$HYPODJ_GPU_SOCKET` the service sets, else `$XDG_RUNTIME_DIR/gpud/gpud.sock`.
+    #[serde(default)]
+    pub gpud_socket: Option<std::path::PathBuf>,
+    /// The voice a text line is spoken in when it names none: a voice of the model
+    /// (`p231` English, `porto-u` Portuguese) or `auto` (by the line's language).
+    #[serde(default = "d_voice_default_voice")]
+    pub default_voice: String,
 }
 
 pub const DEFAULT_VOICE_DUCK_DB: f64 = 10.0;
@@ -168,6 +176,7 @@ fn d_voice_duck_down_s() -> f64 { DEFAULT_VOICE_DUCK_DOWN_SECS }
 fn d_voice_duck_up_s() -> f64 { DEFAULT_VOICE_DUCK_UP_SECS }
 fn d_voice_duck_floor_db() -> f64 { DEFAULT_VOICE_DUCK_FLOOR_DB }
 fn d_voice_gain_db() -> f64 { DEFAULT_VOICE_GAIN_DB }
+fn d_voice_default_voice() -> String { "auto".to_string() }
 
 impl Default for VoiceConfig {
     fn default() -> Self {
@@ -178,6 +187,8 @@ impl Default for VoiceConfig {
             duck_up_secs: DEFAULT_VOICE_DUCK_UP_SECS,
             duck_floor_db: DEFAULT_VOICE_DUCK_FLOOR_DB,
             gain_db: DEFAULT_VOICE_GAIN_DB,
+            gpud_socket: None,
+            default_voice: d_voice_default_voice(),
         }
     }
 }
@@ -199,6 +210,9 @@ impl VoiceConfig {
         let lo = crate::player::SYNTH_FLOOR_DB + 1.0;
         fix(&mut self.duck_floor_db, DEFAULT_VOICE_DUCK_FLOOR_DB, lo, 0.0);
         fix(&mut self.gain_db, DEFAULT_VOICE_GAIN_DB, crate::player::SYNTH_FLOOR_DB, 0.0);
+        if self.default_voice.trim().is_empty() {
+            self.default_voice = d_voice_default_voice();
+        }
     }
 
     /// The level the music dips to from `live_db`, or `None` when there is nothing to
@@ -1642,6 +1656,7 @@ mod voice_config_tests {
                 duck_floor_db: bad,
                 gain_db: bad,
                 enable: true,
+                ..VoiceConfig::default()
             };
             v.normalize();
             assert!((0.0..=VOICE_DUCK_DB_MAX).contains(&v.duck_db), "{v:?}");

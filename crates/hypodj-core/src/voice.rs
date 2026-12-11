@@ -25,6 +25,13 @@
 //! one mpv playlist entry played back to back with `gapless-audio`, so a chunk that
 //! arrives before the previous one ends joins without a seam. In-memory PCM is written
 //! to a private temp WAV the actor deletes when the chunk ends or is cut.
+//!
+//! A line rendered while it plays (`voice say text`, see [`crate::tts`]) can run
+//! dry between chunks when the renderer is about as fast as speech. So such a line
+//! HOLDS the deck ([`VoiceHandle::hold`]): while held, a drained queue is a pause in
+//! the line, not its end, and the deck keeps reading `speaking` (the duck stays
+//! down, the watcher does not release it). Releasing the hold on a drained queue
+//! ends the line; a cut ([`VoiceHandle::stop`]) drops the hold with everything else.
 
 use crate::player::{AudioOut, PlayerError};
 use std::path::{Path, PathBuf};
@@ -137,7 +144,7 @@ pub(crate) fn wav_duration(b: &[u8]) -> Option<Duration> {
 }
 
 /// Encode in-memory PCM as a WAV (16-bit PCM or 32-bit IEEE float).
-pub(crate) fn pcm_wav(rate: u32, channels: u16, samples: &PcmSamples) -> Vec<u8> {
+pub fn pcm_wav(rate: u32, channels: u16, samples: &PcmSamples) -> Vec<u8> {
     let (tag, bits, data): (u16, u16, Vec<u8>) = match samples {
         PcmSamples::S16(v) => (1, 16, v.iter().flat_map(|s| s.to_le_bytes()).collect()),
         PcmSamples::F32(v) => (3, 32, v.iter().flat_map(|s| s.to_le_bytes()).collect()),
@@ -196,8 +203,10 @@ impl Chunk {
 enum VoiceCmd {
     /// Play `chunk` now, or after what is already speaking.
     Say { chunk: Chunk, dur: Option<Duration>, reply: oneshot::Sender<Result<(), PlayerError>> },
-    /// Cut everything at once.
+    /// Cut everything at once (the hold too).
     Stop { reply: oneshot::Sender<Result<(), PlayerError>> },
+    /// Hold the line open across a drained queue (`true`), or let it end (`false`).
+    Hold(bool),
 }
 
 /// The cloneable handle to the voice actor.
@@ -234,6 +243,15 @@ impl VoiceHandle {
         rx.await.map_err(|_| PlayerError::Gone)?
     }
 
+    /// Hold the line open (see the module doc): a drained queue does not end it until
+    /// `hold(false)`. Commands are served in order, so a hold sent before the first
+    /// chunk is in force before that chunk can end.
+    pub async fn hold(&self, on: bool) -> Result<(), PlayerError> {
+        self.tx.send(VoiceCmd::Hold(on)).await.map_err(|_| PlayerError::Gone)?;
+        self.wake();
+        Ok(())
+    }
+
     pub fn state(&self) -> VoiceState {
         *self.state.borrow()
     }
@@ -261,6 +279,8 @@ impl NullVoice {
         tokio::spawn(async move {
             let mut queue: std::collections::VecDeque<(Chunk, Duration)> = Default::default();
             let mut until: Option<tokio::time::Instant> = None;
+            let mut held = false;
+            let mut speaking = false;
             loop {
                 let cmd = match until {
                     Some(at) => tokio::select! {
@@ -270,7 +290,8 @@ impl NullVoice {
                                 c.discard();
                             }
                             until = queue.front().map(|(_, d)| tokio::time::Instant::now() + *d);
-                            if until.is_none() {
+                            if until.is_none() && !held {
+                                speaking = false;
                                 let _ = state_tx.send(VoiceState::Idle);
                             }
                             continue;
@@ -285,6 +306,7 @@ impl NullVoice {
                         queue.push_back((chunk, d));
                         if until.is_none() {
                             until = Some(tokio::time::Instant::now() + d);
+                            speaking = true;
                             let _ = state_tx.send(VoiceState::Speaking);
                         }
                         let _ = reply.send(Ok(()));
@@ -294,8 +316,17 @@ impl NullVoice {
                             c.discard();
                         }
                         until = None;
+                        held = false;
+                        speaking = false;
                         let _ = state_tx.send(VoiceState::Idle);
                         let _ = reply.send(Ok(()));
+                    }
+                    VoiceCmd::Hold(on) => {
+                        held = on;
+                        if !on && until.is_none() && speaking {
+                            speaking = false;
+                            let _ = state_tx.send(VoiceState::Idle);
+                        }
                     }
                 }
             }
@@ -383,6 +414,8 @@ fn voice_actor(
     // reason Eof or Error; a Stop end is only ever OUR cut, whose chunks were already
     // dropped here, so it is ignored (a late one can never end a newer line).
     let mut live: std::collections::VecDeque<Chunk> = Default::default();
+    let mut held = false;
+    let mut speaking = false;
     loop {
         match rx.try_recv() {
             Ok(VoiceCmd::Say { chunk, reply, .. }) => {
@@ -393,6 +426,7 @@ fn voice_actor(
                 match r {
                     Ok(()) => {
                         live.push_back(chunk);
+                        speaking = true;
                         let _ = state_tx.send(VoiceState::Speaking);
                         let _ = reply.send(Ok(()));
                     }
@@ -410,8 +444,18 @@ fn voice_actor(
                 for c in live.drain(..) {
                     c.discard();
                 }
+                held = false;
+                speaking = false;
                 let _ = state_tx.send(VoiceState::Idle);
                 let _ = reply.send(r);
+                continue;
+            }
+            Ok(VoiceCmd::Hold(on)) => {
+                held = on;
+                if !on && live.is_empty() && speaking {
+                    speaking = false;
+                    let _ = state_tx.send(VoiceState::Idle);
+                }
                 continue;
             }
             Err(mpsc::error::TryRecvError::Disconnected) => break,
@@ -424,7 +468,8 @@ fn voice_actor(
                 if let Some(c) = live.pop_front() {
                     c.discard();
                 }
-                if live.is_empty() {
+                if live.is_empty() && !held {
+                    speaking = false;
                     let _ = state_tx.send(VoiceState::Idle);
                 }
             }
@@ -488,6 +533,31 @@ mod tests {
         assert_eq!(v.state(), VoiceState::Idle);
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(v.state(), VoiceState::Idle, "a cut line never comes back");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_line_survives_a_drained_queue_and_ends_on_release() {
+        let v = NullVoice::spawn();
+        let one = || VoiceAudio::Pcm { rate: 1000, channels: 1, samples: PcmSamples::S16(vec![0; 1000]) };
+        v.hold(true).await.unwrap();
+        v.say(one()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(v.state(), VoiceState::Speaking, "drained but held: a pause in the line");
+        v.say(one()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(v.state(), VoiceState::Speaking);
+        v.hold(false).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(v.state(), VoiceState::Idle, "released on a drained queue: the line ends");
+        // A cut drops the hold with everything else.
+        v.hold(true).await.unwrap();
+        v.say(one()).await.unwrap();
+        v.stop().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(v.state(), VoiceState::Idle);
+        v.say(one()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(v.state(), VoiceState::Idle, "the next line is not held by the cut one");
     }
 
     #[test]

@@ -161,6 +161,15 @@ async fn main() -> anyhow::Result<()> {
     if cfg.voice.enable {
         let voice = hypodj_core::voice::MpvVoice::spawn(&audio, cfg.voice.gain_db);
         handler.set_voice(voice, cfg.voice.clone());
+        // Text lines are rendered by gpud. Resolved once; a socket that is absent now
+        // is answered per line ("gpud unavailable"), never with another voice.
+        match hypodj_core::tts::GpudTts::resolve_socket(cfg.voice.gpud_socket.as_deref()) {
+            Some(sock) => {
+                tracing::info!(socket = %sock.display(), "voice lines render with gpud");
+                handler.set_speech(std::sync::Arc::new(hypodj_core::tts::GpudTts::new(sock)));
+            }
+            None => tracing::warn!("no gpud socket can be resolved; `voice say text` will refuse"),
+        }
     }
     handler.set_continuation_station(cfg.continuation.station.clone());
     // End-of-queue continuation MODE (radio | autofill) + the autofill refill count.

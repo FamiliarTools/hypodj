@@ -795,16 +795,42 @@ pub enum VoiceCmd {
     /// Speak the audio file at `path` over the music, recorded under `origin` (the
     /// wire's own word when absent) with `text` as what was said, when known.
     Say { path: String, origin: Option<String>, text: Option<String> },
+    /// Render `text` with gpud and speak it as it renders (`voice say text <t>
+    /// [lang en|pt|auto] [voice <id>] [origin <o>]`).
+    SayText { text: String, lang: Option<String>, voice: Option<String>, origin: Option<String> },
     /// Cut the voice now.
     Stop,
 }
 
-/// Parse `voice say <path> [origin <o>] [text <t>]` / `voice stop`. The optional
-/// keywords take one (quoted) argument each, in any order.
+/// Parse `voice say <path> [origin <o>] [text <t>]`, `voice say text <t> [lang <l>]
+/// [voice <v>] [origin <o>]` and `voice stop`. A path is absolute, so a first
+/// argument `text` is always the rendered form. The optional keywords take one
+/// (quoted) argument each, in any order.
 fn parse_voice(args: &[String], line: &str) -> MpdCommand {
     match args.first().map(|s| s.to_lowercase()).as_deref() {
         Some("stop") if args.len() == 1 => MpdCommand::Voice(VoiceCmd::Stop),
-        Some("say") if args.len() >= 2 => {
+        Some("say") if args.len() >= 3 && args[1].eq_ignore_ascii_case("text") => {
+            let text = args[2].clone();
+            if text.trim().is_empty() {
+                return MpdCommand::Unsupported(line.to_string());
+            }
+            let (mut lang, mut voice, mut origin) = (None, None, None);
+            let mut rest = args[3..].iter();
+            while let Some(k) = rest.next() {
+                let slot = match k.to_lowercase().as_str() {
+                    "lang" => &mut lang,
+                    "voice" => &mut voice,
+                    "origin" => &mut origin,
+                    _ => return MpdCommand::Unsupported(line.to_string()),
+                };
+                match rest.next() {
+                    Some(v) if slot.is_none() && !v.is_empty() => *slot = Some(v.clone()),
+                    _ => return MpdCommand::Unsupported(line.to_string()),
+                }
+            }
+            MpdCommand::Voice(VoiceCmd::SayText { text, lang, voice, origin })
+        }
+        Some("say") if args.len() >= 2 && !args[1].eq_ignore_ascii_case("text") => {
             let path = args[1].clone();
             let (mut origin, mut text) = (None, None);
             let mut rest = args[2..].iter();
@@ -2721,6 +2747,22 @@ mod parse_tests {
             say("voice say \"/tmp/a b.wav\" text \"good evening\" origin mcp:s1"),
             VoiceCmd::Say { path: "/tmp/a b.wav".into(), origin: Some("mcp:s1".into()), text: Some("good evening".into()) }
         );
+        assert_eq!(
+            say("voice say text \"That was it.\" lang pt voice porto-u origin djc"),
+            VoiceCmd::SayText {
+                text: "That was it.".into(),
+                lang: Some("pt".into()),
+                voice: Some("porto-u".into()),
+                origin: Some("djc".into())
+            }
+        );
+        assert_eq!(
+            say("voice say text hello"),
+            VoiceCmd::SayText { text: "hello".into(), lang: None, voice: None, origin: None }
+        );
+        for bad in ["voice say text", "voice say text \"\"", "voice say text hi lang", "voice say text hi mood x", "voice say text hi lang en lang pt"] {
+            assert!(matches!(parse(bad), MpdCommand::Unsupported(_)), "{bad}");
+        }
         for bad in ["voice", "voice say", "voice stop now", "voice say /a.wav text", "voice say /a.wav mood x", "voice say /a.wav text a text b"] {
             assert!(matches!(parse(bad), MpdCommand::Unsupported(_)), "{bad}");
         }

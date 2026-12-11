@@ -70,6 +70,9 @@ USAGE:
                           reconcile now / suspend bulk mirroring / resume it
   djc store albums        what plays offline right now, by album
   djc store play <name>   play a held album (works with the server unreachable)
+  djc say <line> [--lang en|pt|auto] [--voice <id>]
+                          the DJ says <line> over the music (rendered by gpud;
+                           \"djc say stop\" cuts it). Nothing plays if gpud cannot
   djc journal             what the daemon did, newest first - each line is the
                            daemon's OWN words for what happened, not a guess
   djc undo                retract the newest thing that can still be retracted
@@ -370,6 +373,20 @@ fn run(raw: Vec<String>) -> Result<(), MpdError> {
         return Ok(());
     }
 
+    // `say` is intercepted BEFORE route() for the same reason: route knows no such
+    // verb, and a line meant to be SPOKEN must never be read as a request.
+    if parsed.words.first().is_some_and(|w| w == "say") {
+        let env = Env {
+            get: &|k| std::env::var(k).ok(),
+        };
+        let (host, port) = config::resolve(parsed.host, parsed.port, &env);
+        let mut conn = MpdConn::connect(&host, port)?;
+        if !say(&mut conn, &parsed.words[1..])? {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     // `journal` / `undo` are intercepted BEFORE route() for the fourth time and the
     // same stated reason: route knows neither verb, so both would be handed to the
     // NL translator, which has no journal action - and "undo" is the last phrase
@@ -565,6 +582,60 @@ fn run_verb(conn: &mut MpdConn, line: &str) -> Result<(), MpdError> {
         println!("{spoken}");
     }
     print_card(conn)
+}
+
+/// The `voice` line `djc say` sends, or `None` for a usage error. `stop` alone cuts
+/// the voice; otherwise the words are the line, with `--lang` / `--voice` taken out.
+fn say_line(words: &[String]) -> Option<String> {
+    if words.len() == 1 && words[0] == "stop" {
+        return Some("voice stop".to_string());
+    }
+    let (mut lang, mut voice, mut said) = (None, None, Vec::new());
+    let mut it = words.iter();
+    while let Some(w) = it.next() {
+        match w.as_str() {
+            "--lang" => lang = Some(it.next()?.clone()),
+            "--voice" => voice = Some(it.next()?.clone()),
+            _ => said.push(w.as_str()),
+        }
+    }
+    let text = said.join(" ");
+    if text.trim().is_empty() {
+        return None;
+    }
+    let mut line = format!("voice say text {} origin djc", nl::quote_arg(&text));
+    if let Some(l) = lang {
+        line.push_str(&format!(" lang {}", nl::quote_arg(&l)));
+    }
+    if let Some(v) = voice {
+        line.push_str(&format!(" voice {}", nl::quote_arg(&v)));
+    }
+    Some(line)
+}
+
+/// `djc say <line>`: the DJ speaks it. The daemon answers once the first audio plays
+/// (or with why nothing will), so the wait is sized for a model that must load.
+fn say(conn: &mut MpdConn, words: &[String]) -> Result<bool, MpdError> {
+    let Some(line) = say_line(words) else {
+        println!("usage: djc say <line> [--lang en|pt|auto] [--voice <id>] | djc say stop");
+        return Ok(false);
+    };
+    let _ = conn.set_read_timeout(Some(std::time::Duration::from_secs(45)));
+    match conn.command(&line) {
+        Ok(pairs) => {
+            let get = |k: &str| pairs.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.clone());
+            match get("first_audio_ms") {
+                Some(ms) => println!("speaking (first audio after {ms} ms)"),
+                None => println!("voice cut"),
+            }
+            Ok(true)
+        }
+        Err(MpdError::Ack(msg)) => {
+            println!("{}", render::render_refusal(&format!("not said: {msg}"), stdout_ansi()));
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// `djc remove`: the daemon resolves the playing song to its library FILE first
@@ -823,6 +894,22 @@ fn is_why_verb(words: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn say_builds_the_voice_line() {
+        let w = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        assert_eq!(say_line(&w("stop")).as_deref(), Some("voice stop"));
+        assert_eq!(
+            say_line(&w("Keeping it slow, for a while.")).as_deref(),
+            Some("voice say text \"Keeping it slow, for a while.\" origin djc")
+        );
+        assert_eq!(
+            say_line(&w("Boa noite. --lang pt --voice porto-u")).as_deref(),
+            Some("voice say text \"Boa noite.\" origin djc lang \"pt\" voice \"porto-u\"")
+        );
+        assert_eq!(say_line(&w("--lang")), None);
+        assert_eq!(say_line(&[]), None);
+    }
 
     #[test]
     fn a_leading_nl_marks_the_rest_as_natural_language() {

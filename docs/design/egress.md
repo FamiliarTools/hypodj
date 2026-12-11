@@ -48,7 +48,9 @@ source scan can (see "What the guard enforces" below), and the live proof
 `hypodj-nl`'s `llm-llama` backend runs a GGUF file in process (`HYPODJ_NL_MODEL` is
 a file path, never a URL). `llm-gpud` talks to the local GPU daemon over a Unix socket
 (`HYPODJ_GPU_SOCKET` or `$XDG_RUNTIME_DIR`); a Unix socket cannot reach another
-host. `HYPODJ_NL_TRANSLATOR` only pins which of the local paths (or `claude`) a
+host. The DJ voice's spoken lines (`voice say text`, `crates/hypodj-core/src/tts.rs`)
+are rendered by the same local GPU daemon over the same kind of Unix socket
+(`[voice].gpud_socket`, else the same variables). `HYPODJ_NL_TRANSLATOR` only pins which of the local paths (or `claude`) a
 client prefers. All three are local.
 
 ### The Claude Code feature stays compiled

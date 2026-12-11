@@ -58,4 +58,5 @@ pub mod tape;
 pub mod taste;
 pub mod timer;
 pub mod viz;
+pub mod tts;
 pub mod voice;
