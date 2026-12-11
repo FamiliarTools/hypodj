@@ -18783,8 +18783,18 @@ impl HypodjHandler {
                         if let Some(pairs) = cached {
                             return MpdResponse::Pairs(pairs);
                         }
-                        match self.client.album_list(list_type, Some(100), None).await {
+                        // Newest leaves out what the weekly exploration brought in
+                        // (fetching enough extra to still fill the page); an absent
+                        // or unreachable playlist excludes nothing.
+                        let excluded = if name == "newest" {
+                            crate::shelves::explore_album_ids(self.explore_playlist().await.as_deref())
+                        } else {
+                            Default::default()
+                        };
+                        let size = crate::shelves::newest_fetch_size(100, &excluded);
+                        match self.client.album_list(list_type, Some(size as i32), None).await {
                             Ok(albums) => {
+                                let albums = crate::shelves::newest_without_explore(albums, &excluded, 100);
                                 let mut pairs = Vec::new();
                                 for al in &albums {
                                     pairs.push((
