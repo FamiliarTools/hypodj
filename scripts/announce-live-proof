@@ -1,0 +1,240 @@
+#!/usr/bin/env nix-shell
+#! nix-shell -i bash -p bash coreutils gnugrep gawk iproute2 util-linux python3
+# LIVE, SILENT proof of announce-then-act, unit 1 (the daemon desk and its wire
+# commands, docs/design/announce-then-act.md), driven over the MPD socket by a
+# small client that holds several connections at once:
+#
+#   1. announce: `nl "<request>"` answers the record and arms nothing
+#   2. cancel within the window, from ANOTHER connection: it never acts
+#   3. go from the owner connection: acts at once, journaled
+#   4. a go from a foreign connection is refused (ACK 4) and the countdown
+#      continues; the deadline then acts on its own
+#   5. a listening surface (declared dj-gui) may go; the journal names it
+#   6. a row-targeting announcement goes stale when the queue changes under it
+#   7. `idle announce` wakes another connection when an announcement is made
+#
+# It runs inside a private network namespace with loopback only, under
+# scripts/test-navidrome.sh (a throwaway local server, synthetic library) and
+# scripts/private-keyring (private HOME, XDG dirs and D-Bus). The daemon runs with
+# HYPODJ_AUDIO=null, MPRIS off, the store off, on a non-6600 port, and is killed on
+# exit. No secret is printed.
+#
+#   env -u LD_LIBRARY_PATH nix develop --command scripts/announce-live-proof <target-dir>/debug [outdir]
+set -euo pipefail
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+SELF="$HERE/$(basename "${BASH_SOURCE[0]}")"
+unset DISPLAY WAYLAND_DISPLAY
+
+if [ "${HYPODJ_ANNOUNCE_NETNS:-}" != 1 ]; then
+  BIN=$(cd "${1:?bin dir (target/debug)}" && pwd)
+  OUT=${2:-$(mktemp -d /tmp/hypodj-announce-proof.XXXXXX)}
+  mkdir -p "$OUT"
+  OUT=$(cd "$OUT" && pwd)
+  exec unshare -rn env HYPODJ_ANNOUNCE_NETNS=1 bash -c '
+    ip link set lo up
+    exec "$0" "$@"' "$SELF" "$BIN" "$OUT"
+fi
+
+if [ "${HYPODJ_PRIVATE_KEYRING:-}" != 1 ]; then
+  exec "$HERE/test-navidrome.sh" run --library synthetic -- "$HERE/private-keyring" "$SELF" "$@"
+fi
+
+BIN=$1
+OUT=$2
+: "${TEST_NAVIDROME_URL:?run under test-navidrome.sh run}"
+export HYPODJ_AUDIO=null
+PORT=${HYPODJ_PROOF_PORT:-6741}
+TMP=$(mktemp -d /tmp/hypodj-announce-run.XXXXXX)
+chmod 700 "$TMP"
+DPID=
+cleanup() {
+  if [ -n "$DPID" ]; then
+    kill -TERM "$DPID" 2>/dev/null || true
+    for _ in $(seq 1 40); do kill -0 "$DPID" 2>/dev/null || break; sleep 0.25; done
+    kill -KILL "$DPID" 2>/dev/null || true
+    wait "$DPID" 2>/dev/null || true
+  fi
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+cat >"$TMP/daemon.toml" <<EOF
+[server]
+url = "$TEST_NAVIDROME_URL"
+username = "$TEST_NAVIDROME_USER"
+password_file = "$TEST_NAVIDROME_PASSWORD_FILE"
+client_name = "hypodj-announce-proof"
+
+[mpd]
+bind = "127.0.0.1:$PORT"
+
+[mpris]
+enable = false
+
+[store]
+enable = false
+EOF
+
+RUST_LOG=info "$BIN/hypodj" "$TMP/daemon.toml" >"$OUT/daemon.log" 2>&1 &
+DPID=$!
+
+cat >"$TMP/client.py" <<'PY'
+import socket, sys, time
+
+PORT = int(sys.argv[1])
+FAILS = []
+
+class Conn:
+    def __init__(self, name, kind=None):
+        self.name = name
+        self.s = socket.create_connection(("127.0.0.1", PORT), timeout=60)
+        self.f = self.s.makefile("rb")
+        self.f.readline()  # greeting
+        if kind:
+            self.cmd(f"hypodj_client {kind}")
+
+    def cmd(self, line, show=True):
+        self.s.sendall((line + "\n").encode())
+        pairs, ack = [], None
+        while True:
+            l = self.f.readline().decode().rstrip("\n")
+            if l == "OK":
+                break
+            if l.startswith("ACK"):
+                ack = l
+                break
+            k, _, v = l.partition(": ")
+            pairs.append((k, v))
+        if show:
+            print(f"[{self.name}] > {line}")
+            for k, v in pairs:
+                print(f"[{self.name}]   {k}: {v}")
+            if ack:
+                print(f"[{self.name}]   {ack}")
+        return pairs, ack
+
+def get(pairs, key):
+    return next((v for k, v in pairs if k == key), None)
+
+def check(cond, what):
+    print(("  ok: " if cond else "  FAIL: ") + what)
+    if not cond:
+        FAILS.append(what)
+
+def step(t):
+    print(f"\n== {t}")
+
+def state(c, i):
+    return get(c.cmd(f"nl status {i}", show=False)[0], "nl_state")
+
+def wait_settled(c, i, limit=30):
+    end = time.time() + limit
+    while time.time() < end:
+        s = state(c, i)
+        if s not in ("announced", "acting"):
+            return s
+        time.sleep(0.25)
+    return state(c, i)
+
+for _ in range(160):
+    try:
+        Conn("probe")
+        break
+    except OSError:
+        time.sleep(0.5)
+
+A = Conn("A djc", "djc")
+B = Conn("B djc", "djc")
+H = Conn("H dj-gui", "dj-gui")
+
+step("0. seed the queue from the test library")
+ls, _ = A.cmd("lsinfo albums/all", show=False)
+albums = [v for k, v in ls if k == "directory" and v.startswith("album/")]
+for a in albums[:2]:
+    A.cmd(f'add "{a}"', show=False)
+A.cmd("play 0", show=False)
+n = len([1 for k, _ in A.cmd("playlistinfo", show=False)[0] if k == "file"])
+print(f"queue rows: {n}")
+check(n >= 4, "the queue holds at least four rows")
+
+step("1. announce: nl \"pause\" answers the record and arms nothing")
+p, ack = A.cmd('nl "pause"')
+i1 = get(p, "nl_id")
+check(ack is None and get(p, "nl_state") == "announced", "announced")
+check(get(p, "nl_in_secs") == "5" and get(p, "nl_kind") == "playback", "playback class, 5 s")
+check(get(p, "nl_at", ) is not None and get(p, "nl_token") is None, "absolute time, no old token pair")
+
+step("2. cancel within the window, from ANOTHER connection (B)")
+time.sleep(1)
+p, ack = B.cmd(f"nl cancel {i1}")
+check(get(p, "nl_state") == "cancelled" and get(p, "nl_by") == "cancel", "cancelled by B")
+time.sleep(6)
+check(state(A, i1) == "cancelled", "still cancelled after the deadline passed: it never acted")
+st = A.cmd("status", show=False)[0]
+check(get(st, "state") == "play", "the player is still playing")
+
+step("3. go from the owner connection (A): acts at once")
+p, _ = A.cmd('nl "pause"')
+i3 = get(p, "nl_id")
+p, ack = A.cmd(f"nl go {i3}")
+check(get(p, "nl_state") == "acted" and get(p, "nl_by") == "go", "acted by go")
+check(get(A.cmd("status", show=False)[0], "state") == "pause", "the player paused")
+A.cmd("play", show=False)
+
+step("4. a go from a FOREIGN connection (B, djc) is refused; the countdown continues")
+p, _ = A.cmd('nl "pause"')
+i4 = get(p, "nl_id")
+p, ack = B.cmd(f"nl go {i4}")
+check(ack is not None and ack.startswith("ACK [4@0] {nl} go refused"), "ACK 4, go refused")
+check(state(A, i4) == "announced", "still announced")
+fin = wait_settled(A, i4)
+p, _ = A.cmd(f"nl status {i4}")
+check(fin == "acted" and get(p, "nl_by") == "deadline", "the deadline acted on its own")
+A.cmd("play", show=False)
+
+step("5. a listening surface (H, dj-gui) may go; the journal names it")
+p, _ = A.cmd('nl "pause"')
+i5 = get(p, "nl_id")
+p, _ = H.cmd(f"nl go {i5}")
+check(get(p, "nl_state") == "acted", "acted by the dj-gui go")
+j, _ = A.cmd("journal", show=False)
+gos = [v for k, v in j if k == "jorigin" and v.startswith("go:")]
+print(f"journal go origins: {gos}")
+check("go:dj-gui" in gos and "go:djc" in gos, "both early gos are journaled with their kind")
+A.cmd("play", show=False)
+
+step("6. stale: remove row 3 announced, then the queue changes under it")
+before = [v for k, v in A.cmd("playlistinfo", show=False)[0] if k == "file"]
+p, ack = A.cmd("plan announce trigger immediate action remove pos 3 origin proof:stale")
+i6 = get(p, "nl_id")
+check(get(p, "nl_kind") == "queue", "queue class")
+B.cmd("delete 0")
+fin = wait_settled(A, i6)
+p, _ = A.cmd(f"nl status {i6}")
+after = [v for k, v in A.cmd("playlistinfo", show=False)[0] if k == "file"]
+check(fin == "stale", "stale")
+check(after == before[1:], "only B's delete happened: the row that slid into place 3 is still there")
+
+step("7. idle announce wakes another connection")
+H.s.sendall(b"idle announce\n")
+time.sleep(0.3)
+p, _ = A.cmd('nl "pause"')
+i7 = get(p, "nl_id")
+line = H.f.readline().decode().strip()
+okline = H.f.readline().decode().strip()
+print(f"[H dj-gui] < {line} / {okline}")
+check(line == "changed: announce", "H woke with changed: announce")
+A.cmd(f"nl cancel {i7}", show=False)
+
+print()
+if FAILS:
+    print(f"FAILED: {len(FAILS)}")
+    sys.exit(1)
+print("ALL CHECKS PASSED")
+PY
+set +e
+python3 -I "$TMP/client.py" "$PORT" | tee "$OUT/proof.txt"
+code=${PIPESTATUS[0]}
+set -e
+echo "daemon log: $OUT/daemon.log"
+exit "$code"
