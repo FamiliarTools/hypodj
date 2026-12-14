@@ -66,6 +66,8 @@ use std::path::{Path, PathBuf};
 /// Crates that open network connections on their own. A direct dependency on one
 /// must be in [`DEP_ALLOWED`]; reaching one through `Cargo.lock` must be in
 /// [`REACHES_NET`]; a code reference to one (`name::`) must be in [`ALLOWED`].
+/// HTTP, RPC, mail and ssh clients, and the server, database, message-queue and
+/// FTP crates that open sockets themselves.
 /// `opensubsonic` is an OpenSubsonic HTTP client. D-Bus (`zbus`) is local IPC and is
 /// not listed: it is the session bus, never a host.
 const NET_CRATES: &[&str] = &[
@@ -98,6 +100,19 @@ const NET_CRATES: &[&str] = &[
     "russh",
     "hf-hub",
     "opensubsonic",
+    // Servers, databases, message queues and FTP: they open sockets themselves.
+    "tiny_http",
+    "rouille",
+    "axum",
+    "warp",
+    "actix-web",
+    "redis",
+    "postgres",
+    "tokio-postgres",
+    "mysql",
+    "rumqttc",
+    "async-nats",
+    "suppaftp",
 ];
 
 /// Literal programs that work on this machine only. A literal spawn of anything
@@ -1063,6 +1078,10 @@ fn a_new_network_dependency_or_crate_fails_until_catalogued() {
         "[package]\nname = \"x\"\n[dev-dependencies]\ntokio-tungstenite = \"0.2\"\n",
         "[package]\nname = \"x\"\n[target.'cfg(unix)'.dependencies]\nhyper = \"1\"\n",
         "[workspace.dependencies]\ntonic = \"0.12\"\n",
+        "[package]\nname = \"x\"\n[dependencies]\naxum = \"0.8\"\n",
+        "[package]\nname = \"x\"\n[dependencies]\ntokio-postgres = \"0.7\"\n",
+        "[package]\nname = \"x\"\n[dependencies]\nmq = { package = \"rumqttc\", version = \"0.24\" }\n",
+        "[package]\nname = \"x\"\n[dev-dependencies]\nsuppaftp = \"6\"\n",
     ] {
         assert_eq!(dep_problems(&m(t), &[]).len(), 1, "{t}");
     }
@@ -1075,6 +1094,24 @@ fn a_new_network_dependency_or_crate_fails_until_catalogued() {
         [[package]]\nname = \"z\"\nversion = \"0.1.0\"\n";
     let members: BTreeSet<String> = ["x", "z"].iter().map(|s| s.to_string()).collect();
     assert_eq!(reaching(lock, &members), ["x".to_string()].into_iter().collect());
+    // A server or database crate reached through another dependency is seen too.
+    let lock = "version = 4\n\
+        [[package]]\nname = \"x\"\nversion = \"0.1.0\"\ndependencies = [\"y\"]\n\
+        [[package]]\nname = \"y\"\nversion = \"0.1.0\"\ndependencies = [\"redis 0.27.0\"]\n\
+        [[package]]\nname = \"redis\"\nversion = \"0.27.0\"\n\
+        [[package]]\nname = \"z\"\nversion = \"0.1.0\"\n";
+    assert_eq!(reaching(lock, &members), ["x".to_string()].into_iter().collect());
+    // And a code reference to one, under its crate ident.
+    for (t, k) in [
+        ("fn f() { let _ = actix_web::HttpServer::new(app); }", "uses actix-web"),
+        ("fn f() { tiny_http::Server::http(a); }", "uses tiny_http"),
+        ("async fn f() { async_nats::connect(u).await; }", "uses async-nats"),
+    ] {
+        assert_eq!(keys(t).get(k), Some(&1), "{t}");
+    }
+    // `tokio_postgres::` is one reference to tokio-postgres, not also one to postgres.
+    let k = keys("async fn f() { tokio_postgres::connect(c, t).await; }");
+    assert_eq!((k.get("uses tokio-postgres"), k.get("uses postgres")), (Some(&1), None));
 }
 
 #[test]
