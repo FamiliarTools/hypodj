@@ -259,6 +259,12 @@ pub enum MpdCommand {
     /// for confirmation; confirm arms it via the P2 registry; cancel drops the
     /// token. NOT a standard MPD command; a hypodj extension. See [`NlCmd`].
     Nl(NlCmd),
+    /// `hypodj_client <kind>` - the connection declares what it is (djc, dj-gui,
+    /// djg, djq, dj-mcp, unknown). Answered by the serve loop, which holds it for
+    /// the connection's life; it decides whose `nl go` counts. A CONVENTION, not a
+    /// security boundary: any client can claim any kind. NOT a standard MPD
+    /// command; a hypodj extension.
+    ClientKind(String),
 
     /// `sleep [<dur>|off|cancel]` - the convenience sleep timer (a P2 plan
     /// BUILDER). NOT a standard MPD command; a hypodj extension. See [`SleepCmd`].
@@ -939,31 +945,40 @@ pub enum PlanCmd {
     /// asked for it in these words, read by `<who>` (a client-side translator the
     /// daemon never saw). Recorded as the client's CLAIM, never as witnessed.
     AddAsked { raw: RawPlan, asked: String, via: String },
+    /// `plan announce <dsl> [asked <text> via <who>]` - put the plan on the
+    /// announcement desk instead of running it: it acts at its deadline unless
+    /// someone cancels. `who` is stamped by the serve loop (see [`stamp_caller`]).
+    Announce { raw: RawPlan, asked: Option<(String, String)>, who: crate::announce::Caller },
     List,
     Cancel(PlanId),
     Replace(PlanId, RawPlan),
 }
 
-/// A parsed `nl` subcommand (the P3 natural-language surface). See [`parse_nl`].
+/// A parsed `nl` subcommand (the P3 natural-language surface, announce then
+/// act: `docs/design/announce-then-act.md`). See [`parse_nl`].
 ///
-/// `owner` is the per-connection identity: the confirm/cancel of a pending
-/// translation is scoped to the SAME connection that translated it, so one client
-/// can never arm another client's echoed-but-unconfirmed plan. It is stamped by
-/// the serve loop via [`stamp_nl_owner`] AFTER parsing (the wire text carries no
-/// owner); the parser leaves it 0.
+/// `who` is the per-connection caller (owner key + declared client kind), stamped
+/// by the serve loop via [`stamp_caller`] AFTER parsing (the wire text carries
+/// neither); the parser leaves it default.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NlCmd {
-    /// `nl "<request>"` - translate + echo (does NOT arm).
-    Translate { req: String, owner: u64 },
-    /// `nl confirm <token>` - arm the echoed plan(s) via the P2 registry.
-    Confirm { token: String, owner: u64 },
-    /// `nl cancel <token>` - drop a pending token.
-    Cancel { token: String, owner: u64 },
+    /// `nl "<request>"` - translate and announce (acts at the deadline).
+    Translate { req: String, who: crate::announce::Caller },
+    /// `nl go <id>` - act now; counts only from the announcer or a listening
+    /// surface. `nl confirm <id>` is its one-release alias (`alias = true`).
+    Go { id: String, who: crate::announce::Caller, alias: bool },
+    /// `nl cancel <id>`, or `nl cancel` alone for every live announcement. Open
+    /// to every connection.
+    Cancel { id: Option<String>, who: crate::announce::Caller },
+    /// `nl later <id> <secs>` - lengthen the countdown. Open to every connection.
+    Later { id: String, secs: u64, who: crate::announce::Caller },
+    /// `nl status [<id>]` - one record, or every live and recently settled one.
+    Status { id: Option<String> },
 }
 
-/// True when `s` has the shape of a minted `nl` token (`nl-<hex>`). Only a
-/// token-shaped single argument turns `nl confirm|cancel <x>` into the keyword
-/// subcommand; free text ("nl confirm the good vibes only") is a translate.
+/// True when `s` has the shape of a minted announcement id (`nl-<hex>`). Only an
+/// id-shaped argument turns `nl go|confirm|cancel|later|status <x>` into the
+/// keyword subcommand; free text ("nl cancel the good vibes only") is a translate.
 fn is_nl_token(s: &str) -> bool {
     match s.strip_prefix("nl-") {
         Some(rest) => !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -971,39 +986,57 @@ fn is_nl_token(s: &str) -> bool {
     }
 }
 
-/// Stamp the per-connection owner onto a parsed `nl` command. A no-op for any
-/// non-`nl` command. Called once by the serve loop after [`parse`].
-pub fn stamp_nl_owner(cmd: &mut MpdCommand, owner_key: u64) {
-    if let MpdCommand::Nl(nl) = cmd {
-        match nl {
-            NlCmd::Translate { owner, .. }
-            | NlCmd::Confirm { owner, .. }
-            | NlCmd::Cancel { owner, .. } => *owner = owner_key,
-        }
+/// Stamp the per-connection caller onto a parsed `nl` or `plan announce`
+/// command. A no-op for any other command. Called once by the serve loop after
+/// [`parse`].
+pub fn stamp_caller(cmd: &mut MpdCommand, caller: crate::announce::Caller) {
+    match cmd {
+        MpdCommand::Nl(
+            NlCmd::Translate { who, .. }
+            | NlCmd::Go { who, .. }
+            | NlCmd::Cancel { who, .. }
+            | NlCmd::Later { who, .. },
+        ) => *who = caller,
+        MpdCommand::Plan(PlanCmd::Announce { who, .. }) => *who = caller,
+        _ => {}
     }
 }
 
-/// Parse an `nl` request. `nl confirm <token>` / `nl cancel <token>` are the two
-/// keyword forms, recognized ONLY when the shape matches exactly: the verb plus a
-/// single token-shaped argument (`nl-<hex>`). Anything else - including
-/// "nl confirm the good vibes only" - is a translate request (the joined argument
-/// text). An empty request is [`MpdCommand::Unsupported`] (fail loud, never a
-/// panic), matching [`parse_plan`]. `owner` is left 0 here; the serve loop stamps
-/// the real per-connection key via [`stamp_nl_owner`].
+/// Parse an `nl` request. The keyword forms are recognized ONLY when the shape
+/// matches exactly: `go|confirm|cancel|status <id>` with one id-shaped argument
+/// (`nl-<hex>`), `later <id> <secs>`, and `cancel` / `status` alone. Anything else,
+/// including "nl cancel the good vibes only", is a translate request (the joined
+/// argument text). An empty request is [`MpdCommand::Unsupported`] (fail loud,
+/// never a panic), matching [`parse_plan`]. The caller is stamped by the serve
+/// loop via [`stamp_caller`].
 fn parse_nl(args: &[String], line: &str) -> MpdCommand {
     if args.is_empty() {
         return MpdCommand::Unsupported(line.to_string());
     }
-    let keyword_form = |kw: &str| {
-        args.len() == 2 && args[0].eq_ignore_ascii_case(kw) && is_nl_token(&args[1])
-    };
-    if keyword_form("confirm") {
-        return MpdCommand::Nl(NlCmd::Confirm { token: args[1].clone(), owner: 0 });
+    let who = crate::announce::Caller::default();
+    let kw = |k: &str| args[0].eq_ignore_ascii_case(k);
+    let id_form = |k: &str| args.len() == 2 && kw(k) && is_nl_token(&args[1]);
+    if id_form("go") || id_form("confirm") {
+        return MpdCommand::Nl(NlCmd::Go { id: args[1].clone(), who, alias: kw("confirm") });
     }
-    if keyword_form("cancel") {
-        return MpdCommand::Nl(NlCmd::Cancel { token: args[1].clone(), owner: 0 });
+    if id_form("cancel") {
+        return MpdCommand::Nl(NlCmd::Cancel { id: Some(args[1].clone()), who });
     }
-    MpdCommand::Nl(NlCmd::Translate { req: args.join(" "), owner: 0 })
+    if id_form("status") {
+        return MpdCommand::Nl(NlCmd::Status { id: Some(args[1].clone()) });
+    }
+    if args.len() == 1 && kw("cancel") {
+        return MpdCommand::Nl(NlCmd::Cancel { id: None, who });
+    }
+    if args.len() == 1 && kw("status") {
+        return MpdCommand::Nl(NlCmd::Status { id: None });
+    }
+    if args.len() == 3 && kw("later") && is_nl_token(&args[1]) {
+        if let Ok(secs) = args[2].parse::<u64>() {
+            return MpdCommand::Nl(NlCmd::Later { id: args[1].clone(), secs, who });
+        }
+    }
+    MpdCommand::Nl(NlCmd::Translate { req: args.join(" "), who })
 }
 
 /// Parse a `plan` request into a [`PlanCmd`]. Grammar (a small keyword DSL that
@@ -1034,7 +1067,8 @@ fn parse_plan(args: &[String], line: &str) -> MpdCommand {
             Some(n) => MpdCommand::Plan(PlanCmd::Cancel(PlanId(n))),
             None => unsupported(),
         },
-        Some("add") => {
+        Some(verb @ ("add" | "announce")) => {
+            let announce = verb == "announce";
             // The claimed-ask tail is matched ONLY as the exact last four tokens
             // (`asked <text> via <who>`), so an action whose own words happen to
             // include "asked" can never be misread as one.
@@ -1042,8 +1076,14 @@ fn parse_plan(args: &[String], line: &str) -> MpdCommand {
             let q = &quoted[1..];
             let n = body.len();
             let tail = n >= 4 && kw(n - 3, "asked") && kw(n - 1, "via");
+            let who = crate::announce::Caller::default();
             if tail {
                 match parse_raw_plan(&body[..n - 4], &q[..n - 4]) {
+                    Some(raw) if announce => MpdCommand::Plan(PlanCmd::Announce {
+                        raw,
+                        asked: Some((body[n - 3].clone(), body[n - 1].clone())),
+                        who,
+                    }),
                     Some(raw) => MpdCommand::Plan(PlanCmd::AddAsked {
                         raw,
                         asked: body[n - 3].clone(),
@@ -1053,6 +1093,7 @@ fn parse_plan(args: &[String], line: &str) -> MpdCommand {
                 }
             } else {
                 match parse_raw_plan(body, q) {
+                    Some(raw) if announce => MpdCommand::Plan(PlanCmd::Announce { raw, asked: None, who }),
                     Some(r) => MpdCommand::Plan(PlanCmd::Add(r)),
                     None => unsupported(),
                 }
@@ -1884,6 +1925,7 @@ pub fn parse(line: &str) -> MpdCommand {
         "undo" => MpdCommand::Undo(arg(0)),
         "why" => MpdCommand::Why(arg(0)),
         "nl" => parse_nl(&args, line),
+        "hypodj_client" if args.len() == 1 => MpdCommand::ClientKind(args[0].clone()),
         "sleep" => parse_sleep(&args, line),
         "voice" => parse_voice(&args, line),
         "winddown" => parse_winddown(&args, line),
@@ -3261,6 +3303,22 @@ pub(crate) fn write_response(buf: &mut Vec<u8>, resp: &MpdResponse, list_ok: boo
 
 /// Drive one client connection: greeting, then a request loop honoring command
 /// lists and idle.
+/// Answer `hypodj_client <kind>` for one connection: a known kind is held for the
+/// connection's life; the same kind again is a no-op; a different kind after a
+/// declaration, or an unknown word, is refused and changes nothing.
+fn declare_kind(caller: &mut crate::announce::Caller, declared: &mut bool, kind: &str) -> MpdResponse {
+    let ack = |message: String| MpdResponse::Ack { code: 2, command: "hypodj_client".into(), message };
+    let Some(k) = crate::announce::ClientKind::parse(kind) else {
+        return ack(format!("unknown client kind {kind:?} (djc, dj-gui, djg, djq, dj-mcp, unknown)"));
+    };
+    if *declared && caller.kind != k {
+        return ack(format!("this connection already declared {}", caller.kind.as_str()));
+    }
+    caller.kind = k;
+    *declared = true;
+    MpdResponse::ok()
+}
+
 async fn serve_conn<H>(sock: tokio::net::TcpStream, handler: Arc<H>) -> anyhow::Result<()>
 where
     H: MpdHandler + 'static,
@@ -3295,6 +3353,11 @@ where
         std::collections::hash_map::RandomState::new()
             .hash_one((seq, std::time::SystemTime::now()))
     };
+
+    // What this connection says it is (`hypodj_client <kind>`), held here for the
+    // connection's life and stamped with the owner key onto every `nl` command.
+    let mut caller = crate::announce::Caller { owner: owner_key, kind: crate::announce::ClientKind::Unknown };
+    let mut declared = false;
 
     let mut line = String::new();
     // A line already read off the wire by the idle branch (a command sent while
@@ -3337,8 +3400,11 @@ where
             let mut ok = true;
             for (idx, c) in cmds.iter().enumerate() {
                 let mut cmd = parse(c);
-                stamp_nl_owner(&mut cmd, owner_key);
-                let resp = handler.handle(cmd).await;
+                stamp_caller(&mut cmd, caller);
+                let resp = match &cmd {
+                    MpdCommand::ClientKind(k) => declare_kind(&mut caller, &mut declared, k),
+                    _ => handler.handle(cmd).await,
+                };
                 if !write_response(&mut buf, &resp, list_ok, idx) {
                     ok = false;
                     break; // MPD aborts the list on first error
@@ -3406,8 +3472,11 @@ where
         }
 
         let mut cmd = cmd;
-        stamp_nl_owner(&mut cmd, owner_key);
-        let resp = handler.handle(cmd).await;
+        stamp_caller(&mut cmd, caller);
+        let resp = match &cmd {
+            MpdCommand::ClientKind(k) => declare_kind(&mut caller, &mut declared, k),
+            _ => handler.handle(cmd).await,
+        };
         let mut buf = Vec::new();
         if write_response(&mut buf, &resp, false, 0) {
             buf.extend_from_slice(b"OK\n");

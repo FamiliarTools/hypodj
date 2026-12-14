@@ -17,6 +17,10 @@ pub struct Config {
     /// with no `[fade]` block still yields a fully startle-safe primitive.
     #[serde(default)]
     pub fade: FadeConfig,
+    /// How long an announcement counts down before the daemon acts, per class
+    /// (`docs/design/announce-then-act.md` section 3). Optional; normalized TOTAL.
+    #[serde(default)]
+    pub announce: AnnounceConfig,
     /// Smooth-restart (resume) tunables. Optional; when the state dir cannot be
     /// resolved (neither this section's `state_dir` nor `$STATE_DIRECTORY` set),
     /// resume is disabled and the daemon simply cold-starts.
@@ -1530,6 +1534,7 @@ impl Config {
             .map_err(|why| ConfigError::Password(path.display().to_string(), why))?;
         let mut cfg: Config = toml::Value::Table(table).try_into()?;
         cfg.fade.normalize();
+        cfg.announce.normalize();
         cfg.recognize.normalize();
         cfg.store.normalize();
         cfg.heard.normalize();
@@ -1550,6 +1555,7 @@ impl Config {
     pub fn from_str(raw: &str) -> Result<Self, ConfigError> {
         let mut cfg: Config = toml::from_str(raw)?;
         cfg.fade.normalize();
+        cfg.announce.normalize();
         cfg.recognize.normalize();
         cfg.store.normalize();
         cfg.heard.normalize();
@@ -2448,5 +2454,122 @@ logo = "relative/d.png"
         )
         .unwrap();
         assert_eq!(cfg.mpd.bind, "127.0.0.1:7000");
+    }
+}
+
+/// The `[announce]` section: the countdown each class of announced act runs before
+/// the daemon carries it out. Seconds, per class; every value is clamped into
+/// [`crate::announce::ANNOUNCE_MIN`, `crate::announce::ANNOUNCE_MAX`] by
+/// [`AnnounceConfig::normalize`], so a cancel is always humanly possible.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AnnounceConfig {
+    #[serde(default = "d_announce_playback")]
+    pub playback_secs: f64,
+    #[serde(default = "d_announce_queue")]
+    pub queue_secs: f64,
+    #[serde(default = "d_announce_timer")]
+    pub timer_secs: f64,
+    #[serde(default = "d_announce_station")]
+    pub station_secs: f64,
+    #[serde(default = "d_announce_library")]
+    pub library_secs: f64,
+}
+
+pub const DEFAULT_ANNOUNCE_PLAYBACK_SECS: f64 = 5.0;
+pub const DEFAULT_ANNOUNCE_QUEUE_SECS: f64 = 5.0;
+pub const DEFAULT_ANNOUNCE_TIMER_SECS: f64 = 5.0;
+pub const DEFAULT_ANNOUNCE_STATION_SECS: f64 = 10.0;
+pub const DEFAULT_ANNOUNCE_LIBRARY_SECS: f64 = 15.0;
+
+fn d_announce_playback() -> f64 { DEFAULT_ANNOUNCE_PLAYBACK_SECS }
+fn d_announce_queue() -> f64 { DEFAULT_ANNOUNCE_QUEUE_SECS }
+fn d_announce_timer() -> f64 { DEFAULT_ANNOUNCE_TIMER_SECS }
+fn d_announce_station() -> f64 { DEFAULT_ANNOUNCE_STATION_SECS }
+fn d_announce_library() -> f64 { DEFAULT_ANNOUNCE_LIBRARY_SECS }
+
+impl Default for AnnounceConfig {
+    fn default() -> Self {
+        Self {
+            playback_secs: DEFAULT_ANNOUNCE_PLAYBACK_SECS,
+            queue_secs: DEFAULT_ANNOUNCE_QUEUE_SECS,
+            timer_secs: DEFAULT_ANNOUNCE_TIMER_SECS,
+            station_secs: DEFAULT_ANNOUNCE_STATION_SECS,
+            library_secs: DEFAULT_ANNOUNCE_LIBRARY_SECS,
+        }
+    }
+}
+
+impl AnnounceConfig {
+    /// TOTAL: a non-finite value takes its default, every value lands in
+    /// `[ANNOUNCE_MIN, ANNOUNCE_MAX]` (constant bounds with min < max, so the clamp
+    /// can never be called with `lo > hi`).
+    pub fn normalize(&mut self) {
+        let lo = crate::announce::ANNOUNCE_MIN.as_secs_f64();
+        let hi = crate::announce::ANNOUNCE_MAX.as_secs_f64();
+        let fix = |v: &mut f64, default: f64| {
+            if !v.is_finite() {
+                tracing::warn!(value = *v, default, "[announce] value is not a number; using the default");
+                *v = default;
+            }
+            *v = v.clamp(lo, hi);
+        };
+        fix(&mut self.playback_secs, DEFAULT_ANNOUNCE_PLAYBACK_SECS);
+        fix(&mut self.queue_secs, DEFAULT_ANNOUNCE_QUEUE_SECS);
+        fix(&mut self.timer_secs, DEFAULT_ANNOUNCE_TIMER_SECS);
+        fix(&mut self.station_secs, DEFAULT_ANNOUNCE_STATION_SECS);
+        fix(&mut self.library_secs, DEFAULT_ANNOUNCE_LIBRARY_SECS);
+    }
+
+    /// The countdown for `kind`, always inside the bounds even on an unnormalized
+    /// config (the duration parse is `try_from_secs_f64`, never a panic).
+    pub fn countdown(&self, kind: crate::announce::Kind) -> std::time::Duration {
+        use crate::announce::{Kind, ANNOUNCE_MAX, ANNOUNCE_MIN};
+        let secs = match kind {
+            Kind::Playback => self.playback_secs,
+            Kind::Queue => self.queue_secs,
+            Kind::Timer => self.timer_secs,
+            Kind::Station => self.station_secs,
+            Kind::Library => self.library_secs,
+        };
+        std::time::Duration::try_from_secs_f64(secs)
+            .unwrap_or(ANNOUNCE_MIN)
+            .clamp(ANNOUNCE_MIN, ANNOUNCE_MAX)
+    }
+}
+
+#[cfg(test)]
+mod announce_config_tests {
+    use super::*;
+    use crate::announce::{Kind, ANNOUNCE_MAX, ANNOUNCE_MIN};
+
+    #[test]
+    fn defaults_are_the_decided_lengths() {
+        let c = AnnounceConfig::default();
+        let s = |k| c.countdown(k).as_secs();
+        assert_eq!((s(Kind::Playback), s(Kind::Queue), s(Kind::Timer), s(Kind::Station), s(Kind::Library)), (5, 5, 5, 10, 15));
+    }
+
+    #[test]
+    fn normalize_is_total() {
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0, 1e12, 2.9, 3.0, 300.0, 300.1] {
+            let mut c = AnnounceConfig { playback_secs: v, queue_secs: v, timer_secs: v, station_secs: v, library_secs: v };
+            let raw = c.clone();
+            for k in [Kind::Playback, Kind::Queue, Kind::Timer, Kind::Station, Kind::Library] {
+                let d = raw.countdown(k);
+                assert!(d >= ANNOUNCE_MIN && d <= ANNOUNCE_MAX, "{v}: {d:?}");
+            }
+            c.normalize();
+            for x in [c.playback_secs, c.queue_secs, c.timer_secs, c.station_secs, c.library_secs] {
+                assert!(x.is_finite() && (3.0..=300.0).contains(&x), "{v} -> {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_absent_section_is_the_default() {
+        let c: AnnounceConfig = toml::from_str("").unwrap();
+        assert_eq!(c.countdown(Kind::Library).as_secs(), 15);
+        let c: AnnounceConfig = toml::from_str("library_secs = 40").unwrap();
+        assert_eq!(c.countdown(Kind::Library).as_secs(), 40);
     }
 }

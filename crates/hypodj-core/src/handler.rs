@@ -2521,7 +2521,12 @@ pub fn effect_mode(word: &str, on: bool) -> String {
 /// ACK message bodies the handler emits verbatim (the part after `}`).
 pub const ACK_WAKE_DURATION: &str = "duration out of range";
 pub const ACK_WAKE_TIME: &str = "bad time";
-pub const ACK_NL_NO_TOKEN: &str = "no such nl token";
+pub const ACK_NL_NO_ANNOUNCEMENT: &str = "no such announcement";
+/// A `go` from a connection that neither announced it nor is a listening surface.
+/// The countdown continues; nothing changed.
+pub const ACK_NL_GO_REFUSED: &str = "go refused: only the connection that announced it or a listening surface (dj-gui, djg, djq) may cut its countdown short; it continues";
+/// A `later` that would not move the deadline later.
+pub const ACK_NL_LATER: &str = "later can only lengthen";
 pub const ACK_NL_STALE: &str = "plan no longer valid";
 pub const ACK_NL_INVALID: &str = "plan invalid";
 pub const ACK_TRANSLATOR_TASK: &str = "translator task failed";
@@ -3341,13 +3346,17 @@ pub struct HypodjHandler {
     /// pattern as [`Self::set_plan_timers`]. Absent -> `nl` ACKs NotAvailable.
     /// hypodj-core stays model-free: only a `dyn Translator` crosses this seam.
     translator: OnceLock<Arc<dyn Translator>>,
-    /// Pending, echoed-but-unconfirmed translations, keyed by a single-use token.
-    /// Stores `Vec<RawPlan>` ONLY (never a translate-time Resolved): `nl confirm`
-    /// RE-VALIDATES + clamps against the CURRENT snapshot. Tokens are single-use +
-    /// TTL-bounded; every access prunes expired entries so the map cannot grow
-    /// unbounded or arm a stale intent. A short std-`Mutex` scope, never across an
-    /// `.await`.
-    nl_pending: Mutex<HashMap<String, PendingNl>>,
+    /// The announcement desk (`docs/design/announce-then-act.md`): every request
+    /// the daemon has announced and will carry out at its deadline unless someone
+    /// says no. Stores raw payloads ONLY (never a translate-time Resolved): the act
+    /// RE-VALIDATES against the CURRENT snapshot. One std mutex inside, never held
+    /// across an `.await`.
+    announce: crate::announce::Desk<Payload>,
+    /// The deadline timer source for announcements: `timer.rs` on the shared
+    /// clock, spawned on first use (it needs the handler's own Arc for its fires).
+    announce_timers: OnceLock<TimerHandle>,
+    /// `[announce]`: the countdown per class. Default when never set.
+    announce_cfg: OnceLock<crate::config::AnnounceConfig>,
     /// Held ACQUIRE verbs (a station add from a pasted URL), keyed by an `nl`
     /// token. Its own registry: only the `nl confirm` wire arm reaches it, never a
     /// plan, the executor or `run_action_outcome` (see [`crate::acquire`]).
@@ -3646,22 +3655,23 @@ pub struct HypodjHandler {
     station_write: tokio::sync::Mutex<()>,
 }
 
-/// One echoed-but-unconfirmed translation. The plans are raw but ALREADY CLAMPED
-/// (so the human echo equals exactly what `nl confirm` arms); `created` bounds the
-/// TTL so a stale intent can never be confirmed. `owner` scopes the confirm/cancel
-/// to the connection that created it (no cross-connection arming).
-struct PendingNl {
-    plans: Vec<RawPlan>,
-    /// His words, verbatim as received: the witnessed ask every plan this token arms
-    /// carries into its journal reason.
-    ask: String,
-    /// The single-instance feature this utterance named, if any. Confirm then arms
-    /// `plans[0]`'s trigger through [`HypodjHandler::nl_arm_feature`] (the server's
-    /// own singleton path) instead of as a client plan.
-    session: Option<crate::nl::NlSession>,
-    created: Instant,
-    source: NlSource,
-    owner: u64,
+/// What one announcement will do when it acts. The plans are raw but ALREADY
+/// CLAMPED (so the announcement says exactly what will run); the act re-validates
+/// them against the CURRENT snapshot. A held library or station verb is fully
+/// resolved at announce time, so the act runs exactly what was announced.
+enum Payload {
+    /// Client or translated plans, armed all or none. `rows` is the queue the plans
+    /// target as it stood at announce time (`playlist_version`, current queue id),
+    /// present only when a plan names queue rows: a queue that moved underneath
+    /// makes the announcement stale rather than act on a neighbour.
+    Plans { plans: Vec<RawPlan>, ask: Option<PlanAsk>, rows: Option<(u64, Option<QueueId>)> },
+    /// The single-instance feature (sleep / wind-down) the words named, armed
+    /// through the server's own singleton path.
+    Feature { session: crate::nl::NlSession, plan: RawPlan, ask: PlanAsk },
+    /// A station add from a pasted URL (`station add` with the resolved stream).
+    Station(crate::acquire::HeldStation),
+    /// A remove or restore through the NAS trash door.
+    Library(crate::mpd::LibraryCmd),
 }
 
 /// Append a [`Why`] to a journal record: `jwhy` is the daemon's own one-line
@@ -3721,6 +3731,64 @@ impl PlanAsk {
     }
 }
 
+/// Every record as wire pairs, `nl_id` first (one record per announcement).
+fn records_reply(recs: &[crate::announce::Record]) -> MpdResponse {
+    let now = Instant::now();
+    recs.iter().fold(MpdResponse::pairs(), |b, r| r.pairs(b, now)).build()
+}
+
+/// Split a pipe-joined echo line (`describe_batch`, the acquire and library
+/// echoes) into the announcement's sentence, its steps and who read the words:
+/// `[n] ` numbering is dropped, `via <who>` becomes `via`, a `NOTE:` clause is
+/// kept in the sentence so it cannot be missed.
+fn split_echo_line(echo: &str) -> (String, Vec<String>, String) {
+    let mut will = Vec::new();
+    let mut notes = Vec::new();
+    let mut via = "rules".to_string();
+    for clause in echo.split(" | ").map(str::trim).filter(|c| !c.is_empty()) {
+        if let Some(v) = clause.strip_prefix("via ") {
+            via = v.to_string();
+        } else if clause.starts_with("NOTE:") {
+            notes.push(clause.to_string());
+        } else {
+            let step = match clause.strip_prefix('[').and_then(|r| r.split_once("] ")) {
+                Some((n, rest)) if n.bytes().all(|b| b.is_ascii_digit()) => rest,
+                _ => clause,
+            };
+            will.push(step.to_string());
+        }
+    }
+    let mut say = will.join(", then ");
+    for n in notes {
+        say.push_str(&format!(" ({n})"));
+    }
+    (say, will, via)
+}
+
+/// The announcement class of one plan: a deferred trigger arms a timer; an
+/// immediate one is playback or queue by its action.
+fn plan_kind(p: &RawPlan) -> crate::announce::Kind {
+    use crate::announce::Kind;
+    if !matches!(p.trigger, RawTrigger::Immediate) {
+        return Kind::Timer;
+    }
+    match p.action {
+        Action::Fade(_)
+        | Action::Stop
+        | Action::Pause
+        | Action::SetVolume(_)
+        | Action::Play { .. }
+        | Action::PlayNow { .. } => Kind::Playback,
+        Action::Wake { .. } => Kind::Timer,
+        _ => Kind::Queue,
+    }
+}
+
+/// Does this plan act on queue rows a moving queue could swap under it?
+fn targets_rows(p: &RawPlan) -> bool {
+    matches!(p.action, Action::Remove { .. } | Action::Move { .. } | Action::Play { .. })
+}
+
 /// The human name of a translator, for a reason's "read by".
 fn nl_source_name(src: NlSource) -> &'static str {
     match src {
@@ -3729,8 +3797,6 @@ fn nl_source_name(src: NlSource) -> &'static str {
     }
 }
 
-/// How long an echoed `nl` token stays confirmable (single-use + TTL-bounded).
-const NL_TOKEN_TTL: Duration = Duration::from_secs(300);
 
 /// How long after a head change or seek [`HypodjHandler::log_audibility`] reads the
 /// deck: past a skip crossfade (1.5 s by default) and its gain lead, so the reading is
@@ -4474,7 +4540,9 @@ impl HypodjHandler {
             plan_timers: OnceLock::new(),
             plan_immediate: OnceLock::new(),
             translator: OnceLock::new(),
-            nl_pending: Mutex::new(HashMap::new()),
+            announce: crate::announce::Desk::default(),
+            announce_timers: OnceLock::new(),
+            announce_cfg: OnceLock::new(),
             acquire: crate::acquire::AcquireDesk::new(),
             library: Mutex::new(None),
             library_door: Mutex::new(None),
@@ -7343,6 +7411,7 @@ impl HypodjHandler {
                     Err(e) => ack(ACK_ERROR_UNKNOWN, "plan", &e.to_string()),
                 }
             }
+            PlanCmd::Announce { raw, asked, who } => self.plan_announce(raw, asked, who.owner),
             PlanCmd::Add(raw) => match self.plan_add_reporting(raw).await {
                 Ok((id, outcome)) => {
                     let mut b = MpdResponse::pairs().pair(PAIR_PLAN_ID, id.0.to_string());
@@ -7713,15 +7782,30 @@ impl HypodjHandler {
     /// short, await-free scopes.
     async fn handle_nl(&self, cmd: NlCmd) -> MpdResponse {
         match cmd {
-            NlCmd::Translate { req, owner } => self.nl_translate(req, owner).await,
-            NlCmd::Confirm { token, owner } => self.nl_confirm(&token, owner).await,
-            NlCmd::Cancel { token, owner } => self.nl_cancel(&token, owner),
+            NlCmd::Translate { req, who } => self.nl_translate(req, who.owner).await,
+            NlCmd::Go { id, who, alias } => {
+                if alias {
+                    tracing::info!(id = %id, "nl confirm is the one-release alias of nl go");
+                }
+                self.nl_go(&id, who).await
+            }
+            NlCmd::Cancel { id: Some(id), .. } => self.nl_cancel(&id),
+            NlCmd::Cancel { id: None, .. } => {
+                let all = self.announce.cancel_all(crate::announce::By::Cancel, None);
+                records_reply(&all)
+            }
+            NlCmd::Later { id, secs, .. } => self.nl_later(&id, secs),
+            NlCmd::Status { id: Some(id) } => match self.announce.get(&id) {
+                Some(r) => records_reply(std::slice::from_ref(&r)),
+                None => ack(ACK_ERROR_NO_EXIST, "nl", ACK_NL_NO_ANNOUNCEMENT),
+            },
+            NlCmd::Status { id: None } => records_reply(&self.announce.list()),
         }
     }
 
-    /// Translate + echo. EMITS + validates (dry-run) + stores under a token; it
-    /// NEVER arms (that is `nl confirm`, which re-validates against the CURRENT
-    /// snapshot).
+    /// Translate + announce. EMITS + validates (dry-run) + puts the request on the
+    /// announcement desk; it acts at the deadline (re-validating against the
+    /// CURRENT snapshot), or earlier on an allowed `nl go`, or never on a cancel.
     async fn nl_translate(&self, req: String, owner: u64) -> MpdResponse {
         // Remove-from-library / restore sentences are held human verbs, read from
         // the RAW request before any translator or model sees it.
@@ -7731,8 +7815,21 @@ impl HypodjHandler {
         // A URL in the sentence is decisive: the acquire parser reads the RAW
         // request and answers before any translator or model sees it.
         let stations = async { self.client.get_internet_radio_stations().await.map_err(|_| ()) };
-        if let Some(resp) = self.acquire.on_translate(&req, owner, || self.mint_nl_token(), stations).await {
-            return resp;
+        match self.acquire.on_translate(&req, stations).await {
+            None => {}
+            Some(Err(resp)) => return resp,
+            Some(Ok((echo, held))) => {
+                let (say, will, via) = split_echo_line(&echo);
+                return self.announce_new(
+                    crate::announce::Kind::Station,
+                    say,
+                    will,
+                    "nl:rules".into(),
+                    via,
+                    owner,
+                    Payload::Station(held),
+                );
+            }
         }
         let translator = match self.translator.get() {
             Some(t) => t.clone(),
@@ -7795,23 +7892,17 @@ impl HypodjHandler {
             if let Err(e) = Self::feature_trigger(plan.trigger.clone()) {
                 return ack(ACK_ERROR_UNKNOWN, "nl", &format!("plan invalid: {e}"));
             }
-            let echo = describe_batch(std::slice::from_ref(&plan), hit.source);
-            let token = self.mint_nl_token();
-            let mut g = self.nl_pending.lock().unwrap();
-            prune_expired_nl(&mut g);
-            g.insert(
-                token.clone(),
-                PendingNl {
-                    plans: vec![plan],
-                    ask: ask_text.clone(),
-                    session: Some(session),
-                    created: Instant::now(),
-                    source: hit.source,
-                    owner,
-                },
+            let (say, will, via) = split_echo_line(&describe_batch(std::slice::from_ref(&plan), hit.source));
+            let ask = PlanAsk { text: ask_text, via: PlanVia::Daemon(nl_source_name(hit.source)) };
+            return self.announce_new(
+                crate::announce::Kind::Timer,
+                say,
+                will,
+                source_tag.to_string(),
+                via,
+                owner,
+                Payload::Feature { session, plan, ask },
             );
-            drop(g);
-            return MpdResponse::pairs().pair("nl_echo", echo).pair("nl_token", token).build();
         }
         let mut plans = Vec::with_capacity(hit.plans.len());
         for raw in hit.plans {
@@ -7822,37 +7913,9 @@ impl HypodjHandler {
             }
             plans.push(clamped);
         }
-        let mut echo = describe_batch(&plans, hit.source);
-        // A removal names its blast radius BEFORE arming: the live count it would
-        // take now (it re-resolves at execute time, so this is a preview, not a
-        // promise - a no-match then is still a clean no-op).
-        for p in &plans {
-            if let Action::Remove { sel } = &p.action {
-                let n = self.preview_selector_count(sel);
-                let rows = if n == 1 { "row" } else { "rows" };
-                echo.push_str(&format!(" | {n} {rows} would go right now"));
-            }
-        }
-        let token = self.mint_nl_token();
-        {
-            let mut g = self.nl_pending.lock().unwrap();
-            prune_expired_nl(&mut g);
-            g.insert(
-                token.clone(),
-                PendingNl {
-                    plans,
-                    ask: ask_text,
-                    session: None,
-                    created: Instant::now(),
-                    source: hit.source,
-                    owner,
-                },
-            );
-        }
-        MpdResponse::pairs()
-            .pair("nl_echo", echo)
-            .pair("nl_token", token)
-            .build()
+        let (say, will, via) = split_echo_line(&describe_batch(&plans, hit.source));
+        let ask = PlanAsk { text: ask_text, via: PlanVia::Daemon(nl_source_name(hit.source)) };
+        self.announce_plans(plans, Some(ask), say, will, source_tag.to_string(), via, owner)
     }
 
     /// Answer a READ-side [`crate::nl::NlQuery`] from live server state. Starred is
@@ -7906,76 +7969,249 @@ impl HypodjHandler {
         MpdResponse::pairs().pair(PAIR_NL_ANSWER, answer).build()
     }
 
-    /// Confirm: pop the (single-use) token and RE-VALIDATE + arm each plan against
-    /// the CURRENT snapshot via `plan_add`. A queue mutation since the echo that
-    /// invalidates a target -> loud ACK (per-plan), nothing stale armed.
-    ///
-    /// Like `plan add`, an Immediate plan runs INLINE and its real execute-time
-    /// outcome comes back as a `result` pair right after its `plan_id`, so a plain-NL
-    /// ask that resolves to nothing reads "added 0 - no matches for X", not "armed".
-    async fn nl_confirm(&self, token: &str, owner: u64) -> MpdResponse {
-        // A held library verb: exactly the remove / restore the echo named.
-        if let Some(held) = self.acquire.take_library(token, owner) {
-            return self.handle_library(held.cmd, "nl").await;
+    /// Set `[announce]` (once; a second call is ignored). Normalized here.
+    pub fn set_announce_config(&self, mut cfg: crate::config::AnnounceConfig) {
+        cfg.normalize();
+        let _ = self.announce_cfg.set(cfg);
+    }
+
+    fn announce_cfg(&self) -> crate::config::AnnounceConfig {
+        self.announce_cfg.get().cloned().unwrap_or_default()
+    }
+
+    /// The announcement timer source, spawned on first use: `timer.rs` over the
+    /// shared clock, with its own lossless fire channel into a small task that
+    /// holds the handler WEAKLY (it never keeps the daemon alive). `None` without
+    /// the handler's own Arc, which every running daemon registers at startup.
+    fn announce_timer(&self) -> Option<TimerHandle> {
+        if let Some(t) = self.announce_timers.get() {
+            return Some(t.clone());
         }
-        // A held acquire verb: the existing `station add`, answered as one `result`.
-        if let Some(held) = self.acquire.take(token, owner) {
-            let resp = self.handle_station(held.station_cmd()).await;
-            return crate::acquire::confirm_reply(&held, resp);
-        }
-        // Pop ONLY when the token exists AND belongs to this connection. A confirm
-        // from a different owner is treated as "no such token" (indistinguishable,
-        // so it leaks nothing about another connection's pending plans).
-        let pending = {
-            let mut g = self.nl_pending.lock().unwrap();
-            prune_expired_nl(&mut g);
-            match g.get(token) {
-                Some(p) if p.owner == owner => g.remove(token),
-                _ => None,
-            }
-        };
-        let pending = match pending {
-            Some(p) => p,
-            None => return ack(ACK_ERROR_NO_EXIST, "nl", ACK_NL_NO_TOKEN),
-        };
-        let ask = PlanAsk { text: pending.ask.clone(), via: PlanVia::Daemon(nl_source_name(pending.source)) };
-        if let (Some(session), Some(plan)) = (pending.session, pending.plans.first()) {
-            return match self.nl_arm_feature(session, plan.trigger.clone()) {
-                Ok(id) => {
-                    self.plan_asks.lock().unwrap().insert(id.0, ask);
-                    MpdResponse::pairs().pair(PAIR_PLAN_ID, id.0.to_string()).build()
+        let weak = self.self_ref.get()?.clone();
+        let (tx, mut rx) = mpsc::unbounded_channel::<crate::event::TimerId>();
+        let timers = crate::timer::spawn_timer_source(crate::clock::TokioClock, tx);
+        if self.announce_timers.set(timers).is_ok() {
+            tokio::spawn(async move {
+                while let Some(tid) = rx.recv().await {
+                    let Some(h) = weak.upgrade() else { break };
+                    // Each act on its own task: a slow station write never holds
+                    // back the next deadline.
+                    tokio::spawn(async move { h.announce_fired(tid).await });
                 }
-                Err(e) => ack(ACK_ERROR_UNKNOWN, "nl", &format!("{ACK_NL_STALE}: {e}")),
-            };
+            });
         }
-        // SAFETY (atomic batch): arm ALL plans or NONE. `plan_add_batch`
-        // pre-validates every plan against ONE current snapshot and only then arms
-        // them; a single invalid plan arms nothing (no partial, inconsistent arm).
-        match self.plan_add_batch_asked(pending.plans, Some(ask)).await {
-            Ok(armed) => {
-                let mut b = MpdResponse::pairs();
-                for (id, outcome) in armed {
-                    b = b.pair(PAIR_PLAN_ID, id.0.to_string());
-                    if let Some(o) = outcome {
-                        b = b.pair(PAIR_RESULT, o.render());
+        self.announce_timers.get().cloned()
+    }
+
+    /// Put an announcement on the desk, arm its deadline, and answer its record.
+    #[allow(clippy::too_many_arguments)]
+    fn announce_new(
+        &self,
+        kind: crate::announce::Kind,
+        say: String,
+        will: Vec<String>,
+        origin: String,
+        via: String,
+        owner: u64,
+        payload: Payload,
+    ) -> MpdResponse {
+        let Some(timers) = self.announce_timer() else {
+            return ack(ACK_ERROR_UNKNOWN, "nl", "announcements need the running daemon");
+        };
+        let countdown = self.announce_cfg().countdown(kind);
+        let rec = crate::announce::Record::new(self.mint_nl_token(), kind, say, will, origin, via, owner, countdown);
+        let armed = timers.arm(rec.deadline);
+        let reply = rec.pairs(MpdResponse::pairs(), Instant::now()).build();
+        self.announce.insert(rec, payload, Some(armed));
+        reply
+    }
+
+    /// Announce already clamped, dry-run validated plans: the class from their
+    /// actions, the blast radius of a removal, and the rows they target.
+    #[allow(clippy::too_many_arguments)]
+    fn announce_plans(
+        &self,
+        plans: Vec<RawPlan>,
+        ask: Option<PlanAsk>,
+        say: String,
+        mut will: Vec<String>,
+        origin: String,
+        via: String,
+        owner: u64,
+    ) -> MpdResponse {
+        // A removal names its blast radius BEFORE it acts: the live count it would
+        // take now (a preview, not a promise; a queue that moves makes it stale).
+        for (i, p) in plans.iter().enumerate() {
+            if let Action::Remove { sel } = &p.action {
+                let n = self.preview_selector_count(sel);
+                let rows = if n == 1 { "row" } else { "rows" };
+                if let Some(w) = will.get_mut(i) {
+                    w.push_str(&format!(" ({n} {rows} would go right now)"));
+                }
+            }
+        }
+        let cfg = self.announce_cfg();
+        let kind = plans
+            .iter()
+            .map(plan_kind)
+            .max_by_key(|k| cfg.countdown(*k))
+            .unwrap_or(crate::announce::Kind::Queue);
+        let rows = plans.iter().any(targets_rows).then(|| {
+            let snap = self.queue_snapshot();
+            (snap.playlist_version, snap.current.map(|c| c.queue_id))
+        });
+        self.announce_new(kind, say, will, origin, via, owner, Payload::Plans { plans, ask, rows })
+    }
+
+    /// The deadline fired. Claim the announcement (unless a cancel or a go got
+    /// there first), then act, unless the machine slept through the countdown.
+    async fn announce_fired(&self, tid: crate::event::TimerId) {
+        let Some((rec, payload)) = self.announce.claim_fired(tid) else { return };
+        if crate::clock::civil_now() > rec.at + crate::announce::SLEPT_GRACE {
+            tracing::warn!(id = %rec.id, "announcement slept through (suspend); not acting");
+            self.announce.settle(
+                &rec.id,
+                crate::announce::State::Stale,
+                Vec::new(),
+                Some("the machine slept through the countdown; nothing was done".into()),
+            );
+            return;
+        }
+        self.announce_act(&rec, payload).await;
+    }
+
+    /// Run a claimed announcement's act through the paths `nl confirm` used, and
+    /// settle it in its one terminal state: `acted`, `stale` (no longer fits the
+    /// current queue; nothing ran) or `refused` (the path said no; nothing ran).
+    async fn announce_act(&self, rec: &crate::announce::Record, payload: Payload) -> crate::announce::Record {
+        use crate::announce::State;
+        let refused_or_result = |resp: MpdResponse| match resp {
+            MpdResponse::Ack { message, .. } => (State::Refused, Vec::new(), Some(message)),
+            MpdResponse::Pairs(p) => {
+                let lines: Vec<String> = p.into_iter().filter(|(k, _)| k == PAIR_RESULT).map(|(_, v)| v).collect();
+                (State::Acted, lines, None)
+            }
+            _ => (State::Acted, Vec::new(), None),
+        };
+        let (state, result, reason) = match payload {
+            Payload::Plans { plans, ask, rows } => {
+                let moved = rows.is_some_and(|(version, current)| {
+                    let snap = self.queue_snapshot();
+                    snap.playlist_version != version || snap.current.map(|c| c.queue_id) != current
+                });
+                if moved {
+                    (State::Stale, Vec::new(), Some(format!("{ACK_NL_STALE}: the queue changed during the countdown")))
+                } else {
+                    match self.plan_add_batch_asked(plans, ask).await {
+                        Ok(armed) => (
+                            State::Acted,
+                            armed
+                                .into_iter()
+                                .map(|(id, o)| o.map(|o| o.render()).unwrap_or_else(|| format!("armed (plan {})", id.0)))
+                                .collect(),
+                            None,
+                        ),
+                        Err(e) => (State::Stale, Vec::new(), Some(format!("{ACK_NL_STALE}: {e}"))),
                     }
                 }
-                b.build()
             }
-            Err(e) => ack(ACK_ERROR_UNKNOWN, "nl", &format!("{ACK_NL_STALE}: {e}")),
+            Payload::Feature { session, plan, ask } => match self.nl_arm_feature(session, plan.trigger.clone()) {
+                Ok(id) => {
+                    self.plan_asks.lock().unwrap().insert(id.0, ask);
+                    (State::Acted, vec![format!("armed (plan {})", id.0)], None)
+                }
+                Err(e) => (State::Stale, Vec::new(), Some(format!("{ACK_NL_STALE}: {e}"))),
+            },
+            Payload::Station(held) => {
+                let resp = self.handle_station(held.station_cmd()).await;
+                refused_or_result(crate::acquire::confirm_reply(&held, resp))
+            }
+            Payload::Library(cmd) => refused_or_result(self.handle_library(cmd, "nl").await),
+        };
+        self.announce.settle(&rec.id, state, result, reason).unwrap_or_else(|| rec.clone())
+    }
+
+    /// `nl go <id>`: cut the countdown short. Counts only from the connection that
+    /// announced it or a listening surface (a declared kind, a convention and not a
+    /// security boundary). A refused go changes nothing; an allowed one is
+    /// journaled with who asked, then acts inline and answers the settled record.
+    async fn nl_go(&self, id: &str, who: crate::announce::Caller) -> MpdResponse {
+        use crate::announce::Claim;
+        match self.announce.claim_go(id, who) {
+            Claim::Unknown => ack(ACK_ERROR_NO_EXIST, "nl", ACK_NL_NO_ANNOUNCEMENT),
+            Claim::NotYours(_) => ack(ACK_ERROR_PERMISSION, "nl", ACK_NL_GO_REFUSED),
+            Claim::Settled(r) => records_reply(std::slice::from_ref(&r)),
+            Claim::Claimed(rec, payload) => {
+                let left = rec.deadline.saturating_duration_since(Instant::now()).as_secs_f64();
+                let asker = if rec.owner == who.owner {
+                    format!("the {} connection that announced it", who.kind.as_str())
+                } else {
+                    format!("the listening surface {}", who.kind.as_str())
+                };
+                self.journal.push(
+                    Instant::now(),
+                    &format!("go:{}", who.kind.as_str()),
+                    "go",
+                    format!("cut short the countdown of {} ({left:.0} s left): {}", rec.id, rec.say),
+                    crate::journal::Why::cause(&format!("{asker} asked to go now; a countdown cut short cannot be put back")),
+                    None,
+                    self.world_key(),
+                );
+                let fin = self.announce_act(&rec, payload).await;
+                records_reply(std::slice::from_ref(&fin))
+            }
         }
     }
 
-    /// Cancel: drop the token (idempotent OK), but ONLY for the owning connection;
-    /// a cancel from another owner is a no-op OK (it never touches the pending map).
-    fn nl_cancel(&self, token: &str, owner: u64) -> MpdResponse {
-        self.acquire.cancel(token, owner);
-        let mut g = self.nl_pending.lock().unwrap();
-        prune_expired_nl(&mut g);
-        if matches!(g.get(token), Some(p) if p.owner == owner) {
-            g.remove(token);
+    /// `nl cancel <id>`: open to every connection. Answers the record: `cancelled`
+    /// when this cancel decided it, else the state that won (`acting` or `acted`
+    /// is "too late").
+    fn nl_cancel(&self, id: &str) -> MpdResponse {
+        use crate::announce::Cancelled;
+        match self.announce.cancel(id) {
+            Cancelled::Now(r) | Cancelled::Settled(r) => records_reply(std::slice::from_ref(&r)),
+            Cancelled::Unknown => ack(ACK_ERROR_NO_EXIST, "nl", ACK_NL_NO_ANNOUNCEMENT),
         }
-        MpdResponse::ok()
+    }
+
+    /// `nl later <id> <secs>`: lengthen to `secs` from now (at most
+    /// `ANNOUNCE_MAX`), only if that is later. Open to every connection.
+    fn nl_later(&self, id: &str, secs: u64) -> MpdResponse {
+        use crate::announce::Later;
+        let span = Duration::from_secs(secs).min(crate::announce::ANNOUNCE_MAX);
+        let timers = self.announce_timer();
+        match self.announce.later(id, Instant::now() + span, |d| timers.map(|t| t.arm(d))) {
+            Later::Moved(r) | Later::Settled(r) => records_reply(std::slice::from_ref(&r)),
+            Later::NotLater(_) => ack(ACK_ERROR_ARG, "nl", ACK_NL_LATER),
+            Later::Unknown => ack(ACK_ERROR_NO_EXIST, "nl", ACK_NL_NO_ANNOUNCEMENT),
+        }
+    }
+
+    /// `plan announce <dsl>`: a client-translated or agent plan, announced like an
+    /// `nl` one. Clamped and dry-run validated now; re-validated when it acts.
+    fn plan_announce(&self, raw: RawPlan, asked: Option<(String, String)>, owner: u64) -> MpdResponse {
+        let bounds = self.plan_bounds();
+        let clamped = clamp_raw(&raw, &bounds);
+        if let Err(e) = validate(&clamped, &self.queue_snapshot(), Instant::now(), crate::clock::civil_now(), &bounds) {
+            return ack(ACK_ERROR_UNKNOWN, "plan", &e.to_string());
+        }
+        let via = asked.as_ref().map(|(_, v)| v.clone()).unwrap_or_else(|| "dsl".to_string());
+        let ask = asked.map(|(text, v)| PlanAsk { text, via: PlanVia::Claimed(v) });
+        let step = crate::echo::describe_plan(&clamped);
+        let origin = if clamped.origin.is_empty() { "client".to_string() } else { clamped.origin.clone() };
+        self.announce_plans(vec![clamped], ask, step.clone(), vec![step], origin, via, owner)
+    }
+
+    /// The daemon is stopping: every live announcement is cancelled, by the daemon,
+    /// and the feed says so before the socket closes. Nothing acts after a restart.
+    pub fn announce_shutdown(&self) {
+        let gone = self.announce.cancel_all(
+            crate::announce::By::Daemon,
+            Some("the daemon stopped before acting".into()),
+        );
+        if !gone.is_empty() {
+            tracing::info!(n = gone.len(), "announcements cancelled at shutdown");
+        }
     }
 
     /// Store the LIVE ICY metadata for the raw stream identified by `queue_id`
@@ -16679,13 +16915,6 @@ fn is_stream_uri(uri: &str) -> bool {
     uri.starts_with("http://") || uri.starts_with("https://")
 }
 
-/// Drop expired `nl` tokens (TTL-bounded), called on every `nl_pending` access so
-/// the map never grows unbounded and a stale intent can never be confirmed.
-fn prune_expired_nl(map: &mut HashMap<String, PendingNl>) {
-    let now = Instant::now();
-    map.retain(|_, p| now.duration_since(p.created) < NL_TOKEN_TTL);
-}
-
 /// The wall-clock budget for one LIBRARY match lookup (task g96g064). A bare `search3`
 /// is bounded only by the shared 15s metadata request timeout, which is too much to add
 /// to an `identify` a client is awaiting; the recognition itself already spends up to
@@ -17252,13 +17481,14 @@ fn startle_bounds(cfg: &FadeConfig, sub_jnd: bool) -> StartleBounds {
 /// from an unknown one. Using ACK_ERROR_UNKNOWN for an arity error would tell the
 /// client the command does not exist, which is a lie it may act on.
 const ACK_ERROR_ARG: u32 = 2;
+const ACK_ERROR_PERMISSION: u32 = 4;
 const ACK_ERROR_NO_EXIST: u32 = 50;
 const ACK_ERROR_UNKNOWN: u32 = 5;
 const ACK_ERROR_EXIST: u32 = 56;
 const ACK_ERROR_PLAYER_SYNC: u32 = 55;
 
 impl MpdHandler for HypodjHandler {
-    async fn idle(&self, _subsystems: Vec<String>) -> Option<String> {
+    async fn idle(&self, subsystems: Vec<String>) -> Option<String> {
         // HONEST LIMITATION: this always reports `changed: player`, regardless of
         // what actually changed or which subsystems the client subscribed to.
         //
@@ -17273,8 +17503,19 @@ impl MpdHandler for HypodjHandler {
         // refreshes its whole view. Reporting the true per-subsystem set would
         // mean carrying a changed-subsystem flag alongside the Notify - a real
         // improvement left for when a client needs the granularity.
-        self.changed.notified().await;
-        Some("player".to_string())
+        //
+        // The ONE exception is hypodj's own `announce` subsystem: a client that names
+        // it is woken when an announcement is created, lengthened or settled (the
+        // desk's own Notify), so a surface sees an agent's announcement and can say
+        // no. A client that does not name it (ncmpcpp, mpc, a bare `idle`) is
+        // answered exactly as before.
+        let wants_announce = subsystems.iter().any(|s| s == "announce");
+        let wants_other = subsystems.is_empty() || subsystems.iter().any(|s| s != "announce");
+        tokio::select! {
+            _ = self.changed.notified(), if wants_other => Some("player".to_string()),
+            _ = self.announce.changed.notified(), if wants_announce => Some("announce".to_string()),
+            else => None,
+        }
     }
 
     async fn handle(&self, cmd: MpdCommand) -> MpdResponse {
@@ -17567,6 +17808,9 @@ impl MpdHandler for HypodjHandler {
             MpdCommand::Why(arg) => self.why_pairs(arg),
             MpdCommand::Undo(jid) => self.undo(jid).await,
             MpdCommand::Nl(cmd) => self.handle_nl(cmd).await,
+            // Answered by the connection's own task in the serve loop, which holds the
+            // declaration; reaching here (a direct handler call) changes nothing.
+            MpdCommand::ClientKind(_) => MpdResponse::ok(),
             MpdCommand::Sleep(cmd) => self.handle_sleep(cmd),
             MpdCommand::Voice(cmd) => self.handle_voice(cmd).await,
             MpdCommand::Winddown(cmd) => self.handle_winddown(cmd),
@@ -20665,8 +20909,8 @@ impl HypodjHandler {
             .build()
     }
 
-    /// An `nl` remove / restore sentence: resolve it now, echo exactly what the
-    /// confirm will do, and hold it under a token only `nl confirm` can spend.
+    /// An `nl` remove / restore sentence: resolve it now and announce exactly what
+    /// the act will do, on exactly the song or trash entry resolved here.
     async fn nl_library(&self, intent: crate::trash::LibraryIntent, owner: u64) -> MpdResponse {
         use crate::mpd::LibraryCmd;
         use crate::trash::LibraryIntent;
@@ -20699,9 +20943,8 @@ impl HypodjHandler {
                 }
             }
         };
-        let token = self.mint_nl_token();
-        self.acquire.hold_library(token.clone(), cmd, owner);
-        MpdResponse::pairs().pair("nl_echo", echo).pair("nl_token", token).build()
+        let (say, will, via) = split_echo_line(&echo);
+        self.announce_new(crate::announce::Kind::Library, say, will, "nl:rules".into(), via, owner, Payload::Library(cmd))
     }
 }
 
