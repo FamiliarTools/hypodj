@@ -1,7 +1,7 @@
 # 0005. Natural language announces, then acts
 
-Status: proposed (design in `docs/design/announce-then-act.md`; behaviour lands
-in phase 2)
+Status: accepted 2026-12-09 (design in `docs/design/announce-then-act.md`,
+section 12 records the decisions)
 
 ## Context
 
@@ -19,7 +19,8 @@ Guilherme's principle 6: "Don't wait for my yes. Be ready for my no."
 The daemon announces what it will do and when (a sentence, an absolute time and
 a countdown), then does it at that time without being asked again. A cancel from
 any connection wins until the act starts; a yes is never needed, and `go` may
-skip the wait.
+skip the wait, but only from the announcing connection or a listening surface
+(dj-gui, djg, djq).
 
 - The countdown lives in the daemon, on `timer.rs` and the shared `Clock`, in an
   announcement desk that replaces the token maps. No client has to stay
@@ -41,7 +42,8 @@ skip the wait.
 
 Not converted, and staying hard gates: egress consent (`djc egress enable
 --yes`), `djc service`, `djc setup`, spend, new accounts, outreach, secrets, and
-the fetch verbs not yet built. Direct wire verbs and `dj-mcp` stay immediate.
+the fetch verbs not yet built. Direct wire verbs stay immediate; dj-mcp writes
+announce like every other agent act.
 
 ## Consequences
 
@@ -54,9 +56,12 @@ the fetch verbs not yet built. Direct wire verbs and `dj-mcp` stay immediate.
   machine that slept through a countdown does not act on wake.
 - Clients lose their confirm code: one shared module, no prompt, no token
   handling.
-- Open for Guilherme: whether station add and remove/restore join (recommended
-  yes), whether any connection may `go` (recommended yes), whether `dj-mcp`
-  writes should announce (recommended no change).
+- Decided (2026-12-09): station add (10 s) and trash remove and restore (15 s)
+  announce; dj-mcp writes announce; `go` counts only from the announcing
+  connection or a listening surface, declared with `hypodj_client <kind>`,
+  which is a convention against accidents and not a security boundary (the
+  MPD socket has no authentication); every early go is journaled with who
+  asked; text only, no voice.
 
 ## Replaces
 

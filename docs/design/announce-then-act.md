@@ -1,6 +1,6 @@
 # Announce, then act
 
-Status: proposed (phase 1, design and contract only; no behaviour has changed)
+Status: decided 2026-12-09 (section 12); unit 1, the daemon desk, is built
 Created: 2026-12-09
 Replaces, when phase 2 lands: parity rule 2 "Echo before arm" in
 `docs/product/stance-2026-10-06.md`, the echo-and-confirm text in `README.md`,
@@ -23,11 +23,12 @@ or none, as `plan_add_batch_asked` does today).
 
 ```
 announced
-  |- cancel (any connection), daemon stopping -> cancelled
-  '- deadline, or go (any connection)         -> acting
-                                                   |- acted    the effect ran
-                                                   |- stale    revalidation failed
-                                                   '- refused  the act was refused
+  |- cancel (any connection), daemon stopping  -> cancelled
+  '- deadline, or go (announcer, a listening surface)
+       -> acting
+            |- acted    the effect ran
+            |- stale    revalidation failed, nothing ran
+            '- refused  the act was refused, nothing ran
 ```
 
 - `announced` is the only live state. `acting` is internal: the deadline (or a
@@ -62,7 +63,7 @@ that the id is unknown.
 | --- | --- | --- |
 | (new) -> announced | `nl "<request>"`, `plan announce <dsl>` | djc, dj-gui, djg, djq |
 | announced -> cancelled | `nl cancel <id>` or `nl cancel` (all) from ANY connection; daemon shutdown | all; the daemon itself |
-| announced -> acting | the deadline; `nl go <id>` from any connection | daemon; all (go) |
+| announced -> acting | the deadline; `nl go <id>` from the announcing connection or a listening surface (section 5) | daemon; the announcer; dj-gui, djg, djq |
 | acting -> acted, stale, refused | the daemon only | none (they display it) |
 | cancel on acting or acted | answered `too late`, nothing changes | all |
 
@@ -80,27 +81,51 @@ that the id is unknown.
 | `remove` / `restore` through the NAS trash door (`trash.rs`, held `LibraryCmd`) | announces (recommended, Q2) | `library` |
 | djc `clear` (client-side y/N today) | announces as `plan announce` with `clear all` (an Action, so journaled and `u` undoable) | `queue` |
 | djc `remove` / dj-gui, djg, djq row remove (client-side y/N, then `remove song/<id>`) | announces as the library intent above, resolved to the exact song id at announce time | `library` |
-| direct wire verbs (`play`, `pause`, `next`, `setvol`, `plan add`, `station add`, `remove song/<id>`) | unchanged: immediate. They are the MPD primitives every client (ncmpcpp, mpc, dj-mcp) speaks and are already explicit | none |
+| dj-mcp writes (today `plan add trigger immediate ... origin mcp:<sess>`) | announce through `plan announce` (section 2.1) | from its actions |
+| direct wire verbs (`play`, `pause`, `next`, `setvol`, `plan add`, `station add`, `remove song/<id>`) | unchanged: immediate. They are the MPD primitives stock clients (ncmpcpp, mpc) speak and are already explicit | none |
 
-**Q1, station add from a pasted URL: recommend it joins.** The egress it causes
-(`pasted-url`, user-directed, docs/design/egress.md) already happens at announce
-time, exactly as at echo time today, because the URL is resolved to build the
-sentence; the act itself only writes one row on your own server, and that row
-has a true inverse (`station rm <name>`, named in the result line). Waiting for
-a yes protects nothing the countdown does not. acquire.md 3.3 said "a typed,
-confirmed sentence is consent"; under this design the typed sentence plus an
-unrefused countdown is the consent, and `dj-mcp` still has no `nl`, `station` or
-`acquire` tool, so an MCP agent still cannot reach it. Default if he says no:
-the station add stays a hard gate (`nl confirm` survives for that one kind,
-renamed `nl accept`).
+**Station add from a pasted URL announces (decided, 10 s).** The egress it
+causes (`pasted-url`, user-directed, docs/design/egress.md) already happens at
+announce time, exactly as at echo time before, because the URL is resolved to
+build the sentence; the act itself only writes one row on your own server, and
+that row has a true inverse (`station rm <name>`, named in the result line).
+acquire.md 3.3 said "a typed, confirmed sentence is consent"; now the typed
+sentence plus an unrefused countdown is the consent. `dj-mcp` still has no `nl`,
+`station` or `acquire` tool, so an MCP agent cannot reach it.
 
-**Q2, remove and restore: recommend they join with the longest default (15 s).**
-The trash keeps the file for 30 days (`trash::KEEP_DAYS`) and `restore` brings
-it back, so the harm is bounded and reversible by an existing control. The
-announcement names the exact song and path resolved at announce time and acts
-only on that id (a changed playhead makes it `stale`, never a neighbour). The
+**Remove and restore announce (decided, 15 s).** The trash keeps the file for
+30 days (`trash::KEEP_DAYS`) and `restore` brings it back, so the harm is
+bounded and reversible by an existing control. The announcement names the exact
+song and path resolved at announce time and acts on exactly that id, whatever is
+playing by then: it never re-resolves, so it can never act on a neighbour. The
 cost: a file move on the NAS happens without a yes, and a restore after 30 days
-is impossible. Default if he says no: they stay a hard gate as above.
+is impossible.
+
+### 2.1 dj-mcp writes
+
+dj-mcp writes announce too, so an agent on MCP and an agent on djc meet one
+contract (listening parity). Every write tool already funnels through one
+function (`write_plan`), which sends `plan add trigger immediate action <a>
+origin mcp:<sess>`; it sends `plan announce trigger immediate action <a> origin
+mcp:<sess>` instead, and the tool returns the announcement (id, say, at,
+in_secs) to the MCP caller instead of the outcome, because there is none yet.
+
+| tool | action | announces as |
+| --- | --- | --- |
+| `dj_enqueue` | enqueue by query, artist, genre, radio, similar | `queue` |
+| `dj_play_now` | play now | `playback` |
+| `dj_play_arc` | play an arc | `playback` |
+| `dj_jump` | play a queue row | `playback` |
+| `dj_volume` | set or fade the level | `playback` |
+| `dj_transport` | pause, stop, next, previous | `playback` |
+| `dj_remove` | remove queue rows | `queue` |
+| `dj_clear` | clear the queue | `queue` |
+| `dj_transport {"do":"resume"}` | wire `pause 0` | stays immediate: it destroys nothing and its inverse is one keypress (the exemption tools.rs already states) |
+| `dj_undo` | wire `undo` | stays immediate: it is the correction of an act, put back only what that act took, and a correction that waits is a second surprise |
+
+Cancel is open to the MCP caller (a `dj_cancel` tool, in the dj-mcp unit) and
+to every surface. dj-mcp gets NO go tool: an MCP write always runs its full
+countdown, so the human always has his window.
 
 **Hard gates (no countdown ever arms these).**
 
@@ -191,19 +216,39 @@ plan registry.
 
 ## 5. Ownership and visibility
 
-Today `nl confirm` and `nl cancel` are scoped to the connection that made the
-token (`owner`). That cannot survive announce-then-act:
+Before, `nl confirm` and `nl cancel` were scoped to the connection that made
+the token (`owner`). Now:
 
 - A cancel from ANY connection wins. The human's no beats the agent's yes.
-- `go` and `later` are also accepted from any connection. Connection scoping
-  cannot work for `djc`, whose connection ends the moment it prints the
-  announcement, so `djc go <id>` always arrives on a new one; and the MPD socket
-  is unauthenticated (CLAUDE.md), so any owner check would be a courtesy, not a
-  boundary. What keeps it honest is the record: the terminal state carries
-  `by` (`deadline`, `go`, `cancel`, `daemon`) and the act is journaled under the
-  announcement's origin as today (Q3).
-- Ids stay unguessable (`mint_nl_token`, `nl-<16 hex>`) only because they are
-  already minted that way; secrecy is no longer what protects anything.
+- `later` (lengthen) is open to any connection: more time to say no is always
+  safe.
+- `go` may NOT cut short another connection's countdown. It counts only from
+  the connection that created the announcement, or from a listening surface
+  (dj-gui, djg, djq). A refused go changes nothing, the countdown continues,
+  and the reply is `ACK [4@0] {nl} go refused: ...` (MPD's permission code,
+  distinct from every other `nl` ACK) with the sentence saying why.
+- Every early go is journaled (`verb go`, not undoable) with who asked: the
+  declared client kind and whether it was the announcing connection, so `djc
+  journal` and `why` show that a countdown was cut short and by what.
+
+**Client kind.** A connection declares what it is with `hypodj_client <kind>`,
+kind one of `djc`, `dj-gui`, `djg`, `djq`, `dj-mcp`, `unknown`. A connection that
+declares nothing is `unknown`. The declaration is held by the connection's own
+task in the daemon and dies with it; a second declaration of a different kind
+on the same connection is refused. **This is a convention, not a security
+boundary.** The MPD socket has no authentication (CLAUDE.md), so any client can
+claim any kind, and `nc 127.0.0.1 6600` can claim `dj-gui`. The rule stops
+accidents (an agent's script cutting short the human's window by mistake) and
+keeps the contract legible in the journal; it does not stop a determined caller.
+
+**djc and go.** `djc` closes its connection after printing, so a later `djc` is
+a new connection and not the owner. `djc` therefore goes only on its own
+announcement, in the same invocation: `djc "<request>" --go` announces and then
+sends `nl go` on the same connection (with `--wait` it then stays open until the
+terminal state). There is no standalone `djc go <id>`.
+
+Ids stay unguessable (`mint_nl_token`, `nl-<16 hex>`) because they already are;
+secrecy is not what protects anything.
 
 **Learning about other connections' announcements.** Extend the existing idle
 feed rather than polling: the desk tracks a changed-subsystem flag next to
@@ -220,6 +265,8 @@ All pairs are `nl_`-prefixed, like today's `nl_echo` / `nl_token` /
 `nl_answer`. In a list, `nl_id` starts each record (as `file:` does in MPD).
 
 ```
+hypodj_client <kind>     declare the connection's kind (section 5);
+                         OK, or ACK on an unknown or changed kind
 nl "<request>"           translate; reply: an announcement,
                          an nl_answer, or an ACK
 plan announce <dsl> [origin <o>] [asked "<text>" via <who>]
@@ -229,7 +276,8 @@ nl cancel <id>           OK + the record (cancelled, or the
                          state that won)
 nl cancel                cancel every live announcement;
                          OK + one record each
-nl go <id>               claim now; OK + the record once settled
+nl go <id>               claim now (announcer or listening surface);
+                         OK + the record once settled
 nl later <id> <secs>     lengthen; OK + the record
 nl status [<id>]         one record, or every live one plus
                          settled ones younger than 10 minutes
@@ -257,17 +305,19 @@ is the same ACK it is today. `nl cancel|go|later|status <id>` for an unknown or
 expired id: `ACK [50@0] {nl} no such announcement`. A cancel that is too late
 answers OK with the record (`nl_state: acting` or `acted`), not an ACK, so the
 caller sees what happened. `nl go` on a settled id: OK with that record. `nl
-later` earlier than the deadline: `ACK [2@0] {nl} later can only lengthen`.
+go` from a connection that may not: `ACK [4@0] {nl} go refused: ...`, the
+countdown continues. `nl later` earlier than the deadline: `ACK [2@0] {nl}
+later can only lengthen`.
 
 `nl confirm <id>` survives ONE release as an alias of `nl go <id>` (identical
-meaning, a log line marks its use), then is deleted. The old `nl_echo` /
-`nl_token` pairs are not sent alongside the new ones: no two meanings.
+meaning and the same go rule, a log line marks its use), then is deleted. The
+old `nl_echo` / `nl_token` pairs are not sent alongside the new ones: no two
+meanings.
 
 ## 7. CLI contract (djc)
 
 ```
-djc "<request>" [--in <secs>] [--wait] [--json]
-djc go <id> [--wait] [--json]
+djc "<request>" [--in <secs>] [--go] [--wait] [--json]
 djc cancel [<id>] [--json]
 djc status <id> [--wait] [--json]
 djc pending [--json]
@@ -277,6 +327,8 @@ djc pending [--json]
   later. `--in` lengthens through `nl later` on the same connection (a value
   below the class default is a usage error, exit 2). `djc status` with no id
   stays the now-playing card.
+- `--go` sends `nl go` on the same connection right after announcing: the
+  only way djc cuts a countdown short, and only its own (section 5).
 - `--wait` blocks (no stdin) until a terminal state and exits with its code.
 - No prompt ever reads stdin. `read_answer`, `confirm()` and `CONFIRM_LINE` go.
 - `--json` prints ONE object, schema `hypodj.announce.v1`, every key always
@@ -354,7 +406,7 @@ outcome codes start at 10 so they never collide with a sub-verb's own table.
 | 3 | not announced: the daemon refused the request (not understood, ambiguous, invalid); nothing changed |
 | 10 | cancelled (`--wait`, `status --wait`) |
 | 11 | too late: the act had already started or ran (`cancel <id>`) |
-| 12 | unknown id (`cancel`, `go`, `status`) |
+| 12 | unknown id (`cancel`, `status`) |
 | 13 | stale: nothing ran (`--wait`) |
 | 14 | refused at act time: nothing ran (`--wait`) |
 | 15 | lost: the daemon went away before a terminal state (`--wait`) |
@@ -408,6 +460,9 @@ sound: the voice deck does not speak announcements in this design.
   orders of polling with `tokio::join!` and `yield_now`): exactly one terminal
   state each time, and the plan registry and journal agree with it (acted means
   one journal record; cancelled means none).
+- Go rule: go from the owner acts; go from a foreign `unknown` or `djc`
+  connection is `ACK [4@0]` and the countdown still fires at the deadline; go
+  from a declared `dj-gui` acts and is journaled with its kind.
 - Cross-connection: an announcement made on owner A is cancelled from owner B;
   an `idle announce` on B wakes on create and on settle.
 - Stale: a removal of row 3 announced, the queue reordered, the deadline acts:
@@ -453,17 +508,18 @@ Delete the legacy path with the new one; no parallel old and new behaviour.
 
 `egress` and `service` keep their echo and `--yes` (section 2).
 
-## 12. Open questions (conservative default chosen)
+## 12. Decisions
 
-- Q1 station add from a pasted URL joins? Default: joins, 10 s (section 2).
-- Q2 remove and restore join? Default: join, 15 s (section 2).
-- Q3 may any connection `go` another's announcement? Default: yes, recorded
-  with `by: go`. The stricter alternative is an owner key returned only to the
-  announcer and required by `go`; it protects nothing on an unauthenticated
-  socket and costs agents a second secret.
-- Q4 should `dj-mcp` writes (immediate `plan add`, journaled, `u` undoable)
-  announce too? Default: no change in phase 2; it is outside the NL path this
-  replaces and would change the agent tool contract.
-- Q5 the default lengths (5 / 5 / 5 / 10 / 15 s, minimum 3 s, maximum 300 s).
-  Default: as written; he tunes them in `[announce]`.
-- Q6 should the voice deck speak announcements? Default: no; text only.
+Given by the lead on 2026-12-09 and not objected to by Guilherme; they bind
+until his no.
+
+- Q1 station add from a pasted URL: announces, 10 s (section 2).
+- Q2 NAS trash remove and restore: announce, 15 s (section 2).
+- Q3 go from another connection: NO. Go counts only from the announcing
+  connection or a listening surface (dj-gui, djg, djq), declared with
+  `hypodj_client <kind>`, a convention and not a security boundary. A refused
+  go changes nothing and says why (`ACK [4@0]`); every early go is journaled
+  with who asked. Cancel and lengthen stay open to any connection (section 5).
+- Q4 dj-mcp writes: announce, under the same contract (section 2.1).
+- Q5 lengths: 5 / 5 / 5 / 10 / 15 s, minimum 3 s, maximum 300 s (section 3).
+- Q6 voice: text only; the voice deck does not speak announcements.
