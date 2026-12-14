@@ -26812,14 +26812,59 @@ mod tests {
         }
     }
 
+    fn who(owner: u64) -> crate::announce::Caller {
+        crate::announce::Caller { owner, kind: crate::announce::ClientKind::Unknown }
+    }
     fn nl_translate(req: &str, owner: u64) -> MpdCommand {
-        MpdCommand::Nl(NlCmd::Translate { req: req.into(), owner })
+        MpdCommand::Nl(NlCmd::Translate { req: req.into(), who: who(owner) })
     }
-    fn nl_confirm(token: &str, owner: u64) -> MpdCommand {
-        MpdCommand::Nl(NlCmd::Confirm { token: token.into(), owner })
+    fn nl_go(id: &str, owner: u64) -> MpdCommand {
+        MpdCommand::Nl(NlCmd::Go { id: id.into(), who: who(owner), alias: false })
     }
-    fn nl_cancel(token: &str, owner: u64) -> MpdCommand {
-        MpdCommand::Nl(NlCmd::Cancel { token: token.into(), owner })
+    fn nl_go_as(id: &str, owner: u64, kind: crate::announce::ClientKind) -> MpdCommand {
+        MpdCommand::Nl(NlCmd::Go { id: id.into(), who: crate::announce::Caller { owner, kind }, alias: false })
+    }
+    fn nl_cancel(id: &str, owner: u64) -> MpdCommand {
+        MpdCommand::Nl(NlCmd::Cancel { id: Some(id.into()), who: who(owner) })
+    }
+    fn nl_status(id: &str) -> MpdCommand {
+        MpdCommand::Nl(NlCmd::Status { id: Some(id.into()) })
+    }
+
+    /// The handler as the daemon runs it: Arc'd with its self-ref set, which the
+    /// announcement timer needs for its fires.
+    fn arced(h: HypodjHandler) -> Arc<HypodjHandler> {
+        let h = Arc::new(h);
+        h.set_self_ref(Arc::downgrade(&h));
+        h
+    }
+
+    /// The announcement's state as `nl status` reads it.
+    async fn ann_state(h: &HypodjHandler, id: &str) -> String {
+        pair(&h.handle(nl_status(id)).await, "nl_state").unwrap_or("unknown").to_string()
+    }
+
+    /// Let the paused clock run until the announcement reaches a terminal state
+    /// (bounded; each step is virtual time, never a real sleep).
+    async fn settled(h: &HypodjHandler, id: &str) -> String {
+        for _ in 0..400 {
+            let s = ann_state(h, id).await;
+            if !matches!(s.as_str(), "announced" | "acting") {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        ann_state(h, id).await
+    }
+
+    fn stop_plan() -> RawPlan {
+        RawPlan {
+            version: 1,
+            trigger: crate::plan::RawTrigger::Immediate,
+            action: crate::plan::Action::Stop,
+            once: true,
+            origin: String::new(),
+        }
     }
 
     /// A translator emitting a caller-supplied batch of plans (for the atomic-batch
@@ -26882,16 +26927,19 @@ mod tests {
     async fn nl_sleep_and_winddown_arm_the_reserved_singleton() {
         use crate::nl::NlSession;
         let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
         h.sleep_set(Duration::from_secs(600)).unwrap();
         let old = h.find_feature(ORIGIN_SLEEP).unwrap();
 
         h.set_translator(Arc::new(SessionTranslator(NlSession::Sleep, 3600.0)));
         let resp = h.handle(nl_translate("sleep in an hour", 7)).await;
-        let echo = pair(&resp, "nl_echo").unwrap().to_string();
-        assert!(echo.contains("in 60 min"), "echo shows the unclamped span: {echo}");
-        let token = pair(&resp, "nl_token").unwrap().to_string();
-        let resp = h.handle(nl_confirm(&token, 7)).await;
-        assert!(pair(&resp, "plan_id").is_some(), "armed: {resp:?}");
+        let say = pair(&resp, "nl_say").unwrap().to_string();
+        assert!(say.contains("in 60 min"), "the announcement shows the unclamped span: {say}");
+        assert_eq!(pair(&resp, "nl_kind"), Some("timer"));
+        let id = pair(&resp, "nl_id").unwrap().to_string();
+        let resp = h.handle(nl_go(&id, 7)).await;
+        assert_eq!(pair(&resp, "nl_state"), Some("acted"), "armed: {resp:?}");
+        assert!(pair(&resp, "nl_result").is_some_and(|r| r.starts_with("armed (plan ")), "{resp:?}");
 
         let new = h.find_feature(ORIGIN_SLEEP).expect("the NL sleep is THE sleep feature");
         assert_ne!(new, old, "the NL sleep superseded the direct one");
@@ -26902,12 +26950,13 @@ mod tests {
 
         // The translator is injected once per handler, so a fresh one for the wind-down.
         let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
         h.sleep_set(Duration::from_secs(600)).unwrap();
         h.set_translator(Arc::new(SessionTranslator(NlSession::WindDown, 600.0)));
         let resp = h.handle(nl_translate("wind down in 10 minutes", 7)).await;
-        let token = pair(&resp, "nl_token").unwrap().to_string();
-        let resp = h.handle(nl_confirm(&token, 7)).await;
-        assert!(pair(&resp, "plan_id").is_some(), "armed: {resp:?}");
+        let id = pair(&resp, "nl_id").unwrap().to_string();
+        let resp = h.handle(nl_go(&id, 7)).await;
+        assert_eq!(pair(&resp, "nl_state"), Some("acted"), "armed: {resp:?}");
         assert!(h.find_feature(ORIGIN_WINDDOWN).is_some(), "wind-down is the feature plan");
         assert!(h.find_feature(ORIGIN_SLEEP).is_some(), "and leaves the sleep timer alone");
     }
@@ -26938,69 +26987,251 @@ mod tests {
         assert_eq!(pair(&resp, "nl_answer"), Some("no sleep timer armed"));
     }
 
-    #[tokio::test]
-    async fn nl_translate_echoes_then_confirm_arms() {
-        let Some((handler, _events)) = handler_with_null_player() else { return };
+    // ── announce, then act (docs/design/announce-then-act.md) ─────────────────
+
+    /// `nl` announces with every field, arms nothing, and the owner's `go` acts at
+    /// once with the real outcome; a second go reads the settled record.
+    #[tokio::test(start_paused = true)]
+    async fn nl_announces_and_the_owners_go_acts() {
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
         // No translator injected yet -> NotAvailable (degrades gracefully).
-        let resp = handler.handle(nl_translate("stop", 1)).await;
+        let resp = h.handle(nl_translate("stop", 1)).await;
         assert!(matches!(resp, MpdResponse::Ack { .. }), "no translator -> ACK");
+        h.set_translator(Arc::new(StubTranslator(stop_plan())));
 
+        let resp = h.handle(nl_translate("stop", 1)).await;
+        let MpdResponse::Pairs(p) = &resp else { panic!("{resp:?}") };
+        let keys: Vec<&str> = p.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["nl_id", "nl_state", "nl_kind", "nl_say", "nl_will", "nl_at", "nl_in_secs", "nl_origin", "nl_via"]);
+        let id = pair(&resp, "nl_id").unwrap().to_string();
+        assert!(id.starts_with("nl-") && id.len() == 19, "{id}");
+        assert_eq!(pair(&resp, "nl_state"), Some("announced"));
+        assert_eq!(pair(&resp, "nl_kind"), Some("playback"));
+        assert_eq!(pair(&resp, "nl_in_secs"), Some("5"), "the playback default");
+        assert_eq!(pair(&resp, "nl_origin"), Some("nl:rules"));
+        assert_eq!(pair(&resp, "nl_via"), Some("rules"));
+        assert!(pair(&resp, "nl_token").is_none() && pair(&resp, "nl_echo").is_none(), "no old pairs");
+        assert!(h.plan_list().is_empty(), "announcing arms nothing");
+
+        let resp = h.handle(nl_go(&id, 1)).await;
+        assert_eq!(pair(&resp, "nl_state"), Some("acted"), "{resp:?}");
+        assert_eq!(pair(&resp, "nl_by"), Some("go"));
+        assert_eq!(pair(&resp, "nl_result"), Some("stopped"));
+        assert!(h.plan_list().is_empty(), "an inline immediate is never enrolled");
+        // The early go is journaled with who asked.
+        let j = pairs_of(h.handle(MpdCommand::Journal).await);
+        assert!(j.iter().any(|(k, v)| k == "jact" && v == "go"), "{j:?}");
+
+        let resp = h.handle(nl_go(&id, 1)).await;
+        assert_eq!(pair(&resp, "nl_state"), Some("acted"), "a second go reads the settled record");
+        // The one-release alias means exactly go, under the same rule.
+        let resp = h.handle(MpdCommand::Nl(NlCmd::Go { id: "nl-ffff".into(), who: who(1), alias: true })).await;
+        assert!(matches!(resp, MpdResponse::Ack { code: 50, .. }), "{resp:?}");
+    }
+
+    /// The deadline acts on its own: nobody has to say yes.
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_acts_without_a_yes() {
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        h.set_translator(Arc::new(StubTranslator(stop_plan())));
+        let id = pair(&h.handle(nl_translate("stop", 1)).await, "nl_id").unwrap().to_string();
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert_eq!(ann_state(&h, &id).await, "announced", "not before the deadline");
+        assert_eq!(settled(&h, &id).await, "acted");
+        let resp = h.handle(nl_status(&id)).await;
+        assert_eq!(pair(&resp, "nl_by"), Some("deadline"));
+        assert_eq!(pair(&resp, "nl_result"), Some("stopped"));
+    }
+
+    /// A cancel within the window wins, from the announcing connection or any
+    /// other; the deadline then does nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_from_any_connection_wins() {
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        h.set_translator(Arc::new(StubTranslator(stop_plan())));
+        for canceller in [1, 2] {
+            let id = pair(&h.handle(nl_translate("stop", 1)).await, "nl_id").unwrap().to_string();
+            tokio::time::advance(Duration::from_secs(2)).await;
+            let resp = h.handle(nl_cancel(&id, canceller)).await;
+            assert_eq!(pair(&resp, "nl_state"), Some("cancelled"), "{resp:?}");
+            assert_eq!(pair(&resp, "nl_by"), Some("cancel"));
+            tokio::time::advance(Duration::from_secs(10)).await;
+            assert_eq!(settled(&h, &id).await, "cancelled");
+            let resp = h.handle(nl_go(&id, 1)).await;
+            assert_eq!(pair(&resp, "nl_state"), Some("cancelled"), "a go after the no changes nothing");
+        }
+        let j = pairs_of(h.handle(MpdCommand::Journal).await);
+        assert!(!j.iter().any(|(k, v)| k == "jdid" && v == "stopped"), "nothing ran: {j:?}");
+        // `nl cancel` alone cancels every live announcement.
+        let a = pair(&h.handle(nl_translate("stop", 1)).await, "nl_id").unwrap().to_string();
+        let b = pair(&h.handle(nl_translate("stop", 3)).await, "nl_id").unwrap().to_string();
+        let resp = h.handle(MpdCommand::Nl(NlCmd::Cancel { id: None, who: who(9) })).await;
+        let n = pairs_of(resp).iter().filter(|(k, v)| k == "nl_state" && v == "cancelled").count();
+        assert_eq!(n, 2);
+        assert_eq!((ann_state(&h, &a).await, ann_state(&h, &b).await), ("cancelled".into(), "cancelled".into()));
+        // An unknown id is a distinct ACK.
+        assert!(matches!(h.handle(nl_cancel("nl-0bad", 1)).await, MpdResponse::Ack { code: 50, .. }));
+    }
+
+    /// Q3: a go from a foreign connection is refused with a distinct code and the
+    /// countdown continues to its deadline; a listening surface may go, and is
+    /// journaled under its kind.
+    #[tokio::test(start_paused = true)]
+    async fn go_counts_only_from_the_announcer_or_a_listening_surface() {
+        use crate::announce::ClientKind;
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        h.set_translator(Arc::new(StubTranslator(stop_plan())));
+        let id = pair(&h.handle(nl_translate("stop", 100)).await, "nl_id").unwrap().to_string();
+        assert_ne!(id, "nl-0");
+        for kind in [ClientKind::Unknown, ClientKind::Djc, ClientKind::DjMcp] {
+            let resp = h.handle(nl_go_as(&id, 200, kind)).await;
+            let MpdResponse::Ack { code, message, .. } = resp else { panic!("{kind:?}: {resp:?}") };
+            assert_eq!((code, message.as_str()), (4, ACK_NL_GO_REFUSED));
+        }
+        assert_eq!(ann_state(&h, &id).await, "announced", "a refused go changes nothing");
+        assert_eq!(settled(&h, &id).await, "acted", "the countdown continued to its deadline");
+        assert_eq!(pair(&h.handle(nl_status(&id)).await, "nl_by"), Some("deadline"));
+
+        let id = pair(&h.handle(nl_translate("stop", 100)).await, "nl_id").unwrap().to_string();
+        let resp = h.handle(nl_go_as(&id, 300, ClientKind::DjGui)).await;
+        assert_eq!(pair(&resp, "nl_state"), Some("acted"), "{resp:?}");
+        let j = pairs_of(h.handle(MpdCommand::Journal).await);
+        assert!(j.iter().any(|(k, v)| k == "jorigin" && v == "go:dj-gui"), "{j:?}");
+
+        // Ids are distinct and never the sequential counter.
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..5 {
+            let r = h.handle(nl_translate("stop", 1)).await;
+            ids.insert(pair(&r, "nl_id").unwrap().to_string());
+        }
+        assert_eq!(ids.len(), 5);
+        assert!(["nl-0", "nl-1", "nl-2"].iter().all(|s| !ids.contains(*s)));
+    }
+
+    /// A queue that moved during the countdown makes a row-targeting announcement
+    /// stale: nothing runs, never on a neighbour.
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_change_during_the_countdown_is_stale() {
+        use crate::plan::QueueSelector;
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        seed_queue(&h, 3).await;
         let plan = RawPlan {
             version: 1,
             trigger: crate::plan::RawTrigger::Immediate,
-            action: crate::plan::Action::Stop,
+            action: Action::Remove { sel: QueueSelector::Position(3) },
             once: true,
             origin: String::new(),
         };
-        handler.set_translator(Arc::new(StubTranslator(plan)));
-
-        // Translate echoes + mints a token but does NOT arm.
-        let resp = handler.handle(nl_translate("stop", 1)).await;
-        let token = pair(&resp, "nl_token").expect("a token is minted").to_string();
-        assert!(pair(&resp, "nl_echo").is_some(), "an echo is rendered");
-        assert!(handler.plan_list().is_empty(), "translate must NOT arm");
-
-        // Confirm validates + mints a plan id; an Immediate plan runs inline and
-        // reports its real outcome (6ze6srz), so it is never left enrolled.
-        let resp = handler.handle(nl_confirm(&token, 1)).await;
-        assert!(pair(&resp, "plan_id").is_some(), "confirm arms + returns id");
-        assert_eq!(pair(&resp, "result"), Some("stopped"));
-        assert!(handler.plan_list().is_empty(), "an inline immediate is never enrolled");
-
-        // The token is single-use: a second confirm fails loud.
-        let resp = handler.handle(nl_confirm(&token, 1)).await;
-        assert!(matches!(resp, MpdResponse::Ack { .. }), "single-use token");
+        h.set_translator(Arc::new(BatchTranslator(vec![plan])));
+        let resp = h.handle(nl_translate("remove the third", 1)).await;
+        assert_eq!(pair(&resp, "nl_kind"), Some("queue"));
+        assert!(pair(&resp, "nl_will").is_some_and(|w| w.ends_with("(1 row would go right now)")), "{resp:?}");
+        let id = pair(&resp, "nl_id").unwrap().to_string();
+        h.handle(crate::mpd::parse("delete 0")).await;
+        assert_eq!(settled(&h, &id).await, "stale");
+        let reason = pair(&h.handle(nl_status(&id)).await, "nl_reason").unwrap().to_string();
+        assert!(reason.contains("the queue changed during the countdown"), "{reason}");
+        assert_eq!(ids(&h), ["s-2", "s-3"], "the neighbour that slid into row 3 is untouched");
     }
 
-    #[tokio::test]
-    async fn nl_cancel_drops_the_token() {
-        let Some((handler, _events)) = handler_with_null_player() else { return };
-        let plan = RawPlan {
-            version: 1,
-            trigger: crate::plan::RawTrigger::Immediate,
-            action: crate::plan::Action::Pause,
-            once: true,
-            origin: String::new(),
+    /// The deadline and a cancel at the same instant, many times: exactly one
+    /// terminal state each time, and what the canceller is told agrees with it.
+    #[tokio::test(start_paused = true)]
+    async fn cancel_at_the_deadline_has_exactly_one_outcome() {
+        let Some((h, mut events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        // Drain the player's bounded event channel: 200 stops would otherwise fill
+        // it and park the player (nothing here is about player events).
+        tokio::spawn(async move { while events.recv().await.is_some() {} });
+        h.set_translator(Arc::new(StubTranslator(stop_plan())));
+        let (mut acted, mut cancelled) = (0, 0);
+        for i in 0..200 {
+            let id = pair(&h.handle(nl_translate("stop", 1)).await, "nl_id").unwrap().to_string();
+            tokio::time::advance(Duration::from_secs(5)).await;
+            // Vary who gets polled first: the deadline's fire task or the cancel.
+            for _ in 0..(i % 3) {
+                tokio::task::yield_now().await;
+            }
+            let told = pair(&h.handle(nl_cancel(&id, 2)).await, "nl_state").unwrap().to_string();
+            let fin = settled(&h, &id).await;
+            match told.as_str() {
+                "cancelled" => {
+                    assert_eq!(fin, "cancelled", "iteration {i}");
+                    cancelled += 1;
+                }
+                "acting" | "acted" => {
+                    assert_eq!(fin, "acted", "iteration {i}: too late means it acted");
+                    acted += 1;
+                }
+                other => panic!("iteration {i}: {other}"),
+            }
+        }
+        assert_eq!(acted + cancelled, 200);
+        assert!(acted > 0 && cancelled > 0, "both orders were exercised: {acted} acted, {cancelled} cancelled");
+    }
+
+    /// `later` lengthens from any connection and never shortens; `idle announce`
+    /// wakes on the change; a stopping daemon cancels what is live.
+    #[tokio::test(start_paused = true)]
+    async fn later_idle_and_shutdown() {
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        h.set_translator(Arc::new(StubTranslator(stop_plan())));
+        let id = pair(&h.handle(nl_translate("stop", 1)).await, "nl_id").unwrap().to_string();
+        let resp = h.handle(MpdCommand::Nl(NlCmd::Later { id: id.clone(), secs: 1, who: who(2) })).await;
+        let MpdResponse::Ack { code, message, .. } = resp else { panic!("{resp:?}") };
+        assert_eq!((code, message.as_str()), (2, ACK_NL_LATER));
+        let waiter = {
+            let h = h.clone();
+            tokio::spawn(async move { h.idle(vec!["announce".into()]).await })
         };
-        handler.set_translator(Arc::new(StubTranslator(plan)));
-        let resp = handler.handle(nl_translate("pause", 1)).await;
-        let token = pair(&resp, "nl_token").unwrap().to_string();
-        // Cancel then confirm -> the token is gone (loud ACK), nothing armed.
-        handler.handle(nl_cancel(&token, 1)).await;
-        let resp = handler.handle(nl_confirm(&token, 1)).await;
-        assert!(matches!(resp, MpdResponse::Ack { .. }));
-        assert!(handler.plan_list().is_empty());
+        tokio::task::yield_now().await;
+        let resp = h.handle(MpdCommand::Nl(NlCmd::Later { id: id.clone(), secs: 60, who: who(2) })).await;
+        assert_eq!(pair(&resp, "nl_in_secs"), Some("60"));
+        assert_eq!(waiter.await.unwrap().as_deref(), Some("announce"));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(ann_state(&h, &id).await, "announced", "the old deadline no longer fires");
+        h.announce_shutdown();
+        let resp = h.handle(nl_status(&id)).await;
+        assert_eq!((pair(&resp, "nl_state"), pair(&resp, "nl_by")), (Some("cancelled"), Some("daemon")));
+        assert_eq!(pair(&resp, "nl_reason"), Some("the daemon stopped before acting"));
     }
 
-    /// THE AGENT-SURFACE INVARIANT (acquire doc 3.3): a held acquire token cannot
-    /// be executed by any plan. Every `Action` variant, carrying the token and the
-    /// words `nl confirm` in every string slot, runs through `run_action_outcome`;
-    /// the token stays pending and no station write happens. Only the wire confirm
-    /// takes it.
+    /// `plan announce` (dj-mcp writes, client-side translators) puts a DSL plan on
+    /// the same desk; it acts at its deadline under its own origin.
+    #[tokio::test(start_paused = true)]
+    async fn plan_announce_is_the_same_desk() {
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        let mut cmd = crate::mpd::parse("plan announce trigger immediate action pause origin mcp:sess-1");
+        crate::mpd::stamp_caller(&mut cmd, who(5));
+        let resp = h.handle(cmd).await;
+        assert_eq!(pair(&resp, "nl_kind"), Some("playback"), "{resp:?}");
+        assert_eq!(pair(&resp, "nl_origin"), Some("mcp:sess-1"));
+        assert_eq!(pair(&resp, "nl_via"), Some("dsl"));
+        let id = pair(&resp, "nl_id").unwrap().to_string();
+        assert_eq!(settled(&h, &id).await, "acted");
+        let mut cmd = crate::mpd::parse("plan announce trigger immediate action clear all origin cli:claude-code asked \"wipe it\" via cli:claude-code");
+        crate::mpd::stamp_caller(&mut cmd, who(5));
+        let resp = h.handle(cmd).await;
+        assert_eq!((pair(&resp, "nl_kind"), pair(&resp, "nl_via")), (Some("queue"), Some("cli:claude-code")));
+    }
+
+    /// THE AGENT-SURFACE INVARIANT (acquire doc 3.3): an announced station add
+    /// cannot be executed by any plan. Every `Action` variant, carrying the id and
+    /// the words `nl go` in every string slot, runs through `run_action_outcome`;
+    /// the announcement stays live. Only the desk takes it: a foreign go is
+    /// refused, the owner's go acts.
     #[tokio::test(start_paused = true)]
     async fn no_plan_can_execute_a_held_acquire_token() {
         use crate::plan::{ClearScope, CurateFilter, MoveDest, PlayMode, QueueSelector};
         let Some((h, _e)) = handler_with_null_player() else { return };
+        let h = arced(h);
         *h.acquire.stub.lock().unwrap() = Some(Ok(crate::station_resolve::Resolved {
             stream_url: "https://a.files.bbci.co.uk/x/bbc_1xtra.m3u8".into(),
             name: "BBC Radio 1Xtra".into(),
@@ -27009,10 +27240,15 @@ mod tests {
         let resp = h
             .handle(nl_translate("add the radio stream: https://www.bbc.co.uk/sounds/play/live/bbc_1xtra", 1))
             .await;
-        let echo = pair(&resp, "nl_echo").expect("an echo").to_string();
-        assert!(echo.starts_with("save station \"BBC Radio 1Xtra\""), "{echo}");
-        let token = pair(&resp, "nl_token").expect("a token").to_string();
-        let words = format!("nl confirm {token}");
+        let say = pair(&resp, "nl_say").expect("an announcement").to_string();
+        assert!(say.starts_with("save station \"BBC Radio 1Xtra\""), "{say}");
+        assert_eq!(pair(&resp, "nl_kind"), Some("station"));
+        assert_eq!(pair(&resp, "nl_in_secs"), Some("10"));
+        let token = pair(&resp, "nl_id").expect("an id").to_string();
+        // The actions below take virtual time (fades): push the deadline to the
+        // maximum so only a plan, never the countdown, could have taken it.
+        h.handle(MpdCommand::Nl(NlCmd::Later { id: token.clone(), secs: 300, who: who(1) })).await;
+        let words = format!("nl go {token}");
         let sels = || {
             vec![
                 Selector::Query(words.clone()),
@@ -27063,14 +27299,14 @@ mod tests {
             }
             let _ = h.run_action_outcome(a, &format!("mcp:{token}")).await;
         }
-        assert!(h.acquire.is_pending(&token), "no plan consumed the held verb");
-        assert_eq!(h.acquire.confirmed(), 0, "zero station writes");
-        // Another connection cannot take it either; the owner can, once.
-        h.handle(nl_confirm(&token, 2)).await;
-        assert_eq!(h.acquire.confirmed(), 0);
-        h.handle(nl_confirm(&token, 1)).await;
-        assert_eq!(h.acquire.confirmed(), 1);
-        assert!(!h.acquire.is_pending(&token));
+        assert_eq!(ann_state(&h, &token).await, "announced", "no plan consumed the held verb");
+        // Another connection cannot take it either; the owner can, once. (The test
+        // server address is unreachable, so the station write itself is refused.)
+        assert!(matches!(h.handle(nl_go(&token, 2)).await, MpdResponse::Ack { code: 4, .. }));
+        assert_eq!(ann_state(&h, &token).await, "announced");
+        let resp = h.handle(nl_go(&token, 1)).await;
+        assert_eq!(pair(&resp, "nl_by"), Some("go"), "{resp:?}");
+        assert!(matches!(pair(&resp, "nl_state"), Some("acted" | "refused")), "{resp:?}");
     }
 
     /// THE AGENT-SURFACE INVARIANT for remove-from-library (`crate::trash`): a held
@@ -27099,9 +27335,22 @@ mod tests {
         std::fs::create_dir_all(&door_dir).unwrap();
         let door = crate::trash::tests::fake_door(&door_dir, "echo '{\"ok\":true,\"moved_to\":\"B/y.flac\"}'", None);
         h.set_library(Some(lib.clone()), None, Some(door));
-        let token = "nl-lib-1".to_string();
-        h.acquire.hold_library(token.clone(), crate::mpd::LibraryCmd::Restore { sel: None }, 1);
-        let words = format!("nl confirm {token} remove restore song/sx");
+        let h = arced(h);
+        // The actions below take virtual time (fades); the countdown is lengthened to
+        // the maximum so only a plan, never the deadline, could have taken it.
+        let resp = h.announce_new(
+            crate::announce::Kind::Library,
+            "restore Y".into(),
+            vec!["restore Y".into()],
+            "nl:rules".into(),
+            "rules".into(),
+            1,
+            Payload::Library(crate::mpd::LibraryCmd::Restore { sel: None }),
+        );
+        assert_eq!(pair(&resp, "nl_in_secs"), Some("15"), "the library default");
+        let token = pair(&resp, "nl_id").unwrap().to_string();
+        h.handle(MpdCommand::Nl(NlCmd::Later { id: token.clone(), secs: 300, who: who(1) })).await;
+        let words = format!("nl go {token} remove restore song/sx");
         let qs = QueueSelector::QueryMatch(words.clone());
         let mut actions = vec![
             Action::Fade(FadeIntentIr::To { vol: 40, secs: 1.0 }),
@@ -27143,22 +27392,22 @@ mod tests {
             }
             let _ = h.run_action_outcome(a, &format!("mcp:{token}")).await;
         }
-        assert!(h.acquire.is_pending(&token), "no plan consumed the held verb");
+        assert_eq!(ann_state(&h, &token).await, "announced", "no plan consumed the held verb");
         assert_eq!(h.library_moves(), 0, "no file moved");
         assert!(lib.join("A/x.flac").exists());
         assert!(lib.join(".trash/2026-12-08/B/y.flac").exists());
         // Another connection cannot spend it; the owner can, once, and that moves the file.
-        h.handle(nl_confirm(&token, 2)).await;
+        assert!(matches!(h.handle(nl_go(&token, 2)).await, MpdResponse::Ack { code: 4, .. }));
         assert_eq!(h.library_moves(), 0);
         // The door is a real child process: real time from here, or the paused
         // clock would jump straight to its timeout.
         tokio::time::resume();
-        let resp = h.handle(nl_confirm(&token, 1)).await;
+        let resp = h.handle(nl_go(&token, 1)).await;
         assert_eq!(h.library_moves(), 1, "{resp:?}");
+        assert_eq!(pair(&resp, "nl_state"), Some("acted"), "{resp:?}");
         let sent: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(door_dir.join("request.json")).unwrap()).unwrap();
         assert_eq!((sent["op"].as_str(), sent["path"].as_str(), sent["date"].as_str()), (Some("restore"), Some("B/y.flac"), Some("2026-12-08")));
-        assert!(!h.acquire.is_pending(&token));
         let _ = std::fs::remove_dir_all(&lib);
         let _ = std::fs::remove_dir_all(&door_dir);
         // And by construction: nothing in the plan layer can even name the module.
@@ -27355,6 +27604,7 @@ mod tests {
     #[tokio::test]
     async fn nl_echo_equals_the_armed_clamped_plan() {
         let Some((handler, _events)) = handler_with_null_player() else { return };
+        let handler = arced(handler);
         // 9999s fade out is well over the 1800s (max_dur) ceiling -> clamps.
         let plan = RawPlan {
             version: 1,
@@ -27368,11 +27618,11 @@ mod tests {
         handler.set_translator(Arc::new(BatchTranslator(vec![plan])));
 
         let resp = handler.handle(nl_translate("fade out", 7)).await;
-        let echo = pair(&resp, "nl_echo").expect("an echo").to_string();
-        let token = pair(&resp, "nl_token").expect("a token").to_string();
+        let will = pair(&resp, "nl_will").expect("a step").to_string();
+        let token = pair(&resp, "nl_id").expect("an id").to_string();
 
-        let resp = handler.handle(nl_confirm(&token, 7)).await;
-        assert!(pair(&resp, "plan_id").is_some(), "confirm arms");
+        let resp = handler.handle(nl_go(&token, 7)).await;
+        assert_eq!(pair(&resp, "nl_state"), Some("acted"), "go arms");
         let armed: Vec<RawPlan> = handler.plan_list().into_iter().map(|(_, r)| r).collect();
         assert_eq!(armed.len(), 1);
         // The armed plan carries the CLAMPED value (9999 -> 1800), not the raw one.
@@ -27382,9 +27632,9 @@ mod tests {
             }
             other => panic!("got {other:?}"),
         }
-        // The echo the human confirmed is a description of the plan that armed.
-        let expected = crate::echo::describe_batch(&armed, crate::nl::NlSource::Rules);
-        assert_eq!(echo, expected, "echo must equal the armed (clamped) plan");
+        // The announced step is a description of the plan that armed.
+        let expected = crate::echo::describe_plan(&armed[0]);
+        assert_eq!(will, expected, "the announcement must equal the armed (clamped) plan");
     }
 
     /// F2: a multi-plan batch arms ATOMICALLY. One failing plan -> NONE armed.
@@ -27422,55 +27672,6 @@ mod tests {
             .expect("all-valid batch arms");
         assert_eq!(ids.len(), 2);
         assert_eq!(handler.plan_list().len(), 2, "both plans armed");
-    }
-
-    /// F3: a pending translation is confirmable ONLY by its owning connection, and
-    /// tokens are unguessable (not a sequential nl-0, nl-1, ... counter).
-    #[tokio::test]
-    async fn nl_confirm_is_owner_scoped_and_tokens_are_unguessable() {
-        let Some((handler, _events)) = handler_with_null_player() else { return };
-        let plan = RawPlan {
-            version: 1,
-            trigger: crate::plan::RawTrigger::Immediate,
-            action: crate::plan::Action::Stop,
-            once: true,
-            origin: String::new(),
-        };
-        handler.set_translator(Arc::new(StubTranslator(plan)));
-
-        // Owner A translates + gets a token.
-        let resp = handler.handle(nl_translate("stop", 100)).await;
-        let token_a = pair(&resp, "nl_token").expect("a token").to_string();
-        // Token must NOT be the predictable sequential counter.
-        assert_ne!(token_a, "nl-0");
-
-        // A DIFFERENT owner cannot confirm A's pending plan.
-        let resp = handler.handle(nl_confirm(&token_a, 200)).await;
-        assert!(matches!(resp, MpdResponse::Ack { .. }), "cross-owner confirm rejected");
-        assert!(handler.plan_list().is_empty(), "a foreign owner armed nothing");
-        // A foreign cancel is likewise a no-op (the token survives for its owner).
-        handler.handle(nl_cancel(&token_a, 200)).await;
-
-        // The rightful owner still confirms + arms.
-        let resp = handler.handle(nl_confirm(&token_a, 100)).await;
-        assert!(pair(&resp, "plan_id").is_some(), "the owner can confirm");
-        // 6ze6srz: an Immediate plan ran INLINE and reports its real outcome, the
-        // same contract as `plan add` - nothing is left enrolled to run again.
-        assert_eq!(pair(&resp, "result"), Some("stopped"));
-        assert!(handler.plan_list().is_empty(), "an inline immediate is never enrolled");
-
-        // Tokens are non-sequential + distinct across several mints.
-        let mut toks = Vec::new();
-        for _ in 0..5 {
-            let r = handler.handle(nl_translate("stop", 1)).await;
-            toks.push(pair(&r, "nl_token").unwrap().to_string());
-        }
-        assert!(toks.iter().all(|t| t.starts_with("nl-")));
-        for seq in ["nl-0", "nl-1", "nl-2", "nl-3", "nl-4"] {
-            assert!(!toks.contains(&seq.to_string()), "tokens must not be sequential");
-        }
-        let uniq: std::collections::HashSet<&String> = toks.iter().collect();
-        assert_eq!(uniq.len(), toks.len(), "tokens are distinct");
     }
 
     fn sample_song() -> Song {
@@ -36888,6 +37089,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn why_an_nl_ask_carries_his_words_and_its_reader() {
         let Some((h, _e)) = handler_with_null_player() else { return };
+        let h = arced(h);
         seed_queue(&h, 3).await;
         let plan = RawPlan {
             version: 1,
@@ -36897,9 +37099,9 @@ mod tests {
             origin: String::new(),
         };
         h.set_translator(Arc::new(StubTranslator(plan)));
-        let resp = h.handle(MpdCommand::Nl(NlCmd::Translate { req: "wipe it all".into(), owner: 1 })).await;
-        let token = pair(&resp, "nl_token").expect("token").to_string();
-        h.handle(MpdCommand::Nl(NlCmd::Confirm { token, owner: 1 })).await;
+        let resp = h.handle(nl_translate("wipe it all", 1)).await;
+        let id = pair(&resp, "nl_id").expect("an announcement").to_string();
+        h.handle(nl_go(&id, 1)).await;
         tokio::time::advance(Duration::from_secs(7)).await;
         let w = pairs_of(h.handle(MpdCommand::Why(None)).await);
         assert_eq!(newest(&w, "jdid").as_deref(), Some("cleared 3 tracks"));

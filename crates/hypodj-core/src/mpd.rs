@@ -2316,19 +2316,28 @@ mod parse_tests {
     }
 
     #[test]
-    fn nl_confirm_only_on_a_token_shaped_argument() {
-        // The exact `nl confirm <token>` shape (one token-shaped arg) is a confirm.
-        match parse("nl confirm nl-1a2b3c") {
-            MpdCommand::Nl(NlCmd::Confirm { token, owner }) => {
-                assert_eq!(token, "nl-1a2b3c");
-                assert_eq!(owner, 0, "owner is unstamped until the serve loop");
+    fn nl_keywords_only_on_an_id_shaped_argument() {
+        // `nl go <id>` and its one-release alias `nl confirm <id>`.
+        match parse("nl go nl-1a2b3c") {
+            MpdCommand::Nl(NlCmd::Go { id, who, alias }) => {
+                assert_eq!((id.as_str(), alias), ("nl-1a2b3c", false));
+                assert_eq!(who, crate::announce::Caller::default(), "unstamped until the serve loop");
             }
             other => panic!("got {other:?}"),
         }
+        assert!(matches!(parse("nl confirm nl-1a2b3c"), MpdCommand::Nl(NlCmd::Go { alias: true, .. })));
         match parse("nl cancel nl-deadbeef") {
-            MpdCommand::Nl(NlCmd::Cancel { token, .. }) => assert_eq!(token, "nl-deadbeef"),
+            MpdCommand::Nl(NlCmd::Cancel { id, .. }) => assert_eq!(id.as_deref(), Some("nl-deadbeef")),
             other => panic!("got {other:?}"),
         }
+        assert!(matches!(parse("nl cancel"), MpdCommand::Nl(NlCmd::Cancel { id: None, .. })));
+        assert!(matches!(parse("nl status"), MpdCommand::Nl(NlCmd::Status { id: None })));
+        assert!(matches!(parse("nl status nl-ab"), MpdCommand::Nl(NlCmd::Status { id: Some(_) })));
+        assert!(matches!(parse("nl later nl-ab 30"), MpdCommand::Nl(NlCmd::Later { secs: 30, .. })));
+        // "later" with a non-number, or "go" with free text, is a translate.
+        assert!(matches!(parse("nl later nl-ab soon"), MpdCommand::Nl(NlCmd::Translate { .. })));
+        assert!(matches!(parse("nl go dancing"), MpdCommand::Nl(NlCmd::Translate { .. })));
+        assert!(matches!(parse("hypodj_client dj-gui"), MpdCommand::ClientKind(k) if k == "dj-gui"));
         // "nl confirm <freetext>" is a TRANSLATE, not a confirm - the whole line
         // (including "confirm") is the request text.
         match parse("nl confirm the good vibes only") {
@@ -2351,17 +2360,30 @@ mod parse_tests {
     }
 
     #[test]
-    fn stamp_nl_owner_sets_the_connection_key() {
-        let mut cmd = parse("nl confirm nl-abc");
-        stamp_nl_owner(&mut cmd, 0xDEAD);
-        match cmd {
-            MpdCommand::Nl(NlCmd::Confirm { owner, .. }) => assert_eq!(owner, 0xDEAD),
-            other => panic!("got {other:?}"),
-        }
+    fn stamp_caller_sets_the_connection_key_and_kind() {
+        let who = crate::announce::Caller { owner: 0xDEAD, kind: crate::announce::ClientKind::DjGui };
+        let mut cmd = parse("nl go nl-abc");
+        stamp_caller(&mut cmd, who);
+        assert!(matches!(cmd, MpdCommand::Nl(NlCmd::Go { who: w, .. }) if w == who));
+        let mut cmd = parse("plan announce trigger immediate action pause origin mcp:s");
+        stamp_caller(&mut cmd, who);
+        assert!(matches!(cmd, MpdCommand::Plan(PlanCmd::Announce { who: w, .. }) if w == who));
         // A non-nl command is untouched.
         let mut other = parse("status");
-        stamp_nl_owner(&mut other, 0xBEEF);
+        stamp_caller(&mut other, who);
         assert!(matches!(other, MpdCommand::Status));
+    }
+
+    #[test]
+    fn a_connection_declares_its_kind_once() {
+        let mut c = crate::announce::Caller::default();
+        let mut d = false;
+        assert!(matches!(declare_kind(&mut c, &mut d, "djq"), MpdResponse::Pairs(_)));
+        assert_eq!(c.kind, crate::announce::ClientKind::Djq);
+        assert!(matches!(declare_kind(&mut c, &mut d, "djq"), MpdResponse::Pairs(_)), "the same kind again is fine");
+        assert!(matches!(declare_kind(&mut c, &mut d, "dj-gui"), MpdResponse::Ack { .. }), "no switching");
+        assert!(matches!(declare_kind(&mut c, &mut d, "root"), MpdResponse::Ack { .. }));
+        assert_eq!(c.kind, crate::announce::ClientKind::Djq);
     }
 
     #[test]
@@ -2986,8 +3008,8 @@ mod parse_tests {
             other => panic!("got {other:?}"),
         }
         // Only a token-SHAPED (`nl-<hex>`) argument is a confirm/cancel.
-        assert!(matches!(parse("nl confirm nl-abc123"), MpdCommand::Nl(NlCmd::Confirm { token, .. }) if token == "nl-abc123"));
-        assert!(matches!(parse("nl cancel nl-abc123"), MpdCommand::Nl(NlCmd::Cancel { token, .. }) if token == "nl-abc123"));
+        assert!(matches!(parse("nl confirm nl-abc123"), MpdCommand::Nl(NlCmd::Go { id, .. }) if id == "nl-abc123"));
+        assert!(matches!(parse("nl cancel nl-abc123"), MpdCommand::Nl(NlCmd::Cancel { id: Some(id), .. }) if id == "nl-abc123"));
         // A non-token argument after confirm/cancel is a translate, not a confirm.
         assert!(matches!(parse("nl confirm abc123"), MpdCommand::Nl(NlCmd::Translate { .. })));
         // Bare `nl` is a fail-loud Unsupported; `nl confirm` (no token) is a
