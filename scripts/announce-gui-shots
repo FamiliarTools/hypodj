@@ -1,0 +1,163 @@
+#!/usr/bin/env nix-shell
+#! nix-shell -i bash -p bash coreutils gnugrep gawk iproute2 util-linux xorg-server xwininfo dbus python3
+# Headless, SILENT proof of the desktop apps' announcement row (djg and djq,
+# docs/design/announce-then-act.md section 8): each app asks "clear", which the
+# daemon announces, then the app's own Cancel or Go now (the DJG_ANSWER /
+# DJQ_ANSWER hooks press the button the row draws) or nothing (the deadline acts).
+# Each run writes the window as a PNG and the daemon's record of how it ended.
+#
+# Everything is private and torn down on exit: a loopback-only network namespace,
+# scripts/test-navidrome.sh (a throwaway local server, synthetic library),
+# scripts/private-keyring (private HOME, XDG dirs, D-Bus), a daemon with
+# HYPODJ_AUDIO=null, MPRIS and the store off on port 6751, an Xvfb on :97 inside
+# the namespace. The user's display, speakers and music server are never touched.
+#
+#   env -u LD_LIBRARY_PATH nix develop --command scripts/announce-gui-shots <target-dir>/debug <outdir>
+set -euo pipefail
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+SELF="$HERE/$(basename "${BASH_SOURCE[0]}")"
+unset DISPLAY WAYLAND_DISPLAY
+
+if [ "${HYPODJ_SHOTS_NETNS:-}" != 1 ]; then
+  BIN=$(cd "${1:?bin dir (target/debug)}" && pwd)
+  OUT=${2:?outdir}
+  mkdir -p "$OUT"
+  OUT=$(cd "$OUT" && pwd)
+  exec unshare -rn env HYPODJ_SHOTS_NETNS=1 bash -c '
+    ip link set lo up
+    exec "$0" "$@"' "$SELF" "$BIN" "$OUT"
+fi
+if [ "${HYPODJ_PRIVATE_KEYRING:-}" != 1 ]; then
+  exec "$HERE/test-navidrome.sh" run --library synthetic -- "$HERE/private-keyring" "$SELF" "$@"
+fi
+
+BIN=$1
+OUT=$2
+: "${TEST_NAVIDROME_URL:?run under test-navidrome.sh run}"
+export HYPODJ_AUDIO=null
+PORT=6751
+DISP=:97
+case "$DISP" in :0 | :0.*) echo "refusing the user's display" >&2; exit 1 ;; esac
+TMP=$(mktemp -d /tmp/hypodj-gui-shots.XXXXXX)
+chmod 700 "$TMP"
+PIDS=()
+cleanup() {
+  for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
+  wait 2>/dev/null || true
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+. "$HERE/screens-fonts.sh"
+
+cat >"$TMP/daemon.toml" <<EOF
+[server]
+url = "$TEST_NAVIDROME_URL"
+username = "$TEST_NAVIDROME_USER"
+password_file = "$TEST_NAVIDROME_PASSWORD_FILE"
+client_name = "hypodj-gui-shots"
+
+[mpd]
+bind = "127.0.0.1:$PORT"
+
+[mpris]
+enable = false
+
+[store]
+enable = false
+EOF
+RUST_LOG=warn "$BIN/hypodj" "$TMP/daemon.toml" >"$OUT/daemon.log" 2>&1 &
+PIDS+=($!)
+Xvfb "$DISP" -screen 0 1280x900x24 -nolisten tcp -noreset >"$TMP/xvfb.log" 2>&1 &
+PIDS+=($!)
+
+# mpd <line>...: one connection, each line's reply printed as `key: value`.
+mpd() {
+  python3 -I - "$PORT" "$@" <<'PY'
+import socket, sys, time
+port = int(sys.argv[1])
+for _ in range(120):
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=30)
+        break
+    except OSError:
+        time.sleep(0.5)
+f = s.makefile("rb")
+f.readline()
+for line in sys.argv[2:]:
+    s.sendall((line + "\n").encode())
+    while True:
+        l = f.readline().decode().rstrip("\n")
+        if l == "OK" or l.startswith("ACK"):
+            if l.startswith("ACK"):
+                print(l)
+            break
+        print(l)
+PY
+}
+seed() {
+  local n
+  n=$(mpd playlistinfo | grep -c '^file: ' || true)
+  if [ "$n" = 0 ]; then
+    local first
+    first=$(mpd 'lsinfo albums/all' | awk -F': ' '/^directory: album\//&&!f{print $2; f=1}')
+    mpd "add \"$first\"" "play 0" >/dev/null
+  fi
+}
+ids() { mpd 'nl status' | awk -F': ' '/^nl_id/{print $2}' | sort; }
+# The record this run made (the one id not there before it), as `state by`.
+mine() {
+  local id
+  id=$(comm -13 "$TMP/before" <(ids) | head -1)
+  [ -n "$id" ] || { echo "none"; return; }
+  mpd "nl status $id" | awk -F': ' '/^nl_state/{s=$2} /^nl_by/{b=$2} END{print s, b}'
+}
+
+FAILS=0
+# shot <app> <name> <answer|-> <settle>
+shot() {
+  local app=$1 name=$2 answer=$3 settle=$4 up
+  seed
+  local rows_before
+  rows_before=$(mpd playlistinfo | grep -c '^file: ' || true)
+  ids >"$TMP/before"
+  up=$(echo "$app" | tr a-z A-Z)
+  local extra=()
+  [ "$answer" = - ] || extra+=("${up}_ANSWER=$answer" "${up}_ANSWER_AT=2")
+  if [ "$app" = djg ]; then
+    extra+=(GDK_BACKEND=x11 GSK_RENDERER=cairo NO_AT_BRIDGE=1 GTK_A11Y=none "DJG_SETTLE=$settle")
+  else
+    extra+=(QT_QPA_PLATFORM=xcb QT_QUICK_BACKEND=software QT_ACCESSIBILITY=0 "DJQ_SETTLE=$settle")
+    [ -z "${QML_IMPORT_PATH:-}" ] || extra+=("QML_IMPORT_PATH=$QML_IMPORT_PATH")
+    [ -z "${QT_PLUGIN_PATH:-}" ] || extra+=("QT_PLUGIN_PATH=$QT_PLUGIN_PATH")
+  fi
+  env -i PATH="$PATH" HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" DISPLAY="$DISP" LANG=C.UTF-8 \
+    XDG_DATA_DIRS="${XDG_DATA_DIRS:-}" FONTCONFIG_FILE="$TMP/fonts.conf" \
+    HYPODJ_HOST=127.0.0.1 HYPODJ_PORT=$PORT HYPODJ_NL_TRANSLATOR=rules \
+    "${up}_SCREENSHOT=$OUT/$app-$name.png" "${up}_PAGE=playing" "${up}_ASK=clear" "${extra[@]}" \
+    dbus-run-session -- "$BIN/$app" >"$OUT/$app-$name.log" 2>&1 || true
+  sleep 0.5
+  # Let a still-live one reach its deadline before reading how it ended.
+  for _ in $(seq 1 40); do
+    case "$(mine)" in announced* | acting* | none) sleep 0.25 ;; *) break ;; esac
+  done
+  local got rows_after
+  got=$(mine)
+  rows_after=$(mpd playlistinfo | grep -c '^file: ' || true)
+  printf '%s %-10s answer=%-6s -> %s (queue %s -> %s) %s\n' "$app" "$name" "$answer" "$got" "$rows_before" "$rows_after" \
+    "$([ -s "$OUT/$app-$name.png" ] && echo "png ok" || echo "NO PNG")" | tee -a "$OUT/shots.txt"
+  echo "$got"
+}
+expect() { # expect <got> <want-prefix>
+  if [[ "$1" == "$2"* ]]; then echo "  ok: $2" | tee -a "$OUT/shots.txt"; else echo "  FAIL: wanted $2, got $1" | tee -a "$OUT/shots.txt"; FAILS=$((FAILS+1)); fi
+}
+
+for app in djg djq; do
+  # The live row mid-countdown, then the deadline acts (the shot lands at 2 s).
+  expect "$(shot "$app" announced - 2 | tail -1)" "acted deadline"
+  expect "$(shot "$app" cancelled cancel 4 | tail -1)" "cancelled cancel"
+  expect "$(shot "$app" go go 4 | tail -1)" "acted go"
+done
+
+echo
+if [ "$FAILS" != 0 ]; then echo "gui shots FAILED: $FAILS" | tee -a "$OUT/shots.txt"; exit 1; fi
+echo "gui shots: ALL CHECKS PASSED ($OUT)" | tee -a "$OUT/shots.txt"
