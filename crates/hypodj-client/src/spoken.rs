@@ -284,7 +284,8 @@ pub fn live_text(line: impl Into<String>) -> Spoken {
     Spoken::new(State::Live, vec![line.into()])
 }
 
-/// The y/N question other confirms ask ("clear the whole queue?").
+/// The y/N question `djc setup` asks before it writes (setup keeps its echo and
+/// `--yes`; playback requests announce instead).
 pub fn confirm_question(question: &str) -> Spoken {
     Spoken::new(State::Echo, vec![format!("{question} [y/N]")])
 }
@@ -388,7 +389,7 @@ fn shape(
     }
 }
 
-/// Every reply shape `handle_plan`, `nl confirm`, `clear`, `sleep`,
+/// Every reply shape `handle_plan`, `nl go`, `clear`, `sleep`,
 /// `winddown`, and `wake` can emit, plus the refusals those paths ACK.
 pub fn reply_shapes() -> Vec<ReplyShape> {
     let mut out = Vec::new();

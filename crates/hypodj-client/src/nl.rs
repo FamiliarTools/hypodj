@@ -148,7 +148,7 @@ pub fn is_rules_miss(ack: &str) -> bool {
     matches!(ack.trim(), "not understood" | "nl translator not available")
 }
 
-/// Which NL translator path a shell should use for echo-before-arm.
+/// Which NL translator path a shell should use for an announced request.
 ///
 /// Shared by CLI and TUI so a probe can pin the SAME path on every surface
 /// (the egui entry-gate parity rule). Default [`NlTranslatorPin::Auto`] keeps

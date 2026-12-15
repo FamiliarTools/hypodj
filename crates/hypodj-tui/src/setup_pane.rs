@@ -1,6 +1,6 @@
 //! The first-run pane: what HypoDJ shows when there is no daemon to talk to AND no
 //! config for one to read. Three fields and a store choice, then the same
-//! echo-before-arm summary `djc setup` prints, then the same apply, all from
+//! echo-before-write summary `djc setup` prints, then the same apply, all from
 //! `hypodj-setup`; this file is only the chrome. After a successful apply it waits
 //! for the daemon to come up on the usual address and hands over to the jukebox.
 

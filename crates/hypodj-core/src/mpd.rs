@@ -1299,7 +1299,7 @@ fn parse_plan_action(toks: &[String]) -> Option<Action> {
             let count = toks.get(sel.1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
             Some(Action::PlayNow { selector: sel.0, count })
         }
-        // ── queue-edit actions (echo-before-arm round-trip; see echo.rs) ──────
+        // ── queue-edit actions (announced, then round-tripped; see echo.rs) ───
         "remove" => Some(Action::Remove { sel: parse_qselector(&toks[1..])? }),
         "play" => Some(Action::Play { sel: parse_qselector(&toks[1..])? }),
         "noop" => Some(Action::Noop),

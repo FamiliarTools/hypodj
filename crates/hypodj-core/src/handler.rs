@@ -4849,7 +4849,7 @@ impl HypodjHandler {
 
     /// Arm a single `plan add` and, when it is Immediate, EXECUTE its action inline
     /// (awaited) so the response can carry the REAL execute-time outcome (the true
-    /// resolved count/effect), not the plan-ASKED count. The y/n + arm SEMANTICS are
+    /// resolved count/effect), not the plan-ASKED count. The arm SEMANTICS are
     /// unchanged: the plan is still clamped, validated, and minted exactly as
     /// [`Self::plan_add`]; the only difference is that an Immediate action runs HERE
     /// (an inline await) instead of via the executor's on_immediate nudge, so the

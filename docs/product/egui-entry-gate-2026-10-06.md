@@ -6,6 +6,11 @@ Proven: 2026-10-06 against a silent probe daemon
 Audience: Guilherme (and agents working this tree)
 Depends on: `docs/product/stance-2026-10-06.md`
 
+> Superseded in part: the echo, `confirm? [y/N]` and `nl confirm` steps below
+> describe echo before arm, which announce-then-act replaced
+> (`docs/design/announce-then-act.md`, ADR 0005). A request is now announced
+> with a countdown and acts unless cancelled. The checklist is kept as history.
+
 This page freezes the **minimal** listening-parity checklist implied by one real
 NL echo-before-arm outcome. It is the **egui entry gate**: no egui pixel work
 until the graphical `dj` presentation can pass the same drill on the same kind

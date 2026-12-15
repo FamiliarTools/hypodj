@@ -16,9 +16,9 @@ Two shapes were compared before code:
   albums side threads, folding typed messages into widgets on the main loop.
 - B. Each view fetches for itself on short-lived sockets via `gio` blocking tasks.
 
-A won: the daemon stamps a per-connection owner key, so `nl confirm` only works on
-the socket that ran the translate, and B would scatter IO (and its error words)
-across every view. Slow, stateless reads (art, search, the whole-library album
+A won: one command socket, declared a listening surface (`hypodj_client djg` or
+`djq`), so the app's Go now counts on any announcement and its announces carry one
+origin, while B would scatter IO (and its error words) across every view. Slow, stateless reads (art, search, the whole-library album
 listing) still get their own sockets so they can never delay a transport press.
 The words come from `hypodj-client` and `hypodj_app::view`, the same functions as the TUI.
 
