@@ -41,7 +41,7 @@ use hypodj_client::config::{self, Env};
 use hypodj_client::mpd::MpdError;
 use hypodj_client::nl::{quote_arg, NlTranslatorPin};
 
-use state::{coalesce_intents, Intent, Mode, Screen, TuiState};
+use state::{coalesce_intents, Intent, Screen, TuiState};
 use worker::{Inbound, Req, RespKind, Workers};
 
 /// Render-loop poll floor. Short enough that an inbound wake/response is folded and
@@ -2263,7 +2263,7 @@ mod tests {
         let mut state = TuiState::new();
         state.now.file = Some("song/abc".into());
         state.input = "remove".into();
-        state.mode = Mode::Command;
+        state.mode = crate::state::Mode::Command;
         let i = state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(i, Some(Intent::Nl("remove song/abc from the library".into())), "remove announces");
         let mut rec = live_rec("nl-r1", "remove \"Ether\" from the library (A/b.flac), into the trash for 30 days");

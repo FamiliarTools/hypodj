@@ -768,6 +768,4 @@ mod tests {
         assert!(hint.lines[0].contains("I did not understand"));
         assert!(!hint.lines[0].contains('!'));
     }
-
-}
 }

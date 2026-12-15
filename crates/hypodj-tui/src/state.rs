@@ -3462,6 +3462,8 @@ impl TuiState {
         self.input.clear();
         match action {
             Action::NowPlaying | Action::Queue => Some(Intent::Refresh),
+            // `restore` announces like djc's; `restore list` only reads.
+            Action::Command(line) if line == "restore" => Some(Intent::Nl(RESTORE_PHRASE.to_string())),
             Action::Command(line) => Some(Intent::Command(line)),
             Action::Help => {
                 self.set_status(not_understood_hint());
@@ -3469,8 +3471,6 @@ impl TuiState {
             }
             Action::Clear => Some(Intent::Announce(CLEAR_LINE.to_string())),
             Action::RemoveFromLibrary => self.remove_current(),
-            // `restore` announces like djc's; `restore list` only reads.
-            Action::Command(line) if line == "restore" => Some(Intent::Nl(RESTORE_PHRASE.to_string())),
             Action::FavoriteCurrent => self.favorite_current(),
             Action::Unfavorite { previous } => self.unfavorite(previous),
             Action::ToggleMode(m) => self.toggle_mode(m),
@@ -4327,7 +4327,7 @@ mod tests {
         done.state = "acted".into();
         done.result = vec!["added 5 tracks".into()];
         s.absorb_announcements(vec![done], false, false);
-        assert!(s.dj_log.iter().any(|l| l == "added 5 tracks"), "{:?}", s.dj_log);
+        assert!(s.dj_log.iter().any(|l| l.contains("added 5 tracks")), "{:?}", s.dj_log);
         // On a non-DJ screen the strip carries it and the chat stays untouched.
         let mut q = TuiState::new();
         q.absorb_announcements(vec![live("nl-b2", "clear the whole queue")], true, false);

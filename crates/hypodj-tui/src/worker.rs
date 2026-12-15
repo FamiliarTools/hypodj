@@ -1565,7 +1565,8 @@ mod tests {
         assert!(!dropped);
         assert!(srv.join().unwrap().starts_with("nl \"play something calmer\""), "the daemon read the words");
         assert!(cc_rx.try_recv().is_err(), "Claude Code was never asked");
-        match sent.borrow().first() {
+        let sent = sent.into_inner();
+        match sent.first() {
             Some(RespKind::Announced { recs, own: true }) => {
                 assert_eq!(recs[0].id, "nl-0a1b");
                 assert!(recs[0].is_live());
