@@ -1,8 +1,11 @@
 //! djc - the hypodj jukebox CLI. Human-native + natural-language-first: say what
 //! you want. A bare control verb (play/pause/stop/next/prev/vol/clear/queue/now)
-//! runs directly; anything else is sent to the daemon as `nl "<phrase>"`, echoed,
-//! and confirmed y/N. Blocking, one-shot, ONE persistent socket per invocation.
+//! runs directly; anything else is sent to the daemon as `nl "<phrase>"`, which
+//! ANNOUNCES what it will do and when, then does it unless someone says no (see
+//! [`announce`]). Nothing reads stdin. Blocking, one-shot, ONE persistent socket per
+//! invocation.
 
+mod announce;
 mod arc;
 mod completions;
 pub mod egress;
@@ -16,7 +19,7 @@ mod stations;
 mod store;
 mod support;
 
-use std::io::{BufRead, Write};
+use std::io::Write;
 
 use hypodj_client::config::{self, Env};
 use hypodj_client::mpd::{MpdConn, MpdError};
@@ -54,7 +57,9 @@ USAGE:
   djc sleep | wake        what is armed: the sleep timer / the wake alarm
                            (\"sleep off\", \"wake off\" cancel; arm one in words,
                            e.g. \"sleep in 30 minutes\", \"wake me at 7\")
-  djc clear               clear the queue (asks first)
+  djc clear               clear the queue (announced, like every action below)
+  djc remove | restore    move the playing song into the NAS trash for 30 days /
+                           bring the last one back (announced, 15 s)
   djc stations import [PATH ...] [--dry-run]
                           save every .pls under PATH as an internet radio
                            station (idempotent: a second run writes nothing).
@@ -97,7 +102,30 @@ USAGE:
   djc feedback            write feedback in $EDITOR; your own mail client or
                            browser sends it, nothing leaves until you choose
   djc <anything else>     natural language: e.g. \"fade out\", \"stop after this
-                           album\", \"wake me at 7 with jazz\" - echoed + confirmed
+                           album\", \"wake me at 7 with jazz\". The daemon ANNOUNCES
+                           what it will do and when, and does it then unless
+                           someone says no. djc prints that and exits 0 at once;
+                           it never asks and never reads stdin
+  djc cancel [<id>]       say no to one announcement, or to every one still
+                           counting down (any surface may cancel any of them)
+  djc go <id>             act now. The daemon takes a go only from the
+                           connection that announced it or a listening surface
+                           (dj-gui, djg, djq); djc's connection ends when it exits,
+                           so for djc this works only in the same invocation:
+                           djc \"<request>\" --go. A later djc go is refused, exit 16
+  djc status <id>         where one announcement stands (djc status alone is the
+                           card)
+  djc pending             every announcement still counting down
+
+ANNOUNCE OPTIONS (for a request, clear, remove, restore, go, cancel, status, pending):
+  --json        one JSON object, schema hypodj.announce.v1: schema, ok, exit,
+                error, message, announcements [{id, state, kind, say, will, at,
+                in_secs, origin, via, by, result, reason}]
+  --wait        block until it acted, was cancelled, went stale or was refused,
+                and exit with the code that says which
+  --go          act now, on this invocation's own announcement
+  --in <secs>   a longer countdown (1 to 300); never a shorter one: a value
+                below the kind's countdown cancels it and exits 2
 
 OPTIONS:
   --host <h>    daemon host (default 127.0.0.1)
@@ -117,6 +145,14 @@ OPTIONS:
 
 CONFIG precedence: flags > HYPODJ_HOST/HYPODJ_PORT > MPD_HOST/MPD_PORT
                    > 127.0.0.1:6600
+
+EXIT CODES (announce verbs; stable):
+  0 ok (announced; with --wait or --go: acted; cancel: it will not happen;
+  status, pending: read)   1 io   2 usage   3 not announced (the daemon refused
+  the request)   10 cancelled   11 too late (it already acted)   12 unknown id
+  13 stale (the queue moved; nothing was done)   14 refused when it came to act
+  15 lost (the daemon went away first; nothing acts after a restart)
+  16 go refused (not this invocation's announcement)
 ";
 
 /// The workspace version the `dj` -> `djc` rename ships in. While the crate version
@@ -190,6 +226,8 @@ struct Parsed {
     /// Optional `--nl-translator` pin (auto / rules / claude).
     nl_translator: Option<String>,
     help: bool,
+    /// `--json`, `--wait`, `--go`, `--in <secs>`: the announce flags.
+    opts: announce::Opts,
     words: Vec<String>,
 }
 
@@ -198,9 +236,14 @@ fn parse_args(raw: Vec<String>) -> Result<Parsed, String> {
     let mut port = None;
     let mut nl_translator = None;
     let mut help = false;
+    let mut opts = announce::Opts::default();
     let mut words = Vec::new();
     let mut it = raw.into_iter();
     while let Some(a) = it.next() {
+        if let Some(v) = a.strip_prefix("--in=") {
+            opts.in_raw = Some(v.to_string());
+            continue;
+        }
         // `--flag=value` spellings, accepted anywhere like the space-separated form.
         if let Some(v) = a.strip_prefix("--nl-translator=") {
             nl_translator = Some(v.to_string());
@@ -224,6 +267,10 @@ fn parse_args(raw: Vec<String>) -> Result<Parsed, String> {
                 nl_translator = Some(it.next().ok_or("--nl-translator needs a value")?);
             }
             "-h" | "--help" => help = true,
+            "--json" if !matches!(words.first().map(String::as_str), Some("stations" | "service")) => opts.json = true,
+            "--wait" => opts.wait = true,
+            "--go" => opts.go = true,
+            "--in" => opts.in_raw = Some(it.next().ok_or("--in needs a value")?),
             // `stations` is a FILESYSTEM gesture, not a phrase: its arguments are
             // PATHS, and several of the real .pls files carry spaces in their names.
             // So keep the argv boundaries the shell already established, verbatim,
@@ -250,6 +297,7 @@ fn parse_args(raw: Vec<String>) -> Result<Parsed, String> {
         port,
         nl_translator,
         help,
+        opts,
         words,
     })
 }
@@ -373,6 +421,37 @@ fn run(raw: Vec<String>) -> Result<(), MpdError> {
         return Ok(());
     }
 
+    // The announce verbs (`cancel`, `go <id>`, `status <id>`, `pending`) are
+    // intercepted BEFORE route(): only their exact shapes, so "cancel the sleep
+    // timer" and "go dancing" stay natural language.
+    if let Some(verb) = announce_verb(&parsed.words) {
+        let opts = parsed.opts.clone();
+        if let Err(e) = opts.in_secs() {
+            std::process::exit(announce::print(&announce::Report::usage(e), opts.json));
+        }
+        let env = Env {
+            get: &|k| std::env::var(k).ok(),
+        };
+        let (host, port) = config::resolve(parsed.host, parsed.port, &env);
+        let report = match MpdConn::connect(&host, port) {
+            Err(e) => announce::Report::io(&e),
+            Ok(mut conn) => match announce::declare(&mut conn) {
+                Err(e) => announce::Report::io(&e),
+                Ok(()) => match verb {
+                    AnnounceVerb::Cancel(id) => announce::cancel(&mut conn, id.as_deref()),
+                    AnnounceVerb::Go(id) => announce::go(&mut conn, &id, &opts),
+                    AnnounceVerb::Status(id) => announce::status(&mut conn, &id, &opts),
+                    AnnounceVerb::Pending => announce::pending(&mut conn),
+                },
+            },
+        };
+        let code = announce::print(&report, opts.json);
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+
     // `say` is intercepted BEFORE route() for the same reason: route knows no such
     // verb, and a line meant to be SPOKEN must never be read as a request.
     if parsed.words.first().is_some_and(|w| w == "say") {
@@ -437,6 +516,31 @@ fn run(raw: Vec<String>) -> Result<(), MpdError> {
         Ok(p) => p,
         Err(e) => return Err(MpdError::Io(e)),
     };
+    // Everything that ANNOUNCES runs through one path with its own exit codes and
+    // JSON, including a connection failure.
+    let announced = match &action {
+        Action::Nl(phrase) => Some(Request::Phrase(phrase.clone())),
+        Action::ClearConfirm => Some(Request::Line("plan announce trigger immediate action clear all origin djc".into())),
+        Action::RemoveConfirm => Some(Request::Phrase("remove this from the library".into())),
+        Action::Command(line) if line == "restore" => Some(Request::Phrase("restore the last removed song".into())),
+        _ => None,
+    };
+    if let Some(req) = announced {
+        let opts = parsed.opts.clone();
+        let report = match opts.in_secs() {
+            Err(e) => announce::Report::usage(e),
+            Ok(_) => match MpdConn::connect(&host, port) {
+                Err(e) => announce::Report::io(&e),
+                Ok(mut conn) => request(&mut conn, req, pin, &opts),
+            },
+        };
+        let code = announce::print(&report, opts.json);
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+
     let mut conn = MpdConn::connect(&host, port)?;
 
     match action {
@@ -446,23 +550,7 @@ fn run(raw: Vec<String>) -> Result<(), MpdError> {
             println!("{}", render::render_queue(&pairs));
         }
         Action::Command(line) => run_verb(&mut conn, &line)?,
-        Action::ClearConfirm => {
-            if confirm("clear the whole queue?") {
-                let pairs = conn.command("clear")?;
-                println!(
-                    "{}",
-                    render::render_outcome(
-                        &pairs,
-                        hypodj_client::spoken::act_from_command("clear"),
-                        stdout_ansi(),
-                    )
-                );
-                print_card(&mut conn)?;
-            } else {
-                println!("cancelled");
-            }
-        }
-        Action::RemoveConfirm => remove_current(&mut conn)?,
+        Action::ClearConfirm | Action::RemoveConfirm | Action::Nl(_) => unreachable!("announced above"),
         Action::FavoriteCurrent => favorite_current(&mut conn)?,
         Action::Unfavorite { previous } => unfavorite(&mut conn, previous)?,
         Action::ToggleMode(m) => {
@@ -471,7 +559,6 @@ fn run(raw: Vec<String>) -> Result<(), MpdError> {
             let line = model::now_playing(&status, &[]).modes.toggle_command(m);
             run_verb(&mut conn, &line)?
         }
-        Action::Nl(phrase) => nl_handshake(&mut conn, &phrase, pin)?,
         Action::Help => unreachable!(),
     }
     Ok(())
@@ -638,27 +725,6 @@ fn say(conn: &mut MpdConn, words: &[String]) -> Result<bool, MpdError> {
     }
 }
 
-/// `djc remove`: the daemon resolves the playing song to its library FILE first
-/// (`remove preview`, which changes nothing), that exact song is confirmed
-/// default-No, and only then is `remove song/<id>` sent.
-fn remove_current(conn: &mut MpdConn) -> Result<(), MpdError> {
-    let pairs = conn.command("remove preview")?;
-    let get = |k: &str| pairs.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.clone());
-    let Some(id) = get("X-SongId") else {
-        println!("nothing (library) is playing to remove");
-        return Ok(());
-    };
-    if let Some(what) = get("result") {
-        println!("{what}");
-    }
-    if confirm("remove it? (into the trash for 30 days, `djc restore` brings it back)") {
-        run_verb(conn, &format!("remove {}", nl::quote_arg(&format!("song/{id}"))))
-    } else {
-        println!("cancelled");
-        Ok(())
-    }
-}
-
 /// Fetch status + currentsong on the SAME connection and print the card.
 fn print_card(conn: &mut MpdConn) -> Result<(), MpdError> {
     let status = conn.command("status")?;
@@ -669,216 +735,170 @@ fn print_card(conn: &mut MpdConn) -> Result<(), MpdError> {
     Ok(())
 }
 
-/// The full NL handshake, all on the one open socket. RULES FIRST under the default
-/// `auto` pin: the daemon's `nl` reads the phrase, and only its rules MISS falls
-/// back to Claude Code (whose plan then carries the phrase as a CLAIMED ask). Under `cc` (and only when the
-/// pin prefers Claude and the `claude` CLI is present) the phrase is first translated
-/// CLIENT-SIDE by Claude Code into a validated Plan IR, echoed + confirmed here, and
-/// armed via a normal `plan add <dsl>` (re-clamped + dry-run validated daemon-side,
-/// the same trust boundary as `nl confirm`). Pin `rules` (env `HYPODJ_NL_TRANSLATOR`
-/// or `--nl-translator`) skips CC so probes share one translator path. When `cc` is
-/// off, `claude` is absent, the pin is rules, or the call fails, it falls through to
-/// today's daemon `nl` path unchanged.
-fn nl_handshake(
+/// What one announcing djc call asks the daemon for.
+enum Request {
+    /// Plain words, sent as `nl "<phrase>"` (or, on a rules miss, to Claude Code).
+    Phrase(String),
+    /// A plan line sent as is (`plan announce ...`).
+    Line(String),
+}
+
+/// The announce verbs djc intercepts, in their exact shapes only.
+enum AnnounceVerb {
+    Cancel(Option<String>),
+    Go(String),
+    Status(String),
+    Pending,
+}
+
+fn announce_verb(words: &[String]) -> Option<AnnounceVerb> {
+    let id = |s: &String| hypodj_client::announce::is_id(s).then(|| s.clone());
+    match words {
+        [w] if w == "cancel" => Some(AnnounceVerb::Cancel(None)),
+        [w] if w == "pending" => Some(AnnounceVerb::Pending),
+        [w, i] if w == "cancel" => id(i).map(|i| AnnounceVerb::Cancel(Some(i))),
+        [w, i] if w == "go" => id(i).map(AnnounceVerb::Go),
+        [w, i] if w == "status" => id(i).map(AnnounceVerb::Status),
+        _ => None,
+    }
+}
+
+/// One announcing call, all on the one open socket: declare the client kind, send
+/// the request, then lengthen, go or wait as the flags say ([`announce::follow`]).
+///
+/// RULES FIRST under the default `auto` pin: the daemon's `nl` reads the phrase,
+/// and only its rules MISS falls back to Claude Code, whose plan is then
+/// ANNOUNCED through `plan announce <dsl>` carrying the phrase as a CLAIMED ask
+/// (re-clamped and dry-run validated daemon-side). Pin `rules` (env
+/// `HYPODJ_NL_TRANSLATOR` or `--nl-translator`) skips Claude Code so probes share
+/// one translator path. A read-side question is answered at once, exit 0.
+fn request(conn: &mut MpdConn, req: Request, pin: nl::NlTranslatorPin, opts: &announce::Opts) -> announce::Report {
+    if let Err(e) = announce::declare(conn) {
+        return announce::Report::io(&e);
+    }
+    let reply = match req {
+        Request::Line(line) => conn.command(&line),
+        Request::Phrase(phrase) => match phrase_reply(conn, &phrase, pin, opts.json) {
+            Ok(Some(r)) => r,
+            Ok(None) => return announce::Report::refused("not understood"),
+            Err(e) => return announce::Report::io(&e),
+        },
+    };
+    let pairs = match reply {
+        Ok(p) => p,
+        Err(MpdError::Ack(msg)) => {
+            let mut r = announce::Report::refused(&msg);
+            if !opts.json {
+                r.message = render::render_refusal(&msg, stdout_ansi());
+            }
+            return r;
+        }
+        Err(e) => return announce::Report::io(&e),
+    };
+    // A READ-side question is answered immediately (no plan, nothing announced).
+    if hypodj_client::announce::from_pairs(&pairs).is_empty() {
+        if let Some(line) = render::render_command("nl", &pairs, if opts.json { hypodj_style::Ansi::off() } else { stdout_ansi() }) {
+            let mut text = line;
+            // A list of held albums is only useful if you can play one.
+            if store::held_albums(&pairs).iter().any(|a| a.uri.is_some()) {
+                text.push_str("\nplay one: djc store play <album name>");
+            }
+            return announce::Report::answered(text);
+        }
+    }
+    announce::follow(conn, &pairs, opts)
+}
+
+/// The daemon's (or Claude Code's) reply to a phrase. `Ok(None)` = nobody could
+/// read it and there is no daemon refusal to show.
+fn phrase_reply(
     conn: &mut MpdConn,
     phrase: &str,
     pin: nl::NlTranslatorPin,
-) -> Result<(), MpdError> {
-    // NOTE: the latent-field pull is set DAEMON-SIDE at the confirmed enqueue
-    // (`plan_enqueue`), never speculatively primed here before the user confirms - a
-    // rejected or non-enqueue ask must never leave a lingering bias behind.
+    json: bool,
+) -> Result<Option<Result<Vec<(String, String)>, MpdError>>, MpdError> {
+    // NOTE: the latent-field pull is set DAEMON-SIDE at the enqueue the act runs
+    // (`plan_enqueue`), never speculatively primed here.
+    let _ = json;
     #[cfg(feature = "cc")]
     {
-        // Pin `rules` skips the Claude Code side door so probes share one translator
-        // path with the TUI. Auto / claude keep today's try-CC-then-daemon behavior.
-        // A QUESTION goes straight to the daemon, which answers it from live state.
-        // Claude only emits actions, so handed "what's offline" it can only say
-        // "do nothing" (or fail) - the daemon's question grammar must come first.
-        // An explicit `claude` pin still goes to Claude Code FIRST (bar questions).
+        // An explicit `claude` pin goes to Claude Code FIRST (bar questions, which
+        // the daemon answers from live state). Off at the egress gate, it falls
+        // back to the daemon and says why, once.
         if pin == nl::NlTranslatorPin::Claude && !hypodj_nl::daemon_first(phrase) && hypodj_nl::cc::cc_available() {
-            // THE EGRESS GATE: Claude Code is a third party. Off, the pin falls back to
-            // the daemon and says why, once.
             match hypodj_setup::egress::gate(hypodj_setup::egress::CLAUDE) {
-                Err(r) => print_refusal_note(&r.sentence),
-                Ok(()) if cc_nl_handshake(conn, phrase)? => return Ok(()),
-                Ok(()) => {}
+                Err(r) => print_refusal_note(&r.sentence, json),
+                Ok(()) => {
+                    if let Some(r) = cc_announce(conn, phrase)? {
+                        return Ok(Some(r));
+                    }
+                }
             }
         }
     }
-    let pairs = match nl::ask(conn, phrase) {
-        Ok(p) => p,
-        // RULES FIRST (Auto): the daemon read the words, so whatever it arms carries
-        // them as WITNESSED. Only a rules MISS goes on to Claude Code - a specific
+    let reply = nl::ask(conn, phrase);
+    #[cfg(feature = "cc")]
+    if let Err(MpdError::Ack(msg)) = &reply {
+        // RULES FIRST (Auto): only a rules MISS goes on to Claude Code; a specific
         // refusal is the daemon's answer and is shown, not overridden.
-        #[cfg(feature = "cc")]
-        Err(MpdError::Ack(msg))
-            if pin == nl::NlTranslatorPin::Auto
-                && nl::is_rules_miss(&msg)
-                && hypodj_nl::cc::cc_available() =>
-        {
-            // THE EGRESS GATE: with Claude Code off, the daemon's miss is the answer,
-            // followed by the one sentence that says how to let Claude try.
+        if pin == nl::NlTranslatorPin::Auto && nl::is_rules_miss(msg) && hypodj_nl::cc::cc_available() {
             if let Err(r) = hypodj_setup::egress::gate(hypodj_setup::egress::CLAUDE) {
-                println!("{}", render::render_refusal(&msg, stdout_ansi()));
-                print_refusal_note(&r.sentence);
-                return Ok(());
+                print_refusal_note(&r.sentence, json);
+                return Ok(Some(reply));
             }
-            if !cc_nl_handshake(conn, phrase)? {
-                println!("{}", render::render_refusal(&msg, stdout_ansi()));
+            if let Some(r) = cc_announce(conn, phrase)? {
+                return Ok(Some(r));
             }
-            return Ok(());
         }
-        // An ACK here is a translate failure: map to a friendly reason.
-        Err(MpdError::Ack(msg)) => {
-            println!("{}", render::render_refusal(&msg, stdout_ansi()));
-            return Ok(());
-        }
-        Err(e) => return Err(e),
-    };
+    }
     let _ = pin;
-
-    // A READ-side question is answered immediately (no plan, nothing to confirm).
-    if let Some(line) = render::render_command("nl", &pairs, stdout_ansi()) {
-        println!("{line}");
-        // A list of held albums is only useful if you can play one.
-        let held = store::held_albums(&pairs);
-        if held.iter().any(|a| a.uri.is_some()) {
-            println!("play one: djc store play <album name>");
-        }
-        return Ok(());
-    }
-    let token = match nl::token_from_pairs(&pairs) {
-        Some(t) => t,
-        None => {
-            println!(
-                "{}",
-                stdout_ansi().render(&hypodj_client::spoken::refused_text(
-                    "the server did not return a plan to confirm",
-                ))
-            );
-            return Ok(());
-        }
-    };
-
-    if let Some(echo) = nl::echo_from_pairs(&pairs) {
-        print_utterances(&hypodj_client::spoken::plan_echo(&nl::split_echo(&echo)));
-    }
-
-    if read_answer() {
-        match conn.command(&format!("nl confirm {token}")) {
-            Ok(plan_pairs) => {
-                println!("{}", render::render_confirm(&plan_pairs, stdout_ansi()));
-                print_card(conn)?;
-            }
-            Err(MpdError::Ack(msg)) => println!("{}", render::render_refusal(&msg, stdout_ansi())),
-            Err(e) => return Err(e),
-        }
-    } else {
-        // Best-effort cancel on the open connection before exiting.
-        let _ = conn.command(&format!("nl cancel {token}"));
-        println!("cancelled");
-    }
-    Ok(())
+    Ok(Some(reply))
 }
 
-/// The Claude Code client-side NL handshake. Reads the small context the client
-/// already has (queue length, is-playing) from `status`, then makes ONE non-streamed
-/// `claude` call (`--output-format json`): a simple "thinking..." indicator on stderr
-/// keeps the multi-second call from looking frozen (stdout stays clean for the echo +
-/// confirm), and the settled VALIDATED RawPlan is echoed via describe_plan, confirmed
-/// y/N, and armed via `plan add <dsl>`. Returns Ok(true) when it handled the phrase
-/// (armed, cancelled, or a loud user-facing miss), Ok(false) to fall through to the
-/// daemon `nl` path (spawn/parse failure, or a plan not DSL-expressible).
+/// The Claude Code client-side translator. Reads the small context the client
+/// already has (queue length, is-playing) from `status`, makes ONE non-streamed
+/// `claude` call (a "thinking..." indicator on stderr keeps it from looking frozen;
+/// stdout stays clean for the announcement), and ANNOUNCES the settled, validated
+/// plan through `plan announce <dsl>` with the phrase as a claimed ask. `Ok(None)` =
+/// fall through to the daemon `nl` path (spawn or parse failure, "do nothing", or a
+/// plan the DSL cannot express).
 #[cfg(feature = "cc")]
-fn cc_nl_handshake(conn: &mut MpdConn, phrase: &str) -> Result<bool, MpdError> {
+fn cc_announce(
+    conn: &mut MpdConn,
+    phrase: &str,
+) -> Result<Option<Result<Vec<(String, String)>, MpdError>>, MpdError> {
     let status = conn.command("status")?;
     let queue_len = status
         .iter()
         .find(|(k, _)| k == "playlistlength")
         .and_then(|(_, v)| v.parse::<usize>().ok())
         .unwrap_or(0);
-    let is_playing = status
-        .iter()
-        .find(|(k, _)| k == "state")
-        .map(|(_, v)| v == "play")
-        .unwrap_or(false);
-
+    let is_playing = status.iter().find(|(k, _)| k == "state").map(|(_, v)| v == "play").unwrap_or(false);
     // GROUND the prompt with REAL library candidates so Claude picks a genre/artist/
-    // query that ACTUALLY exists instead of guessing a blind string. Both reads run on
-    // this same socket BEFORE the claude call and DEGRADE CLEANLY (empty on any MPD
-    // error) - an empty context reproduces today's un-grounded prompt, never a failure.
+    // query that exists. Both reads DEGRADE CLEANLY (empty on any MPD error).
     let ctx = hypodj_nl::cc::LibraryContext {
         genres: hypodj_client::grounding::list_genres(conn),
         candidates: hypodj_client::grounding::search_labels(conn, phrase, 20),
         notes: Vec::new(),
     };
-
-    // Simple "thinking..." indicator on stderr (stdout stays clean for the echo +
-    // y/N). The blocking multi-second call is fine here - the CLI is a one-shot; the
-    // indicator keeps it from ever looking frozen. One non-streamed call returns the
-    // settled VALIDATED plan directly (the installed CLI returns the result intact).
     eprint!("Claude Code: thinking...");
     let _ = std::io::stderr().flush();
     let result = hypodj_nl::cc::run_claude(phrase, queue_len, is_playing, &ctx);
-    // Clear the indicator line before any output.
     eprint!("\r\x1b[2K");
     let _ = std::io::stderr().flush();
-
     let raw = match result {
-        // "Do nothing" is Claude saying it did not understand. Never offer it for
-        // confirmation: hand the phrase to the daemon, whose rules may know it and
-        // whose miss names what WOULD work.
-        Ok(raw) if hypodj_nl::is_noop(&raw) => return Ok(false),
+        // "Do nothing" is Claude saying it did not understand: the daemon's miss
+        // names what WOULD work.
+        Ok(raw) if hypodj_nl::is_noop(&raw) => return Ok(None),
         Ok(raw) => raw,
         Err(e) => {
             eprintln!("Claude Code could not translate that: {e}. Trying the built-in translator.");
-            return Ok(false);
+            return Ok(None);
         }
     };
-
-    let dsl = match hypodj_nl::render_dsl(&raw) {
-        Some(d) => d,
-        None => {
-            // A validated plan the keyword DSL cannot express (e.g. time_remaining);
-            // fall through so the daemon rules can have a go.
-            return Ok(false);
-        }
-    };
-
-    let mut lines = vec!["(via Claude Code)".to_string()];
-    lines.extend(
-        hypodj_nl::describe_plan(&raw)
-            .lines()
-            .map(|l| l.to_string()),
-    );
-    print_utterances(&[
-        hypodj_style::Spoken::new(hypodj_style::State::Echo, lines),
-        hypodj_style::Spoken::new(
-            hypodj_style::State::Echo,
-            vec![hypodj_client::spoken::CONFIRM_LINE.to_string()],
-        ),
-    ]);
-
-    if read_answer() {
-        // Name the translator as the origin and send his words as an explicitly
-        // CLAIMED ask: the daemon never read them on this path, so `why` renders
-        // them as the client's claim, not as witnessed.
-        let cmd = format!("plan add {dsl} {}", nl::claimed_plan_tail(phrase, "cli:claude-code"));
-        match conn.command(&cmd) {
-            Ok(plan_pairs) => {
-                println!(
-                    "{}",
-                    render::render_outcome(&plan_pairs, None, stdout_ansi())
-                );
-                print_card(conn)?;
-            }
-            Err(MpdError::Ack(msg)) => println!("{}", render::render_refusal(&msg, stdout_ansi())),
-            Err(e) => return Err(e),
-        }
-    } else {
-        println!("cancelled");
-    }
-    Ok(true)
+    let Some(dsl) = hypodj_nl::render_dsl(&raw) else { return Ok(None) };
+    let cmd = format!("plan announce {dsl} {}", nl::claimed_plan_tail(phrase, "cli:claude-code"));
+    Ok(Some(conn.command(&cmd)))
 }
 
 /// `why` alone or `why <number>` is the reason verb; anything longer ("why is it
@@ -1123,10 +1143,30 @@ mod tests {
         // A trailing flag with no value fails loud, never silent Auto.
         assert!(parse_args(v(&["play something calmer", "--nl-translator"])).is_err());
     }
+
+    #[test]
+    fn announce_flags_anywhere_and_verbs_only_in_their_exact_shape() {
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let p = parse_args(v(&["--json", "fade out", "--wait", "--in", "30", "--go"])).unwrap();
+        assert_eq!(p.words, v(&["fade", "out"]));
+        assert_eq!(p.opts, announce::Opts { json: true, wait: true, go: true, in_raw: Some("30".into()) });
+        assert_eq!(parse_args(v(&["pause", "--in=40"])).unwrap().opts.in_raw.as_deref(), Some("40"));
+        assert!(parse_args(v(&["pause", "--in"])).is_err());
+
+        let id = "nl-3f9c2a61d0b8e47a";
+        assert!(matches!(announce_verb(&v(&["cancel"])), Some(AnnounceVerb::Cancel(None))));
+        assert!(matches!(announce_verb(&v(&["cancel", id])), Some(AnnounceVerb::Cancel(Some(_)))));
+        assert!(matches!(announce_verb(&v(&["go", id])), Some(AnnounceVerb::Go(_))));
+        assert!(matches!(announce_verb(&v(&["status", id])), Some(AnnounceVerb::Status(_))));
+        assert!(matches!(announce_verb(&v(&["pending"])), Some(AnnounceVerb::Pending)));
+        // Natural language keeps its words.
+        for words in [&["cancel", "the", "sleep", "timer"][..], &["go", "dancing"], &["status"], &["cancel", "that"]] {
+            assert!(announce_verb(&v(words)).is_none(), "{words:?}");
+        }
+    }
 }
 
-/// A default-No y/N prompt. Only "y"/"yes" (case-insensitive) confirm; bare
-/// Enter, "n", EOF (Ctrl-D), all mean No.
+/// The ANSI adapter for stdout: colour only on a terminal, never under NO_COLOR.
 fn stdout_ansi() -> hypodj_style::Ansi {
     let no = std::env::var("NO_COLOR").ok();
     let ct = std::env::var("COLORTERM").ok();
@@ -1137,43 +1177,14 @@ fn stdout_ansi() -> hypodj_style::Ansi {
     )
 }
 
-/// Print an egress refusal sentence as a note line.
+/// Print an egress refusal sentence as a note line (on stderr under `--json`, so
+/// stdout stays one JSON object).
 #[cfg(feature = "cc")]
-fn print_refusal_note(sentence: &str) {
+fn print_refusal_note(sentence: &str, json: bool) {
     let note = hypodj_style::Spoken::new(hypodj_style::State::Note, vec![sentence.to_string()]);
-    println!("{}", stdout_ansi().render(&note));
-}
-
-/// Print utterances. The last line stays on the same row as the answer.
-fn print_utterances(items: &[hypodj_style::Spoken]) {
-    let ansi = stdout_ansi();
-    let last = items.len().saturating_sub(1);
-    for (i, spoken) in items.iter().enumerate() {
-        let text = ansi.render(spoken);
-        if i == last {
-            print!("{text} ");
-            let _ = std::io::stdout().flush();
-        } else {
-            println!("{text}");
-        }
-    }
-}
-
-/// A default-No y/N prompt. Only "y"/"yes" (case-insensitive) confirm.
-/// The question and the typed answer share one line.
-pub(crate) fn confirm(question: &str) -> bool {
-    let spoken = hypodj_client::spoken::confirm_question(question);
-    print!("{} ", stdout_ansi().render(&spoken));
-    read_answer()
-}
-
-/// Read a default-No answer. The prompt itself was already printed.
-fn read_answer() -> bool {
-    let _ = std::io::stdout().flush();
-    let mut line = String::new();
-    match std::io::stdin().lock().read_line(&mut line) {
-        Ok(0) => false, // EOF
-        Ok(_) => matches!(line.trim().to_lowercase().as_str(), "y" | "yes"),
-        Err(_) => false,
+    if json {
+        eprintln!("{sentence}");
+    } else {
+        println!("{}", stdout_ansi().render(&note));
     }
 }
