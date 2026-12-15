@@ -130,9 +130,9 @@ pub fn armed_line(plan_id: &str) -> String {
 /// friendly, actionable string. Keyed on the daemon's NlError Display strings.
 pub fn map_ack_reason(msg: &str) -> String {
     let m = msg.trim();
-    // Confirm-time token failures.
-    if m == "no such nl token" {
-        return "that plan expired, run the phrase again".to_string();
+    // An id the desk no longer holds.
+    if m == "no such announcement" {
+        return "that announcement is gone (it acted, was cancelled or expired)".to_string();
     }
     if let Some(rest) = m.strip_prefix("plan no longer valid") {
         // Queue changed since the echo. Surface the reason plainly.
@@ -391,8 +391,8 @@ mod tests {
         assert!(map_ack_reason("nothing to act on: nothing playing to match")
             .contains("nothing playing to match"));
         assert_eq!(
-            map_ack_reason("no such nl token"),
-            "that plan expired, run the phrase again"
+            map_ack_reason("no such announcement"),
+            "that announcement is gone (it acted, was cancelled or expired)"
         );
         assert!(map_ack_reason("plan no longer valid: queue changed").contains("queue changed"));
     }

@@ -14,28 +14,9 @@ pub fn render_card(np: &NowPlaying) -> String {
     render_card_with(np, Ansi::off())
 }
 
-/// The line the binary prints after a confirm. Same words on the CLI and the TUI.
-/// A confirm, one line, every plan, each in its own state.
-pub fn render_confirm(pairs: &[(String, String)], ansi: Ansi) -> String {
-    hypodj_client::spoken::from_confirm(pairs)
-        .parts
-        .iter()
-        .map(|part| ansi.render(part))
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
 /// Sleep, wake, an answer, or undo. The same `command_spoken` the TUI calls.
 pub fn render_command(line: &str, pairs: &[(String, String)], ansi: Ansi) -> Option<String> {
     hypodj_client::spoken::command_spoken(line, pairs).map(|spoken| ansi.render(&spoken))
-}
-
-pub fn render_outcome(
-    pairs: &[(String, String)],
-    act: Option<hypodj_client::spoken::Act>,
-    ansi: Ansi,
-) -> String {
-    ansi.render(&hypodj_client::spoken::from_reply(pairs, act))
 }
 
 /// `djc features`: the daemon's measured coverage, then what is known about the
@@ -408,29 +389,8 @@ mod tests {
     }
 
     #[test]
-    fn a_confirm_and_a_status_use_the_same_words_on_the_cli() {
-        use hypodj_client::spoken::{command_spoken, from_confirm};
-        let mixed = [
-            ("plan_id".into(), "1".into()),
-            ("result".into(), "added 5 tracks".into()),
-            ("plan_id".into(), "2".into()),
-        ];
-        let off = render_confirm(&mixed, Ansi::off());
-        let on = render_confirm(&mixed, Ansi::on_truecolor());
-        assert_eq!(off, "added 5 tracks; armed (plan 2)");
-        assert_eq!(hypodj_style::ansi::strip(&on), off);
-        assert!(on.contains("\u{1b}[1m"), "the live plan is bold");
-        assert!(on.contains("38;2;"), "the armed plan is ember");
-
-        let batch = [
-            ("plan_id".into(), "7".into()),
-            ("plan_id".into(), "8".into()),
-        ];
-        let batch_off = render_confirm(&batch, Ansi::off());
-        assert_eq!(batch_off, from_confirm(&batch).text());
-        assert!(batch_off.contains("armed (plan 7)"));
-        assert!(batch_off.contains("armed (plan 8)"));
-
+    fn a_status_uses_the_same_words_on_the_cli() {
+        use hypodj_client::spoken::command_spoken;
         let sleep = vec![("sleep_remaining".into(), "720".into())];
         let sleep_spoken = command_spoken("sleep", &sleep).unwrap();
         let hold = hypodj_client::spoken::armed_hold(&hypodj_client::model::ArmedFeatures {

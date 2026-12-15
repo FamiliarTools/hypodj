@@ -7,8 +7,8 @@
 //! The rule in CLAUDE.md is "never surface to an agent an operation the journal
 //! cannot retract". This one lands on the NAS disk and on the server's index, so
 //! no in-memory snapshot describes it; its retraction is this module's manifest,
-//! not the journal. So it is a wire verb (`remove`, `restore`) and a held `nl`
-//! token confirmed only by `nl confirm`, exactly like acquire's held verbs
+//! not the journal. So it is a wire verb (`remove`, `restore`) and an `nl`
+//! announcement only the announcement desk acts on, exactly like acquire's verbs
 //! (`docs/design/acquire.md` 3.3). Nothing in `plan.rs`, the executor or
 //! `run_action_outcome` can name it, and `dj-mcp` has no tool that reaches it
 //! (both tested).

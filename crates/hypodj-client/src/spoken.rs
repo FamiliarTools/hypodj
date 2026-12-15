@@ -631,9 +631,19 @@ pub fn reply_shapes() -> Vec<ReplyShape> {
     // Refusals. The ack body is what `ack_message` returns.
     let acks: &[(&str, &str, &str)] = &[
         (
-            "no token",
-            "no such nl token",
-            "that plan expired, run the phrase again",
+            "no announcement",
+            "no such announcement",
+            "that announcement is gone (it acted, was cancelled or expired)",
+        ),
+        (
+            "stopping",
+            "the daemon is stopping; nothing new is announced",
+            "the daemon is stopping; nothing new is announced",
+        ),
+        (
+            "go refused",
+            "go refused: only the connection that announced it or a listening surface (dj-gui, djg, djq) may cut its countdown short; it continues",
+            "go refused: only the connection that announced it or a listening surface (dj-gui, djg, djq) may cut its countdown short; it continues",
         ),
         (
             "stale plan",

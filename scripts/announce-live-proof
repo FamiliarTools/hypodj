@@ -1,0 +1,441 @@
+#!/usr/bin/env nix-shell
+#! nix-shell -i bash -p bash coreutils gnugrep gawk iproute2 util-linux python3
+# LIVE, SILENT proof of announce-then-act, unit 1 (the daemon desk and its wire
+# commands, docs/design/announce-then-act.md), driven over the MPD socket by a
+# small client that holds several connections at once:
+#
+#   1. announce: `nl "<request>"` answers the record and arms nothing
+#   2. cancel within the window, from ANOTHER connection: it never acts
+#   3. go from the owner connection: acts at once, journaled
+#   4. a go from a foreign connection is refused (ACK 4) and the countdown
+#      continues; the deadline then acts on its own
+#   5. a listening surface (declared dj-gui) may go; the journal names it
+#   6. a row-targeting announcement goes stale when the queue changes under it
+#   7. `idle announce` wakes another connection when an announcement is made
+#   8. a plan pinned to a row (non-positional) stays live through an unrelated
+#      append and removes exactly that row
+#
+# Then the same contract through djc, checked by exit code and JSON: announce
+# (0), cancel within the window (0), go in the same invocation (0), go on an id
+# from an earlier invocation (16) while the deadline still acts, too late (11),
+# unknown id (12), --wait until the deadline (0), stale when a pinned row leaves (13),
+# stale when a step changes nothing (13: an allow with no held filter to lift),
+# not understood (3), a shorter --in (2), and a partial batch (17: random on acts,
+# the favourites fetch is refused because the proof stops its own test server
+# during the countdown). Last, the daemon is sent SIGTERM and
+# an announcement on a connection still open while it stops is refused ("the
+# daemon is stopping").
+#
+# It runs inside a private network namespace with loopback only, under
+# scripts/test-navidrome.sh (a throwaway local server, synthetic library) and
+# scripts/private-keyring (private HOME, XDG dirs and D-Bus). The daemon runs with
+# HYPODJ_AUDIO=null, MPRIS off, the store off, on a non-6600 port, and is killed on
+# exit. No secret is printed.
+#
+#   env -u LD_LIBRARY_PATH nix develop --command scripts/announce-live-proof <target-dir>/debug [outdir]
+set -euo pipefail
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+SELF="$HERE/$(basename "${BASH_SOURCE[0]}")"
+unset DISPLAY WAYLAND_DISPLAY
+
+if [ "${HYPODJ_ANNOUNCE_NETNS:-}" != 1 ]; then
+  BIN=$(cd "${1:?bin dir (target/debug)}" && pwd)
+  OUT=${2:-$(mktemp -d /tmp/hypodj-announce-proof.XXXXXX)}
+  mkdir -p "$OUT"
+  OUT=$(cd "$OUT" && pwd)
+  exec unshare -rn env HYPODJ_ANNOUNCE_NETNS=1 bash -c '
+    ip link set lo up
+    exec "$0" "$@"' "$SELF" "$BIN" "$OUT"
+fi
+
+if [ "${HYPODJ_PRIVATE_KEYRING:-}" != 1 ]; then
+  # The test server's own pid rides in as a HYPODJ_* variable (private-keyring
+  # passes those through), so the partial step can stop exactly that server.
+  exec "$HERE/test-navidrome.sh" run --library synthetic -- \
+    bash -c 'export HYPODJ_PROOF_NAVIDROME_PID="$TEST_NAVIDROME_PID"; exec "$@"' bash \
+    "$HERE/private-keyring" "$SELF" "$@"
+fi
+
+BIN=$1
+OUT=$2
+: "${TEST_NAVIDROME_URL:?run under test-navidrome.sh run}"
+export HYPODJ_AUDIO=null
+PORT=${HYPODJ_PROOF_PORT:-6741}
+TMP=$(mktemp -d /tmp/hypodj-announce-run.XXXXXX)
+chmod 700 "$TMP"
+DPID=
+cleanup() {
+  if [ -n "$DPID" ]; then
+    kill -TERM "$DPID" 2>/dev/null || true
+    for _ in $(seq 1 40); do kill -0 "$DPID" 2>/dev/null || break; sleep 0.25; done
+    kill -KILL "$DPID" 2>/dev/null || true
+    wait "$DPID" 2>/dev/null || true
+  fi
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+cat >"$TMP/daemon.toml" <<EOF
+[server]
+url = "$TEST_NAVIDROME_URL"
+username = "$TEST_NAVIDROME_USER"
+password_file = "$TEST_NAVIDROME_PASSWORD_FILE"
+client_name = "hypodj-announce-proof"
+
+[mpd]
+bind = "127.0.0.1:$PORT"
+
+[mpris]
+enable = false
+
+[store]
+enable = false
+EOF
+
+RUST_LOG=info "$BIN/hypodj" "$TMP/daemon.toml" >"$OUT/daemon.log" 2>&1 &
+DPID=$!
+
+cat >"$TMP/client.py" <<'PY'
+import socket, sys, time
+
+PORT = int(sys.argv[1])
+FAILS = []
+
+class Conn:
+    def __init__(self, name, kind=None):
+        self.name = name
+        self.s = socket.create_connection(("127.0.0.1", PORT), timeout=60)
+        self.f = self.s.makefile("rb")
+        self.f.readline()  # greeting
+        if kind:
+            self.cmd(f"hypodj_client {kind}")
+
+    def cmd(self, line, show=True):
+        self.s.sendall((line + "\n").encode())
+        pairs, ack = [], None
+        while True:
+            l = self.f.readline().decode().rstrip("\n")
+            if l == "OK":
+                break
+            if l.startswith("ACK"):
+                ack = l
+                break
+            k, _, v = l.partition(": ")
+            pairs.append((k, v))
+        if show:
+            print(f"[{self.name}] > {line}")
+            for k, v in pairs:
+                print(f"[{self.name}]   {k}: {v}")
+            if ack:
+                print(f"[{self.name}]   {ack}")
+        return pairs, ack
+
+def get(pairs, key):
+    return next((v for k, v in pairs if k == key), None)
+
+def check(cond, what):
+    print(("  ok: " if cond else "  FAIL: ") + what)
+    if not cond:
+        FAILS.append(what)
+
+def step(t):
+    print(f"\n== {t}")
+
+def state(c, i):
+    return get(c.cmd(f"nl status {i}", show=False)[0], "nl_state")
+
+def wait_settled(c, i, limit=30):
+    end = time.time() + limit
+    while time.time() < end:
+        s = state(c, i)
+        if s not in ("announced", "acting"):
+            return s
+        time.sleep(0.25)
+    return state(c, i)
+
+for _ in range(160):
+    try:
+        Conn("probe")
+        break
+    except OSError:
+        time.sleep(0.5)
+
+A = Conn("A djc", "djc")
+B = Conn("B djc", "djc")
+H = Conn("H dj-gui", "dj-gui")
+
+step("0. seed the queue from the test library")
+ls, _ = A.cmd("lsinfo albums/all", show=False)
+albums = [v for k, v in ls if k == "directory" and v.startswith("album/")]
+for a in albums[:2]:
+    A.cmd(f'add "{a}"', show=False)
+A.cmd("play 0", show=False)
+n = len([1 for k, _ in A.cmd("playlistinfo", show=False)[0] if k == "file"])
+print(f"queue rows: {n}")
+check(n >= 4, "the queue holds at least four rows")
+
+step("1. announce: nl \"pause\" answers the record and arms nothing")
+p, ack = A.cmd('nl "pause"')
+i1 = get(p, "nl_id")
+check(ack is None and get(p, "nl_state") == "announced", "announced")
+check(get(p, "nl_in_secs") == "5" and get(p, "nl_kind") == "playback", "playback class, 5 s")
+check(get(p, "nl_at", ) is not None and get(p, "nl_token") is None, "absolute time, no old token pair")
+
+step("2. cancel within the window, from ANOTHER connection (B)")
+time.sleep(1)
+p, ack = B.cmd(f"nl cancel {i1}")
+check(get(p, "nl_state") == "cancelled" and get(p, "nl_by") == "cancel", "cancelled by B")
+time.sleep(6)
+check(state(A, i1) == "cancelled", "still cancelled after the deadline passed: it never acted")
+st = A.cmd("status", show=False)[0]
+check(get(st, "state") == "play", "the player is still playing")
+
+step("3. go from the owner connection (A): acts at once")
+p, _ = A.cmd('nl "pause"')
+i3 = get(p, "nl_id")
+p, ack = A.cmd(f"nl go {i3}")
+check(get(p, "nl_state") == "acted" and get(p, "nl_by") == "go", "acted by go")
+check(get(A.cmd("status", show=False)[0], "state") == "pause", "the player paused")
+A.cmd("play", show=False)
+
+step("4. a go from a FOREIGN connection (B, djc) is refused; the countdown continues")
+p, _ = A.cmd('nl "pause"')
+i4 = get(p, "nl_id")
+p, ack = B.cmd(f"nl go {i4}")
+check(ack is not None and ack.startswith("ACK [4@0] {nl} go refused"), "ACK 4, go refused")
+check(state(A, i4) == "announced", "still announced")
+fin = wait_settled(A, i4)
+p, _ = A.cmd(f"nl status {i4}")
+check(fin == "acted" and get(p, "nl_by") == "deadline", "the deadline acted on its own")
+A.cmd("play", show=False)
+
+step("5. a listening surface (H, dj-gui) may go; the journal names it")
+p, _ = A.cmd('nl "pause"')
+i5 = get(p, "nl_id")
+p, _ = H.cmd(f"nl go {i5}")
+check(get(p, "nl_state") == "acted", "acted by the dj-gui go")
+j, _ = A.cmd("journal", show=False)
+gos = [v for k, v in j if k == "jorigin" and v.startswith("go:")]
+print(f"journal go origins: {gos}")
+check("go:dj-gui" in gos and "go:djc" in gos, "both early gos are journaled with their kind")
+A.cmd("play", show=False)
+
+step("6. stale: remove row 3 announced, then the queue changes under it")
+before = [v for k, v in A.cmd("playlistinfo", show=False)[0] if k == "file"]
+p, ack = A.cmd("plan announce trigger immediate action remove pos 3 origin proof:stale")
+i6 = get(p, "nl_id")
+check(get(p, "nl_kind") == "queue", "queue class")
+B.cmd("delete 0")
+fin = wait_settled(A, i6)
+p, _ = A.cmd(f"nl status {i6}")
+after = [v for k, v in A.cmd("playlistinfo", show=False)[0] if k == "file"]
+check(fin == "stale", "stale")
+check(after == before[1:], "only B's delete happened: the row that slid into place 3 is still there")
+
+step("7. idle announce wakes another connection")
+H.s.sendall(b"idle announce\n")
+time.sleep(0.3)
+p, _ = A.cmd('nl "pause"')
+i7 = get(p, "nl_id")
+line = H.f.readline().decode().strip()
+okline = H.f.readline().decode().strip()
+print(f"[H dj-gui] < {line} / {okline}")
+check(line == "changed: announce", "H woke with changed: announce")
+A.cmd(f"nl cancel {i7}", show=False)
+
+step("8. a non-positional plan is pinned to its rows: an unrelated append leaves it live")
+pl = A.cmd("playlistinfo", show=False)[0]
+qids = [v for k, v in pl if k == "Id"]
+target = qids[-1]
+p, _ = A.cmd(f"plan announce trigger immediate action remove id {target} origin proof:pinned")
+i8 = get(p, "nl_id")
+B.cmd(f'add "{albums[1]}"', show=False)
+fin = wait_settled(A, i8)
+after_ids = [v for k, v in A.cmd("playlistinfo", show=False)[0] if k == "Id"]
+check(fin == "acted", "acted despite the append")
+check(target not in after_ids and len(after_ids) == len(qids) - 1 + len([1 for k, _ in A.cmd(f'lsinfo "{albums[1]}"', show=False)[0] if k == "file"]),
+      "exactly the announced row went; the appended rows stayed")
+
+print()
+if FAILS:
+    print(f"FAILED: {len(FAILS)}")
+    sys.exit(1)
+print("ALL CHECKS PASSED")
+PY
+set +e
+python3 -I "$TMP/client.py" "$PORT" | tee "$OUT/proof.txt"
+code=${PIPESTATUS[0]}
+set -e
+[ "$code" = 0 ] || { echo "daemon section failed"; exit "$code"; }
+
+# ── djc: the same contract through the agent CLI, by exit code and JSON ──────
+export HYPODJ_HOST=127.0.0.1 HYPODJ_PORT=$PORT HYPODJ_NL_TRANSLATOR=rules
+FAILS=0
+step() { printf '\n== %s\n' "$*" | tee -a "$OUT/proof-djc.txt"; }
+# djc_run <tag> <args...>: run djc with no stdin, record its exit and JSON.
+djc_run() {
+  local tag=$1; shift
+  set +e
+  "$BIN/djc" "$@" </dev/null >"$TMP/$tag.json" 2>"$TMP/$tag.err"
+  local c=$?
+  set -e
+  echo "$c" >"$TMP/$tag.code"
+  printf '$ djc %s\n  exit %s  %s\n' "$*" "$c" "$(head -c 400 "$TMP/$tag.json")" | tee -a "$OUT/proof-djc.txt"
+}
+jget() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); a=d["announcements"]; k=sys.argv[2]; print(d.get(k) if k in d else (a[0].get(k) if a else ""))' "$TMP/$1.json" "$2"; }
+expect() { # expect <tag> <exit> [<key> <value>]...
+  local tag=$1 want=$2; shift 2
+  local got; got=$(cat "$TMP/$tag.code")
+  if [ "$got" != "$want" ]; then echo "  FAIL: $tag exit $got, wanted $want" | tee -a "$OUT/proof-djc.txt"; FAILS=$((FAILS+1)); return; fi
+  while [ $# -ge 2 ]; do
+    local v; v=$(jget "$tag" "$1")
+    if [ "$v" != "$2" ]; then echo "  FAIL: $tag $1=$v, wanted $2" | tee -a "$OUT/proof-djc.txt"; FAILS=$((FAILS+1)); fi
+    shift 2
+  done
+  echo "  ok: $tag exit $want" | tee -a "$OUT/proof-djc.txt"
+}
+mpd1() { printf '%s\nclose\n' "$1" | python3 -I -c '
+import socket,sys
+s=socket.create_connection(("127.0.0.1",int(sys.argv[1])));s.sendall(sys.stdin.buffer.read());s.recv(65536);s.close()' "$PORT"; }
+
+step "djc 1. announce returns at once, exit 0"
+djc_run a1 --json nl pause
+expect a1 0 state announced kind playback schema hypodj.announce.v1
+ID1=$(jget a1 id)
+
+step "djc 2. cancel within the window, exit 0, never acts"
+djc_run c2 --json cancel "$ID1"
+expect c2 0 state cancelled by cancel
+sleep 6
+djc_run s2 --json status "$ID1"
+expect s2 0 state cancelled
+
+step "djc 3. go in the same invocation, exit 0, acted"
+djc_run g3 --json nl pause --go
+expect g3 0 state acted by go
+mpd1 play
+
+step "djc 4. go on an id from an earlier invocation: refused, exit 16; the deadline still acts"
+djc_run a4 --json nl pause
+ID4=$(jget a4 id)
+djc_run g4 --json go "$ID4"
+expect g4 16 error go-refused
+djc_run w4 --json status "$ID4" --wait
+expect w4 0 state acted by deadline
+djc_run t4 --json cancel "$ID4"
+expect t4 11 error too-late
+djc_run u4 --json cancel nl-00000000dead
+expect u4 12 error unknown-id
+mpd1 play
+
+step "djc 5. --wait blocks until the deadline fires, exit 0"
+djc_run w5 --json nl pause --wait
+expect w5 0 state acted by deadline
+mpd1 play
+
+step "djc 6. stale: a row the announcement pinned leaves the queue during the countdown, --wait exits 13"
+mpd1 'add "'"$(printf 'lsinfo albums/all\nclose\n' | python3 -I -c '
+import socket,sys
+s=socket.create_connection(("127.0.0.1",int(sys.argv[1])));s.sendall(sys.stdin.buffer.read())
+b=b""
+while True:
+    c=s.recv(65536)
+    if not c: break
+    b+=c
+for l in b.decode().splitlines():
+    if l.startswith("directory: album/"): print(l.split(": ",1)[1]); break' "$PORT")"'"'
+set +e
+"$BIN/djc" --json nl remove duplicates --wait </dev/null >"$TMP/w6.json" 2>"$TMP/w6.err" &
+W6=$!
+sleep 1.5
+# The last row is a second copy of the album just appended, so it is one of the
+# duplicates the announcement pinned.
+LAST=$(printf 'status\nclose\n' | python3 -I -c '
+import socket,sys
+s=socket.create_connection(("127.0.0.1",int(sys.argv[1])));s.sendall(sys.stdin.buffer.read())
+b=b""
+while True:
+    c=s.recv(65536)
+    if not c: break
+    b+=c
+for l in b.decode().splitlines():
+    if l.startswith("playlistlength: "): print(int(l.split(": ",1)[1])-1)' "$PORT")
+mpd1 "delete $LAST"
+wait "$W6"; echo $? >"$TMP/w6.code"
+set -e
+printf '$ djc --json nl remove duplicates --wait  (the last row, a pinned duplicate, deleted during the countdown)\n  exit %s  %s\n' "$(cat "$TMP/w6.code")" "$(head -c 400 "$TMP/w6.json")" | tee -a "$OUT/proof-djc.txt"
+expect w6 13 state stale error stale
+
+step "djc 6b. a step that changes nothing: allow with no held filter to lift reads stale, --wait exits 13"
+djc_run z6 --json nl allow remixes again --wait
+expect z6 13 state stale error stale
+python3 -I -c 'import json,sys; s=json.load(open(sys.argv[1]))["announcements"][0]["steps"]; print("  steps:", s); sys.exit(0 if s==[{"state":"stale","text":"no filter was being held"}] else 1)' "$TMP/z6.json" | tee -a "$OUT/proof-djc.txt" \
+  && echo "  ok: steps [stale: no filter was being held]" | tee -a "$OUT/proof-djc.txt" \
+  || { echo "  FAIL: steps" | tee -a "$OUT/proof-djc.txt"; FAILS=$((FAILS+1)); }
+
+step "djc 7. not understood: exit 3; usage: exit 2"
+djc_run r7 --json "conjure the dream of a lighthouse keeper"
+expect r7 3 error refused
+djc_run i7 --json nl pause --in 1
+expect i7 2 error usage
+
+step "djc 8. partial: random on acts, the favourites fetch is refused (the test server stops mid-countdown), --wait exits 17"
+NPID=${HYPODJ_PROOF_NAVIDROME_PID:-}
+NCOMM=$(cat "/proc/$NPID/comm" 2>/dev/null || true)
+# The same test test-navidrome.sh applies (on Nix the process name is a wrapper's).
+if [ -n "$NPID" ] && case $NCOMM in *navidrome*) true ;; *) false ;; esac; then
+  set +e
+  "$BIN/djc" --json nl shuffle my favorites --wait </dev/null >"$TMP/p8.json" 2>"$TMP/p8.err" &
+  P8=$!
+  sleep 1.5
+  # Only this proof's own throwaway server, by its recorded pid.
+  kill -TERM "$NPID"
+  wait "$P8"; echo $? >"$TMP/p8.code"
+  set -e
+  printf '$ djc --json nl shuffle my favorites --wait  (the test server stopped during the countdown)\n  exit %s  %s\n' "$(cat "$TMP/p8.code")" "$(head -c 900 "$TMP/p8.json")" | tee -a "$OUT/proof-djc.txt"
+  expect p8 17 state partial error partial
+  python3 -I -c 'import json,sys; s=json.load(open(sys.argv[1]))["announcements"][0]["steps"]; print("  steps:", [x["state"] for x in s]); sys.exit(0 if [x["state"] for x in s]==["acted","refused"] else 1)' "$TMP/p8.json" | tee -a "$OUT/proof-djc.txt" \
+    && echo "  ok: steps [acted, refused]" | tee -a "$OUT/proof-djc.txt" \
+    || { echo "  FAIL: steps" | tee -a "$OUT/proof-djc.txt"; FAILS=$((FAILS+1)); }
+else
+  echo "  FAIL: no recorded test server pid (pid '$NPID', process '$NCOMM')" | tee -a "$OUT/proof-djc.txt"; FAILS=$((FAILS+1))
+fi
+
+step "stopping: once shutdown begins, a connection that is still open cannot announce"
+# The listener stops accepting at SIGTERM, but connections already open are
+# served through the checkpoint and the fade: that is the window the desk closes.
+mpd1 play
+sleep 1
+set +e
+python3 -I - "$PORT" "$DPID" <<'PY' | tee -a "$OUT/proof-djc.txt"
+import os, signal, socket, sys, time
+port, pid = int(sys.argv[1]), int(sys.argv[2])
+s = socket.create_connection(("127.0.0.1", port), timeout=10)
+f = s.makefile("rb")
+f.readline()
+def cmd(line):
+    s.sendall((line + "\n").encode())
+    out = []
+    while True:
+        l = f.readline().decode().rstrip("\n")
+        out.append(l)
+        if l == "OK" or l.startswith("ACK"):
+            return out
+cmd("hypodj_client djc")
+os.kill(pid, signal.SIGTERM)
+time.sleep(0.3)
+reply = cmd('nl "pause"')
+print("  [open connection after SIGTERM] > nl \"pause\"")
+for l in reply:
+    print("    " + l)
+ok = reply[-1].startswith("ACK") and "the daemon is stopping" in reply[-1]
+print(("  ok: " if ok else "  FAIL: ") + "refused: the daemon is stopping")
+sys.exit(0 if ok else 1)
+PY
+[ "${PIPESTATUS[0]}" = 0 ] || FAILS=$((FAILS+1))
+set -e
+
+echo
+if [ "$FAILS" != 0 ]; then echo "djc FAILED: $FAILS" | tee -a "$OUT/proof-djc.txt"; exit 1; fi
+echo "djc: ALL CHECKS PASSED" | tee -a "$OUT/proof-djc.txt"
+echo "daemon log: $OUT/daemon.log"

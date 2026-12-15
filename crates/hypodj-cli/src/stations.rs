@@ -46,7 +46,8 @@ pub enum Verdict {
 pub fn run(conn: &mut MpdConn, words: &[String]) -> Result<bool, MpdError> {
     match words.first().map(|s| s.as_str()) {
         Some("import") => import(conn, &words[1..]),
-        Some("rm") if words.len() == 2 => rm(conn, &words[1]),
+        Some("rm") if words.len() == 2 => rm(conn, &words[1], false),
+        Some("rm") if words.len() == 3 && words[2] == "--yes" => rm(conn, &words[1], true),
         Some("list") if words.len() == 1 => list(conn),
         Some("suggest") => suggest(conn, &words[1..]),
         _ => {
@@ -60,7 +61,8 @@ const USAGE: &str = "\
 usage:
   djc stations import [PATH ...] [--dry-run]  save every .pls under PATH as a station
   djc stations list                           list the saved stations
-  djc stations rm <name>                      remove one saved station
+  djc stations rm <name> [--yes]              remove one saved station (without
+                                              --yes it only says what it would do)
   djc stations suggest [LANE]                 stations you have not saved, for a lane
 
 With no PATH, import reads $HYPODJ_STATIONS_DIR. A PATH may be a directory (its
@@ -139,13 +141,14 @@ fn render_suggest(pairs: &[(String, String)]) -> Vec<String> {
 
 /// `djc stations rm <name>` - the undo half. A gesture that writes to the user's server
 /// must be removable by the same tool.
-fn rm(conn: &mut MpdConn, name: &str) -> Result<bool, MpdError> {
+fn rm(conn: &mut MpdConn, name: &str, yes: bool) -> Result<bool, MpdError> {
     // Deleting from the user's own Navidrome is destructive and not undoable from
-    // here, so it asks first - the same bar `djc clear` already sets for the queue.
-    // A station is harder to get back than a queue: the .pls it came from may be the
-    // only record of the URL.
-    if !crate::confirm(&format!("remove the saved station {name:?}?")) {
-        println!("cancelled  {name}");
+    // here, and a station is harder to get back than a queue: the .pls it came from
+    // may be the only record of the URL. So, like `djc egress enable` and `djc
+    // service`, it says what it would do and changes nothing without `--yes`. It
+    // never reads stdin, so an agent can never hang on it.
+    if !yes {
+        println!("would remove the saved station {name:?}; run again with --yes to remove it");
         return Ok(false);
     }
     match conn.command(&format!("station rm {}", quote_arg(name))) {
@@ -622,20 +625,18 @@ fn pair(pairs: &[(String, String)], key: &str) -> Option<String> {
 mod tests {
 
     // Deleting from the user's own Navidrome is destructive and not undoable from the
-    // CLI, so `rm` must ask - the bar `djc clear` already sets for the far more
-    // recoverable queue. Pinned at the source level because the confirm reads stdin.
+    // CLI, so `rm` must not delete without `--yes`, and it must never read stdin (an
+    // agent would hang). Pinned at the source level.
     #[test]
-    fn stations_rm_asks_before_deleting() {
+    fn stations_rm_needs_yes_and_never_reads_stdin() {
         let src = include_str!("stations.rs");
         let body = src
             .split("fn rm(conn: &mut MpdConn")
             .nth(1)
             .expect("rm exists");
         let head = &body[..body.find("match conn.command").expect("rm sends a command")];
-        assert!(
-            head.contains("confirm("),
-            "rm must confirm BEFORE it sends the delete, not after: {head}"
-        );
+        assert!(head.contains("if !yes"), "rm must check --yes BEFORE it sends the delete: {head}");
+        assert!(!head.contains("io::stdin") && !head.contains("read_line"), "rm never reads stdin");
     }
     use super::*;
 

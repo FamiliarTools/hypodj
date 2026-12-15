@@ -105,9 +105,9 @@ pub enum NlError {
 }
 
 /// A READ-side request: a question that returns information NOW instead of a
-/// plan to arm. A query has no side effect, so it skips echo-before-arm entirely
-/// (there is nothing to confirm); the handler answers it immediately with an
-/// `nl_answer` pair and NO `nl_token`. Anything that mutates stays a [`RawPlan`].
+/// plan to arm. A query has no side effect, so it is never announced (there is
+/// nothing to say no to); the handler answers it immediately with an `nl_answer`
+/// pair and NO announcement. Anything that mutates stays a [`RawPlan`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NlQuery {
     /// "what is favorited?" / "list my favorites": the starred songs.

@@ -2507,6 +2507,8 @@ pub const EFFECT_STOPPED: &str = "stopped";
 pub const EFFECT_PAUSED: &str = "paused";
 pub const EFFECT_WAKING: &str = "waking";
 pub const EFFECT_NOTHING: &str = "nothing to do";
+/// An `allow` that found no held filter to lift: it changed nothing.
+pub const EFFECT_ALLOW_NONE: &str = "no filter was being held";
 
 /// `set volume to N`. The number is the volume the action set.
 pub fn effect_set_volume(v: u8) -> String {
@@ -2521,7 +2523,15 @@ pub fn effect_mode(word: &str, on: bool) -> String {
 /// ACK message bodies the handler emits verbatim (the part after `}`).
 pub const ACK_WAKE_DURATION: &str = "duration out of range";
 pub const ACK_WAKE_TIME: &str = "bad time";
-pub const ACK_NL_NO_TOKEN: &str = "no such nl token";
+pub const ACK_NL_NO_ANNOUNCEMENT: &str = "no such announcement";
+/// A `go` from a connection that neither announced it nor is a listening surface.
+/// The countdown continues; nothing changed.
+pub const ACK_NL_GO_REFUSED: &str = "go refused: only the connection that announced it or a listening surface (dj-gui, djg, djq) may cut its countdown short; it continues";
+/// A `later` that would not move the deadline later.
+pub const ACK_NL_LATER: &str = "later can only lengthen";
+/// Any new announcement once the daemon has begun to stop: nothing new is
+/// accepted, and nothing acts after a restart.
+pub const ACK_NL_STOPPING: &str = "the daemon is stopping; nothing new is announced";
 pub const ACK_NL_STALE: &str = "plan no longer valid";
 pub const ACK_NL_INVALID: &str = "plan invalid";
 pub const ACK_TRANSLATOR_TASK: &str = "translator task failed";
@@ -2600,6 +2610,16 @@ impl PlanOutcome {
             PlanOutcome::Effect(s) => s.clone(),
             PlanOutcome::Failed(e) => format!("{RESULT_FAILED}{e}"),
         }
+    }
+
+    /// Did this outcome change nothing? Defined from [`crate::journal::changed_anything`],
+    /// the one source of truth, so the journal and the announce batch never disagree:
+    /// a zero-row add, play, remove, move, clear or jump, a noop, or an allow that
+    /// found no filter to lift. A sticky curation always holds its filter, so it did
+    /// something even with no row removed. A failure is not "did nothing" here: it is
+    /// refused, which a caller checks first.
+    pub fn did_nothing(&self) -> bool {
+        !matches!(self, PlanOutcome::Failed(_)) && !changed_anything(self)
     }
 }
 
@@ -3341,16 +3361,21 @@ pub struct HypodjHandler {
     /// pattern as [`Self::set_plan_timers`]. Absent -> `nl` ACKs NotAvailable.
     /// hypodj-core stays model-free: only a `dyn Translator` crosses this seam.
     translator: OnceLock<Arc<dyn Translator>>,
-    /// Pending, echoed-but-unconfirmed translations, keyed by a single-use token.
-    /// Stores `Vec<RawPlan>` ONLY (never a translate-time Resolved): `nl confirm`
-    /// RE-VALIDATES + clamps against the CURRENT snapshot. Tokens are single-use +
-    /// TTL-bounded; every access prunes expired entries so the map cannot grow
-    /// unbounded or arm a stale intent. A short std-`Mutex` scope, never across an
-    /// `.await`.
-    nl_pending: Mutex<HashMap<String, PendingNl>>,
-    /// Held ACQUIRE verbs (a station add from a pasted URL), keyed by an `nl`
-    /// token. Its own registry: only the `nl confirm` wire arm reaches it, never a
-    /// plan, the executor or `run_action_outcome` (see [`crate::acquire`]).
+    /// The announcement desk (`docs/design/announce-then-act.md`): every request
+    /// the daemon has announced and will carry out at its deadline unless someone
+    /// says no. Stores raw payloads ONLY (never a translate-time Resolved): the act
+    /// RE-VALIDATES against the CURRENT snapshot. One std mutex inside, never held
+    /// across an `.await`.
+    announce: crate::announce::Desk<Payload>,
+    /// The deadline timer source for announcements: `timer.rs` on the shared
+    /// clock, spawned on first use (it needs the handler's own Arc for its fires).
+    announce_timers: OnceLock<TimerHandle>,
+    /// `[announce]`: the countdown per class. Default when never set.
+    announce_cfg: OnceLock<crate::config::AnnounceConfig>,
+    /// The ACQUIRE resolver (a station add from a pasted URL). It holds nothing: a
+    /// resolved station add waits on the announcement desk, which alone acts on
+    /// it, never a plan, the executor or `run_action_outcome` (see
+    /// [`crate::acquire`]).
     acquire: crate::acquire::AcquireDesk,
     /// `[acquire].library_dir` and the configured store dir it must stay disjoint
     /// from, for the human `remove` / `restore` verbs ([`crate::trash`]).
@@ -3362,7 +3387,7 @@ pub struct HypodjHandler {
     /// The remove fallback's (size, suffix) index of the library; see
     /// [`crate::trash::locate_indexed`].
     library_index: Arc<crate::trash::LibraryIndex>,
-    /// The witnessed ask behind each DEFERRED plan an `nl confirm` armed, by plan id,
+    /// The witnessed ask behind each DEFERRED plan an announcement armed, by plan id,
     /// so the journal entry its trigger produces later still carries his words.
     /// In memory only: a plan restored after a restart fires without one, and its
     /// reason says so rather than guessing.
@@ -3646,22 +3671,60 @@ pub struct HypodjHandler {
     station_write: tokio::sync::Mutex<()>,
 }
 
-/// One echoed-but-unconfirmed translation. The plans are raw but ALREADY CLAMPED
-/// (so the human echo equals exactly what `nl confirm` arms); `created` bounds the
-/// TTL so a stale intent can never be confirmed. `owner` scopes the confirm/cancel
-/// to the connection that created it (no cross-connection arming).
-struct PendingNl {
-    plans: Vec<RawPlan>,
-    /// His words, verbatim as received: the witnessed ask every plan this token arms
-    /// carries into its journal reason.
-    ask: String,
-    /// The single-instance feature this utterance named, if any. Confirm then arms
-    /// `plans[0]`'s trigger through [`HypodjHandler::nl_arm_feature`] (the server's
-    /// own singleton path) instead of as a client plan.
-    session: Option<crate::nl::NlSession>,
-    created: Instant,
-    source: NlSource,
-    owner: u64,
+/// What one announcement will do when it acts. The plans are raw but ALREADY
+/// CLAMPED (so the announcement says exactly what will run); the act re-validates
+/// them against the CURRENT snapshot. A held library or station verb is fully
+/// resolved at announce time, so the act runs exactly what was announced.
+enum Payload {
+    /// Client or translated plans, validated all or none. `guards` must still hold
+    /// when the act starts ([`RowGuard`]); `pins`, one per plan, are the stable
+    /// queue ids an immediate plan that names existing rows resolved to at
+    /// announce time: that plan acts on exactly those rows, never a re-resolved
+    /// selector, and goes stale if one of them has left the queue when it runs.
+    /// `at_announce` is every queue id at announce time, in order, and the current
+    /// row then: what a step after an adding step may still touch (with the rows
+    /// the batch itself added), and the order a positional step checks.
+    Plans {
+        plans: Vec<RawPlan>,
+        ask: Option<PlanAsk>,
+        guards: Vec<RowGuard>,
+        pins: Vec<Option<Pin>>,
+        at_announce: (Vec<u64>, Option<u64>),
+    },
+    /// The single-instance feature (sleep / wind-down) the words named, armed
+    /// through the server's own singleton path.
+    Feature { session: crate::nl::NlSession, plan: RawPlan, ask: PlanAsk },
+    /// A station add from a pasted URL (`station add` with the resolved stream).
+    Station(crate::acquire::HeldStation),
+    /// A remove or restore through the NAS trash door.
+    Library(crate::mpd::LibraryCmd),
+    /// Test only: an act that panics, to prove the record still settles.
+    #[cfg(test)]
+    Panic,
+}
+
+/// Settles a claimed announcement as `refused` if its act never reached its own
+/// settle: the act panicked (it runs on a spawned task for a deadline, so the
+/// panic is caught there and nothing else would ever end the record). Without
+/// this the record would read `acting` forever and a `--wait` would never return.
+struct ActGuard<'a> {
+    desk: &'a crate::announce::Desk<Payload>,
+    id: String,
+    settled: bool,
+}
+
+impl Drop for ActGuard<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.desk.settle(
+                &self.id,
+                crate::announce::State::Refused,
+                Vec::new(),
+                Some("the act failed before it finished; part of it may have run, see the journal".into()),
+                Vec::new(),
+            );
+        }
+    }
 }
 
 /// Append a [`Why`] to a journal record: `jwhy` is the daemon's own one-line
@@ -3721,6 +3784,173 @@ impl PlanAsk {
     }
 }
 
+/// Every record as wire pairs, `nl_id` first (one record per announcement).
+fn records_reply(recs: &[crate::announce::Record]) -> MpdResponse {
+    let now = Instant::now();
+    recs.iter().fold(MpdResponse::pairs(), |b, r| r.pairs(b, now)).build()
+}
+
+/// Split a pipe-joined echo line (`describe_batch`, the acquire and library
+/// echoes) into the announcement's sentence, its steps and who read the words:
+/// `[n] ` numbering is dropped, `via <who>` becomes `via`, a `NOTE:` clause is
+/// kept in the sentence so it cannot be missed.
+fn split_echo_line(echo: &str) -> (String, Vec<String>, String) {
+    let mut will = Vec::new();
+    let mut notes = Vec::new();
+    let mut via = "rules".to_string();
+    for clause in echo.split(" | ").map(str::trim).filter(|c| !c.is_empty()) {
+        if let Some(v) = clause.strip_prefix("via ") {
+            via = v.to_string();
+        } else if clause.starts_with("NOTE:") {
+            notes.push(clause.to_string());
+        } else {
+            let step = match clause.strip_prefix('[').and_then(|r| r.split_once("] ")) {
+                Some((n, rest)) if n.bytes().all(|b| b.is_ascii_digit()) => rest,
+                _ => clause,
+            };
+            will.push(step.to_string());
+        }
+    }
+    let mut say = will.join(", then ");
+    for n in notes {
+        say.push_str(&format!(" ({n})"));
+    }
+    (say, will, via)
+}
+
+/// The announcement class of one plan: a deferred trigger arms a timer; an
+/// immediate one is playback or queue by its action.
+fn plan_kind(p: &RawPlan) -> crate::announce::Kind {
+    use crate::announce::Kind;
+    if !matches!(p.trigger, RawTrigger::Immediate) {
+        return Kind::Timer;
+    }
+    match p.action {
+        Action::Fade(_)
+        | Action::Stop
+        | Action::Pause
+        | Action::SetVolume(_)
+        | Action::Play { .. }
+        | Action::PlayNow { .. } => Kind::Playback,
+        Action::Wake { .. } => Kind::Timer,
+        _ => Kind::Queue,
+    }
+}
+
+/// What must still hold when an announced batch starts to act
+/// (`docs/design/announce-then-act.md` section 4).
+#[derive(Debug, Clone)]
+enum RowGuard {
+    /// A positional selector or destination (a row number, a range, the last n,
+    /// the current row, a move to a position, a clear after the current row or of
+    /// a range): the queue as it stood at announce time. Any change of the
+    /// playlist version or of the current row is stale before anything runs.
+    Positions { version: u64, current: Option<QueueId> },
+}
+
+/// Is this queue selector positional (its meaning shifts when rows move)?
+/// Exhaustive on purpose: a new selector must be classified here.
+fn positional(sel: &crate::plan::QueueSelector) -> bool {
+    use crate::plan::QueueSelector as Q;
+    match sel {
+        Q::Position(_) | Q::Range { .. } | Q::Last(_) | Q::Current => true,
+        Q::QueryMatch(_) | Q::Qid(_) | Q::Qids(_) | Q::Upcoming(_) | Q::Duplicates => false,
+    }
+}
+
+/// Does this plan need the positional guard?
+fn needs_position_guard(p: &RawPlan) -> bool {
+    use crate::plan::ClearScope;
+    match &p.action {
+        Action::Remove { sel } | Action::Play { sel } => positional(sel),
+        Action::Move { .. } => true,
+        Action::Clear { scope: ClearScope::AfterCurrent | ClearScope::Range { .. } } => true,
+        _ => false,
+    }
+}
+
+/// The selector of an IMMEDIATE plan that names existing queue rows, which the
+/// announcement pins to the rows' stable ids. A deferred plan is armed by the act
+/// and resolves when its own trigger fires, as every armed plan does.
+fn row_selector(p: &RawPlan) -> Option<&crate::plan::QueueSelector> {
+    if !matches!(p.trigger, RawTrigger::Immediate) {
+        return None;
+    }
+    match &p.action {
+        Action::Remove { sel } | Action::Play { sel } | Action::Move { sel, .. } => Some(sel),
+        _ => None,
+    }
+}
+
+/// The same action, aimed at exactly the pinned rows.
+fn pin_action(action: &Action, qids: Vec<u64>) -> Action {
+    use crate::plan::QueueSelector;
+    match action {
+        Action::Remove { .. } => Action::Remove { sel: QueueSelector::Qids(qids) },
+        Action::Play { .. } => Action::Play { sel: QueueSelector::Qids(qids) },
+        Action::Move { dest, .. } => Action::Move { sel: QueueSelector::Qids(qids), dest: dest.clone() },
+        other => other.clone(),
+    }
+}
+
+/// The rows one step of an announced batch names, decided at announce time:
+/// stable queue ids of rows that existed then, and, for a positional move after
+/// a step that adds rows, the indices (into the rows THIS batch appends, in
+/// order) of rows it named in the queue as it will be once those rows land.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Pin {
+    rows: Vec<u64>,
+    future: Vec<usize>,
+}
+
+/// How one announced batch ran: the id and outcome of each plan that ran or was
+/// armed (`None` for a deferred plan, armed and not yet run; a plan that did not
+/// run is left out), and the first plan (index, reason) that went stale, after
+/// which no immediate plan ran.
+struct BatchRun {
+    ran: Vec<(PlanId, Option<PlanOutcome>)>,
+    stale: Option<(usize, String)>,
+    /// Deferred plans after the stale step that had ALREADY fired before the batch
+    /// stopped (they could not be taken back; the record says so).
+    fired_early: Vec<PlanId>,
+    /// Every step, in announcement order: acted, stale or refused, with its line.
+    steps: Vec<crate::announce::Step>,
+}
+
+tokio::task_local! {
+    /// The queue ids appended while one step of an announced batch runs: the
+    /// rows THIS batch added, as opposed to rows another connection appended
+    /// meanwhile. Set only around a batch step; the append primitives record
+    /// into it.
+    static BATCH_ADDED: std::cell::RefCell<Vec<u64>>;
+}
+
+/// Note a row appended by the running batch step, if one is running in this task.
+fn note_batch_added(qid: u64) {
+    let _ = BATCH_ADDED.try_with(|v| v.borrow_mut().push(qid));
+}
+
+/// How many rows this immediate step asks to append (so a later step of the same
+/// batch may mean them): an enqueue or a play-now of songs its `count`, a station
+/// play-now exactly one stream row, a wake its `count` only when it has a selector
+/// (`wake_now` enqueues nothing without one), anything else none.
+fn rows_added(p: &RawPlan) -> usize {
+    if !matches!(p.trigger, RawTrigger::Immediate) {
+        return 0;
+    }
+    match &p.action {
+        Action::PlayNow { selector: Selector::Station(_), .. } => 1,
+        Action::Enqueue { count, .. } | Action::PlayNow { count, .. } => *count as usize,
+        Action::Wake { selector: Some(_), count } => *count as usize,
+        _ => 0,
+    }
+}
+
+/// Can this immediate step append rows to the queue?
+fn adds_rows(p: &RawPlan) -> bool {
+    rows_added(p) > 0
+}
+
 /// The human name of a translator, for a reason's "read by".
 fn nl_source_name(src: NlSource) -> &'static str {
     match src {
@@ -3729,8 +3959,6 @@ fn nl_source_name(src: NlSource) -> &'static str {
     }
 }
 
-/// How long an echoed `nl` token stays confirmable (single-use + TTL-bounded).
-const NL_TOKEN_TTL: Duration = Duration::from_secs(300);
 
 /// How long after a head change or seek [`HypodjHandler::log_audibility`] reads the
 /// deck: past a skip crossfade (1.5 s by default) and its gain lead, so the reading is
@@ -4474,7 +4702,9 @@ impl HypodjHandler {
             plan_timers: OnceLock::new(),
             plan_immediate: OnceLock::new(),
             translator: OnceLock::new(),
-            nl_pending: Mutex::new(HashMap::new()),
+            announce: crate::announce::Desk::default(),
+            announce_timers: OnceLock::new(),
+            announce_cfg: OnceLock::new(),
             acquire: crate::acquire::AcquireDesk::new(),
             library: Mutex::new(None),
             library_door: Mutex::new(None),
@@ -4603,7 +4833,7 @@ impl HypodjHandler {
     /// ATOMICALLY validate + arm a BATCH of raw plans against ONE current queue
     /// snapshot: either EVERY plan is armed (in order, ascending [`PlanId`]) or
     /// NONE is (a single failing plan leaves the registry untouched). Used by
-    /// `nl confirm` for a multi-plan (wake) batch so a mid-batch failure can never
+    /// for a multi-plan (wake) batch so a mid-batch failure can never
     /// leave a partial, inconsistent arm. The whole body is await-free; the (async)
     /// Immediate actions are handed to the executor after the lock is released.
     pub fn plan_add_batch(&self, raws: Vec<RawPlan>) -> Result<Vec<PlanId>, PlanError> {
@@ -4632,7 +4862,7 @@ impl HypodjHandler {
         Ok(armed.remove(0))
     }
 
-    /// The batch form of [`Self::plan_add_reporting`], backing `nl confirm`: every
+    /// The batch form of [`Self::plan_add_reporting`], under the announcement act: every
     /// plan is validated against ONE snapshot first (all or none, as
     /// [`Self::plan_add_batch`]), the deferred ones are enrolled, and then each
     /// Immediate runs inline IN ORDER for its real outcome. An Immediate plan holds
@@ -4645,13 +4875,32 @@ impl HypodjHandler {
     }
 
     /// [`Self::plan_add_batch_reporting`] carrying the witnessed ask behind the batch
-    /// (an `nl confirm`): an Immediate runs with it as its reason now, and a deferred
+    /// (the announcement act): an Immediate runs with it as its reason now, and a deferred
     /// plan keeps it under its id until its trigger fires (see [`Self::fired_why`]).
     async fn plan_add_batch_asked(
         &self,
         raws: Vec<RawPlan>,
         ask: Option<PlanAsk>,
     ) -> Result<Vec<(PlanId, Option<PlanOutcome>)>, PlanError> {
+        let pins = vec![None; raws.len()];
+        Ok(self.plan_add_batch_pinned(raws, ask, pins, None).await?.ran)
+    }
+
+    /// [`Self::plan_add_batch_asked`] for an announced batch: `pins[i]` (aligned
+    /// with `raws`) are the stable queue ids plan `i` named at announce time. Just
+    /// before such a plan runs, every pinned row must still be in the queue; it
+    /// then acts on exactly those rows (a [`crate::plan::QueueSelector::Qids`]),
+    /// never on its selector re-resolved, so a row that arrived while an earlier
+    /// step awaited the network is never touched. A pinned row that is gone makes
+    /// that plan stale and nothing after it runs.
+    async fn plan_add_batch_pinned(
+        &self,
+        raws: Vec<RawPlan>,
+        ask: Option<PlanAsk>,
+        pins: Vec<Option<Pin>>,
+        at_announce: Option<(Vec<u64>, Option<u64>)>,
+    ) -> Result<BatchRun, PlanError> {
+        let adds: Vec<bool> = raws.iter().map(adds_rows).collect();
         let (pendings, ids, immediates) = self.prepare_batch(raws)?;
         if let Some(a) = &ask {
             let mut g = self.plan_asks.lock().unwrap();
@@ -4661,26 +4910,164 @@ impl HypodjHandler {
                 }
             }
         }
-        let mut run = Vec::new();
+        let mut run = std::collections::HashMap::new();
         let mut deferred = Vec::new();
         for p in pendings {
             if immediates.contains(&p.armed.id) {
-                run.push(p.armed.raw);
+                run.insert(p.armed.id, p.armed.raw);
             } else {
                 deferred.push(p);
             }
         }
+        // Deferred plans are enrolled up front, as they always were, so a short
+        // deadline can never fire into a registry that does not hold its plan yet. If
+        // an immediate step goes stale, every deferred plan AFTER it is cancelled
+        // again below, so no later step of the batch stays armed.
         self.plan_pending.lock().unwrap().extend(deferred);
         self.persist_plans();
         let mut outcomes = std::collections::HashMap::new();
-        for (id, raw) in immediates.iter().zip(run) {
+        let mut dropped = std::collections::HashSet::new();
+        let mut fired_early = Vec::new();
+        let mut stale: Option<(usize, String)> = None;
+        // Rows this batch's own earlier steps appended, and whether a step that can
+        // append has run yet.
+        let mut added: Vec<u64> = Vec::new();
+        let mut adding_seen = false;
+        use crate::announce::{Step, StepState};
+        let mut steps: Vec<Step> = Vec::with_capacity(ids.len());
+        let step = |state: StepState, text: String| Step { state, text };
+        let deferred_step = step;
+        let gone_at = |stale: &Option<(usize, String)>| stale.as_ref().map_or(0, |(k, _)| k + 1);
+        for (i, id) in ids.iter().enumerate() {
+            let Some(raw) = run.remove(id) else {
+                // A deferred plan, armed above: cancelled again when a step before it
+                // went stale. One still armed counts as acted (arming is what the
+                // announcement said it would do, and it is live), and says how to stop it.
+                if stale.is_some() {
+                    if self.plan_cancel(*id) {
+                        dropped.insert(*id);
+                        self.plan_asks.lock().unwrap().remove(&id.0);
+                        steps.push(deferred_step(StepState::Stale, format!("not armed: step {} went stale", gone_at(&stale))));
+                    } else {
+                        // A once plan leaves the registry when it fires: it already ran.
+                        fired_early.push(*id);
+                        steps.push(deferred_step(StepState::Acted, format!("plan {} had already fired before the batch stopped", id.0)));
+                    }
+                } else {
+                    steps.push(deferred_step(
+                        StepState::Armed,
+                        format!("armed (plan {0}): it acts on its own trigger; plan cancel {0} stops it", id.0),
+                    ));
+                }
+                continue;
+            };
+            if stale.is_some() {
+                dropped.insert(*id);
+                steps.push(step(StepState::Stale, format!("did not run: step {} went stale", gone_at(&stale))));
+                continue;
+            }
+            let (_, live, _) = self.queue_rows();
+            // A step that counts positions (a positional selector after an adding
+            // step, or any move, whose destination is a position) needs the queue
+            // exactly as announced, apart from the rows this batch added: same rows
+            // in the same order, same current row (or one this batch added). A
+            // delete, move or track change during an earlier step's wait is stale.
+            let counts_positions = matches!(raw.action, Action::Move { .. })
+                || (adding_seen && row_selector(&raw).is_some_and(positional));
+            if counts_positions && !self.order_holds(at_announce.as_ref(), &added) {
+                stale = Some((i, "the queue moved during the act (a row was removed or moved, or the track changed)".to_string()));
+                dropped.insert(*id);
+                steps.push(step(StepState::Stale, stale.as_ref().map(|s| s.1.clone()).unwrap_or_default()));
+                continue;
+            }
+            let gone = |pin: &Pin| pin.rows.iter().any(|q| !live.contains(q));
+            let action = match (pins.get(i).cloned().flatten(), row_selector(&raw)) {
+                (Some(pin), Some(sel)) if adding_seen && !positional(sel) => {
+                    // A non-positional step after an adding step acts on its PINNED
+                    // rows plus the rows its selector names among those THIS batch
+                    // appended, and never on any other row (no plain re-resolution).
+                    if gone(&pin) {
+                        stale = Some((i, "a row it named left the queue before it ran".to_string()));
+                        dropped.insert(*id);
+                        steps.push(step(StepState::Stale, stale.as_ref().map(|s| s.1.clone()).unwrap_or_default()));
+                        continue;
+                    }
+                    let mut target = pin.rows.clone();
+                    target.extend(self.selector_qids(sel).into_iter().filter(|q| added.contains(q) && !pin.rows.contains(q)));
+                    pin_action(&raw.action, target)
+                }
+                (Some(pin), Some(_)) => {
+                    // Exactly the rows decided at announce time: the pinned rows, and for
+                    // a positional move after an adding step, the k-th rows this batch
+                    // appended. Never the selector resolved again.
+                    if gone(&pin) {
+                        stale = Some((i, "a row it named left the queue before it ran".to_string()));
+                        dropped.insert(*id);
+                        steps.push(step(StepState::Stale, stale.as_ref().map(|s| s.1.clone()).unwrap_or_default()));
+                        continue;
+                    }
+                    let mut target = pin.rows.clone();
+                    let mut missing = false;
+                    for k in &pin.future {
+                        match added.get(*k) {
+                            Some(q) => target.push(*q),
+                            None => missing = true,
+                        }
+                    }
+                    if missing {
+                        stale = Some((i, "a row it named was to be added by an earlier step, which added fewer".to_string()));
+                        dropped.insert(*id);
+                        steps.push(step(StepState::Stale, stale.as_ref().map(|s| s.1.clone()).unwrap_or_default()));
+                        continue;
+                    }
+                    pin_action(&raw.action, target)
+                }
+                _ => raw.action.clone(),
+            };
             let why = match &ask {
                 Some(a) => a.why(&raw.origin, "you asked"),
                 None => Why::claimed(&raw.origin),
             };
-            outcomes.insert(*id, self.run_action_why(&raw.action, &raw.origin, why).await);
+            let (outcome, new_rows) = BATCH_ADDED
+                .scope(std::cell::RefCell::new(Vec::new()), async {
+                    let o = self.run_action_why(&action, &raw.origin, why).await;
+                    (o, BATCH_ADDED.with(|v| v.take()))
+                })
+                .await;
+            added.extend(new_rows);
+            adding_seen |= adds.get(i).copied().unwrap_or(false);
+            // A step counts as acted only if it did something: a failure is
+            // refused, and a step that changed nothing (no row matched) is stale,
+            // with its own outcome as the reason. Later steps still run.
+            let state = if matches!(outcome, PlanOutcome::Failed(_)) {
+                StepState::Refused
+            } else if outcome.did_nothing() {
+                StepState::Stale
+            } else {
+                StepState::Acted
+            };
+            steps.push(step(state, outcome.render()));
+            outcomes.insert(*id, outcome);
         }
-        Ok(ids.into_iter().map(|id| (id, outcomes.remove(&id))).collect())
+        if !dropped.is_empty() {
+            self.persist_plans();
+        }
+        let ran = ids
+            .into_iter()
+            .filter(|id| !dropped.contains(id))
+            .map(|id| (id, outcomes.remove(&id)))
+            .collect();
+        Ok(BatchRun { ran, stale, fired_early, steps })
+    }
+
+    /// Is the queue exactly as it was announced, apart from the rows this batch
+    /// added? Same rows in the same order, and the same current row (or a current
+    /// row this batch added). `None` (not an announced batch) always holds.
+    fn order_holds(&self, at_announce: Option<&(Vec<u64>, Option<u64>)>, added: &[u64]) -> bool {
+        let Some((ids0, cur0)) = at_announce else { return true };
+        let rest: Vec<u64> = self.queue_rows().1.into_iter().filter(|q| !added.contains(q)).collect();
+        let cur = self.queue_snapshot().current.map(|c| c.queue_id.0);
+        rest == *ids0 && (cur == *cur0 || cur.is_some_and(|c| added.contains(&c)))
     }
 
     /// Execute one immediate plan [`Action`] against the existing primitives,
@@ -4851,7 +5238,7 @@ impl HypodjHandler {
                     self.notify_change();
                 }
                 PlanOutcome::Effect(match (filter, lifted) {
-                    (_, 0) => "no filter was being held".to_string(),
+                    (_, 0) => EFFECT_ALLOW_NONE.to_string(),
                     (Some(f), _) => format!("allowing {} again", f.label()),
                     (None, n) => format!("cleared {n} held {}", if n == 1 { "filter" } else { "filters" }),
                 })
@@ -4886,7 +5273,7 @@ impl HypodjHandler {
     }
 
     /// The reason for a plan its TRIGGER fired: which plan, on what edge, and - when
-    /// an `nl confirm` armed it in this daemon's lifetime - his words and their
+    /// an announcement armed it in this daemon's lifetime - his words and their
     /// reader. A single-use plan's ask is consumed here; a recurring one keeps it for
     /// the next occurrence.
     pub(crate) fn fired_why(&self, id: PlanId, when: &str, origin: &str, recurring: bool) -> Why {
@@ -5137,7 +5524,7 @@ impl HypodjHandler {
                 timer_id,
             };
             // Never reserved: this is the path EVERY producer-supplied plan takes
-            // (`plan add`, `nl confirm`, a batch). Only `set_singleton` promotes.
+            // (`plan add`, an announcement act, a batch). Only `set_singleton` promotes.
             let civil_at = civil_target(&armed.raw.trigger, &armed.resolved, now, now_civil);
             pendings.push(PendingPlan { armed, guard, remaining_deadline: None, reserved: false, civil_at });
             ids.push(id);
@@ -6169,7 +6556,7 @@ impl HypodjHandler {
         // THE REWEIGHT HOOK: the single seam P4 HEURISTIC candidate selection
         // funnels through. It ALSO owns setting the latent-field pull, because a pull
         // must be registered EXACTLY when a mood enqueue is COMMITTED (this method runs
-        // only after `nl confirm`/arm), never speculatively before confirmation - so a
+        // only when the announcement acts or a plan arms), never speculatively before - so a
         // rejected or non-enqueue ask can never leave a lingering bias behind. It ONLY
         // reorders candidate ranking + edits the belief field; it never touches the
         // queue, never arms.
@@ -7343,6 +7730,7 @@ impl HypodjHandler {
                     Err(e) => ack(ACK_ERROR_UNKNOWN, "plan", &e.to_string()),
                 }
             }
+            PlanCmd::Announce { raw, asked, who } => self.plan_announce(raw, asked, who.owner),
             PlanCmd::Add(raw) => match self.plan_add_reporting(raw).await {
                 Ok((id, outcome)) => {
                     let mut b = MpdResponse::pairs().pair(PAIR_PLAN_ID, id.0.to_string());
@@ -7709,20 +8097,40 @@ impl HypodjHandler {
     }
 
     /// Dispatch a parsed `nl` command. Async so a model-backed translate can run
-    /// under `spawn_blocking`; the std `Mutex<nl_pending>` is only ever locked in
-    /// short, await-free scopes.
+    /// under `spawn_blocking` and an act can await its paths; the announcement
+    /// desk's std mutex is only ever locked in short, await-free scopes.
     async fn handle_nl(&self, cmd: NlCmd) -> MpdResponse {
         match cmd {
-            NlCmd::Translate { req, owner } => self.nl_translate(req, owner).await,
-            NlCmd::Confirm { token, owner } => self.nl_confirm(&token, owner).await,
-            NlCmd::Cancel { token, owner } => self.nl_cancel(&token, owner),
+            NlCmd::Translate { req, who } => self.nl_translate(req, who.owner).await,
+            NlCmd::Go { id, who, alias } => {
+                if alias {
+                    tracing::info!(id = %id, "nl confirm is the one-release alias of nl go");
+                }
+                self.nl_go(&id, who).await
+            }
+            NlCmd::Cancel { id: Some(id), .. } => self.nl_cancel(&id),
+            NlCmd::Cancel { id: None, .. } => {
+                let all = self.announce.cancel_all(crate::announce::By::Cancel, None);
+                records_reply(&all)
+            }
+            NlCmd::Later { id, secs, .. } => self.nl_later(&id, secs),
+            NlCmd::Status { id: Some(id) } => match self.announce.get(&id) {
+                Some(r) => records_reply(std::slice::from_ref(&r)),
+                None => ack(ACK_ERROR_NO_EXIST, "nl", ACK_NL_NO_ANNOUNCEMENT),
+            },
+            NlCmd::Status { id: None } => records_reply(&self.announce.list()),
         }
     }
 
-    /// Translate + echo. EMITS + validates (dry-run) + stores under a token; it
-    /// NEVER arms (that is `nl confirm`, which re-validates against the CURRENT
-    /// snapshot).
+    /// Translate + announce. EMITS + validates (dry-run) + puts the request on the
+    /// announcement desk; it acts at the deadline (re-validating against the
+    /// CURRENT snapshot), or earlier on an allowed `nl go`, or never on a cancel.
     async fn nl_translate(&self, req: String, owner: u64) -> MpdResponse {
+        // Stopping: refuse before any resolve or translate runs (the desk refuses
+        // again under its lock, for one that races this check).
+        if self.announce.is_closed() {
+            return ack(ACK_ERROR_UNKNOWN, "nl", ACK_NL_STOPPING);
+        }
         // Remove-from-library / restore sentences are held human verbs, read from
         // the RAW request before any translator or model sees it.
         if let Some(intent) = crate::trash::parse_nl(&req) {
@@ -7731,8 +8139,21 @@ impl HypodjHandler {
         // A URL in the sentence is decisive: the acquire parser reads the RAW
         // request and answers before any translator or model sees it.
         let stations = async { self.client.get_internet_radio_stations().await.map_err(|_| ()) };
-        if let Some(resp) = self.acquire.on_translate(&req, owner, || self.mint_nl_token(), stations).await {
-            return resp;
+        match self.acquire.on_translate(&req, stations).await {
+            None => {}
+            Some(Err(resp)) => return resp,
+            Some(Ok((echo, held))) => {
+                let (say, will, via) = split_echo_line(&echo);
+                return self.announce_new(
+                    crate::announce::Kind::Station,
+                    say,
+                    will,
+                    "nl:rules".into(),
+                    via,
+                    owner,
+                    Payload::Station(held),
+                );
+            }
         }
         let translator = match self.translator.get() {
             Some(t) => t.clone(),
@@ -7795,23 +8216,17 @@ impl HypodjHandler {
             if let Err(e) = Self::feature_trigger(plan.trigger.clone()) {
                 return ack(ACK_ERROR_UNKNOWN, "nl", &format!("plan invalid: {e}"));
             }
-            let echo = describe_batch(std::slice::from_ref(&plan), hit.source);
-            let token = self.mint_nl_token();
-            let mut g = self.nl_pending.lock().unwrap();
-            prune_expired_nl(&mut g);
-            g.insert(
-                token.clone(),
-                PendingNl {
-                    plans: vec![plan],
-                    ask: ask_text.clone(),
-                    session: Some(session),
-                    created: Instant::now(),
-                    source: hit.source,
-                    owner,
-                },
+            let (say, will, via) = split_echo_line(&describe_batch(std::slice::from_ref(&plan), hit.source));
+            let ask = PlanAsk { text: ask_text, via: PlanVia::Daemon(nl_source_name(hit.source)) };
+            return self.announce_new(
+                crate::announce::Kind::Timer,
+                say,
+                will,
+                source_tag.to_string(),
+                via,
+                owner,
+                Payload::Feature { session, plan, ask },
             );
-            drop(g);
-            return MpdResponse::pairs().pair("nl_echo", echo).pair("nl_token", token).build();
         }
         let mut plans = Vec::with_capacity(hit.plans.len());
         for raw in hit.plans {
@@ -7822,37 +8237,9 @@ impl HypodjHandler {
             }
             plans.push(clamped);
         }
-        let mut echo = describe_batch(&plans, hit.source);
-        // A removal names its blast radius BEFORE arming: the live count it would
-        // take now (it re-resolves at execute time, so this is a preview, not a
-        // promise - a no-match then is still a clean no-op).
-        for p in &plans {
-            if let Action::Remove { sel } = &p.action {
-                let n = self.preview_selector_count(sel);
-                let rows = if n == 1 { "row" } else { "rows" };
-                echo.push_str(&format!(" | {n} {rows} would go right now"));
-            }
-        }
-        let token = self.mint_nl_token();
-        {
-            let mut g = self.nl_pending.lock().unwrap();
-            prune_expired_nl(&mut g);
-            g.insert(
-                token.clone(),
-                PendingNl {
-                    plans,
-                    ask: ask_text,
-                    session: None,
-                    created: Instant::now(),
-                    source: hit.source,
-                    owner,
-                },
-            );
-        }
-        MpdResponse::pairs()
-            .pair("nl_echo", echo)
-            .pair("nl_token", token)
-            .build()
+        let (say, will, via) = split_echo_line(&describe_batch(&plans, hit.source));
+        let ask = PlanAsk { text: ask_text, via: PlanVia::Daemon(nl_source_name(hit.source)) };
+        self.announce_plans(plans, Some(ask), say, will, source_tag.to_string(), via, owner)
     }
 
     /// Answer a READ-side [`crate::nl::NlQuery`] from live server state. Starred is
@@ -7906,76 +8293,383 @@ impl HypodjHandler {
         MpdResponse::pairs().pair(PAIR_NL_ANSWER, answer).build()
     }
 
-    /// Confirm: pop the (single-use) token and RE-VALIDATE + arm each plan against
-    /// the CURRENT snapshot via `plan_add`. A queue mutation since the echo that
-    /// invalidates a target -> loud ACK (per-plan), nothing stale armed.
-    ///
-    /// Like `plan add`, an Immediate plan runs INLINE and its real execute-time
-    /// outcome comes back as a `result` pair right after its `plan_id`, so a plain-NL
-    /// ask that resolves to nothing reads "added 0 - no matches for X", not "armed".
-    async fn nl_confirm(&self, token: &str, owner: u64) -> MpdResponse {
-        // A held library verb: exactly the remove / restore the echo named.
-        if let Some(held) = self.acquire.take_library(token, owner) {
-            return self.handle_library(held.cmd, "nl").await;
+    /// Set `[announce]` (once; a second call is ignored). Normalised here.
+    pub fn set_announce_config(&self, mut cfg: crate::config::AnnounceConfig) {
+        cfg.normalize();
+        let _ = self.announce_cfg.set(cfg);
+    }
+
+    fn announce_cfg(&self) -> crate::config::AnnounceConfig {
+        self.announce_cfg.get().cloned().unwrap_or_default()
+    }
+
+    /// The announcement timer source, spawned on first use: `timer.rs` over the
+    /// shared clock, with its own lossless fire channel into a small task that
+    /// holds the handler WEAKLY (it never keeps the daemon alive). `None` without
+    /// the handler's own Arc, which every running daemon registers at startup.
+    fn announce_timer(&self) -> Option<TimerHandle> {
+        if let Some(t) = self.announce_timers.get() {
+            return Some(t.clone());
         }
-        // A held acquire verb: the existing `station add`, answered as one `result`.
-        if let Some(held) = self.acquire.take(token, owner) {
-            let resp = self.handle_station(held.station_cmd()).await;
-            return crate::acquire::confirm_reply(&held, resp);
-        }
-        // Pop ONLY when the token exists AND belongs to this connection. A confirm
-        // from a different owner is treated as "no such token" (indistinguishable,
-        // so it leaks nothing about another connection's pending plans).
-        let pending = {
-            let mut g = self.nl_pending.lock().unwrap();
-            prune_expired_nl(&mut g);
-            match g.get(token) {
-                Some(p) if p.owner == owner => g.remove(token),
-                _ => None,
-            }
-        };
-        let pending = match pending {
-            Some(p) => p,
-            None => return ack(ACK_ERROR_NO_EXIST, "nl", ACK_NL_NO_TOKEN),
-        };
-        let ask = PlanAsk { text: pending.ask.clone(), via: PlanVia::Daemon(nl_source_name(pending.source)) };
-        if let (Some(session), Some(plan)) = (pending.session, pending.plans.first()) {
-            return match self.nl_arm_feature(session, plan.trigger.clone()) {
-                Ok(id) => {
-                    self.plan_asks.lock().unwrap().insert(id.0, ask);
-                    MpdResponse::pairs().pair(PAIR_PLAN_ID, id.0.to_string()).build()
+        let weak = self.self_ref.get()?.clone();
+        let (tx, mut rx) = mpsc::unbounded_channel::<crate::event::TimerId>();
+        let timers = crate::timer::spawn_timer_source(crate::clock::TokioClock, tx);
+        if self.announce_timers.set(timers).is_ok() {
+            tokio::spawn(async move {
+                while let Some(tid) = rx.recv().await {
+                    let Some(h) = weak.upgrade() else { break };
+                    // Each act on its own task: a slow station write never holds
+                    // back the next deadline.
+                    tokio::spawn(async move { h.announce_fired(tid).await });
                 }
-                Err(e) => ack(ACK_ERROR_UNKNOWN, "nl", &format!("{ACK_NL_STALE}: {e}")),
-            };
+            });
         }
-        // SAFETY (atomic batch): arm ALL plans or NONE. `plan_add_batch`
-        // pre-validates every plan against ONE current snapshot and only then arms
-        // them; a single invalid plan arms nothing (no partial, inconsistent arm).
-        match self.plan_add_batch_asked(pending.plans, Some(ask)).await {
-            Ok(armed) => {
-                let mut b = MpdResponse::pairs();
-                for (id, outcome) in armed {
-                    b = b.pair(PAIR_PLAN_ID, id.0.to_string());
-                    if let Some(o) = outcome {
-                        b = b.pair(PAIR_RESULT, o.render());
+        self.announce_timers.get().cloned()
+    }
+
+    /// Put an announcement on the desk, arm its deadline, and answer its record.
+    #[allow(clippy::too_many_arguments)]
+    fn announce_new(
+        &self,
+        kind: crate::announce::Kind,
+        say: String,
+        will: Vec<String>,
+        origin: String,
+        via: String,
+        owner: u64,
+        payload: Payload,
+    ) -> MpdResponse {
+        let Some(timers) = self.announce_timer() else {
+            return ack(ACK_ERROR_UNKNOWN, "nl", "announcements need the running daemon");
+        };
+        let countdown = self.announce_cfg().countdown(kind);
+        let rec = crate::announce::Record::new(self.mint_nl_token(), kind, say, will, origin, via, owner, countdown);
+        let armed = timers.arm(rec.deadline);
+        let reply = rec.pairs(MpdResponse::pairs(), Instant::now()).build();
+        // Refused under the desk's own lock once shutdown began (the timer guard is
+        // dropped with it, so nothing fires).
+        if !self.announce.insert(rec, payload, Some(armed)) {
+            return ack(ACK_ERROR_UNKNOWN, "nl", ACK_NL_STOPPING);
+        }
+        reply
+    }
+
+    /// Announce already clamped, dry-run validated plans: the class from their
+    /// actions, the blast radius of a removal, and the rows they target.
+    #[allow(clippy::too_many_arguments)]
+    fn announce_plans(
+        &self,
+        plans: Vec<RawPlan>,
+        ask: Option<PlanAsk>,
+        say: String,
+        mut will: Vec<String>,
+        origin: String,
+        via: String,
+        owner: u64,
+    ) -> MpdResponse {
+        // A removal names its blast radius BEFORE it acts: the live count it would
+        // take now (a preview, not a promise; a queue that moves makes it stale).
+        for (i, p) in plans.iter().enumerate() {
+            if let Action::Remove { sel } = &p.action {
+                let n = self.preview_selector_count(sel);
+                let rows = if n == 1 { "row" } else { "rows" };
+                if let Some(w) = will.get_mut(i) {
+                    w.push_str(&format!(" ({n} {rows} would go right now)"));
+                }
+            }
+        }
+        let cfg = self.announce_cfg();
+        let kind = plans
+            .iter()
+            .map(plan_kind)
+            .max_by_key(|k| cfg.countdown(*k))
+            .unwrap_or(crate::announce::Kind::Queue);
+        let guards = if plans.iter().any(needs_position_guard) {
+            let snap = self.queue_snapshot();
+            vec![RowGuard::Positions { version: snap.playlist_version, current: snap.current.map(|c| c.queue_id) }]
+        } else {
+            Vec::new()
+        };
+        let pins = self.announce_pins(&plans);
+        let at_announce = (self.queue_rows().1, self.queue_snapshot().current.map(|c| c.queue_id.0));
+        self.announce_new(kind, say, will, origin, via, owner, Payload::Plans { plans, ask, guards, pins, at_announce })
+    }
+
+    /// The rows each step of a batch names, decided NOW (announce time).
+    ///
+    /// Every step that names existing rows is pinned to the stable ids its selector
+    /// resolves to now. One exception: a positional MOVE after a step that adds
+    /// rows ("enqueue X, then move the last one to the top") is resolved against
+    /// the queue as it will be once this batch's own earlier additions land: the
+    /// queue now plus, at its end, as many placeholder rows as those steps ask for
+    /// (a play-now's first row becomes the current one), so it may name the k-th
+    /// row the batch adds. Deterministic, never read from the queue when it runs.
+    /// A positional remove or play after an adding step names only rows that exist
+    /// now (what the announcement showed), never a row the batch has yet to add.
+    fn announce_pins(&self, plans: &[RawPlan]) -> Vec<Option<Pin>> {
+        let (rows, qids, current) = self.queue_rows();
+        let mut to_add = 0usize;
+        let mut play_now_first: Option<usize> = None;
+        let mut out = Vec::with_capacity(plans.len());
+        for p in plans {
+            let pin = row_selector(p).map(|sel| {
+                if to_add > 0 && positional(sel) && matches!(p.action, Action::Move { .. }) {
+                    let mut sim_rows = rows.clone();
+                    sim_rows.extend(std::iter::repeat_with(crate::plan::RowMeta::default).take(to_add));
+                    let base = u64::MAX - to_add as u64;
+                    let mut sim_qids = qids.clone();
+                    sim_qids.extend((0..to_add as u64).map(|k| base + k));
+                    let sim_current = play_now_first.map(|k| rows.len() + k).or(current);
+                    let mut pin = Pin::default();
+                    for idx in crate::plan::resolve_selector_rows(sel, &sim_rows, &sim_qids, sim_current) {
+                        if idx < rows.len() {
+                            pin.rows.push(qids[idx]);
+                        } else {
+                            pin.future.push(idx - rows.len());
+                        }
+                    }
+                    pin.rows.sort_unstable();
+                    pin
+                } else {
+                    Pin { rows: self.selector_qids(sel), future: Vec::new() }
+                }
+            });
+            out.push(pin);
+            if adds_rows(p) {
+                let n = rows_added(p);
+                if matches!(p.action, Action::PlayNow { .. }) && n > 0 {
+                    play_now_first = Some(to_add);
+                }
+                to_add += n;
+            }
+        }
+        out
+    }
+
+    /// The stable queue ids a selector names RIGHT NOW, sorted.
+    fn selector_qids(&self, sel: &crate::plan::QueueSelector) -> Vec<u64> {
+        let (rows, qids, current) = self.queue_rows();
+        let mut out: Vec<u64> = crate::plan::resolve_selector_rows(sel, &rows, &qids, current)
+            .into_iter()
+            .filter_map(|i| qids.get(i).copied())
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// The first guard that no longer holds, as the stale reason.
+    fn broken_guard(&self, guards: &[RowGuard]) -> Option<String> {
+        for g in guards {
+            match g {
+                RowGuard::Positions { version, current } => {
+                    let snap = self.queue_snapshot();
+                    if snap.playlist_version != *version || snap.current.map(|c| c.queue_id) != *current {
+                        return Some(format!("{ACK_NL_STALE}: the queue changed during the countdown (the rows it counted moved)"));
                     }
                 }
-                b.build()
             }
-            Err(e) => ack(ACK_ERROR_UNKNOWN, "nl", &format!("{ACK_NL_STALE}: {e}")),
+        }
+        None
+    }
+
+    /// The deadline fired. Claim the announcement (unless a cancel or a go got
+    /// there first), then act, unless the machine slept through the countdown.
+    async fn announce_fired(&self, tid: crate::event::TimerId) {
+        let Some((rec, payload)) = self.announce.claim_fired(tid) else { return };
+        if crate::clock::civil_now() > rec.at + crate::announce::SLEPT_GRACE {
+            tracing::warn!(id = %rec.id, "announcement slept through (suspend); not acting");
+            self.announce.settle(
+                &rec.id,
+                crate::announce::State::Stale,
+                Vec::new(),
+                Some("the machine slept through the countdown; nothing was done".into()),
+                Vec::new(),
+            );
+            return;
+        }
+        self.announce_act(&rec, payload).await;
+    }
+
+    /// Run a claimed announcement's act through the plan, feature, station and library paths, and
+    /// settle it in its one terminal state: `acted`, `stale` (no longer fits the
+    /// current queue; nothing ran) or `refused` (the path said no; nothing ran).
+    async fn announce_act(&self, rec: &crate::announce::Record, payload: Payload) -> crate::announce::Record {
+        use crate::announce::State;
+        let mut guard = ActGuard { desk: &self.announce, id: rec.id.clone(), settled: false };
+        let one_step = |state: crate::announce::StepState, text: String| vec![crate::announce::Step { state, text }];
+        let refused_or_result = |resp: MpdResponse| match resp {
+            MpdResponse::Ack { message, .. } => {
+                (State::Refused, Vec::new(), Some(message.clone()), one_step(crate::announce::StepState::Refused, message))
+            }
+            MpdResponse::Pairs(p) => {
+                let lines: Vec<String> = p.into_iter().filter(|(k, _)| k == PAIR_RESULT).map(|(_, v)| v).collect();
+                let text = lines.join("; ");
+                (State::Acted, lines, None, one_step(crate::announce::StepState::Acted, text))
+            }
+            _ => (State::Acted, Vec::new(), None, one_step(crate::announce::StepState::Acted, String::new())),
+        };
+        let (state, result, reason, steps) = match payload {
+            Payload::Plans { plans, ask, guards, pins, at_announce } => {
+                let n = plans.len();
+                // Every step stale with one reason (nothing ran).
+                let all_stale = |why: &str| -> Vec<crate::announce::Step> {
+                    (0..n)
+                        .map(|_| crate::announce::Step { state: crate::announce::StepState::Stale, text: why.to_string() })
+                        .collect()
+                };
+                if let Some(reason) = self.broken_guard(&guards) {
+                    let steps = all_stale(&reason);
+                    (State::Stale, Vec::new(), Some(reason), steps)
+                } else {
+                    match self.plan_add_batch_pinned(plans, ask, pins, Some(at_announce)).await {
+                        Ok(BatchRun { ran, stale, fired_early, steps }) => {
+                            let lines: Vec<String> = ran
+                                .iter()
+                                .map(|(id, o)| match o {
+                                    Some(o) => o.render(),
+                                    None if fired_early.contains(id) => {
+                                        format!("plan {} had already fired before the batch stopped", id.0)
+                                    }
+                                    None => format!("armed (plan {})", id.0),
+                                })
+                                .collect();
+                            let reason = stale.map(|(i, why)| {
+                                if n == 1 {
+                                    format!("{ACK_NL_STALE}: {why}")
+                                } else {
+                                    format!("{ACK_NL_STALE}: step {} of {n}: {why}; the steps after it did not run", i + 1)
+                                }
+                            });
+                            // One terminal state from the steps: `acted` only if every
+                            // step acted, `stale` if none did, `partial` otherwise.
+                            let state = crate::announce::batch_state(&steps);
+                            let reason = reason.or_else(|| {
+                                steps
+                                    .iter()
+                                    .position(|s| {
+                                        !matches!(s.state, crate::announce::StepState::Acted | crate::announce::StepState::Armed)
+                                    })
+                                    .map(|k| format!("step {} of {n}: {}", k + 1, steps[k].text))
+                            });
+                            (state, lines, reason, steps)
+                        }
+                        Err(e) => {
+                            let reason = format!("{ACK_NL_STALE}: {e}");
+                            let steps = all_stale(&reason);
+                            (State::Stale, Vec::new(), Some(reason), steps)
+                        }
+                    }
+                }
+            }
+            Payload::Feature { session, plan, ask } => match self.nl_arm_feature(session, plan.trigger.clone()) {
+                Ok(id) => {
+                    self.plan_asks.lock().unwrap().insert(id.0, ask);
+                    let line = format!("armed (plan {})", id.0);
+                    // The feature arms a timer: one deferred step, armed.
+                    let step = crate::announce::Step { state: crate::announce::StepState::Armed, text: line.clone() };
+                    (State::Acted, vec![line], None, vec![step])
+                }
+                Err(e) => {
+                    let reason = format!("{ACK_NL_STALE}: {e}");
+                    (State::Stale, Vec::new(), Some(reason.clone()), one_step(crate::announce::StepState::Stale, reason))
+                }
+            },
+            Payload::Station(held) => {
+                let resp = self.handle_station(held.station_cmd()).await;
+                refused_or_result(crate::acquire::confirm_reply(&held, resp))
+            }
+            Payload::Library(cmd) => refused_or_result(self.handle_library(cmd, "nl").await),
+            #[cfg(test)]
+            Payload::Panic => panic!("test: the act panics"),
+        };
+        guard.settled = true;
+        self.announce.settle(&rec.id, state, result, reason, steps).unwrap_or_else(|| rec.clone())
+    }
+
+    /// `nl go <id>`: cut the countdown short. Counts only from the connection that
+    /// announced it or a listening surface (a declared kind, a convention and not a
+    /// security boundary). A refused go changes nothing; an allowed one is
+    /// journaled with who asked, then acts inline and answers the settled record.
+    async fn nl_go(&self, id: &str, who: crate::announce::Caller) -> MpdResponse {
+        use crate::announce::Claim;
+        match self.announce.claim_go(id, who) {
+            Claim::Unknown => ack(ACK_ERROR_NO_EXIST, "nl", ACK_NL_NO_ANNOUNCEMENT),
+            Claim::NotYours(_) => ack(ACK_ERROR_PERMISSION, "nl", ACK_NL_GO_REFUSED),
+            Claim::Settled(r) => records_reply(std::slice::from_ref(&r)),
+            Claim::Claimed(rec, payload) => {
+                let left = rec.deadline.saturating_duration_since(Instant::now()).as_secs_f64();
+                let asker = if rec.owner == who.owner {
+                    format!("the {} connection that announced it", who.kind.as_str())
+                } else {
+                    format!("the listening surface {}", who.kind.as_str())
+                };
+                self.journal.push(
+                    Instant::now(),
+                    &format!("go:{}", who.kind.as_str()),
+                    "go",
+                    format!("cut short the countdown of {} ({left:.0} s left): {}", rec.id, rec.say),
+                    crate::journal::Why::cause(&format!("{asker} asked to go now; a countdown cut short cannot be put back")),
+                    None,
+                    self.world_key(),
+                );
+                let fin = self.announce_act(&rec, payload).await;
+                records_reply(std::slice::from_ref(&fin))
+            }
         }
     }
 
-    /// Cancel: drop the token (idempotent OK), but ONLY for the owning connection;
-    /// a cancel from another owner is a no-op OK (it never touches the pending map).
-    fn nl_cancel(&self, token: &str, owner: u64) -> MpdResponse {
-        self.acquire.cancel(token, owner);
-        let mut g = self.nl_pending.lock().unwrap();
-        prune_expired_nl(&mut g);
-        if matches!(g.get(token), Some(p) if p.owner == owner) {
-            g.remove(token);
+    /// `nl cancel <id>`: open to every connection. Answers the record: `cancelled`
+    /// when this cancel decided it, else the state that won (`acting` or `acted`
+    /// is "too late").
+    fn nl_cancel(&self, id: &str) -> MpdResponse {
+        use crate::announce::Cancelled;
+        match self.announce.cancel(id) {
+            Cancelled::Now(r) | Cancelled::Settled(r) => records_reply(std::slice::from_ref(&r)),
+            Cancelled::Unknown => ack(ACK_ERROR_NO_EXIST, "nl", ACK_NL_NO_ANNOUNCEMENT),
         }
-        MpdResponse::ok()
+    }
+
+    /// `nl later <id> <secs>`: lengthen to `secs` from now (at most
+    /// `ANNOUNCE_MAX`), only if that is later. Open to every connection.
+    fn nl_later(&self, id: &str, secs: u64) -> MpdResponse {
+        use crate::announce::Later;
+        let span = Duration::from_secs(secs).min(crate::announce::ANNOUNCE_MAX);
+        let timers = self.announce_timer();
+        match self.announce.later(id, Instant::now() + span, |d| timers.map(|t| t.arm(d))) {
+            Later::Moved(r) | Later::Settled(r) => records_reply(std::slice::from_ref(&r)),
+            Later::NotLater(_) => ack(ACK_ERROR_ARG, "nl", ACK_NL_LATER),
+            Later::Unknown => ack(ACK_ERROR_NO_EXIST, "nl", ACK_NL_NO_ANNOUNCEMENT),
+        }
+    }
+
+    /// `plan announce <dsl>`: a client-translated or agent plan, announced like an
+    /// `nl` one. Clamped and dry-run validated now; re-validated when it acts.
+    fn plan_announce(&self, raw: RawPlan, asked: Option<(String, String)>, owner: u64) -> MpdResponse {
+        if self.announce.is_closed() {
+            return ack(ACK_ERROR_UNKNOWN, "plan", ACK_NL_STOPPING);
+        }
+        let bounds = self.plan_bounds();
+        let clamped = clamp_raw(&raw, &bounds);
+        if let Err(e) = validate(&clamped, &self.queue_snapshot(), Instant::now(), crate::clock::civil_now(), &bounds) {
+            return ack(ACK_ERROR_UNKNOWN, "plan", &e.to_string());
+        }
+        let via = asked.as_ref().map(|(_, v)| v.clone()).unwrap_or_else(|| "dsl".to_string());
+        let ask = asked.map(|(text, v)| PlanAsk { text, via: PlanVia::Claimed(v) });
+        let step = crate::echo::describe_plan(&clamped);
+        let origin = if clamped.origin.is_empty() { "client".to_string() } else { clamped.origin.clone() };
+        self.announce_plans(vec![clamped], ask, step.clone(), vec![step], origin, via, owner)
+    }
+
+    /// The daemon is stopping: the desk closes (no new announcement is accepted
+    /// and nothing is claimed from here on), every live announcement is
+    /// cancelled, by the daemon, and the feed says so before the socket closes.
+    /// Nothing acts after a restart. Idempotent: the daemon calls it again just
+    /// before it exits.
+    pub fn announce_shutdown(&self) {
+        let gone = self.announce.close("the daemon stopped before acting");
+        if !gone.is_empty() {
+            tracing::info!(n = gone.len(), "announcements cancelled at shutdown");
+        }
     }
 
     /// Store the LIVE ICY metadata for the raw stream identified by `queue_id`
@@ -10820,6 +11514,7 @@ impl HypodjHandler {
                 let qid = st.next_id;
                 st.next_id += 1;
                 st.queue.push(QueueItem::queued(qid, QueueEntry::Song(song)));
+                note_batch_added(qid);
             }
             st.playlist_version += 1;
             first
@@ -12413,6 +13108,22 @@ impl HypodjHandler {
     /// probed row as ONE stream entry and start it. Reached only through
     /// `run_action_outcome`, which snapshots before and journals after, so the tune-in
     /// is undoable (row removed, deck restored) like any play-now.
+    /// Append a tuned stream row and return (its index, its queue id). Recorded as a
+    /// row THIS batch added when a batch step runs it (station play-now), so a later
+    /// step of the same batch may name it.
+    fn append_tuned_stream(&self, url: &str, title: &str) -> (usize, u64) {
+        let (idx, id) = {
+            let mut st = self.state.lock().unwrap();
+            let id = st.next_id;
+            st.next_id += 1;
+            st.queue.push(QueueItem::queued(id, QueueEntry::Stream { url: url.to_string(), title: title.to_string() }));
+            st.playlist_version += 1;
+            (st.queue.len() - 1, id)
+        };
+        note_batch_added(id);
+        (idx, id)
+    }
+
     async fn tune_beyond(&self, lane: Option<&str>) -> Result<String, String> {
         let rep = self.suggest_stations(lane).await?;
         let Some(top) = rep.rows.into_iter().next() else {
@@ -12421,17 +13132,7 @@ impl HypodjHandler {
                 rep.lane.label
             ));
         };
-        let (idx, id) = {
-            let mut st = self.state.lock().unwrap();
-            let id = st.next_id;
-            st.next_id += 1;
-            st.queue.push(QueueItem::queued(
-                id,
-                QueueEntry::Stream { url: top.url.clone(), title: top.name.clone() },
-            ));
-            st.playlist_version += 1;
-            (st.queue.len() - 1, id)
-        };
+        let (idx, id) = self.append_tuned_stream(&top.url, &top.name);
         self.notify_change();
         self.disarm_continuation_warm().await;
         if let Err(e) = self.declare_play(idx, Cause::Gesture).await {
@@ -16281,6 +16982,7 @@ impl HypodjHandler {
                 let qid = st.next_id;
                 st.next_id += 1;
                 st.queue.push(QueueItem::queued(qid, QueueEntry::Song(song)));
+                note_batch_added(qid);
             }
             st.playlist_version += 1;
             drop(st);
@@ -16378,6 +17080,7 @@ impl HypodjHandler {
             st.playlist_version += 1;
             id
         };
+        note_batch_added(id);
         self.notify_change();
         // This is the shared single-song append primitive behind `plan_enqueue` (the NL
         // `Enqueue` action) and `plan_play_now` (`PlayNow`): a fresh tail lands behind the
@@ -16677,13 +17380,6 @@ fn entry_snapshot(it: &QueueItem) -> EntrySnapshot {
 /// directly, bypassing Subsonic resolution - mirroring MPD's `add <url>`.
 fn is_stream_uri(uri: &str) -> bool {
     uri.starts_with("http://") || uri.starts_with("https://")
-}
-
-/// Drop expired `nl` tokens (TTL-bounded), called on every `nl_pending` access so
-/// the map never grows unbounded and a stale intent can never be confirmed.
-fn prune_expired_nl(map: &mut HashMap<String, PendingNl>) {
-    let now = Instant::now();
-    map.retain(|_, p| now.duration_since(p.created) < NL_TOKEN_TTL);
 }
 
 /// The wall-clock budget for one LIBRARY match lookup (task g96g064). A bare `search3`
@@ -17252,13 +17948,14 @@ fn startle_bounds(cfg: &FadeConfig, sub_jnd: bool) -> StartleBounds {
 /// from an unknown one. Using ACK_ERROR_UNKNOWN for an arity error would tell the
 /// client the command does not exist, which is a lie it may act on.
 const ACK_ERROR_ARG: u32 = 2;
+const ACK_ERROR_PERMISSION: u32 = 4;
 const ACK_ERROR_NO_EXIST: u32 = 50;
 const ACK_ERROR_UNKNOWN: u32 = 5;
 const ACK_ERROR_EXIST: u32 = 56;
 const ACK_ERROR_PLAYER_SYNC: u32 = 55;
 
 impl MpdHandler for HypodjHandler {
-    async fn idle(&self, _subsystems: Vec<String>) -> Option<String> {
+    async fn idle(&self, subsystems: Vec<String>) -> Option<String> {
         // HONEST LIMITATION: this always reports `changed: player`, regardless of
         // what actually changed or which subsystems the client subscribed to.
         //
@@ -17273,8 +17970,19 @@ impl MpdHandler for HypodjHandler {
         // refreshes its whole view. Reporting the true per-subsystem set would
         // mean carrying a changed-subsystem flag alongside the Notify - a real
         // improvement left for when a client needs the granularity.
-        self.changed.notified().await;
-        Some("player".to_string())
+        //
+        // The ONE exception is hypodj's own `announce` subsystem: a client that names
+        // it is woken when an announcement is created, lengthened or settled (the
+        // desk's own Notify), so a surface sees an agent's announcement and can say
+        // no. A client that does not name it (ncmpcpp, mpc, a bare `idle`) is
+        // answered exactly as before.
+        let wants_announce = subsystems.iter().any(|s| s == "announce");
+        let wants_other = subsystems.is_empty() || subsystems.iter().any(|s| s != "announce");
+        tokio::select! {
+            _ = self.changed.notified(), if wants_other => Some("player".to_string()),
+            _ = self.announce.changed.notified(), if wants_announce => Some("announce".to_string()),
+            else => None,
+        }
     }
 
     async fn handle(&self, cmd: MpdCommand) -> MpdResponse {
@@ -17567,6 +18275,9 @@ impl MpdHandler for HypodjHandler {
             MpdCommand::Why(arg) => self.why_pairs(arg),
             MpdCommand::Undo(jid) => self.undo(jid).await,
             MpdCommand::Nl(cmd) => self.handle_nl(cmd).await,
+            // Answered by the connection's own task in the serve loop, which holds the
+            // declaration; reaching here (a direct handler call) changes nothing.
+            MpdCommand::ClientKind(_) => MpdResponse::ok(),
             MpdCommand::Sleep(cmd) => self.handle_sleep(cmd),
             MpdCommand::Voice(cmd) => self.handle_voice(cmd).await,
             MpdCommand::Winddown(cmd) => self.handle_winddown(cmd),
@@ -20665,8 +21376,8 @@ impl HypodjHandler {
             .build()
     }
 
-    /// An `nl` remove / restore sentence: resolve it now, echo exactly what the
-    /// confirm will do, and hold it under a token only `nl confirm` can spend.
+    /// An `nl` remove / restore sentence: resolve it now and announce exactly what
+    /// the act will do, on exactly the song or trash entry resolved here.
     async fn nl_library(&self, intent: crate::trash::LibraryIntent, owner: u64) -> MpdResponse {
         use crate::mpd::LibraryCmd;
         use crate::trash::LibraryIntent;
@@ -20699,9 +21410,8 @@ impl HypodjHandler {
                 }
             }
         };
-        let token = self.mint_nl_token();
-        self.acquire.hold_library(token.clone(), cmd, owner);
-        MpdResponse::pairs().pair("nl_echo", echo).pair("nl_token", token).build()
+        let (say, will, via) = split_echo_line(&echo);
+        self.announce_new(crate::announce::Kind::Library, say, will, "nl:rules".into(), via, owner, Payload::Library(cmd))
     }
 }
 
@@ -26569,14 +27279,59 @@ mod tests {
         }
     }
 
+    fn who(owner: u64) -> crate::announce::Caller {
+        crate::announce::Caller { owner, kind: crate::announce::ClientKind::Unknown }
+    }
     fn nl_translate(req: &str, owner: u64) -> MpdCommand {
-        MpdCommand::Nl(NlCmd::Translate { req: req.into(), owner })
+        MpdCommand::Nl(NlCmd::Translate { req: req.into(), who: who(owner) })
     }
-    fn nl_confirm(token: &str, owner: u64) -> MpdCommand {
-        MpdCommand::Nl(NlCmd::Confirm { token: token.into(), owner })
+    fn nl_go(id: &str, owner: u64) -> MpdCommand {
+        MpdCommand::Nl(NlCmd::Go { id: id.into(), who: who(owner), alias: false })
     }
-    fn nl_cancel(token: &str, owner: u64) -> MpdCommand {
-        MpdCommand::Nl(NlCmd::Cancel { token: token.into(), owner })
+    fn nl_go_as(id: &str, owner: u64, kind: crate::announce::ClientKind) -> MpdCommand {
+        MpdCommand::Nl(NlCmd::Go { id: id.into(), who: crate::announce::Caller { owner, kind }, alias: false })
+    }
+    fn nl_cancel(id: &str, owner: u64) -> MpdCommand {
+        MpdCommand::Nl(NlCmd::Cancel { id: Some(id.into()), who: who(owner) })
+    }
+    fn nl_status(id: &str) -> MpdCommand {
+        MpdCommand::Nl(NlCmd::Status { id: Some(id.into()) })
+    }
+
+    /// The handler as the daemon runs it: Arc'd with its self-ref set, which the
+    /// announcement timer needs for its fires.
+    fn arced(h: HypodjHandler) -> Arc<HypodjHandler> {
+        let h = Arc::new(h);
+        h.set_self_ref(Arc::downgrade(&h));
+        h
+    }
+
+    /// The announcement's state as `nl status` reads it.
+    async fn ann_state(h: &HypodjHandler, id: &str) -> String {
+        pair(&h.handle(nl_status(id)).await, "nl_state").unwrap_or("unknown").to_string()
+    }
+
+    /// Let the paused clock run until the announcement reaches a terminal state
+    /// (bounded; each step is virtual time, never a real sleep).
+    async fn settled(h: &HypodjHandler, id: &str) -> String {
+        for _ in 0..400 {
+            let s = ann_state(h, id).await;
+            if !matches!(s.as_str(), "announced" | "acting") {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        ann_state(h, id).await
+    }
+
+    fn stop_plan() -> RawPlan {
+        RawPlan {
+            version: 1,
+            trigger: crate::plan::RawTrigger::Immediate,
+            action: crate::plan::Action::Stop,
+            once: true,
+            origin: String::new(),
+        }
     }
 
     /// A translator emitting a caller-supplied batch of plans (for the atomic-batch
@@ -26639,16 +27394,20 @@ mod tests {
     async fn nl_sleep_and_winddown_arm_the_reserved_singleton() {
         use crate::nl::NlSession;
         let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
         h.sleep_set(Duration::from_secs(600)).unwrap();
         let old = h.find_feature(ORIGIN_SLEEP).unwrap();
 
         h.set_translator(Arc::new(SessionTranslator(NlSession::Sleep, 3600.0)));
         let resp = h.handle(nl_translate("sleep in an hour", 7)).await;
-        let echo = pair(&resp, "nl_echo").unwrap().to_string();
-        assert!(echo.contains("in 60 min"), "echo shows the unclamped span: {echo}");
-        let token = pair(&resp, "nl_token").unwrap().to_string();
-        let resp = h.handle(nl_confirm(&token, 7)).await;
-        assert!(pair(&resp, "plan_id").is_some(), "armed: {resp:?}");
+        let say = pair(&resp, "nl_say").unwrap().to_string();
+        assert!(say.contains("in 60 min"), "the announcement shows the unclamped span: {say}");
+        assert_eq!(pair(&resp, "nl_kind"), Some("timer"));
+        let id = pair(&resp, "nl_id").unwrap().to_string();
+        let resp = h.handle(nl_go(&id, 7)).await;
+        assert_eq!(pair(&resp, "nl_state"), Some("acted"), "armed: {resp:?}");
+        assert!(pair(&resp, "nl_result").is_some_and(|r| r.starts_with("armed (plan ")), "{resp:?}");
+        assert_eq!(pair(&resp, "nl_step"), Some("armed"), "the sleep timer is one deferred step, armed");
 
         let new = h.find_feature(ORIGIN_SLEEP).expect("the NL sleep is THE sleep feature");
         assert_ne!(new, old, "the NL sleep superseded the direct one");
@@ -26659,12 +27418,13 @@ mod tests {
 
         // The translator is injected once per handler, so a fresh one for the wind-down.
         let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
         h.sleep_set(Duration::from_secs(600)).unwrap();
         h.set_translator(Arc::new(SessionTranslator(NlSession::WindDown, 600.0)));
         let resp = h.handle(nl_translate("wind down in 10 minutes", 7)).await;
-        let token = pair(&resp, "nl_token").unwrap().to_string();
-        let resp = h.handle(nl_confirm(&token, 7)).await;
-        assert!(pair(&resp, "plan_id").is_some(), "armed: {resp:?}");
+        let id = pair(&resp, "nl_id").unwrap().to_string();
+        let resp = h.handle(nl_go(&id, 7)).await;
+        assert_eq!(pair(&resp, "nl_state"), Some("acted"), "armed: {resp:?}");
         assert!(h.find_feature(ORIGIN_WINDDOWN).is_some(), "wind-down is the feature plan");
         assert!(h.find_feature(ORIGIN_SLEEP).is_some(), "and leaves the sleep timer alone");
     }
@@ -26695,69 +27455,929 @@ mod tests {
         assert_eq!(pair(&resp, "nl_answer"), Some("no sleep timer armed"));
     }
 
-    #[tokio::test]
-    async fn nl_translate_echoes_then_confirm_arms() {
-        let Some((handler, _events)) = handler_with_null_player() else { return };
+    // ── announce, then act (docs/design/announce-then-act.md) ─────────────────
+
+    /// `nl` announces with every field, arms nothing, and the owner's `go` acts at
+    /// once with the real outcome; a second go reads the settled record.
+    #[tokio::test(start_paused = true)]
+    async fn nl_announces_and_the_owners_go_acts() {
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
         // No translator injected yet -> NotAvailable (degrades gracefully).
-        let resp = handler.handle(nl_translate("stop", 1)).await;
+        let resp = h.handle(nl_translate("stop", 1)).await;
         assert!(matches!(resp, MpdResponse::Ack { .. }), "no translator -> ACK");
+        h.set_translator(Arc::new(StubTranslator(stop_plan())));
 
+        let resp = h.handle(nl_translate("stop", 1)).await;
+        let MpdResponse::Pairs(p) = &resp else { panic!("{resp:?}") };
+        let keys: Vec<&str> = p.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["nl_id", "nl_state", "nl_kind", "nl_say", "nl_will", "nl_at", "nl_in_secs", "nl_origin", "nl_via"]);
+        let id = pair(&resp, "nl_id").unwrap().to_string();
+        assert!(id.starts_with("nl-") && id.len() == 19, "{id}");
+        assert_eq!(pair(&resp, "nl_state"), Some("announced"));
+        assert_eq!(pair(&resp, "nl_kind"), Some("playback"));
+        assert_eq!(pair(&resp, "nl_in_secs"), Some("5"), "the playback default");
+        assert_eq!(pair(&resp, "nl_origin"), Some("nl:rules"));
+        assert_eq!(pair(&resp, "nl_via"), Some("rules"));
+        assert!(pair(&resp, "nl_token").is_none() && pair(&resp, "nl_echo").is_none(), "no old pairs");
+        assert!(h.plan_list().is_empty(), "announcing arms nothing");
+
+        let resp = h.handle(nl_go(&id, 1)).await;
+        assert_eq!(pair(&resp, "nl_state"), Some("acted"), "{resp:?}");
+        assert_eq!(pair(&resp, "nl_by"), Some("go"));
+        assert_eq!(pair(&resp, "nl_result"), Some("stopped"));
+        assert!(h.plan_list().is_empty(), "an inline immediate is never enrolled");
+        // The early go is journaled with who asked.
+        let j = pairs_of(h.handle(MpdCommand::Journal).await);
+        assert!(j.iter().any(|(k, v)| k == "jact" && v == "go"), "{j:?}");
+
+        let resp = h.handle(nl_go(&id, 1)).await;
+        assert_eq!(pair(&resp, "nl_state"), Some("acted"), "a second go reads the settled record");
+        // The one-release alias means exactly go, under the same rule.
+        let resp = h.handle(MpdCommand::Nl(NlCmd::Go { id: "nl-ffff".into(), who: who(1), alias: true })).await;
+        assert!(matches!(resp, MpdResponse::Ack { code: 50, .. }), "{resp:?}");
+    }
+
+    /// The deadline acts on its own: nobody has to say yes.
+    #[tokio::test(start_paused = true)]
+    async fn the_deadline_acts_without_a_yes() {
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        h.set_translator(Arc::new(StubTranslator(stop_plan())));
+        let id = pair(&h.handle(nl_translate("stop", 1)).await, "nl_id").unwrap().to_string();
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert_eq!(ann_state(&h, &id).await, "announced", "not before the deadline");
+        assert_eq!(settled(&h, &id).await, "acted");
+        let resp = h.handle(nl_status(&id)).await;
+        assert_eq!(pair(&resp, "nl_by"), Some("deadline"));
+        assert_eq!(pair(&resp, "nl_result"), Some("stopped"));
+    }
+
+    /// A cancel within the window wins, from the announcing connection or any
+    /// other; the deadline then does nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_from_any_connection_wins() {
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        h.set_translator(Arc::new(StubTranslator(stop_plan())));
+        for canceller in [1, 2] {
+            let id = pair(&h.handle(nl_translate("stop", 1)).await, "nl_id").unwrap().to_string();
+            tokio::time::advance(Duration::from_secs(2)).await;
+            let resp = h.handle(nl_cancel(&id, canceller)).await;
+            assert_eq!(pair(&resp, "nl_state"), Some("cancelled"), "{resp:?}");
+            assert_eq!(pair(&resp, "nl_by"), Some("cancel"));
+            tokio::time::advance(Duration::from_secs(10)).await;
+            assert_eq!(settled(&h, &id).await, "cancelled");
+            let resp = h.handle(nl_go(&id, 1)).await;
+            assert_eq!(pair(&resp, "nl_state"), Some("cancelled"), "a go after the no changes nothing");
+        }
+        let j = pairs_of(h.handle(MpdCommand::Journal).await);
+        assert!(!j.iter().any(|(k, v)| k == "jdid" && v == "stopped"), "nothing ran: {j:?}");
+        // `nl cancel` alone cancels every live announcement.
+        let a = pair(&h.handle(nl_translate("stop", 1)).await, "nl_id").unwrap().to_string();
+        let b = pair(&h.handle(nl_translate("stop", 3)).await, "nl_id").unwrap().to_string();
+        let resp = h.handle(MpdCommand::Nl(NlCmd::Cancel { id: None, who: who(9) })).await;
+        let n = pairs_of(resp).iter().filter(|(k, v)| k == "nl_state" && v == "cancelled").count();
+        assert_eq!(n, 2);
+        assert_eq!((ann_state(&h, &a).await, ann_state(&h, &b).await), ("cancelled".into(), "cancelled".into()));
+        // An unknown id is a distinct ACK.
+        assert!(matches!(h.handle(nl_cancel("nl-0bad", 1)).await, MpdResponse::Ack { code: 50, .. }));
+    }
+
+    /// Q3: a go from a foreign connection is refused with a distinct code and the
+    /// countdown continues to its deadline; a listening surface may go, and is
+    /// journaled under its kind.
+    #[tokio::test(start_paused = true)]
+    async fn go_counts_only_from_the_announcer_or_a_listening_surface() {
+        use crate::announce::ClientKind;
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        h.set_translator(Arc::new(StubTranslator(stop_plan())));
+        let id = pair(&h.handle(nl_translate("stop", 100)).await, "nl_id").unwrap().to_string();
+        assert_ne!(id, "nl-0");
+        for kind in [ClientKind::Unknown, ClientKind::Djc, ClientKind::DjMcp] {
+            let resp = h.handle(nl_go_as(&id, 200, kind)).await;
+            let MpdResponse::Ack { code, message, .. } = resp else { panic!("{kind:?}: {resp:?}") };
+            assert_eq!((code, message.as_str()), (4, ACK_NL_GO_REFUSED));
+        }
+        assert_eq!(ann_state(&h, &id).await, "announced", "a refused go changes nothing");
+        assert_eq!(settled(&h, &id).await, "acted", "the countdown continued to its deadline");
+        assert_eq!(pair(&h.handle(nl_status(&id)).await, "nl_by"), Some("deadline"));
+
+        let id = pair(&h.handle(nl_translate("stop", 100)).await, "nl_id").unwrap().to_string();
+        let resp = h.handle(nl_go_as(&id, 300, ClientKind::DjGui)).await;
+        assert_eq!(pair(&resp, "nl_state"), Some("acted"), "{resp:?}");
+        let j = pairs_of(h.handle(MpdCommand::Journal).await);
+        assert!(j.iter().any(|(k, v)| k == "jorigin" && v == "go:dj-gui"), "{j:?}");
+
+        // Ids are distinct and never the sequential counter.
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..5 {
+            let r = h.handle(nl_translate("stop", 1)).await;
+            ids.insert(pair(&r, "nl_id").unwrap().to_string());
+        }
+        assert_eq!(ids.len(), 5);
+        assert!(["nl-0", "nl-1", "nl-2"].iter().all(|s| !ids.contains(*s)));
+    }
+
+    /// A queue that moved during the countdown makes a row-targeting announcement
+    /// stale: nothing runs, never on a neighbour.
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_change_during_the_countdown_is_stale() {
+        use crate::plan::QueueSelector;
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        seed_queue(&h, 3).await;
         let plan = RawPlan {
             version: 1,
             trigger: crate::plan::RawTrigger::Immediate,
-            action: crate::plan::Action::Stop,
+            action: Action::Remove { sel: QueueSelector::Position(3) },
             once: true,
             origin: String::new(),
         };
-        handler.set_translator(Arc::new(StubTranslator(plan)));
-
-        // Translate echoes + mints a token but does NOT arm.
-        let resp = handler.handle(nl_translate("stop", 1)).await;
-        let token = pair(&resp, "nl_token").expect("a token is minted").to_string();
-        assert!(pair(&resp, "nl_echo").is_some(), "an echo is rendered");
-        assert!(handler.plan_list().is_empty(), "translate must NOT arm");
-
-        // Confirm validates + mints a plan id; an Immediate plan runs inline and
-        // reports its real outcome (6ze6srz), so it is never left enrolled.
-        let resp = handler.handle(nl_confirm(&token, 1)).await;
-        assert!(pair(&resp, "plan_id").is_some(), "confirm arms + returns id");
-        assert_eq!(pair(&resp, "result"), Some("stopped"));
-        assert!(handler.plan_list().is_empty(), "an inline immediate is never enrolled");
-
-        // The token is single-use: a second confirm fails loud.
-        let resp = handler.handle(nl_confirm(&token, 1)).await;
-        assert!(matches!(resp, MpdResponse::Ack { .. }), "single-use token");
+        h.set_translator(Arc::new(BatchTranslator(vec![plan])));
+        let resp = h.handle(nl_translate("remove the third", 1)).await;
+        assert_eq!(pair(&resp, "nl_kind"), Some("queue"));
+        assert!(pair(&resp, "nl_will").is_some_and(|w| w.ends_with("(1 row would go right now)")), "{resp:?}");
+        let id = pair(&resp, "nl_id").unwrap().to_string();
+        h.handle(crate::mpd::parse("delete 0")).await;
+        assert_eq!(settled(&h, &id).await, "stale");
+        let reason = pair(&h.handle(nl_status(&id)).await, "nl_reason").unwrap().to_string();
+        assert!(reason.contains("the queue changed during the countdown"), "{reason}");
+        assert_eq!(ids(&h), ["s-2", "s-3"], "the neighbour that slid into row 3 is untouched");
     }
 
+    /// A non-positional selector is pinned to the rows it named: an unrelated
+    /// append and a track change leave it live and it acts on exactly those rows;
+    /// removing one of them makes it stale.
+    #[tokio::test(start_paused = true)]
+    async fn a_query_plan_is_pinned_to_its_rows_not_to_positions() {
+        use crate::plan::QueueSelector;
+        let remove = |q: &str| RawPlan {
+            version: 1,
+            trigger: crate::plan::RawTrigger::Immediate,
+            action: Action::Remove { sel: QueueSelector::QueryMatch(q.into()) },
+            once: true,
+            origin: String::new(),
+        };
+        // Unrelated append + track change: still acts, on exactly the named row.
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        seed_queue(&h, 3).await;
+        h.set_translator(Arc::new(BatchTranslator(vec![remove("Song s-2")])));
+        let id = pair(&h.handle(nl_translate("remove song s-2", 1)).await, "nl_id").unwrap().to_string();
+        h.enqueue_song_for_test(playlist_test_song("s-9")).await;
+        h.handle(crate::mpd::parse("play 2")).await;
+        assert_eq!(settled(&h, &id).await, "acted");
+        assert_eq!(ids(&h), ["s-1", "s-3", "s-9"]);
+
+        // One of its rows removed during the countdown: stale, nothing more removed.
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        seed_queue(&h, 3).await;
+        h.set_translator(Arc::new(BatchTranslator(vec![remove("Song s-")])));
+        let id = pair(&h.handle(nl_translate("remove the songs", 1)).await, "nl_id").unwrap().to_string();
+        h.handle(crate::mpd::parse("delete 1")).await;
+        assert_eq!(settled(&h, &id).await, "stale");
+        let reason = pair(&h.handle(nl_status(&id)).await, "nl_reason").unwrap().to_string();
+        assert!(reason.contains("a row it named left the queue"), "{reason}");
+        assert_eq!(ids(&h), ["s-1", "s-3"]);
+
+        // A matching row appended during the countdown was never announced: the
+        // act removes exactly the pinned rows and leaves it alone.
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        seed_queue(&h, 2).await;
+        h.set_translator(Arc::new(BatchTranslator(vec![remove("Song s-")])));
+        let id = pair(&h.handle(nl_translate("remove the songs", 1)).await, "nl_id").unwrap().to_string();
+        h.enqueue_song_for_test(playlist_test_song("s-7")).await;
+        assert_eq!(settled(&h, &id).await, "acted");
+        assert_eq!(ids(&h), ["s-7"], "only the announced rows went");
+    }
+
+    /// A step that goes stale stops the batch: a deferred plan AFTER it is never left
+    /// armed; one BEFORE it stays armed and the record says so.
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_step_drops_the_deferred_plans_after_it() {
+        use crate::plan::QueueSelector;
+        let remove_s2 = RawPlan {
+            version: 1,
+            trigger: crate::plan::RawTrigger::Immediate,
+            action: Action::Remove { sel: QueueSelector::QueryMatch("Song s-2".into()) },
+            once: true,
+            origin: String::new(),
+        };
+        let later_stop = RawPlan {
+            version: 1,
+            trigger: crate::plan::RawTrigger::SpanElapsed { secs: 600.0 },
+            action: Action::Stop,
+            once: true,
+            origin: String::new(),
+        };
+        // [immediate remove whose pinned row is gone, deferred X]: X never stays armed,
+        // no step acted, so the record is `stale` and both steps say why.
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        seed_queue(&h, 3).await;
+        h.set_translator(Arc::new(BatchTranslator(vec![remove_s2.clone(), later_stop.clone()])));
+        let id = pair(&h.handle(nl_translate("remove s-2 then stop in 10 minutes", 1)).await, "nl_id").unwrap().to_string();
+        h.handle(crate::mpd::parse("delete 1")).await;
+        assert_eq!(settled(&h, &id).await, "stale", "nothing ran");
+        let resp = h.handle(nl_status(&id)).await;
+        assert!(pair(&resp, "nl_reason").is_some_and(|r| r.contains("step 1 of 2") && r.contains("did not run")), "{resp:?}");
+        assert!(pair(&resp, "nl_result").is_none());
+        let MpdResponse::Pairs(p) = &resp else { panic!() };
+        let texts: Vec<(&str, &str)> = p
+            .iter()
+            .filter(|(k, _)| k == "nl_step" || k == "nl_step_text")
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(texts[0], ("nl_step", "stale"));
+        assert_eq!(texts[2], ("nl_step", "stale"));
+        assert_eq!(texts[3].1, "not armed: step 1 went stale");
+        assert!(h.plan_list().is_empty(), "the deferred X after the stale step is not armed");
+        tokio::time::advance(Duration::from_secs(700)).await;
+        assert!(h.plan_list().is_empty());
+
+        // [deferred Y, immediate remove whose pinned row is gone]: Y was armed first
+        // and stays armed (step `armed`, which did something); the remove is stale.
+        // So the record is `partial`: `stale` would claim nothing will happen.
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        seed_queue(&h, 3).await;
+        h.set_translator(Arc::new(BatchTranslator(vec![later_stop, remove_s2])));
+        let id = pair(&h.handle(nl_translate("stop in 10 minutes then remove s-2", 1)).await, "nl_id").unwrap().to_string();
+        h.handle(crate::mpd::parse("delete 1")).await;
+        assert_eq!(settled(&h, &id).await, "partial");
+        let resp = h.handle(nl_status(&id)).await;
+        assert!(pair(&resp, "nl_result").is_some_and(|r| r.starts_with("armed (plan ")), "{resp:?}");
+        let MpdResponse::Pairs(p) = &resp else { panic!() };
+        let steps: Vec<&str> = p.iter().filter(|(k, _)| k == "nl_step").map(|(_, v)| v.as_str()).collect();
+        assert_eq!(steps, ["armed", "stale"]);
+        assert!(pair(&resp, "nl_reason").is_some_and(|r| r.contains("step 2 of 2")), "{resp:?}");
+        assert_eq!(h.plan_list().len(), 1, "Y stays armed, as the record says");
+    }
+
+    /// A step after a step that adds rows means the rows the batch added: "enqueue
+    /// X, then move the last one to the top" moves X, not the row that was last at
+    /// announce time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_step_after_an_enqueue_may_name_the_rows_it_added() {
+        use crate::plan::{MoveDest, QueueSelector};
+        let Some((url, _log)) = library_server() else { return };
+        let Some(h) = library_handler(url) else { return };
+        let h = arced(h);
+        seed_queue(&h, 2).await;
+        h.set_translator(Arc::new(BatchTranslator(vec![
+            RawPlan {
+                version: 1,
+                trigger: crate::plan::RawTrigger::Immediate,
+                action: Action::Enqueue { selector: Selector::Exact(vec![SongId("s1".into())]), count: 1 },
+                once: true,
+                origin: String::new(),
+            },
+            RawPlan {
+                version: 1,
+                trigger: crate::plan::RawTrigger::Immediate,
+                action: Action::Move { sel: QueueSelector::Last(1), dest: MoveDest::Position(1) },
+                once: true,
+                origin: String::new(),
+            },
+        ])));
+        let id = pair(&h.handle(nl_translate("add Ether, then move it to the top", 1)).await, "nl_id").unwrap().to_string();
+        let resp = h.handle(nl_go(&id, 1)).await;
+        assert_eq!(pair(&resp, "nl_state"), Some("acted"), "{resp:?}");
+        assert!(pair(&resp, "nl_reason").is_none(), "{resp:?}");
+        assert_eq!(ids(&h), ["s1", "s-1", "s-2"], "the row the enqueue added moved, not the old last row");
+    }
+
+/// A step that counts positions after an earlier step's network wait needs the
+    /// queue exactly as announced apart from the batch's own rows. "Enqueue, then
+    /// remove the current song" with row 0 (the current one) deleted while the
+    /// enqueue is held: the remove goes stale instead of removing the next song;
+    /// a move's destination is checked the same way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_positional_step_after_a_wait_needs_the_announced_order() {
+        use crate::plan::{MoveDest, QueueSelector};
+        for second in [
+            Action::Remove { sel: QueueSelector::Current },
+            Action::Move { sel: QueueSelector::QueryMatch("Song s-3".into()), dest: MoveDest::Position(1) },
+        ] {
+            let (seen_tx, seen) = std::sync::mpsc::channel::<()>();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let Some((url, _log)) = library_server_holding("getSong", Some((seen_tx, held))) else { return };
+            let Some(h) = library_handler(url) else { return };
+            let h = arced(h);
+            seed_queue(&h, 3).await;
+            h.handle(crate::mpd::parse("play 0")).await;
+            h.set_translator(Arc::new(BatchTranslator(vec![
+                RawPlan {
+                    version: 1,
+                    trigger: crate::plan::RawTrigger::Immediate,
+                    action: Action::Enqueue { selector: Selector::Exact(vec![SongId("s1".into())]), count: 1 },
+                    once: true,
+                    origin: String::new(),
+                },
+                RawPlan {
+                    version: 1,
+                    trigger: crate::plan::RawTrigger::Immediate,
+                    action: second.clone(),
+                    once: true,
+                    origin: String::new(),
+                },
+            ])));
+            let id = pair(&h.handle(nl_translate("enqueue, then edit", 1)).await, "nl_id").unwrap().to_string();
+            let go = {
+                let (h, id) = (h.clone(), id.clone());
+                tokio::spawn(async move { h.handle(nl_go(&id, 1)).await })
+            };
+            let waited = tokio::task::spawn_blocking(move || seen.recv_timeout(Duration::from_secs(20)).is_ok())
+                .await
+                .unwrap();
+            assert!(waited, "the enqueue reached the server");
+            h.handle(crate::mpd::parse("delete 0")).await;
+            release.send(()).unwrap();
+            let resp = go.await.unwrap();
+            // The enqueue acted and the second step went stale: `partial`, and the
+            // reason names the stale step.
+            assert_eq!(pair(&resp, "nl_state"), Some("partial"), "{second:?}: {resp:?}");
+            assert!(
+                pair(&resp, "nl_reason").is_some_and(|r| r.contains("step 2 of 2") && r.contains("the queue moved during the act")),
+                "{second:?}: {resp:?}"
+            );
+            assert_eq!(ids(&h), ["s-2", "s-3", "s1"], "{second:?}: only the foreign delete and the enqueue happened");
+        }
+    }
+
+/// The batch rule on the wire: `acted` only if every step acted (one `nl_step`
+    /// per step), `stale` if none did, `partial` otherwise; each step carries its line.
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_reports_acted_stale_or_partial_with_its_steps() {
+        use crate::plan::QueueSelector;
+        let imm = |action: Action| RawPlan {
+            version: 1,
+            trigger: crate::plan::RawTrigger::Immediate,
+            action,
+            once: true,
+            origin: String::new(),
+        };
+        let steps_of = |resp: &MpdResponse| -> Vec<(String, String)> {
+            let MpdResponse::Pairs(p) = resp else { panic!("{resp:?}") };
+            let mut out = Vec::new();
+            for (k, v) in p {
+                match k.as_str() {
+                    "nl_step" => out.push((v.clone(), String::new())),
+                    "nl_step_text" => out.last_mut().unwrap().1 = v.clone(),
+                    _ => {}
+                }
+            }
+            out
+        };
+        // Every step acted.
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        seed_queue(&h, 3).await;
+        h.set_translator(Arc::new(BatchTranslator(vec![
+            imm(Action::Remove { sel: QueueSelector::QueryMatch("Song s-1".into()) }),
+            imm(Action::Remove { sel: QueueSelector::QueryMatch("Song s-2".into()) }),
+        ])));
+        let id = pair(&h.handle(nl_translate("remove two", 1)).await, "nl_id").unwrap().to_string();
+        assert_eq!(settled(&h, &id).await, "acted");
+        let resp = h.handle(nl_status(&id)).await;
+        let steps = steps_of(&resp);
+        assert_eq!(steps.len(), 2);
+        assert!(steps.iter().all(|(s, text)| s == "acted" && !text.is_empty()), "{steps:?}");
+        assert!(pair(&resp, "nl_reason").is_none());
+
+        // The first acted, the second's row left: partial.
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        seed_queue(&h, 3).await;
+        h.set_translator(Arc::new(BatchTranslator(vec![
+            imm(Action::Remove { sel: QueueSelector::QueryMatch("Song s-1".into()) }),
+            imm(Action::Remove { sel: QueueSelector::QueryMatch("Song s-3".into()) }),
+        ])));
+        let id = pair(&h.handle(nl_translate("remove two", 1)).await, "nl_id").unwrap().to_string();
+        h.handle(crate::mpd::parse("delete 2")).await;
+        assert_eq!(settled(&h, &id).await, "partial");
+        let resp = h.handle(nl_status(&id)).await;
+        let steps = steps_of(&resp);
+        assert_eq!(steps[0].0, "acted");
+        assert_eq!(steps[1], ("stale".to_string(), "a row it named left the queue before it ran".to_string()));
+        assert!(pair(&resp, "nl_reason").is_some_and(|r| r.contains("step 2 of 2")), "{resp:?}");
+        assert_eq!(ids(&h), ["s-2"]);
+
+        // No step acted: stale, every step says why.
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        seed_queue(&h, 3).await;
+        h.set_translator(Arc::new(BatchTranslator(vec![
+            imm(Action::Remove { sel: QueueSelector::QueryMatch("Song s-1".into()) }),
+            imm(Action::Remove { sel: QueueSelector::QueryMatch("Song s-2".into()) }),
+        ])));
+        let id = pair(&h.handle(nl_translate("remove two", 1)).await, "nl_id").unwrap().to_string();
+        h.handle(crate::mpd::parse("delete 0")).await;
+        assert_eq!(settled(&h, &id).await, "stale");
+        let steps = steps_of(&h.handle(nl_status(&id)).await);
+        assert_eq!(steps.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), ["stale", "stale"]);
+        assert_eq!(steps[1].1, "did not run: step 1 went stale");
+
+        // An immediate step that acted and a deferred plan still armed: `acted`, and
+        // the deferred step reads `armed` with how to stop it.
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        seed_queue(&h, 3).await;
+        h.set_translator(Arc::new(BatchTranslator(vec![
+            imm(Action::Remove { sel: QueueSelector::QueryMatch("Song s-1".into()) }),
+            RawPlan {
+                version: 1,
+                trigger: crate::plan::RawTrigger::SpanElapsed { secs: 600.0 },
+                action: Action::Stop,
+                once: true,
+                origin: String::new(),
+            },
+        ])));
+        let id = pair(&h.handle(nl_translate("remove one, stop in 10 minutes", 1)).await, "nl_id").unwrap().to_string();
+        assert_eq!(settled(&h, &id).await, "acted");
+        let resp = h.handle(nl_status(&id)).await;
+        let steps = steps_of(&resp);
+        assert_eq!(steps.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), ["acted", "armed"]);
+        assert!(steps[1].1.starts_with("armed (plan ") && steps[1].1.contains("plan cancel"), "{steps:?}");
+        assert!(pair(&resp, "nl_reason").is_none(), "{resp:?}");
+        assert_eq!(h.plan_list().len(), 1, "the deferred plan is armed");
+    }
+
+    /// A step that ran but changed nothing reads `stale` with its own line, so a
+    /// lone zero-match step is a `stale` record (djc --wait exits 13 on it, pinned in
+    /// hypodj-cli `a_zero_row_step_is_stale_or_partial_by_exit_code`), a zero-row step
+    /// beside a real one is `partial` (exit 17), and an allow that lifts nothing is
+    /// `stale` too.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_that_changed_nothing_reads_stale() {
+        use crate::plan::{CurateFilter, QueueSelector};
+        let imm = |action: Action| RawPlan {
+            version: 1,
+            trigger: crate::plan::RawTrigger::Immediate,
+            action,
+            once: true,
+            origin: String::new(),
+        };
+        let steps_of = |resp: &MpdResponse| -> Vec<(String, String)> {
+            let MpdResponse::Pairs(p) = resp else { panic!("{resp:?}") };
+            let mut out = Vec::new();
+            for (k, v) in p {
+                match k.as_str() {
+                    "nl_step" => out.push((v.clone(), String::new())),
+                    "nl_step_text" => out.last_mut().unwrap().1 = v.clone(),
+                    _ => {}
+                }
+            }
+            out
+        };
+        let nothing = || imm(Action::Remove { sel: QueueSelector::QueryMatch("Song no-such-song".into()) });
+
+        // A single zero-match step: stale, its own line is the reason, nothing moved.
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        seed_queue(&h, 3).await;
+        h.set_translator(Arc::new(BatchTranslator(vec![nothing()])));
+        let id = pair(&h.handle(nl_translate("remove no such song", 1)).await, "nl_id").unwrap().to_string();
+        assert_eq!(settled(&h, &id).await, "stale");
+        let resp = h.handle(nl_status(&id)).await;
+        assert_eq!(steps_of(&resp), [("stale".to_string(), "removed 0 tracks".to_string())]);
+        assert!(pair(&resp, "nl_reason").is_some_and(|r| r.contains("removed 0 tracks")), "{resp:?}");
+        assert_eq!(ids(&h), ["s-1", "s-2", "s-3"]);
+
+        // One zero-row step and one real step: partial, and the real one acted.
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        seed_queue(&h, 3).await;
+        h.set_translator(Arc::new(BatchTranslator(vec![
+            imm(Action::Remove { sel: QueueSelector::QueryMatch("Song s-1".into()) }),
+            nothing(),
+        ])));
+        let id = pair(&h.handle(nl_translate("remove s-1 and no such song", 1)).await, "nl_id").unwrap().to_string();
+        assert_eq!(settled(&h, &id).await, "partial");
+        let resp = h.handle(nl_status(&id)).await;
+        assert_eq!(
+            steps_of(&resp),
+            [("acted".to_string(), "removed 1 track".to_string()), ("stale".to_string(), "removed 0 tracks".to_string())]
+        );
+        assert!(pair(&resp, "nl_reason").is_some_and(|r| r.contains("step 2 of 2")), "{resp:?}");
+        assert_eq!(ids(&h), ["s-2", "s-3"]);
+
+        // An allow with no held filter to lift: stale, with the daemon's own line.
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        seed_queue(&h, 3).await;
+        assert!(h.held_excludes().is_empty());
+        h.set_translator(Arc::new(BatchTranslator(vec![imm(Action::Allow { filter: Some(CurateFilter::Live) })])));
+        let id = pair(&h.handle(nl_translate("allow live versions again", 1)).await, "nl_id").unwrap().to_string();
+        assert_eq!(settled(&h, &id).await, "stale");
+        let resp = h.handle(nl_status(&id)).await;
+        assert_eq!(steps_of(&resp), [("stale".to_string(), EFFECT_ALLOW_NONE.to_string())]);
+    }
+
+    /// `did_nothing` over every outcome kind, and that it never disagrees with the
+    /// journal's `changed_anything` except on a failure (refused, never "nothing").
+    #[test]
+    fn did_nothing_covers_every_outcome_kind() {
+        let sel = || "\"x\"".to_string();
+        let cases: Vec<(PlanOutcome, bool)> = vec![
+            (PlanOutcome::Added { n: 0, selector: sel() }, true),
+            (PlanOutcome::Added { n: 2, selector: sel() }, false),
+            (PlanOutcome::Played { n: 0, selector: sel(), title: None }, true),
+            (PlanOutcome::Played { n: 1, selector: sel(), title: Some("t".into()) }, false),
+            (PlanOutcome::Removed(0), true),
+            (PlanOutcome::Removed(3), false),
+            // A sticky curation holds its filter even with no row removed.
+            (PlanOutcome::Curated { removed: 0, holding: "live versions".into() }, false),
+            (PlanOutcome::Curated { removed: 2, holding: "live versions".into() }, false),
+            (PlanOutcome::Moved(0), true),
+            (PlanOutcome::Moved(1), false),
+            (PlanOutcome::Cleared(0), true),
+            (PlanOutcome::Cleared(4), false),
+            (PlanOutcome::Jumped(0), true),
+            (PlanOutcome::Jumped(1), false),
+            (PlanOutcome::Effect(EFFECT_NOTHING.into()), true),
+            (PlanOutcome::Effect(EFFECT_ALLOW_NONE.into()), true),
+            (PlanOutcome::Effect("allowing live versions again".into()), false),
+            (PlanOutcome::Effect(EFFECT_WAKING.into()), false),
+            (PlanOutcome::Effect(EFFECT_FADING.into()), false),
+            (PlanOutcome::Effect(EFFECT_STOPPED.into()), false),
+            (PlanOutcome::Effect(EFFECT_PAUSED.into()), false),
+            (PlanOutcome::Effect(effect_set_volume(40)), false),
+            (PlanOutcome::Failed("boom".into()), false),
+        ];
+        for (o, want) in cases {
+            assert_eq!(o.did_nothing(), want, "{o:?}");
+            if !matches!(o, PlanOutcome::Failed(_)) {
+                assert_eq!(o.did_nothing(), !changed_anything(&o), "{o:?}");
+            }
+        }
+    }
+
+    /// A non-positional step after an adding step acts on its pinned rows (plus
+    /// rows THIS batch added that it names), never on a row its selector would
+    /// name only because the queue changed during the wait.
+    /// (1) "enqueue, then remove the rest of the album": album A is playing, so A2
+    ///     is announced. While the enqueue waits, another connection plays B1. A2
+    ///     goes; B2, now "the rest of the album", survives.
+    /// (2) "enqueue, then remove duplicates": X' (the second copy) is announced.
+    ///     While the enqueue waits, X' is moved to the top, so X would now be the
+    ///     duplicate. X' goes; X survives.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_step_after_an_adding_step_acts_only_on_its_pinned_rows() {
+        use crate::plan::{CurateFilter, QueueSelector};
+        let album_song = |id: &str, album: &str| {
+            let mut s = playlist_test_song(id);
+            s.album = Some(format!("Album {album}"));
+            s.album_id = Some(AlbumId(format!("al-{album}")));
+            s
+        };
+        let batch = |second: Action| {
+            vec![
+                RawPlan {
+                    version: 1,
+                    trigger: crate::plan::RawTrigger::Immediate,
+                    action: Action::Enqueue { selector: Selector::Exact(vec![SongId("s1".into())]), count: 1 },
+                    once: true,
+                    origin: String::new(),
+                },
+                RawPlan {
+                    version: 1,
+                    trigger: crate::plan::RawTrigger::Immediate,
+                    action: second,
+                    once: true,
+                    origin: String::new(),
+                },
+            ]
+        };
+        for case in 0..2 {
+            let (seen_tx, seen) = std::sync::mpsc::channel::<()>();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let Some((url, _log)) = library_server_holding("getSong", Some((seen_tx, held))) else { return };
+            let Some(h) = library_handler(url) else { return };
+            let h = arced(h);
+            let (keep, gone, second) = if case == 0 {
+                for (id, al) in [("a1", "A"), ("a2", "A"), ("b1", "B"), ("b2", "B")] {
+                    h.enqueue_song_for_test(album_song(id, al)).await;
+                }
+                h.handle(crate::mpd::parse("play 0")).await;
+                let (a2, b2) = (qid_at(&h, 1), qid_at(&h, 3));
+                (b2, a2, Action::Remove { sel: QueueSelector::Upcoming(CurateFilter::RestOfAlbum) })
+            } else {
+                for id in ["x", "y", "x"] {
+                    h.enqueue_song_for_test(playlist_test_song(id)).await;
+                }
+                let (x, x2) = (qid_at(&h, 0), qid_at(&h, 2));
+                (x, x2, Action::Remove { sel: QueueSelector::Duplicates })
+            };
+            h.set_translator(Arc::new(BatchTranslator(batch(second))));
+            let resp = h.handle(nl_translate("enqueue, then tidy", 1)).await;
+            let id = pair(&resp, "nl_id").expect("announced").to_string();
+            let go = {
+                let (h, id) = (h.clone(), id.clone());
+                tokio::spawn(async move { h.handle(nl_go(&id, 1)).await })
+            };
+            let waited = tokio::task::spawn_blocking(move || seen.recv_timeout(Duration::from_secs(20)).is_ok())
+                .await
+                .unwrap();
+            assert!(waited, "case {case}: the enqueue reached the server");
+            if case == 0 {
+                h.handle(crate::mpd::parse("play 2")).await;
+            } else {
+                h.handle(crate::mpd::parse("move 2 0")).await;
+            }
+            release.send(()).unwrap();
+            let resp = go.await.unwrap();
+            assert_eq!(pair(&resp, "nl_state"), Some("acted"), "case {case}: {resp:?}");
+            let live: Vec<u64> = h.state.lock().unwrap().queue.iter().map(|it| it.id).collect();
+            assert!(!live.contains(&gone), "case {case}: the announced row went");
+            assert!(live.contains(&keep), "case {case}: the row its selector names only after the change survives");
+        }
+    }
+
+    /// A positional remove after an adding step acts on the rows it named at
+    /// announce time: "enqueue s1, then remove the last 2" with s-1..s-5 queued
+    /// removes s-4 and s-5 (what "2 rows would go right now" showed), never s-5
+    /// and the row the enqueue added.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_positional_remove_after_an_enqueue_acts_on_the_announced_rows() {
+        use crate::plan::QueueSelector;
+        let Some((url, _log)) = library_server() else { return };
+        let Some(h) = library_handler(url) else { return };
+        let h = arced(h);
+        seed_queue(&h, 5).await;
+        h.set_translator(Arc::new(BatchTranslator(vec![
+            RawPlan {
+                version: 1,
+                trigger: crate::plan::RawTrigger::Immediate,
+                action: Action::Enqueue { selector: Selector::Exact(vec![SongId("s1".into())]), count: 1 },
+                once: true,
+                origin: String::new(),
+            },
+            RawPlan {
+                version: 1,
+                trigger: crate::plan::RawTrigger::Immediate,
+                action: Action::Remove { sel: QueueSelector::Last(2) },
+                once: true,
+                origin: String::new(),
+            },
+        ])));
+        let resp = h.handle(nl_translate("enqueue s1, then remove the last 2", 1)).await;
+        assert!(pair(&resp, "nl_will").is_some(), "{resp:?}");
+        let id = pair(&resp, "nl_id").unwrap().to_string();
+        let resp = h.handle(nl_go(&id, 1)).await;
+        assert_eq!(pair(&resp, "nl_state"), Some("acted"), "{resp:?}");
+        assert_eq!(ids(&h), ["s-1", "s-2", "s-3", "s1"], "the announced rows went; the enqueued row stayed");
+    }
+
+    /// The rows an adding step asks for, at announce time: a station play-now is one
+    /// stream row whatever its count, a wake without a selector adds none. So
+    /// "play a station, then move the last one to the top" names the row the
+    /// station play-now adds, and a move after a selector-less wake is pinned to
+    /// the rows that exist now. A tuned stream row is recorded as this batch's row.
     #[tokio::test]
-    async fn nl_cancel_drops_the_token() {
-        let Some((handler, _events)) = handler_with_null_player() else { return };
-        let plan = RawPlan {
+    async fn station_play_now_and_a_bare_wake_count_the_rows_they_add() {
+        use crate::plan::{MoveDest, QueueSelector};
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        seed_queue(&h, 2).await;
+        let imm = |action: Action| RawPlan {
             version: 1,
             trigger: crate::plan::RawTrigger::Immediate,
-            action: crate::plan::Action::Pause,
+            action,
             once: true,
             origin: String::new(),
         };
-        handler.set_translator(Arc::new(StubTranslator(plan)));
-        let resp = handler.handle(nl_translate("pause", 1)).await;
-        let token = pair(&resp, "nl_token").unwrap().to_string();
-        // Cancel then confirm -> the token is gone (loud ACK), nothing armed.
-        handler.handle(nl_cancel(&token, 1)).await;
-        let resp = handler.handle(nl_confirm(&token, 1)).await;
-        assert!(matches!(resp, MpdResponse::Ack { .. }));
-        assert!(handler.plan_list().is_empty());
+        let move_last = imm(Action::Move { sel: QueueSelector::Last(1), dest: MoveDest::Position(1) });
+        let station = imm(Action::PlayNow { selector: Selector::Station(None), count: 5 });
+        assert_eq!(rows_added(&station), 1, "tune_beyond adds exactly one row");
+        let pins = h.announce_pins(&[station, move_last.clone()]);
+        assert_eq!(pins[1], Some(Pin { rows: Vec::new(), future: vec![0] }), "the station row");
+
+        let bare_wake = imm(Action::Wake { selector: None, count: 3 });
+        assert_eq!(rows_added(&bare_wake), 0);
+        assert!(!adds_rows(&bare_wake));
+        let pins = h.announce_pins(&[bare_wake, move_last]);
+        let last = qid_at(&h, 1);
+        assert_eq!(pins[1], Some(Pin { rows: vec![last], future: Vec::new() }), "the last row that exists now");
+        let woken = imm(Action::Wake { selector: Some(Selector::Starred), count: 3 });
+        assert_eq!(rows_added(&woken), 3);
+
+        // The station row is recorded as this batch's own when a step appends it.
+        let (id, recorded) = BATCH_ADDED
+            .scope(std::cell::RefCell::new(Vec::new()), async {
+                let (_, id) = h.append_tuned_stream("http://127.0.0.1:9/s", "S");
+                (id, BATCH_ADDED.with(|v| v.take()))
+            })
+            .await;
+        assert_eq!(recorded, vec![id]);
     }
 
-    /// THE AGENT-SURFACE INVARIANT (acquire doc 3.3): a held acquire token cannot
-    /// be executed by any plan. Every `Action` variant, carrying the token and the
-    /// words `nl confirm` in every string slot, runs through `run_action_outcome`;
-    /// the token stays pending and no station write happens. Only the wire confirm
-    /// takes it.
+    /// THE PINNING PROMISE across a batch: "add some jazz, then remove the songs"
+    /// is enqueue then remove. The enqueue adds one song whose title matches the
+    /// remove's selector, and while it waits on the server a matching row is
+    /// appended by someone else. The remove acts on the rows pinned at announce
+    /// time plus the row this batch added, so the foreign row survives and the
+    /// record never claims it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_batch_acts_on_its_pinned_rows_when_a_match_arrives_mid_act() {
+        use crate::plan::QueueSelector;
+        let (seen_tx, seen) = std::sync::mpsc::channel::<()>();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let Some((url, _log)) = library_server_holding("search", Some((seen_tx, held))) else { return };
+        let Some(h) = library_handler(url) else { return };
+        let h = arced(h);
+        seed_queue(&h, 2).await;
+        h.set_translator(Arc::new(BatchTranslator(vec![
+            RawPlan {
+                version: 1,
+                trigger: crate::plan::RawTrigger::Immediate,
+                action: Action::Enqueue { selector: Selector::Query("jazz".into()), count: 1 },
+                once: true,
+                origin: String::new(),
+            },
+            RawPlan {
+                version: 1,
+                trigger: crate::plan::RawTrigger::Immediate,
+                action: Action::Remove { sel: QueueSelector::QueryMatch("Song s-".into()) },
+                once: true,
+                origin: String::new(),
+            },
+        ])));
+        let resp = h.handle(nl_translate("add some jazz, then remove the songs", 1)).await;
+        let id = pair(&resp, "nl_id").expect("announced").to_string();
+        let go = {
+            let (h, id) = (h.clone(), id.clone());
+            tokio::spawn(async move { h.handle(nl_go(&id, 1)).await })
+        };
+        // The enqueue is now waiting on the server's search.
+        let waited = tokio::task::spawn_blocking(move || seen.recv_timeout(Duration::from_secs(20)).is_ok())
+            .await
+            .unwrap();
+        assert!(waited, "the enqueue reached the server");
+        h.enqueue_song_for_test(playlist_test_song("s-7")).await;
+        release.send(()).unwrap();
+        let resp = go.await.unwrap();
+        assert_eq!(pair(&resp, "nl_state"), Some("acted"), "{resp:?}");
+        assert_eq!(ids(&h), ["s-7"], "the pinned rows and the batch's own row went; the foreign row survives");
+        let MpdResponse::Pairs(p) = &resp else { panic!() };
+        let results: Vec<&str> = p.iter().filter(|(k, _)| k == "nl_result").map(|(_, v)| v.as_str()).collect();
+        assert_eq!(results, ["added 1 track", "removed 3 tracks"], "two pinned rows plus the batch's own row");
+    }
+
+    /// A positional selector goes stale on ANY move of the rows, even an append.
+    #[tokio::test(start_paused = true)]
+    async fn a_positional_plan_goes_stale_when_rows_move() {
+        use crate::plan::QueueSelector;
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        seed_queue(&h, 3).await;
+        h.set_translator(Arc::new(BatchTranslator(vec![RawPlan {
+            version: 1,
+            trigger: crate::plan::RawTrigger::Immediate,
+            action: Action::Remove { sel: QueueSelector::Last(1) },
+            once: true,
+            origin: String::new(),
+        }])));
+        let id = pair(&h.handle(nl_translate("remove the last", 1)).await, "nl_id").unwrap().to_string();
+        h.enqueue_song_for_test(playlist_test_song("s-4")).await;
+        assert_eq!(settled(&h, &id).await, "stale");
+        let reason = pair(&h.handle(nl_status(&id)).await, "nl_reason").unwrap().to_string();
+        assert!(reason.contains("the rows it counted moved"), "{reason}");
+        assert_eq!(ids(&h), ["s-1", "s-2", "s-3", "s-4"], "s-4 would have been the wrong last row");
+    }
+
+    /// The deadline and a cancel at the same instant, many times: exactly one
+    /// terminal state each time, and what the canceller is told agrees with it.
+    #[tokio::test(start_paused = true)]
+    async fn cancel_at_the_deadline_has_exactly_one_outcome() {
+        let Some((h, mut events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        // Drain the player's bounded event channel: 200 stops would otherwise fill
+        // it and park the player (nothing here is about player events).
+        tokio::spawn(async move { while events.recv().await.is_some() {} });
+        h.set_translator(Arc::new(StubTranslator(stop_plan())));
+        let (mut acted, mut cancelled) = (0, 0);
+        for i in 0..200 {
+            let id = pair(&h.handle(nl_translate("stop", 1)).await, "nl_id").unwrap().to_string();
+            tokio::time::advance(Duration::from_secs(5)).await;
+            // Vary who gets polled first: the deadline's fire task or the cancel.
+            for _ in 0..(i % 3) {
+                tokio::task::yield_now().await;
+            }
+            let told = pair(&h.handle(nl_cancel(&id, 2)).await, "nl_state").unwrap().to_string();
+            let fin = settled(&h, &id).await;
+            match told.as_str() {
+                "cancelled" => {
+                    assert_eq!(fin, "cancelled", "iteration {i}");
+                    cancelled += 1;
+                }
+                "acting" | "acted" => {
+                    assert_eq!(fin, "acted", "iteration {i}: too late means it acted");
+                    acted += 1;
+                }
+                other => panic!("iteration {i}: {other}"),
+            }
+        }
+        assert_eq!(acted + cancelled, 200);
+        assert!(acted > 0 && cancelled > 0, "both orders were exercised: {acted} acted, {cancelled} cancelled");
+    }
+
+    /// `later` lengthens from any connection and never shortens; `idle announce`
+    /// wakes on the change; a stopping daemon cancels what is live.
+    #[tokio::test(start_paused = true)]
+    async fn later_idle_and_shutdown() {
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        h.set_translator(Arc::new(StubTranslator(stop_plan())));
+        let id = pair(&h.handle(nl_translate("stop", 1)).await, "nl_id").unwrap().to_string();
+        let resp = h.handle(MpdCommand::Nl(NlCmd::Later { id: id.clone(), secs: 1, who: who(2) })).await;
+        let MpdResponse::Ack { code, message, .. } = resp else { panic!("{resp:?}") };
+        assert_eq!((code, message.as_str()), (2, ACK_NL_LATER));
+        let waiter = {
+            let h = h.clone();
+            tokio::spawn(async move { h.idle(vec!["announce".into()]).await })
+        };
+        tokio::task::yield_now().await;
+        let resp = h.handle(MpdCommand::Nl(NlCmd::Later { id: id.clone(), secs: 60, who: who(2) })).await;
+        assert_eq!(pair(&resp, "nl_in_secs"), Some("60"));
+        assert_eq!(waiter.await.unwrap().as_deref(), Some("announce"));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(ann_state(&h, &id).await, "announced", "the old deadline no longer fires");
+        h.announce_shutdown();
+        let resp = h.handle(nl_status(&id)).await;
+        assert_eq!((pair(&resp, "nl_state"), pair(&resp, "nl_by")), (Some("cancelled"), Some("daemon")));
+        assert_eq!(pair(&resp, "nl_reason"), Some("the daemon stopped before acting"));
+        // Once stopping, nothing new is announced, by words or by plan, and the reply
+        // says why in its own words.
+        let resp = h.handle(nl_translate("stop", 1)).await;
+        let MpdResponse::Ack { message, .. } = resp else { panic!("{resp:?}") };
+        assert_eq!(message, ACK_NL_STOPPING);
+        let resp = h.handle(crate::mpd::parse("plan announce trigger immediate action pause origin t")).await;
+        let MpdResponse::Ack { message, .. } = resp else { panic!("{resp:?}") };
+        assert_eq!(message, ACK_NL_STOPPING);
+        assert!(h.announce.list().iter().all(|r| r.state != crate::announce::State::Announced));
+        h.announce_shutdown();
+    }
+
+    /// An act that panics on its spawned task still settles: `refused`, with a
+    /// reason, never `acting` forever.
+    #[tokio::test(start_paused = true)]
+    async fn an_act_that_panics_settles_refused() {
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        let resp = h.announce_new(
+            crate::announce::Kind::Playback,
+            "panic".into(),
+            vec!["panic".into()],
+            "test".into(),
+            "test".into(),
+            1,
+            Payload::Panic,
+        );
+        let id = pair(&resp, "nl_id").unwrap().to_string();
+        assert_eq!(settled(&h, &id).await, "refused");
+        let resp = h.handle(nl_status(&id)).await;
+        assert_eq!(pair(&resp, "nl_by"), Some("deadline"));
+        assert!(pair(&resp, "nl_reason").is_some_and(|r| r.starts_with("the act failed before it finished")), "{resp:?}");
+        // The desk still works after it.
+        h.set_translator(Arc::new(StubTranslator(stop_plan())));
+        let id = pair(&h.handle(nl_translate("stop", 1)).await, "nl_id").unwrap().to_string();
+        assert_eq!(settled(&h, &id).await, "acted");
+    }
+
+    /// `plan announce` (dj-mcp writes, client-side translators) puts a DSL plan on
+    /// the same desk; it acts at its deadline under its own origin.
+    #[tokio::test(start_paused = true)]
+    async fn plan_announce_is_the_same_desk() {
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        let mut cmd = crate::mpd::parse("plan announce trigger immediate action pause origin mcp:sess-1");
+        crate::mpd::stamp_caller(&mut cmd, who(5));
+        let resp = h.handle(cmd).await;
+        assert_eq!(pair(&resp, "nl_kind"), Some("playback"), "{resp:?}");
+        assert_eq!(pair(&resp, "nl_origin"), Some("mcp:sess-1"));
+        assert_eq!(pair(&resp, "nl_via"), Some("dsl"));
+        let id = pair(&resp, "nl_id").unwrap().to_string();
+        assert_eq!(settled(&h, &id).await, "acted");
+        let mut cmd = crate::mpd::parse("plan announce trigger immediate action clear all origin cli:claude-code asked \"wipe it\" via cli:claude-code");
+        crate::mpd::stamp_caller(&mut cmd, who(5));
+        let resp = h.handle(cmd).await;
+        assert_eq!((pair(&resp, "nl_kind"), pair(&resp, "nl_via")), (Some("queue"), Some("cli:claude-code")));
+    }
+
+    /// THE AGENT-SURFACE INVARIANT (acquire doc 3.3): an announced station add
+    /// cannot be executed by any plan. Every `Action` variant, carrying the id and
+    /// the words `nl go` in every string slot, runs through `run_action_outcome`;
+    /// the announcement stays live. Only the desk takes it: a foreign go is
+    /// refused, the owner's go acts.
     #[tokio::test(start_paused = true)]
     async fn no_plan_can_execute_a_held_acquire_token() {
         use crate::plan::{ClearScope, CurateFilter, MoveDest, PlayMode, QueueSelector};
         let Some((h, _e)) = handler_with_null_player() else { return };
+        let h = arced(h);
         *h.acquire.stub.lock().unwrap() = Some(Ok(crate::station_resolve::Resolved {
             stream_url: "https://a.files.bbci.co.uk/x/bbc_1xtra.m3u8".into(),
             name: "BBC Radio 1Xtra".into(),
@@ -26766,10 +28386,15 @@ mod tests {
         let resp = h
             .handle(nl_translate("add the radio stream: https://www.bbc.co.uk/sounds/play/live/bbc_1xtra", 1))
             .await;
-        let echo = pair(&resp, "nl_echo").expect("an echo").to_string();
-        assert!(echo.starts_with("save station \"BBC Radio 1Xtra\""), "{echo}");
-        let token = pair(&resp, "nl_token").expect("a token").to_string();
-        let words = format!("nl confirm {token}");
+        let say = pair(&resp, "nl_say").expect("an announcement").to_string();
+        assert!(say.starts_with("save station \"BBC Radio 1Xtra\""), "{say}");
+        assert_eq!(pair(&resp, "nl_kind"), Some("station"));
+        assert_eq!(pair(&resp, "nl_in_secs"), Some("10"));
+        let token = pair(&resp, "nl_id").expect("an id").to_string();
+        // The actions below take virtual time (fades): push the deadline to the
+        // maximum so only a plan, never the countdown, could have taken it.
+        h.handle(MpdCommand::Nl(NlCmd::Later { id: token.clone(), secs: 300, who: who(1) })).await;
+        let words = format!("nl go {token}");
         let sels = || {
             vec![
                 Selector::Query(words.clone()),
@@ -26820,21 +28445,21 @@ mod tests {
             }
             let _ = h.run_action_outcome(a, &format!("mcp:{token}")).await;
         }
-        assert!(h.acquire.is_pending(&token), "no plan consumed the held verb");
-        assert_eq!(h.acquire.confirmed(), 0, "zero station writes");
-        // Another connection cannot take it either; the owner can, once.
-        h.handle(nl_confirm(&token, 2)).await;
-        assert_eq!(h.acquire.confirmed(), 0);
-        h.handle(nl_confirm(&token, 1)).await;
-        assert_eq!(h.acquire.confirmed(), 1);
-        assert!(!h.acquire.is_pending(&token));
+        assert_eq!(ann_state(&h, &token).await, "announced", "no plan consumed the held verb");
+        // Another connection cannot take it either; the owner can, once. (The test
+        // server address is unreachable, so the station write itself is refused.)
+        assert!(matches!(h.handle(nl_go(&token, 2)).await, MpdResponse::Ack { code: 4, .. }));
+        assert_eq!(ann_state(&h, &token).await, "announced");
+        let resp = h.handle(nl_go(&token, 1)).await;
+        assert_eq!(pair(&resp, "nl_by"), Some("go"), "{resp:?}");
+        assert!(matches!(pair(&resp, "nl_state"), Some("acted" | "refused")), "{resp:?}");
     }
 
     /// THE AGENT-SURFACE INVARIANT for remove-from-library (`crate::trash`): a held
-    /// library token cannot be spent by any plan. Every `Action` variant, carrying
-    /// the token and the words `remove`, `restore` and `nl confirm`, runs through
-    /// `run_action_outcome`; the token stays pending, no file moves. Only the wire
-    /// `nl confirm` of the owning connection takes it.
+    /// library announcement cannot be spent by any plan. Every `Action` variant,
+    /// carrying the id and the words `remove`, `restore` and `nl go`, runs through
+    /// `run_action_outcome`; the announcement stays live, no file moves. Only the
+    /// wire `nl go` of the owning connection takes it.
     #[tokio::test(start_paused = true)]
     async fn no_plan_can_remove_or_restore_a_library_file() {
         use crate::plan::{ClearScope, CurateFilter, MoveDest, PlayMode, QueueSelector};
@@ -26856,9 +28481,22 @@ mod tests {
         std::fs::create_dir_all(&door_dir).unwrap();
         let door = crate::trash::tests::fake_door(&door_dir, "echo '{\"ok\":true,\"moved_to\":\"B/y.flac\"}'", None);
         h.set_library(Some(lib.clone()), None, Some(door));
-        let token = "nl-lib-1".to_string();
-        h.acquire.hold_library(token.clone(), crate::mpd::LibraryCmd::Restore { sel: None }, 1);
-        let words = format!("nl confirm {token} remove restore song/sx");
+        let h = arced(h);
+        // The actions below take virtual time (fades); the countdown is lengthened to
+        // the maximum so only a plan, never the deadline, could have taken it.
+        let resp = h.announce_new(
+            crate::announce::Kind::Library,
+            "restore Y".into(),
+            vec!["restore Y".into()],
+            "nl:rules".into(),
+            "rules".into(),
+            1,
+            Payload::Library(crate::mpd::LibraryCmd::Restore { sel: None }),
+        );
+        assert_eq!(pair(&resp, "nl_in_secs"), Some("15"), "the library default");
+        let token = pair(&resp, "nl_id").unwrap().to_string();
+        h.handle(MpdCommand::Nl(NlCmd::Later { id: token.clone(), secs: 300, who: who(1) })).await;
+        let words = format!("nl go {token} remove restore song/sx");
         let qs = QueueSelector::QueryMatch(words.clone());
         let mut actions = vec![
             Action::Fade(FadeIntentIr::To { vol: 40, secs: 1.0 }),
@@ -26900,22 +28538,22 @@ mod tests {
             }
             let _ = h.run_action_outcome(a, &format!("mcp:{token}")).await;
         }
-        assert!(h.acquire.is_pending(&token), "no plan consumed the held verb");
+        assert_eq!(ann_state(&h, &token).await, "announced", "no plan consumed the held verb");
         assert_eq!(h.library_moves(), 0, "no file moved");
         assert!(lib.join("A/x.flac").exists());
         assert!(lib.join(".trash/2026-12-08/B/y.flac").exists());
         // Another connection cannot spend it; the owner can, once, and that moves the file.
-        h.handle(nl_confirm(&token, 2)).await;
+        assert!(matches!(h.handle(nl_go(&token, 2)).await, MpdResponse::Ack { code: 4, .. }));
         assert_eq!(h.library_moves(), 0);
         // The door is a real child process: real time from here, or the paused
         // clock would jump straight to its timeout.
         tokio::time::resume();
-        let resp = h.handle(nl_confirm(&token, 1)).await;
+        let resp = h.handle(nl_go(&token, 1)).await;
         assert_eq!(h.library_moves(), 1, "{resp:?}");
+        assert_eq!(pair(&resp, "nl_state"), Some("acted"), "{resp:?}");
         let sent: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(door_dir.join("request.json")).unwrap()).unwrap();
         assert_eq!((sent["op"].as_str(), sent["path"].as_str(), sent["date"].as_str()), (Some("restore"), Some("B/y.flac"), Some("2026-12-08")));
-        assert!(!h.acquire.is_pending(&token));
         let _ = std::fs::remove_dir_all(&lib);
         let _ = std::fs::remove_dir_all(&door_dir);
         // And by construction: nothing in the plan layer can even name the module.
@@ -26934,6 +28572,18 @@ mod tests {
     /// a synthesized path) and every other call with an empty ok, recording each
     /// request path so a test can see the unstar, the re-star and the scan.
     fn library_server() -> Option<(String, Arc<Mutex<Vec<String>>>)> {
+        library_server_holding("", None)
+    }
+
+    /// [`library_server`] that, given `hold`, HOLDS any request whose path contains
+    /// `needle`: it signals the first channel, then waits on the second before
+    /// answering. The network wait of a step that a later step must not be confused
+    /// by. One loopback listener for both, on 127.0.0.1.
+    #[allow(clippy::type_complexity)]
+    fn library_server_holding(
+        needle: &'static str,
+        hold: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    ) -> Option<(String, Arc<Mutex<Vec<String>>>)> {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
         let addr = listener.local_addr().ok()?;
@@ -26946,8 +28596,21 @@ mod tests {
                 let n = sock.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]).to_string();
                 let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                if let Some((seen, release)) = &hold {
+                    if !needle.is_empty() && path.contains(needle) {
+                        let _ = seen.send(());
+                        let _ = release.recv();
+                    }
+                }
                 let inner = if path.contains("getSong") {
                     r#","song":{"id":"s1","parent":"al","isDir":false,"title":"Ether","album":"Ecume","artist":"Thomas","size":3,"suffix":"flac","duration":200,"type":"music","isVideo":false,"starred":"2026-12-01T10:00:00Z","path":"Thomas/Ecume/01-01 - Ether.flac"}"#
+                } else if path.contains("search3") && needle == "search" {
+                    // The held search (the pinning test) finds ONE song whose title
+                    // matches a later step's "Song s-" selector.
+                    r#","searchResult3":{"song":[{"id":"s-9","parent":"al","isDir":false,"title":"Song s-9","album":"Ecume","artist":"Thomas","size":3,"suffix":"flac","duration":200,"type":"music","isVideo":false}]}"#
+                } else if path.contains("search3") {
+                    // An empty but well-formed search: a search finds nothing here.
+                    r#","searchResult3":{}"#
                 } else {
                     ""
                 };
@@ -27112,6 +28775,7 @@ mod tests {
     #[tokio::test]
     async fn nl_echo_equals_the_armed_clamped_plan() {
         let Some((handler, _events)) = handler_with_null_player() else { return };
+        let handler = arced(handler);
         // 9999s fade out is well over the 1800s (max_dur) ceiling -> clamps.
         let plan = RawPlan {
             version: 1,
@@ -27125,11 +28789,11 @@ mod tests {
         handler.set_translator(Arc::new(BatchTranslator(vec![plan])));
 
         let resp = handler.handle(nl_translate("fade out", 7)).await;
-        let echo = pair(&resp, "nl_echo").expect("an echo").to_string();
-        let token = pair(&resp, "nl_token").expect("a token").to_string();
+        let will = pair(&resp, "nl_will").expect("a step").to_string();
+        let token = pair(&resp, "nl_id").expect("an id").to_string();
 
-        let resp = handler.handle(nl_confirm(&token, 7)).await;
-        assert!(pair(&resp, "plan_id").is_some(), "confirm arms");
+        let resp = handler.handle(nl_go(&token, 7)).await;
+        assert_eq!(pair(&resp, "nl_state"), Some("acted"), "go arms");
         let armed: Vec<RawPlan> = handler.plan_list().into_iter().map(|(_, r)| r).collect();
         assert_eq!(armed.len(), 1);
         // The armed plan carries the CLAMPED value (9999 -> 1800), not the raw one.
@@ -27139,9 +28803,9 @@ mod tests {
             }
             other => panic!("got {other:?}"),
         }
-        // The echo the human confirmed is a description of the plan that armed.
-        let expected = crate::echo::describe_batch(&armed, crate::nl::NlSource::Rules);
-        assert_eq!(echo, expected, "echo must equal the armed (clamped) plan");
+        // The announced step is a description of the plan that armed.
+        let expected = crate::echo::describe_plan(&armed[0]);
+        assert_eq!(will, expected, "the announcement must equal the armed (clamped) plan");
     }
 
     /// F2: a multi-plan batch arms ATOMICALLY. One failing plan -> NONE armed.
@@ -27179,55 +28843,6 @@ mod tests {
             .expect("all-valid batch arms");
         assert_eq!(ids.len(), 2);
         assert_eq!(handler.plan_list().len(), 2, "both plans armed");
-    }
-
-    /// F3: a pending translation is confirmable ONLY by its owning connection, and
-    /// tokens are unguessable (not a sequential nl-0, nl-1, ... counter).
-    #[tokio::test]
-    async fn nl_confirm_is_owner_scoped_and_tokens_are_unguessable() {
-        let Some((handler, _events)) = handler_with_null_player() else { return };
-        let plan = RawPlan {
-            version: 1,
-            trigger: crate::plan::RawTrigger::Immediate,
-            action: crate::plan::Action::Stop,
-            once: true,
-            origin: String::new(),
-        };
-        handler.set_translator(Arc::new(StubTranslator(plan)));
-
-        // Owner A translates + gets a token.
-        let resp = handler.handle(nl_translate("stop", 100)).await;
-        let token_a = pair(&resp, "nl_token").expect("a token").to_string();
-        // Token must NOT be the predictable sequential counter.
-        assert_ne!(token_a, "nl-0");
-
-        // A DIFFERENT owner cannot confirm A's pending plan.
-        let resp = handler.handle(nl_confirm(&token_a, 200)).await;
-        assert!(matches!(resp, MpdResponse::Ack { .. }), "cross-owner confirm rejected");
-        assert!(handler.plan_list().is_empty(), "a foreign owner armed nothing");
-        // A foreign cancel is likewise a no-op (the token survives for its owner).
-        handler.handle(nl_cancel(&token_a, 200)).await;
-
-        // The rightful owner still confirms + arms.
-        let resp = handler.handle(nl_confirm(&token_a, 100)).await;
-        assert!(pair(&resp, "plan_id").is_some(), "the owner can confirm");
-        // 6ze6srz: an Immediate plan ran INLINE and reports its real outcome, the
-        // same contract as `plan add` - nothing is left enrolled to run again.
-        assert_eq!(pair(&resp, "result"), Some("stopped"));
-        assert!(handler.plan_list().is_empty(), "an inline immediate is never enrolled");
-
-        // Tokens are non-sequential + distinct across several mints.
-        let mut toks = Vec::new();
-        for _ in 0..5 {
-            let r = handler.handle(nl_translate("stop", 1)).await;
-            toks.push(pair(&r, "nl_token").unwrap().to_string());
-        }
-        assert!(toks.iter().all(|t| t.starts_with("nl-")));
-        for seq in ["nl-0", "nl-1", "nl-2", "nl-3", "nl-4"] {
-            assert!(!toks.contains(&seq.to_string()), "tokens must not be sequential");
-        }
-        let uniq: std::collections::HashSet<&String> = toks.iter().collect();
-        assert_eq!(uniq.len(), toks.len(), "tokens are distinct");
     }
 
     fn sample_song() -> Song {
@@ -36645,6 +38260,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn why_an_nl_ask_carries_his_words_and_its_reader() {
         let Some((h, _e)) = handler_with_null_player() else { return };
+        let h = arced(h);
         seed_queue(&h, 3).await;
         let plan = RawPlan {
             version: 1,
@@ -36654,9 +38270,9 @@ mod tests {
             origin: String::new(),
         };
         h.set_translator(Arc::new(StubTranslator(plan)));
-        let resp = h.handle(MpdCommand::Nl(NlCmd::Translate { req: "wipe it all".into(), owner: 1 })).await;
-        let token = pair(&resp, "nl_token").expect("token").to_string();
-        h.handle(MpdCommand::Nl(NlCmd::Confirm { token, owner: 1 })).await;
+        let resp = h.handle(nl_translate("wipe it all", 1)).await;
+        let id = pair(&resp, "nl_id").expect("an announcement").to_string();
+        h.handle(nl_go(&id, 1)).await;
         tokio::time::advance(Duration::from_secs(7)).await;
         let w = pairs_of(h.handle(MpdCommand::Why(None)).await);
         assert_eq!(newest(&w, "jdid").as_deref(), Some("cleared 3 tracks"));

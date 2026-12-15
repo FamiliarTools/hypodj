@@ -489,6 +489,15 @@ pub enum QueueSelector {
     /// title, artist and album are NOT duplicates. Resolves only through
     /// [`resolve_selector_rows`]; text alone resolves it to nothing.
     Duplicates,
+    /// The rows carrying these STABLE queue ids: an announcement's rows, pinned
+    /// when it was announced (`docs/design/announce-then-act.md` section 4), so the
+    /// act touches exactly the rows the announcement named and never a row that
+    /// arrived since. INTERNAL ONLY: never parsed from the wire, never serialised
+    /// (a plan carrying it is never persisted: it is built for an immediate act
+    /// and run at once), never offered to a translator.
+    #[serde(skip)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    Qids(Vec<u64>),
 }
 
 /// A subtractive curation predicate over queue metadata hypodj actually HAS
@@ -742,6 +751,12 @@ pub fn resolve_selector(
             .iter()
             .enumerate()
             .filter(|(i, q)| *i < n && **q == *id)
+            .map(|(i, _)| i)
+            .collect(),
+        QueueSelector::Qids(want) => qids
+            .iter()
+            .enumerate()
+            .filter(|(i, q)| *i < n && want.contains(q))
             .map(|(i, _)| i)
             .collect(),
         // Text alone cannot honour a structured filter: resolve to nothing (a clean

@@ -335,7 +335,7 @@ mod tests {
 
     #[test]
     fn framing_ack_message_after_last_brace() {
-        assert_eq!(ack_message("ACK [50@0] {nl} no such nl token"), "no such nl token");
+        assert_eq!(ack_message("ACK [50@0] {nl} no such announcement"), "no such announcement");
         assert_eq!(
             ack_message("ACK [5@0] {nl} plan no longer valid: queue changed"),
             "plan no longer valid: queue changed"

@@ -1,6 +1,6 @@
 //! Echo rendering: a [`RawPlan`] back to the keyword `plan add` DSL (so
-//! `nl confirm` and `plan add <dsl>` provably converge - the echo re-parses to
-//! the same IR), plus a short human sentence for the confirmation prompt.
+//! an announced plan and `plan add <dsl>` provably converge - the rendering
+//! re-parses to the same IR), plus a short human sentence for the announcement.
 
 use crate::nl::NlSource;
 use crate::plan::{
@@ -136,6 +136,8 @@ fn qselector_dsl(sel: &QueueSelector) -> Option<String> {
         QueueSelector::Range { start, end } => format!("range {start} {end}"),
         QueueSelector::QueryMatch(q) => format!("match {}", dsl_value(q)?),
         QueueSelector::Qid(id) => format!("id {id}"),
+        // Internal pinned rows have no DSL form.
+        QueueSelector::Qids(_) => return None,
         QueueSelector::Duplicates => "duplicates".into(),
         QueueSelector::Upcoming(f) => match f {
             CurateFilter::Remixes => "upcoming remixes".into(),
@@ -149,7 +151,8 @@ fn qselector_dsl(sel: &QueueSelector) -> Option<String> {
 
 /// Render `<trigger> ... action ... [once]` for a `plan add`. `None` when a
 /// variant is not keyword-DSL-expressible (Calmer/Similar/TimeRemaining), in which
-/// case `nl confirm` still arms it directly - only the DSL round-trip is skipped.
+/// case the announcement desk still acts on it directly - only the DSL round-trip
+/// is skipped.
 pub fn render_dsl(raw: &RawPlan) -> Option<String> {
     let t = trigger_dsl(&raw.trigger)?;
     let a = action_dsl(&raw.action)?;
@@ -340,6 +343,8 @@ fn describe_qselector(sel: &QueueSelector) -> String {
         QueueSelector::Range { start, end } => format!("tracks {start} through {end}"),
         QueueSelector::QueryMatch(q) => format!("tracks matching \"{q}\""),
         QueueSelector::Qid(id) => format!("the track with id {id}"),
+        QueueSelector::Qids(ids) if ids.len() == 1 => "the track it named when it was announced".to_string(),
+        QueueSelector::Qids(ids) => format!("the {} tracks it named when it was announced", ids.len()),
         QueueSelector::Duplicates => "the repeated tracks (the first copy stays)".to_string(),
         QueueSelector::Upcoming(f) => {
             let what = match f {

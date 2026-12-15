@@ -11,6 +11,26 @@ use hypodj_client::route::{VerbSpec, ROUTED_VERBS};
 /// (`heard`, `store`), these args are merged with the routed ones.
 pub const CLI_VERBS: &[VerbSpec] = &[
     VerbSpec {
+        word: "cancel",
+        args: &[],
+        help: "say no to an announcement (no id: every one still counting down)",
+    },
+    VerbSpec {
+        word: "go",
+        args: &[],
+        help: "act now on an announcement made in the same invocation (djc \"...\" --go)",
+    },
+    VerbSpec {
+        word: "status",
+        args: &[],
+        help: "where one announcement stands (djc status <id>)",
+    },
+    VerbSpec {
+        word: "pending",
+        args: &[],
+        help: "every announcement still counting down",
+    },
+    VerbSpec {
         word: "setup",
         args: &[],
         help: "connect hypodj to your music server (djc setup --help)",

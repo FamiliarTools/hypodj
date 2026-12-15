@@ -194,6 +194,7 @@ async fn main() -> anyhow::Result<()> {
     // MPD dispatch does not have. Weak so it can never keep the handler alive (the same
     // posture the store's server-back hook takes below).
     handler.set_self_ref(Arc::downgrade(&handler));
+    handler.set_announce_config(cfg.announce.clone());
     // SERVER REACHABILITY on `status` (`X-Server`): seeded by the greet just made,
     // then kept current by a bounded heartbeat ping so a server that drops mid-song
     // is named within seconds, and one that returns is noticed without a restart.
@@ -815,6 +816,9 @@ async fn greet_server(client: &mut SubsonicClient, url: &str) -> bool {
 /// block the exit.
 async fn graceful_shutdown(handler: Arc<HypodjHandler>, resume_enabled: bool, budget: Duration) -> ! {
     tracing::info!("shutdown signal received; persisting resume state then fading out");
+    // Nothing announced acts after a restart: cancel it now, by the daemon, so a
+    // surface watching the feed is told before the socket closes.
+    handler.announce_shutdown();
     if resume_enabled {
         handler.checkpoint_final(handler.last_elapsed_secs()).await;
     }
@@ -838,6 +842,9 @@ async fn graceful_shutdown(handler: Arc<HypodjHandler>, resume_enabled: bool, bu
         _ = tokio::time::sleep(budget) => {}
         _ = second => tracing::info!("second shutdown signal; exiting immediately"),
     }
+    // The listener served through the checkpoint and the fade; the desk was closed
+    // at the start, so this finds nothing, but it is the last word before exit.
+    handler.announce_shutdown();
     std::process::exit(0);
 }
 
