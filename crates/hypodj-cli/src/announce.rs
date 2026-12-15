@@ -469,7 +469,7 @@ mod tests {
               "ok": true,
               "exit": 0,
               "error": null,
-              "message": "pause playback now in 5 s (at 23:00:30 UTC)",
+              "message": "LOCAL",
               "announcements": [{
                 "id": "nl-3f9c2a61d0b8e47a",
                 "state": "announced",
@@ -488,6 +488,12 @@ mod tests {
             }"#,
         )
         .unwrap();
+        // The human message carries the deadline in this machine's local time with
+        // its offset ("23:00:30 +00:00"); the machine key `at` stays UTC.
+        let mut want = want;
+        let local = announce::from_pairs(&rec(ID, "announced", &[])).remove(0).at_clock();
+        want["message"] = Value::String(format!("pause playback now in 5 s (at {local})"));
+        assert!(local.starts_with(|c: char| c.is_ascii_digit()) && (local.contains(" +") || local.contains(" -")), "{local}");
         assert_eq!(r.json(), want);
         assert!(w.sent.is_empty(), "announcing returns at once");
     }

@@ -51,11 +51,14 @@ impl Announcement {
         matches!(self.state.as_str(), "acting" | "acted" | "partial")
     }
 
-    /// `HH:MM:SS UTC` from `at`, or `at` itself when it is not the expected shape.
+    /// The deadline for the human line: this machine's local time with its
+    /// explicit UTC offset (`19:44:15 +00:00`, `20:44:15 +01:00`), so a reader,
+    /// person or agent, cannot mistake the zone. `at` itself stays RFC 3339 UTC for
+    /// machines. `at` unchanged when it is not the expected shape.
     pub fn at_clock(&self) -> String {
-        match self.at.split_once('T') {
-            Some((_, t)) if t.len() >= 8 => format!("{} UTC", &t[..8]),
-            _ => self.at.clone(),
+        match epoch_of(&self.at) {
+            Some(e) => zoned(e, local_offset(e).unwrap_or(0)),
+            None => self.at.clone(),
         }
     }
 
@@ -105,6 +108,31 @@ fn epoch_of(at: &str) -> Option<i64> {
     Some(day.0 * 86_400 + h * 3600 + m * 60 + s)
 }
 
+/// `HH:MM:SS +HH:MM`: the wall clock at `offset` seconds east of UTC for an epoch
+/// second, with that offset written out.
+pub fn zoned(epoch: i64, offset: i64) -> String {
+    let t = (epoch + offset).rem_euclid(86_400);
+    let sign = if offset < 0 { '-' } else { '+' };
+    let o = offset.abs();
+    format!(
+        "{:02}:{:02}:{:02} {sign}{:02}:{:02}",
+        t / 3600,
+        t / 60 % 60,
+        t % 60,
+        o / 3600,
+        o / 60 % 60
+    )
+}
+
+/// This machine's UTC offset, in seconds east, at an epoch second.
+fn local_offset(epoch: i64) -> Option<i64> {
+    let t: libc::time_t = epoch.try_into().ok()?;
+    // SAFETY: `localtime_r` writes only into the `tm` we own and reads `t`.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
+    ok.then_some(tm.tm_gmtoff as i64)
+}
+
 /// `HH:MM:SS` in this machine's local time for an epoch second.
 fn local_clock(epoch: i64) -> Option<String> {
     let t: libc::time_t = epoch.try_into().ok()?;
@@ -115,8 +143,9 @@ fn local_clock(epoch: i64) -> Option<String> {
 }
 
 impl Announcement {
-    /// `at` as `HH:MM:SS` in local time, falling back to [`Announcement::at_clock`]
-    /// (UTC) when `at` cannot be read.
+    /// `at` as `HH:MM:SS` in local time (the countdown beside it is the surface's
+    /// own, so the zone is the reader's), falling back to `at` itself when it
+    /// cannot be read.
     pub fn at_local(&self) -> String {
         epoch_of(&self.at).and_then(local_clock).unwrap_or_else(|| self.at_clock())
     }
@@ -309,6 +338,22 @@ pub const GO_REFUSED_PREFIX: &str = "go refused";
 pub const NO_ANNOUNCEMENT: &str = "no such announcement";
 
 #[cfg(test)]
+mod zone_tests {
+    use super::zoned;
+
+    /// The human line's clock: local wall time with the offset spelled out, for
+    /// any offset, including negative and part-hour ones.
+    #[test]
+    fn the_clock_carries_its_offset() {
+        let e = super::epoch_of("2026-12-14T23:00:30Z").unwrap();
+        assert_eq!(zoned(e, 0), "23:00:30 +00:00");
+        assert_eq!(zoned(e, 3600), "00:00:30 +01:00");
+        assert_eq!(zoned(e, -3 * 3600 - 1800), "19:30:30 -03:30");
+        assert_eq!(zoned(e, 5 * 3600 + 2700), "04:45:30 +05:45");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -337,7 +382,10 @@ mod tests {
         let a = from_pairs(&pairs);
         assert_eq!(a.len(), 2);
         assert!(a[0].is_live() && !a[0].is_terminal());
-        assert_eq!(a[0].countdown_line(), "pause playback now in 5 s (at 23:00:30 UTC)");
+        let e = epoch_of("2026-12-14T23:00:30Z").unwrap();
+        let line = a[0].countdown_line();
+        assert_eq!(line, format!("pause playback now in 5 s (at {})", zoned(e, local_offset(e).unwrap())));
+        assert!(!line.contains("UTC"), "local time with an offset, never a bare zone name: {line}");
         assert!(a[1].is_terminal() && a[1].too_late());
         assert_eq!(a[1].state_line(), "stopped");
         assert_eq!(a[1].by.as_deref(), Some("deadline"));
