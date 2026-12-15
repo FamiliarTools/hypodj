@@ -3663,11 +3663,10 @@ pub struct HypodjHandler {
 /// them against the CURRENT snapshot. A held library or station verb is fully
 /// resolved at announce time, so the act runs exactly what was announced.
 enum Payload {
-    /// Client or translated plans, armed all or none. `rows` is the queue the plans
-    /// target as it stood at announce time (`playlist_version`, current queue id),
-    /// present only when a plan names queue rows: a queue that moved underneath
-    /// makes the announcement stale rather than act on a neighbour.
-    Plans { plans: Vec<RawPlan>, ask: Option<PlanAsk>, rows: Option<(u64, Option<QueueId>)> },
+    /// Client or translated plans, armed all or none. `guards` say, per plan that
+    /// names queue rows, what must still hold when it acts ([`RowGuard`]); one that
+    /// no longer holds makes the announcement stale rather than act on a neighbour.
+    Plans { plans: Vec<RawPlan>, ask: Option<PlanAsk>, guards: Vec<RowGuard> },
     /// The single-instance feature (sleep / wind-down) the words named, armed
     /// through the server's own singleton path.
     Feature { session: crate::nl::NlSession, plan: RawPlan, ask: PlanAsk },
@@ -3813,9 +3812,50 @@ fn plan_kind(p: &RawPlan) -> crate::announce::Kind {
     }
 }
 
-/// Does this plan act on queue rows a moving queue could swap under it?
-fn targets_rows(p: &RawPlan) -> bool {
-    matches!(p.action, Action::Remove { .. } | Action::Move { .. } | Action::Play { .. })
+/// What must still hold, when an announced plan acts, for it to act on the rows
+/// it named (`docs/design/announce-then-act.md` section 4).
+#[derive(Debug, Clone)]
+enum RowGuard {
+    /// A positional selector or destination (a row number, a range, the last n,
+    /// the current row, a move to a position): the queue as it stood at announce
+    /// time. Any change of the playlist version or of the current row is stale.
+    Positions { version: u64, current: Option<QueueId> },
+    /// A non-positional selector (a query, a queue id, a curation filter,
+    /// duplicates): the stable queue ids it resolved to at announce time. Stale
+    /// only if the selector no longer resolves to exactly those rows: one of them
+    /// left the queue, or a new row would be caught that was never announced. An
+    /// unrelated append or a track change leaves it live.
+    Rows { sel: crate::plan::QueueSelector, qids: Vec<u64> },
+}
+
+/// Is this queue selector positional (its meaning shifts when rows move)?
+/// Exhaustive on purpose: a new selector must be classified here.
+fn positional(sel: &crate::plan::QueueSelector) -> bool {
+    use crate::plan::QueueSelector as Q;
+    match sel {
+        Q::Position(_) | Q::Range { .. } | Q::Last(_) | Q::Current => true,
+        Q::QueryMatch(_) | Q::Qid(_) | Q::Upcoming(_) | Q::Duplicates => false,
+    }
+}
+
+/// Which guard, if any, this plan needs: positional selectors, every move (its
+/// destination is a position) and a clear relative to the current row or a
+/// range guard on the whole queue; a non-positional remove or play guards its
+/// rows; anything else names no rows.
+enum GuardNeed {
+    Positions,
+    Rows(crate::plan::QueueSelector),
+}
+
+fn guard_need(p: &RawPlan) -> Option<GuardNeed> {
+    use crate::plan::ClearScope;
+    match &p.action {
+        Action::Remove { sel } | Action::Play { sel } if positional(sel) => Some(GuardNeed::Positions),
+        Action::Remove { sel } | Action::Play { sel } => Some(GuardNeed::Rows(sel.clone())),
+        Action::Move { .. } => Some(GuardNeed::Positions),
+        Action::Clear { scope: ClearScope::AfterCurrent | ClearScope::Range { .. } } => Some(GuardNeed::Positions),
+        _ => None,
+    }
 }
 
 /// The human name of a translator, for a reason's "read by".
@@ -8094,11 +8134,54 @@ impl HypodjHandler {
             .map(plan_kind)
             .max_by_key(|k| cfg.countdown(*k))
             .unwrap_or(crate::announce::Kind::Queue);
-        let rows = plans.iter().any(targets_rows).then(|| {
-            let snap = self.queue_snapshot();
-            (snap.playlist_version, snap.current.map(|c| c.queue_id))
-        });
-        self.announce_new(kind, say, will, origin, via, owner, Payload::Plans { plans, ask, rows })
+        let guards = plans
+            .iter()
+            .filter_map(guard_need)
+            .map(|need| match need {
+                GuardNeed::Positions => {
+                    let snap = self.queue_snapshot();
+                    RowGuard::Positions { version: snap.playlist_version, current: snap.current.map(|c| c.queue_id) }
+                }
+                GuardNeed::Rows(sel) => {
+                    let qids = self.selector_qids(&sel);
+                    RowGuard::Rows { sel, qids }
+                }
+            })
+            .collect();
+        self.announce_new(kind, say, will, origin, via, owner, Payload::Plans { plans, ask, guards })
+    }
+
+    /// The stable queue ids a selector names RIGHT NOW, sorted.
+    fn selector_qids(&self, sel: &crate::plan::QueueSelector) -> Vec<u64> {
+        let (rows, qids, current) = self.queue_rows();
+        let mut out: Vec<u64> = crate::plan::resolve_selector_rows(sel, &rows, &qids, current)
+            .into_iter()
+            .filter_map(|i| qids.get(i).copied())
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// The first guard that no longer holds, as the stale reason.
+    fn broken_guard(&self, guards: &[RowGuard]) -> Option<String> {
+        for g in guards {
+            match g {
+                RowGuard::Positions { version, current } => {
+                    let snap = self.queue_snapshot();
+                    if snap.playlist_version != *version || snap.current.map(|c| c.queue_id) != *current {
+                        return Some(format!("{ACK_NL_STALE}: the queue changed during the countdown (the rows it counted moved)"));
+                    }
+                }
+                RowGuard::Rows { sel, qids } => {
+                    if self.selector_qids(sel) != *qids {
+                        return Some(format!(
+                            "{ACK_NL_STALE}: the queue changed during the countdown (the rows it named are not the same)"
+                        ));
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// The deadline fired. Claim the announcement (unless a cancel or a go got
@@ -8133,13 +8216,9 @@ impl HypodjHandler {
             _ => (State::Acted, Vec::new(), None),
         };
         let (state, result, reason) = match payload {
-            Payload::Plans { plans, ask, rows } => {
-                let moved = rows.is_some_and(|(version, current)| {
-                    let snap = self.queue_snapshot();
-                    snap.playlist_version != version || snap.current.map(|c| c.queue_id) != current
-                });
-                if moved {
-                    (State::Stale, Vec::new(), Some(format!("{ACK_NL_STALE}: the queue changed during the countdown")))
+            Payload::Plans { plans, ask, guards } => {
+                if let Some(reason) = self.broken_guard(&guards) {
+                    (State::Stale, Vec::new(), Some(reason))
                 } else {
                     match self.plan_add_batch_asked(plans, ask).await {
                         Ok(armed) => (
@@ -27182,6 +27261,76 @@ mod tests {
         let reason = pair(&h.handle(nl_status(&id)).await, "nl_reason").unwrap().to_string();
         assert!(reason.contains("the queue changed during the countdown"), "{reason}");
         assert_eq!(ids(&h), ["s-2", "s-3"], "the neighbour that slid into row 3 is untouched");
+    }
+
+    /// A non-positional selector is pinned to the rows it named: an unrelated
+    /// append and a track change leave it live and it acts on exactly those rows;
+    /// removing one of them makes it stale.
+    #[tokio::test(start_paused = true)]
+    async fn a_query_plan_is_pinned_to_its_rows_not_to_positions() {
+        use crate::plan::QueueSelector;
+        let remove = |q: &str| RawPlan {
+            version: 1,
+            trigger: crate::plan::RawTrigger::Immediate,
+            action: Action::Remove { sel: QueueSelector::QueryMatch(q.into()) },
+            once: true,
+            origin: String::new(),
+        };
+        // Unrelated append + track change: still acts, on exactly the named row.
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        seed_queue(&h, 3).await;
+        h.set_translator(Arc::new(BatchTranslator(vec![remove("Song s-2")])));
+        let id = pair(&h.handle(nl_translate("remove song s-2", 1)).await, "nl_id").unwrap().to_string();
+        h.enqueue_song_for_test(playlist_test_song("s-9")).await;
+        h.handle(crate::mpd::parse("play 2")).await;
+        assert_eq!(settled(&h, &id).await, "acted");
+        assert_eq!(ids(&h), ["s-1", "s-3", "s-9"]);
+
+        // One of its rows removed during the countdown: stale, nothing more removed.
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        seed_queue(&h, 3).await;
+        h.set_translator(Arc::new(BatchTranslator(vec![remove("Song s-")])));
+        let id = pair(&h.handle(nl_translate("remove the songs", 1)).await, "nl_id").unwrap().to_string();
+        h.handle(crate::mpd::parse("delete 1")).await;
+        assert_eq!(settled(&h, &id).await, "stale");
+        let reason = pair(&h.handle(nl_status(&id)).await, "nl_reason").unwrap().to_string();
+        assert!(reason.contains("the rows it named are not the same"), "{reason}");
+        assert_eq!(ids(&h), ["s-1", "s-3"]);
+
+        // A matching row appended during the countdown would be caught without
+        // having been announced: stale too.
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        seed_queue(&h, 2).await;
+        h.set_translator(Arc::new(BatchTranslator(vec![remove("Song s-")])));
+        let id = pair(&h.handle(nl_translate("remove the songs", 1)).await, "nl_id").unwrap().to_string();
+        h.enqueue_song_for_test(playlist_test_song("s-7")).await;
+        assert_eq!(settled(&h, &id).await, "stale");
+        assert_eq!(ids(&h), ["s-1", "s-2", "s-7"]);
+    }
+
+    /// A positional selector goes stale on ANY move of the rows, even an append.
+    #[tokio::test(start_paused = true)]
+    async fn a_positional_plan_goes_stale_when_rows_move() {
+        use crate::plan::QueueSelector;
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        seed_queue(&h, 3).await;
+        h.set_translator(Arc::new(BatchTranslator(vec![RawPlan {
+            version: 1,
+            trigger: crate::plan::RawTrigger::Immediate,
+            action: Action::Remove { sel: QueueSelector::Last(1) },
+            once: true,
+            origin: String::new(),
+        }])));
+        let id = pair(&h.handle(nl_translate("remove the last", 1)).await, "nl_id").unwrap().to_string();
+        h.enqueue_song_for_test(playlist_test_song("s-4")).await;
+        assert_eq!(settled(&h, &id).await, "stale");
+        let reason = pair(&h.handle(nl_status(&id)).await, "nl_reason").unwrap().to_string();
+        assert!(reason.contains("the rows it counted moved"), "{reason}");
+        assert_eq!(ids(&h), ["s-1", "s-2", "s-3", "s-4"], "s-4 would have been the wrong last row");
     }
 
     /// The deadline and a cancel at the same instant, many times: exactly one

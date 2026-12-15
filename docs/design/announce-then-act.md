@@ -201,12 +201,33 @@ plan registry.
   arms all or none, journals under the plan's origin with the witnessed or
   claimed ask), `nl_arm_feature`, `handle_station`, `handle_library`. A failure
   of re-validation is `stale`; a failure of the path is `refused`.
-- **Queue changes during the countdown** are handled by that re-validation, as
-  today. The removal preview line ("3 rows would go right now") stays a preview.
+- **Queue changes during the countdown.** Before the act runs, every plan that
+  names queue rows checks a guard taken at announce time; the first guard that
+  no longer holds makes the announcement `stale` and nothing runs:
+  - *Positional* (a row number, a range, the last n rows, the current row; every
+    move, because its destination is a position; a clear after the current row
+    or of a range): the playlist version and the current row. ANY change of
+    either, an append or a track change included, is stale ("the rows it
+    counted moved").
+  - *Non-positional* (a query, a queue id, a curation filter, duplicates): the
+    stable queue ids the selector resolved to at announce time. Stale only if,
+    at act time, the selector no longer resolves to exactly those ids: one of
+    them left the queue, or a row that was never announced would now be caught
+    ("the rows it named are not the same"). An unrelated append or a track
+    change leaves it live, and it then acts on exactly the announced rows.
+  - Plans that name no rows (fades, volume, enqueue, clear all) carry no guard;
+    the act's own re-validation still applies to every plan.
+  The removal preview line ("3 rows would go right now") stays a preview.
 - **Daemon restart.** Announcements are in memory and are NOT persisted in the
-  resume state. On a graceful stop the daemon cancels every live announcement
-  (`by: daemon`, reason "the daemon stopped before acting") and publishes that
-  on the feed before closing; a crash loses them silently. Either way nothing
+  resume state. When a graceful stop begins the desk CLOSES: every live
+  announcement is cancelled (`by: daemon`, reason "the daemon stopped before
+  acting") and published on the feed, a new `nl` or `plan announce` received
+  while the daemon finishes its checkpoint and fade is refused ("the daemon is
+  stopping; nothing new is announced"), and nothing is claimed; the daemon
+  cancels once more just before it exits. A crash loses them silently.
+- **An act that fails.** If an act panics, a drop guard settles it `refused`
+  ("the act failed before it finished; part of it may have run, see the
+  journal"), so no record reads `acting` forever. Either way nothing
   acts after a restart (fails safe). A `--wait` client sees its connection end
   and exits `lost`; a later `status` of that id answers unknown.
 - **Suspend.** The countdown sleeps on the monotonic clock, which stops while
