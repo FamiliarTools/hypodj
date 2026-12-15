@@ -33,6 +33,7 @@ Left out on purpose:
   answers an MPD `ping`, `HYPODJ_AUDIO=null` throughout. No server, no network,
   no sound.
 - `scripts/`: product-agnostic and the part to copy: `workspace-version.sh`,
+  `third-party-licences.py` (crate licences and the paid-bundle check),
   `make-tarball.sh`, `macos-bundle-dylibs.sh`, `macos-sign-notarize.sh`.
 - `linux/hypodj.service`, `macos/*`: the daemon as a user service. Both set
   `HYPODJ_AUDIO=device`, because an installed player is meant to be heard; the
@@ -40,6 +41,56 @@ Left out on purpose:
 - `homebrew/hypodj.rb`: formula for a future `FamiliarTools/homebrew-tap`.
 - `aur/`: the PKGBUILD and the Omarchy menu patch (see `aur/README.md`).
 - `.github/workflows/package.yml`: builds and tests all of the above.
+
+## Licences in each artefact
+
+Every artefact carries HypoDJ's own licence (`LICENSE.md`, FSL-1.1-MIT) and
+`THIRD-PARTY-CRATES.txt`: each Rust crate compiled into its binaries, with
+version, SPDX licence, source and the text of every licence file the crate
+publishes (identical texts printed once).
+
+| Artefact | Where |
+| --- | --- |
+| macOS tarball | `THIRD-PARTY-CRATES.txt` and `THIRD-PARTY-NOTICES.txt` (the bundled dylibs) at the top |
+| macOS dmg | `HypoDJ.app/Contents/Resources/THIRD-PARTY-CRATES.txt` (the crates in `djq`) |
+| Linux tarball | `THIRD-PARTY-CRATES.txt` at the top |
+| AUR | `/usr/share/licenses/hypodj-git/`, beside `LICENSE.md` |
+| Homebrew | the keg root, beside `LICENSE.md` |
+| Nix | `share/doc/hypodj/` and `share/doc/hypodj-clients/` |
+
+The crate list is a separate file from the dylib notice on purpose: the two
+come from different sources (the Cargo lock against the libraries actually
+bundled), the macOS dylib notice stays exactly as it was, and the Linux
+tarball, the AUR, Homebrew and Nix, which bundle no dylibs, carry the same
+file under the same name.
+
+`scripts/third-party-licences.py generate` writes it from `cargo tree -e
+normal` (what the named binaries link on that target; build and dev
+dependencies are out) and `cargo metadata` (licences and licence files from
+the registry or vendor directory). It runs offline, and the output is sorted
+with no timestamps or local paths, so the same lock gives the same file.
+
+`scripts/third-party-licences.py check <artefact>` is the paid-bundle check.
+It reads what ships (a staged directory, a tarball, an unpacked package, the
+mounted dmg) and fails if it finds model weights (`.pb`, `.onnx`, `.h5`,
+`.tflite`, `.gguf`, `.safetensors` and similar, or the MTG model names, which
+are CC BY-NC-SA 4.0), Essentia or the local GPU inference daemon (both
+AGPL-3.0, ADR 0003) by name, a licence file holding a non-commercial or AGPL
+text, no `THIRD-PARTY-CRATES.txt`, or a crate outside the licence rule. The
+rule: a crate passes if its licence expression can be met with permissive
+licences (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode and similar) or MPL-2.0.
+Everything else fails, including GPL, LGPL, AGPL, non-commercial and unknown
+or missing licences, unless it is listed with its exact licence and a reason
+in `licence-exceptions.txt`. Today that file names `libmpv2` and
+`libmpv2-sys` (LGPL-2.1, compiled in): HypoDJ's whole source is public, so a
+user can change those crates and relink.
+
+CI runs `check` in every job of `package.yml` on the artefact it built, and
+the Nix packages run it on `$out` at the end of `postInstall`. The tests
+(`scripts/test_third_party_licences.py`, run in the Linux job) plant each kind
+of forbidden file or crate in a throwaway directory and expect the check to
+fail. The `mir-models` output, `hypodj-mir`'s Essentia extractor and the TF
+helper's models are Nix only and never in a paid artefact.
 
 ## Conventions for Familiar Tools products
 

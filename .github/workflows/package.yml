@@ -362,5 +362,6 @@ jobs:
       - name: Paid-bundle check of the installed keg (no models, no AGPL or non-commercial part, every crate licensed)
         run: |
           keg=$(cd "$(brew --prefix familiartools/local/hypodj)" && pwd -P)
+          ls "$keg"
           test -f "$keg/THIRD-PARTY-CRATES.txt" || { echo "THIRD-PARTY-CRATES.txt missing from $keg"; exit 1; }
           python3 packaging/scripts/third-party-licences.py check --exceptions packaging/licence-exceptions.txt "$keg"
