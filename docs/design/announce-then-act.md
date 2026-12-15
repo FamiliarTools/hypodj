@@ -26,20 +26,24 @@ announced
   |- cancel (any connection), daemon stopping  -> cancelled
   '- deadline, or go (announcer, a listening surface)
        -> acting
-            |- acted    the effect ran
-            |- stale    revalidation failed, nothing ran
+            |- acted    every step acted
+            |- partial  some steps acted, some did not
+            |- stale    no step acted (revalidation failed)
             '- refused  the act was refused, nothing ran
 ```
 
 - `announced` is the only live state. `acting` is internal: the deadline (or a
   go) has claimed the announcement and its effect is being run. It is not
   terminal and no command moves it backwards.
-- Every announcement ends in exactly ONE terminal state: `acted`, `cancelled`,
-  `stale` or `refused`.
+- Every announcement ends in exactly ONE terminal state: `acted`, `partial`,
+  `cancelled`, `stale` or `refused`. Per step: `acted` only if EVERY step
+  acted, `stale` if NO step acted (`refused` if every step was refused), and
+  `partial` otherwise (lead decision, 2026-12-15). The record lists each step
+  with its own state and line (section 6).
 - `too late` is not a state. It is the answer a cancel gets when the
-  announcement is already `acting` or `acted`. A cancel that finds `stale` or
-  `refused` answers with that state (it did not happen, which is what the
-  canceller wanted).
+  announcement is already `acting`, `acted` or `partial`. A cancel that finds
+  `stale` or `refused` answers with that state (it did not happen, which is
+  what the canceller wanted).
 - `stale`: at act time the plan no longer validates against the CURRENT queue
   snapshot (the target row moved or went, the song a removal named is no longer
   the one resolved), or the machine slept through the countdown (section 4).
@@ -64,7 +68,7 @@ that the id is unknown.
 | (new) -> announced | `nl "<request>"`, `plan announce <dsl>` | djc, dj-gui, djg, djq |
 | announced -> cancelled | `nl cancel <id>` or `nl cancel` (all) from ANY connection; daemon shutdown | all; the daemon itself |
 | announced -> acting | the deadline; `nl go <id>` from the announcing connection or a listening surface (section 5) | daemon; the announcer; dj-gui, djg, djq |
-| acting -> acted, stale, refused | the daemon only | none (they display it) |
+| acting -> acted, partial, stale, refused | the daemon only | none (they display it) |
 | cancel on acting or acted | answered `too late`, nothing changes | all |
 
 ## 2. What announces
@@ -236,19 +240,23 @@ plan registry.
     also checks the playlist version and the current row before its first step:
     ANY change of either, an append or a track change included, is stale before
     anything runs ("the rows it counted moved").
-  - *One terminal state for a batch.* `acted` only when an immediate step ran
-    before the one that went stale, with `nl_result` saying what each step
-    that ran did and `nl_reason` naming the step that went stale and that the
-    steps after it did not run; `stale` otherwise, even when a deferred plan
-    before it stays armed or one fired early (its `nl_result` line still says
-    so). A part-run batch has no exit code or JSON field of its own: an
-    `acted` record that carries an `nl_reason` is how it reads. Deferred plans
-    in a batch are armed with the batch and resolve when their own trigger
-    fires, as every armed plan does; when a step goes stale, every deferred
-    plan after it is cancelled again, so no later step stays armed (one that
-    already fired during the act is named in `nl_result` as having fired),
-    while a deferred plan before it stays armed and its `nl_result` line says
-    so. A clear of the whole queue names no rows and is not pinned.
+  - *One terminal state for a batch, and one result per step.* Every step
+    gets `acted`, `stale` or `refused` with its line: an immediate step that
+    ran is `acted` (or `refused` when its path failed), a step that went
+    stale says why, and a step after it says "did not run: step k went stale".
+    The batch is `acted` only if every step acted, `stale` if none did, and
+    `partial` otherwise; `nl_reason` names the first step that did not act.
+  - *Deferred plans are steps too.* They are armed with the batch and resolve
+    when their own trigger fires, as every armed plan does. One that is still
+    armed when the act settles counts as `acted` (arming is what the
+    announcement said it would do, and it is live): its line says "armed
+    (plan N): it acts on its own trigger; plan cancel N stops it", so the
+    record never hides a live effect. When a step goes stale, every deferred
+    plan after it is cancelled again and reads `stale` ("not armed: step k
+    went stale"); one that already fired during the act reads `acted` ("had
+    already fired before the batch stopped"). A deferred plan before the stale
+    step stays armed and reads `acted`, so that batch is `partial`.
+  - A clear of the whole queue names no rows and is not pinned.
   The removal preview line ("3 rows would go right now") stays a preview.
 - **Daemon restart.** Announcements are in memory and are NOT persisted in the
   resume state. When a graceful stop begins the desk CLOSES: every live
@@ -353,7 +361,9 @@ Record fields:
 | `nl_via` | `rules`, `local model`, `Claude Code`: who read the words |
 | `nl_by` | absent while live; `deadline`, `go`, `cancel`, `daemon` once settled |
 | `nl_result` | repeated, after `acted`: `PlanOutcome::render()` lines, the `result` the path returned |
-| `nl_reason` | after `stale` / `refused` / `cancelled` by daemon: the sentence |
+| `nl_reason` | after `partial` / `stale` / `refused` / `cancelled` by daemon: the sentence |
+| `nl_step` | repeated, once the act ran: `acted`, `stale` or `refused`, one per step in order |
+| `nl_step_text` | follows each `nl_step`: that step's line (what it did, or why not) |
 
 ACKs: a request that cannot be announced (not understood, ambiguous, invalid)
 is the same ACK it is today. `nl cancel|go|later|status <id>` for an unknown or
@@ -411,7 +421,8 @@ djc pending [--json]
       "via": "rules",
       "by": null,
       "result": [],
-      "reason": null
+      "reason": null,
+      "steps": []
     }
   ]
 }
@@ -439,7 +450,8 @@ A settled record, as `djc status <id> --json` or `--wait` prints it:
       "via": "rules",
       "by": "cancel",
       "result": [],
-      "reason": null
+      "reason": null,
+      "steps": []
     }
   ]
 }
@@ -448,7 +460,10 @@ A settled record, as `djc status <id> --json` or `--wait` prints it:
 `announcements` is empty for an answered question (the `message` carries the
 answer) and holds one record per announcement for `pending` and bare `cancel`.
 `error` is null or one of `usage`, `io`, `refused`, `cancelled`, `too-late`,
-`unknown-id`, `stale`, `refused-at-act`, `lost`, `go-refused`.
+`unknown-id`, `stale`, `refused-at-act`, `lost`, `go-refused`, `partial`.
+Each record also carries `steps`: `[{"state": "acted" | "stale" | "refused",
+"text": "..."}]`, one per step in order once the act ran, else `[]` (an
+additive field; `acted` and `stale` follow the per-step rule of section 1).
 
 Exit codes (stable; written into `djc --help`). 0, 1 and 2 keep the meaning
 they have in `egress` and `service`; 3 keeps egress's "nothing changed"; the
@@ -467,6 +482,7 @@ outcome codes start at 10 so they never collide with a sub-verb's own table.
 | 14 | refused at act time: nothing ran (`--wait`) |
 | 15 | lost: the daemon went away before a terminal state (`--wait`) |
 | 16 | go refused: not an announcement of this invocation (`go`) |
+| 17 | partial: some steps acted and some did not (`--wait`); `steps` says which |
 
 ## 8. Surface contract
 

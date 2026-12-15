@@ -120,9 +120,11 @@ USAGE:
 ANNOUNCE OPTIONS (for a request, clear, remove, restore, go, cancel, status, pending):
   --json        one JSON object, schema hypodj.announce.v1: schema, ok, exit,
                 error, message, announcements [{id, state, kind, say, will, at,
-                in_secs, origin, via, by, result, reason}]
-  --wait        block until it acted, was cancelled, went stale or was refused,
-                and exit with the code that says which
+                in_secs, origin, via, by, result, reason, steps [{state,
+                text}]}]
+  --wait        block until it acted (every step), acted in part, was
+                cancelled, went stale or was refused, and exit with the code
+                that says which
   --go          act now, on this invocation's own announcement
   --in <secs>   a longer countdown (1 to 300); never a shorter one: a value
                 below the kind's countdown cancels it and exits 2
@@ -153,6 +155,8 @@ EXIT CODES (announce verbs; stable):
   13 stale (the queue moved; nothing was done)   14 refused when it came to act
   15 lost (the daemon went away first; nothing acts after a restart)
   16 go refused (not this invocation's announcement)
+  17 partial (some steps of the request acted and some did not; --json lists
+  each step)
 ";
 
 /// The workspace version the `dj` -> `djc` rename ships in. While the crate version

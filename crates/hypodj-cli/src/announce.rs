@@ -25,16 +25,22 @@
 //! exit           the process exit code
 //! error          null | "usage" | "io" | "refused" | "cancelled" | "too-late"
 //!                | "unknown-id" | "stale" | "refused-at-act" | "lost" | "go-refused"
+//!                | "partial"
 //! message        the human sentence
 //! announcements  [{id, state, kind, say, will, at, in_secs, origin, via, by,
-//!                  result, reason}], empty for an answered question
+//!                  result, reason, steps}], empty for an answered question;
+//!                `state` is acted (every step acted), partial (some did, some
+//!                did not), stale (none did), refused, cancelled, announced or
+//!                acting; `steps` is [{state: acted | stale | refused, text}], one
+//!                per step in order once the act ran, else []
 //! ```
 //!
 //! ## Exit codes (stable)
 //!
 //! 0 ok, 1 io, 2 usage, 3 not announced (the daemon refused the request), 10
 //! cancelled, 11 too late, 12 unknown id, 13 stale, 14 refused at act time, 15
-//! lost (the daemon went away before a terminal state), 16 go refused.
+//! lost (the daemon went away before a terminal state), 16 go refused, 17
+//! partial (some steps acted, some did not: see `steps`).
 
 use std::time::Duration;
 
@@ -56,6 +62,7 @@ pub const EXIT_STALE: i32 = 13;
 pub const EXIT_REFUSED_AT_ACT: i32 = 14;
 pub const EXIT_LOST: i32 = 15;
 pub const EXIT_GO_REFUSED: i32 = 16;
+pub const EXIT_PARTIAL: i32 = 17;
 
 /// The longest `--in` (the daemon's own maximum countdown).
 pub const MAX_IN_SECS: u64 = 300;
@@ -153,6 +160,7 @@ fn record_json(a: &Announcement) -> Value {
         "by": a.by,
         "result": a.result,
         "reason": a.reason,
+        "steps": a.steps.iter().map(|(state, text)| json!({"state": state, "text": text})).collect::<Vec<_>>(),
     })
 }
 
@@ -162,6 +170,7 @@ pub fn outcome(a: &Announcement) -> (i32, Option<&'static str>) {
         "cancelled" => (EXIT_CANCELLED, Some("cancelled")),
         "stale" => (EXIT_STALE, Some("stale")),
         "refused" => (EXIT_REFUSED_AT_ACT, Some("refused-at-act")),
+        "partial" => (EXIT_PARTIAL, Some("partial")),
         _ => (EXIT_OK, None),
     }
 }
@@ -460,7 +469,8 @@ mod tests {
                 "via": "rules",
                 "by": null,
                 "result": [],
-                "reason": null
+                "reason": null,
+                "steps": []
               }]
             }"#,
         )
@@ -492,7 +502,8 @@ mod tests {
                 "via": "rules",
                 "by": "cancel",
                 "result": [],
-                "reason": null
+                "reason": null,
+                "steps": []
               }]
             }"#,
         )
@@ -525,6 +536,41 @@ mod tests {
             assert_eq!((r.exit, r.error), (code, err), "{state}");
             assert_eq!(w.ticks, 3, "polled until terminal, without reading stdin");
         }
+    }
+
+    /// A batch some of whose steps acted and some did not: `--wait` exits 17, the
+    /// JSON carries every step, and a cancel afterwards is too late.
+    #[test]
+    fn a_partial_batch_is_exit_17_with_its_steps() {
+        let partial = rec(
+            ID,
+            "partial",
+            &[
+                ("nl_by", "deadline"),
+                ("nl_result", "removed 1 track"),
+                ("nl_reason", "plan no longer valid: step 2 of 2: a row it named left the queue before it ran; the steps after it did not run"),
+                ("nl_step", "acted"),
+                ("nl_step_text", "removed 1 track"),
+                ("nl_step", "stale"),
+                ("nl_step_text", "a row it named left the queue before it ran"),
+            ],
+        );
+        let mut w = fake(vec![Ok(partial.clone())]);
+        let r = follow(&mut w, &rec(ID, "announced", &[]), &Opts { wait: true, ..Opts::default() });
+        assert_eq!((r.exit, r.error), (EXIT_PARTIAL, Some("partial")));
+        let j = r.json();
+        assert_eq!(j["exit"], 17);
+        assert_eq!(j["announcements"][0]["state"], "partial");
+        assert_eq!(
+            j["announcements"][0]["steps"],
+            json!([
+                {"state": "acted", "text": "removed 1 track"},
+                {"state": "stale", "text": "a row it named left the queue before it ran"}
+            ])
+        );
+        assert!(r.message.starts_with("partly done (1 of 2 steps)"), "{}", r.message);
+        let mut w = fake(vec![Ok(partial)]);
+        assert_eq!(cancel(&mut w, Some(ID)).exit, EXIT_TOO_LATE, "it acted in part: too late to say no");
     }
 
     #[test]

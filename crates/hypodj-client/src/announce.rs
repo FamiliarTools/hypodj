@@ -9,7 +9,7 @@
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Announcement {
     pub id: String,
-    /// `announced`, `acting`, `acted`, `cancelled`, `stale` or `refused`.
+    /// `announced`, `acting`, `acted`, `partial`, `cancelled`, `stale` or `refused`.
     pub state: String,
     /// `playback`, `queue`, `timer`, `station` or `library`.
     pub kind: String,
@@ -29,6 +29,9 @@ pub struct Announcement {
     pub result: Vec<String>,
     /// Why it was stale, refused or cancelled by the daemon.
     pub reason: Option<String>,
+    /// Each step of the act once it ran, in order: (`acted` | `stale` | `refused`,
+    /// its line).
+    pub steps: Vec<(String, String)>,
 }
 
 impl Announcement {
@@ -39,12 +42,12 @@ impl Announcement {
 
     /// In one of the four terminal states.
     pub fn is_terminal(&self) -> bool {
-        matches!(self.state.as_str(), "acted" | "cancelled" | "stale" | "refused")
+        matches!(self.state.as_str(), "acted" | "partial" | "cancelled" | "stale" | "refused")
     }
 
     /// The act started or ran, so a no comes too late.
     pub fn too_late(&self) -> bool {
-        matches!(self.state.as_str(), "acting" | "acted")
+        matches!(self.state.as_str(), "acting" | "acted" | "partial")
     }
 
     /// `HH:MM:SS UTC` from `at`, or `at` itself when it is not the expected shape.
@@ -67,6 +70,14 @@ impl Announcement {
             "acting" => format!("acting now: {}", self.say),
             "acted" if self.result.is_empty() => format!("done: {}", self.say),
             "acted" => self.result.join("; "),
+            "partial" => {
+                let did = self.steps.iter().filter(|(s, _)| s == "acted").count();
+                format!(
+                    "partly done ({did} of {} steps): {}",
+                    self.steps.len(),
+                    self.reason.as_deref().unwrap_or(&self.say)
+                )
+            }
             "cancelled" => match &self.reason {
                 Some(r) => format!("cancelled ({r}): {}", self.say),
                 None => format!("cancelled: {}", self.say),
@@ -99,6 +110,12 @@ pub fn from_pairs(pairs: &[(String, String)]) -> Vec<Announcement> {
             "nl_by" => a.by = Some(v.clone()),
             "nl_result" => a.result.push(v.clone()),
             "nl_reason" => a.reason = Some(v.clone()),
+            "nl_step" => a.steps.push((v.clone(), String::new())),
+            "nl_step_text" => {
+                if let Some(s) = a.steps.last_mut() {
+                    s.1 = v.clone();
+                }
+            }
             _ => {}
         }
     }
@@ -152,6 +169,25 @@ mod tests {
         assert!(a[1].is_terminal() && a[1].too_late());
         assert_eq!(a[1].state_line(), "stopped");
         assert_eq!(a[1].by.as_deref(), Some("deadline"));
+    }
+
+    #[test]
+    fn steps_and_partial() {
+        let pairs = vec![
+            p("nl_id", "nl-cc"),
+            p("nl_state", "partial"),
+            p("nl_say", "x, then y"),
+            p("nl_reason", "step 2 of 2: gone"),
+            p("nl_step", "acted"),
+            p("nl_step_text", "removed 1 track"),
+            p("nl_step", "stale"),
+            p("nl_step_text", "a row it named left the queue before it ran"),
+        ];
+        let a = from_pairs(&pairs).remove(0);
+        assert!(a.is_terminal() && a.too_late());
+        assert_eq!(a.steps.len(), 2);
+        assert_eq!(a.steps[1].0, "stale");
+        assert_eq!(a.state_line(), "partly done (1 of 2 steps): step 2 of 2: gone");
     }
 
     #[test]

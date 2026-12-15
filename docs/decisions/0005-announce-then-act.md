@@ -38,8 +38,11 @@ skip the wait, but only from the announcing connection or a listening surface
   and djq.
 - `djc` announces and exits 0; `--wait`, `go`, `cancel`, `status <id>` and
   `pending` with a versioned JSON schema (`hypodj.announce.v1`) and a stable
-  exit-code table from 0 to 16 (16: a go refused because the announcement is
-  not this invocation's; accepted by the lead 2026-12-15). Nothing reads stdin.
+  exit-code table from 0 to 17 (16: a go refused because the announcement is
+  not this invocation's; 17: a partial batch, some steps acted and some did
+  not; both decided by the lead 2026-12-15). Nothing reads stdin.
+- A batch reports `acted` only if every step acted, `stale` if none did, and
+  `partial` otherwise, with one result per step on the wire and in the JSON.
 
 Not converted, and staying hard gates: egress consent (`djc egress enable
 --yes`), `djc service`, `djc setup`, spend, new accounts, outreach, secrets, and
