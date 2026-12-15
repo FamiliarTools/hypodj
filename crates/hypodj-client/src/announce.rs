@@ -92,6 +92,175 @@ impl Announcement {
     }
 }
 
+/// Seconds since the Unix epoch for an RFC 3339 UTC second (`2026-12-15T21:04:13Z`),
+/// or `None` when `at` is not that shape.
+fn epoch_of(at: &str) -> Option<i64> {
+    let (date, time) = at.split_once('T')?;
+    let day = crate::support::Day::parse(date)?;
+    let t = time.strip_suffix('Z').unwrap_or(time);
+    let mut it = t.get(..8)?.splitn(3, ':');
+    let h: i64 = it.next()?.parse().ok()?;
+    let m: i64 = it.next()?.parse().ok()?;
+    let s: i64 = it.next()?.parse().ok()?;
+    Some(day.0 * 86_400 + h * 3600 + m * 60 + s)
+}
+
+/// `HH:MM:SS` in this machine's local time for an epoch second.
+fn local_clock(epoch: i64) -> Option<String> {
+    let t: libc::time_t = epoch.try_into().ok()?;
+    // SAFETY: `localtime_r` writes only into the `tm` we own and reads `t`.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
+    ok.then(|| format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec))
+}
+
+impl Announcement {
+    /// `at` as `HH:MM:SS` in local time, falling back to [`Announcement::at_clock`]
+    /// (UTC) when `at` cannot be read.
+    pub fn at_local(&self) -> String {
+        epoch_of(&self.at).and_then(local_clock).unwrap_or_else(|| self.at_clock())
+    }
+
+    /// The countdown a surface shows beside the sentence: "in 4 s, at 21:04:13"
+    /// (`left` from the surface's own clock, `at` in local time).
+    pub fn countdown(&self, left: u64) -> String {
+        format!("in {left} s, at {}", self.at_local())
+    }
+}
+
+/// How long a settled announcement stays on a surface after it settles, so the
+/// terminal line is read before it goes.
+pub const LINGER: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// One announcement as a surface shows it: the record and the moment its reply
+/// arrived, so the countdown ticks against the surface's own monotonic clock
+/// (immune to clock skew between hosts, design section 8).
+#[derive(Debug, Clone)]
+pub struct Shown {
+    pub a: Announcement,
+    /// When the reply carrying `a.in_secs` arrived.
+    pub seen: std::time::Instant,
+    /// When this surface first saw it settled.
+    pub settled: Option<std::time::Instant>,
+}
+
+impl Shown {
+    /// Whole seconds left on this surface's clock (ceil, never below 0).
+    pub fn left(&self, now: std::time::Instant) -> u64 {
+        let gone = now.saturating_duration_since(self.seen);
+        let total = std::time::Duration::from_secs(self.a.in_secs);
+        let rest = total.saturating_sub(gone);
+        rest.as_secs() + u64::from(rest.subsec_nanos() > 0)
+    }
+
+    /// The one line a surface shows for it now: the sentence and the countdown
+    /// while live, else the terminal line.
+    pub fn line(&self, now: std::time::Instant) -> String {
+        if self.a.is_live() {
+            format!("{}, {}", self.a.say, self.a.countdown(self.left(now)))
+        } else {
+            self.a.state_line()
+        }
+    }
+
+    /// The step lines, where a surface has room: what each step will do while
+    /// live, what each did once the act ran.
+    pub fn detail(&self) -> Vec<String> {
+        if !self.a.steps.is_empty() {
+            self.a.steps.iter().map(|(st, t)| format!("{st}: {t}")).collect()
+        } else if self.a.will.len() > 1 {
+            self.a.will.clone()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// Every announcement a surface is showing, newest first: its own and every
+/// other connection's (learned from `idle announce` plus `nl status`). The one
+/// place a surface keeps announcements, so the TUI and both GUIs stack, cancel
+/// and settle them the same way.
+#[derive(Debug, Clone, Default)]
+pub struct Board {
+    items: Vec<Shown>,
+}
+
+impl Board {
+    /// Fold records from any reply into the board. A record already shown is
+    /// updated in place (its countdown restarts from the new `in_secs`); a new
+    /// LIVE record goes on top. A settled record this surface never saw live is
+    /// shown only when `own` (the reply to this surface's own cancel or go), so an
+    /// old settled record from `nl status` does not pop up out of nowhere.
+    pub fn absorb(&mut self, recs: Vec<Announcement>, now: std::time::Instant, own: bool) {
+        for a in recs {
+            match self.items.iter_mut().find(|s| s.a.id == a.id) {
+                Some(s) => {
+                    if !a.is_live() && s.settled.is_none() {
+                        s.settled = Some(now);
+                    }
+                    s.a = a;
+                    s.seen = now;
+                }
+                None if a.is_live() || own || a.state == "acting" => {
+                    let settled = (!a.is_live() && a.state != "acting").then_some(now);
+                    self.items.insert(0, Shown { a, seen: now, settled });
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Fold a FULL `nl status` listing: as [`Board::absorb`], and a live record
+    /// that the listing no longer holds (the daemon restarted, or it settled more
+    /// than 10 minutes ago) leaves the board.
+    pub fn sync(&mut self, recs: Vec<Announcement>, now: std::time::Instant) {
+        let ids: Vec<String> = recs.iter().map(|a| a.id.clone()).collect();
+        self.items.retain(|s| s.settled.is_some() || ids.contains(&s.a.id));
+        self.absorb(recs, now, false);
+    }
+
+    /// Drop settled announcements whose terminal line has been shown for
+    /// [`LINGER`].
+    pub fn prune(&mut self, now: std::time::Instant) {
+        self.items.retain(|s| s.settled.is_none_or(|t| now.saturating_duration_since(t) < LINGER));
+    }
+
+    /// Everything shown, newest first.
+    pub fn items(&self) -> &[Shown] {
+        &self.items
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Any announcement still counting down.
+    pub fn any_live(&self) -> bool {
+        self.items.iter().any(|s| s.a.is_live())
+    }
+
+    /// The newest announcement still counting down: what Esc cancels and Enter
+    /// sends now.
+    pub fn newest_live(&self) -> Option<&Shown> {
+        self.items.iter().find(|s| s.a.is_live())
+    }
+
+    /// Forget everything (the connection dropped; the next `nl status` refills).
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+}
+
+/// The idle subsystem the daemon wakes on when an announcement is created,
+/// lengthened or settled.
+pub const IDLE_SUBSYSTEM: &str = "announce";
+
+/// What a listening surface sends to declare itself (design section 5), so its
+/// go counts on any announcement.
+pub fn declare_line(kind: &str) -> String {
+    format!("hypodj_client {kind}")
+}
+
 /// Every announcement record in a reply, in order.
 pub fn from_pairs(pairs: &[(String, String)]) -> Vec<Announcement> {
     let mut out: Vec<Announcement> = Vec::new();
@@ -196,6 +365,59 @@ mod tests {
         assert_eq!(a.steps[1].0, "armed");
         assert_eq!(a.steps[2].0, "stale");
         assert_eq!(a.state_line(), "partly done (2 of 3 steps): step 2 of 2: gone", "acted and armed both count");
+    }
+
+    #[test]
+    fn the_countdown_ticks_on_the_surface_clock_and_shows_local_time() {
+        let t0 = std::time::Instant::now();
+        let a = Announcement {
+            id: "nl-aa".into(),
+            state: "announced".into(),
+            say: "pause".into(),
+            at: "2026-12-15T21:04:13Z".into(),
+            in_secs: 5,
+            ..Default::default()
+        };
+        let s = Shown { a: a.clone(), seen: t0, settled: None };
+        assert_eq!(s.left(t0), 5);
+        assert_eq!(s.left(t0 + std::time::Duration::from_millis(1500)), 4, "ceil");
+        assert_eq!(s.left(t0 + std::time::Duration::from_secs(9)), 0, "never below 0");
+        let line = s.line(t0 + std::time::Duration::from_secs(1));
+        assert!(line.starts_with("pause, in 4 s, at "), "{line}");
+        assert_eq!(epoch_of(&a.at), Some(1_797_368_653));
+        assert_eq!(epoch_of("nonsense"), None);
+        let bad = Announcement { at: "x".into(), ..a };
+        assert_eq!(bad.at_local(), "x", "an unreadable at falls back, never panics");
+    }
+
+    #[test]
+    fn the_board_stacks_newest_first_and_settles_and_lingers() {
+        let t0 = std::time::Instant::now();
+        let rec = |id: &str, state: &str| Announcement { id: id.into(), state: state.into(), say: id.into(), in_secs: 5, ..Default::default() };
+        let mut b = Board::default();
+        b.absorb(vec![rec("nl-a1", "announced")], t0, false);
+        b.absorb(vec![rec("nl-b2", "announced")], t0, false);
+        assert_eq!(b.newest_live().unwrap().a.id, "nl-b2", "newest first");
+        // An old settled record nobody saw live does not appear from a status read.
+        b.absorb(vec![rec("nl-c3", "acted")], t0, false);
+        assert_eq!(b.items().len(), 2);
+        // The reply to this surface's own cancel does.
+        b.absorb(vec![rec("nl-c3", "cancelled")], t0, true);
+        assert_eq!(b.items().len(), 3);
+        // b2 settles: it stays with its terminal line, a1 is now the newest live.
+        b.absorb(vec![rec("nl-b2", "cancelled")], t0, false);
+        assert_eq!(b.newest_live().unwrap().a.id, "nl-a1");
+        assert!(b.items().iter().any(|s| s.a.id == "nl-b2" && s.line(t0).starts_with("cancelled")));
+        b.prune(t0 + LINGER);
+        assert_eq!(b.items().iter().map(|s| s.a.id.as_str()).collect::<Vec<_>>(), ["nl-a1"]);
+        // A full listing without a1 (the daemon restarted): it goes.
+        b.sync(vec![], t0);
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn a_surface_declares_its_kind() {
+        assert_eq!(declare_line("dj-gui"), "hypodj_client dj-gui");
     }
 
     #[test]

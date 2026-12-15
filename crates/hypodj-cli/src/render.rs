@@ -327,12 +327,12 @@ mod tests {
     }
 
     #[test]
-    fn a_canned_plan_echo_strips_to_the_same_words() {
-        use hypodj_client::nl::split_echo;
-        use hypodj_client::spoken::plan_echo;
-        use hypodj_style::State;
-        let parts = split_echo("via rules | [1] fade out | NOTE: a wake also needs a play");
-        for spoken in plan_echo(&parts) {
+    fn an_echo_and_a_note_strip_to_the_same_words() {
+        use hypodj_style::{Spoken, State};
+        for spoken in [
+            Spoken::new(State::Echo, vec!["fade out, in 4 s, at 21:04:13".into()]),
+            Spoken::new(State::Note, vec!["NOTE: a wake also needs a play".into()]),
+        ] {
             let off = Ansi::off().render(&spoken);
             let on = Ansi::on_truecolor().render(&spoken);
             let indexed = Ansi::on_indexed().render(&spoken);
@@ -343,17 +343,9 @@ mod tests {
                 assert!(on.contains("\u{1b}[2;4m"), "echo is quiet and underlined");
             }
             if spoken.state == State::Note {
-                assert_eq!(off, "NOTE: a wake also needs a play");
                 assert!(!on.contains("\u{1b}[4m"), "a note is not underlined");
             }
         }
-        let joined = plan_echo(&parts)
-            .into_iter()
-            .map(|s| s.text())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(joined.contains("[1] fade out"));
-        assert!(joined.trim_end().ends_with("confirm? [y/N]"));
     }
 
     #[test]

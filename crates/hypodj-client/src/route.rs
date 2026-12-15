@@ -15,12 +15,13 @@ pub enum Action {
     Queue,
     /// A single MPD command line to run, then auto-print the card.
     Command(String),
-    /// `clear`, but gated behind a default-No y/N confirm (destructive).
-    ClearConfirm,
-    /// `remove`: the PLAYING song's file into the library trash, gated behind a
-    /// default-No y/N confirm that names the song (and, in djc, the file). The
-    /// client resolves the current song, like [`Action::FavoriteCurrent`].
-    RemoveConfirm,
+    /// `clear`: ANNOUNCED (`plan announce ... clear all`), so it acts after its
+    /// countdown unless someone says no; journaled and undoable.
+    Clear,
+    /// `remove`: the PLAYING song's file into the library trash, ANNOUNCED through
+    /// the daemon's library sentence, which names the song and the file and acts
+    /// on exactly that song at the deadline (15 s) unless someone says no.
+    RemoveFromLibrary,
     /// Print help (reuses the NotUnderstood supported-shapes hint).
     Help,
     /// Favorite (star) the CURRENTLY playing track. Not a static command line -
@@ -323,10 +324,10 @@ fn route_one(verb: &str, args: &[String]) -> Action {
         // intercepted BEFORE route() for its flag forms; this arm is what makes
         // `:heard` work on the TUI command line.
         "heard" => Action::Command("heard".into()),
-        "clear" => Action::ClearConfirm,
+        "clear" => Action::Clear,
         // The library remove. Bare only: "remove the 2nd track" stays an NL queue
         // edit, and "remove this from the library" reaches the daemon's held verb.
-        "remove" => Action::RemoveConfirm,
+        "remove" => Action::RemoveFromLibrary,
         "restore" => Action::Command("restore".into()),
         "help" => Action::Help,
         // The bare scheduling verbs REPORT: the daemon answers `sleep`/`wake` with
@@ -526,8 +527,8 @@ mod tests {
         assert_eq!(r("next"), Action::Command("next".into()));
         assert_eq!(r("prev"), Action::Command("previous".into()));
         assert_eq!(r("previous"), Action::Command("previous".into()));
-        assert_eq!(r("clear"), Action::ClearConfirm);
-        assert_eq!(r("remove"), Action::RemoveConfirm);
+        assert_eq!(r("clear"), Action::Clear);
+        assert_eq!(r("remove"), Action::RemoveFromLibrary);
         assert_eq!(r("restore"), Action::Command("restore".into()));
         assert_eq!(r("restore list"), Action::Command("restore list".into()));
         assert!(matches!(r("remove the 2nd track"), Action::Nl(_)));

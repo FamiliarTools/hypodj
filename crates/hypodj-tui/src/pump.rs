@@ -183,7 +183,7 @@ fn truth(host: &str, port: u16, world_file: Option<&Path>) -> String {
         .unwrap_or_else(|| "null".into());
     let t0 = Instant::now();
     let conn = MpdConn::connect(host, port);
-    let (status, current, store, queue) = match conn {
+    let (status, current, store, queue, announcements) = match conn {
         Ok(mut c) => {
             let _ = c.set_read_timeout(Some(Duration::from_secs(10)));
             (
@@ -191,20 +191,22 @@ fn truth(host: &str, port: u16, world_file: Option<&Path>) -> String {
                 c.command("currentsong"),
                 c.command("store"),
                 c.command("playlistinfo"),
+                c.command("nl status"),
             )
         }
         Err(e) => {
             let err = || Err(MpdError::Io(e.to_string()));
-            (err(), err(), err(), err())
+            (err(), err(), err(), err(), err())
         }
     };
     format!(
-        "{{\"world\":{world},\"truth_ms\":{},\"status\":{},\"currentsong\":{},\"store\":{},\"playlistinfo\":{},\"daemon_connectivity\":{}}}",
+        "{{\"world\":{world},\"truth_ms\":{},\"status\":{},\"currentsong\":{},\"store\":{},\"playlistinfo\":{},\"announcements\":{},\"daemon_connectivity\":{}}}",
         t0.elapsed().as_millis(),
         pairs_json(&status),
         pairs_json(&current),
         pairs_json(&store),
         pairs_json(&queue),
+        pairs_json(&announcements),
         js("not exposed by any daemon verb"),
     )
 }
@@ -272,6 +274,7 @@ fn settle(workers: &worker::Workers, state: &mut TuiState) -> (bool, Duration) {
             apply_inbound(&workers.req_tx, state, msg);
             got = true;
         }
+        super::announce_tick(&workers.req_tx, state);
         request_art(&workers.art_tx, state);
         request_card_art(&workers.art_tx, state);
         // The grid records what it SHOWS while it draws, and nothing draws between
@@ -326,6 +329,7 @@ pub fn run(args: &[String]) -> Result<(), MpdError> {
     let mut state = TuiState::new();
     state.nl_translator = hypodj_client::nl::NlTranslatorPin::from_process_env().map_err(MpdError::Io)?;
     request_refresh(&workers.req_tx, &mut state);
+    let _ = workers.req_tx.send(worker::Req::AnnounceStatus);
     let mut dump = |n: usize, label: &str, state: &mut TuiState, extra: String| -> Result<(), MpdError> {
         let (settled, took) = settle(&workers, state);
         for (w, h) in SIZES {
@@ -387,6 +391,7 @@ pub fn run(args: &[String]) -> Result<(), MpdError> {
                     while let Ok(msg) = workers.inbound_rx.try_recv() {
                         apply_inbound(&workers.req_tx, &mut state, msg);
                     }
+                    super::announce_tick(&workers.req_tx, &mut state);
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 // The interactive loop's 5s safety refresh, which real time would

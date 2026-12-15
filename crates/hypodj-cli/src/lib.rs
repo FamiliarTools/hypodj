@@ -526,8 +526,8 @@ fn run(raw: Vec<String>) -> Result<(), MpdError> {
     // JSON, including a connection failure.
     let announced = match &action {
         Action::Nl(phrase) => Some(Request::Phrase(phrase.clone())),
-        Action::ClearConfirm => Some(Request::Line("plan announce trigger immediate action clear all origin djc".into())),
-        Action::RemoveConfirm => Some(Request::Phrase("remove this from the library".into())),
+        Action::Clear => Some(Request::Line("plan announce trigger immediate action clear all origin djc".into())),
+        Action::RemoveFromLibrary => Some(Request::Phrase("remove this from the library".into())),
         Action::Command(line) if line == "restore" => Some(Request::Phrase("restore the last removed song".into())),
         _ => None,
     };
@@ -556,7 +556,7 @@ fn run(raw: Vec<String>) -> Result<(), MpdError> {
             println!("{}", render::render_queue(&pairs));
         }
         Action::Command(line) => run_verb(&mut conn, &line)?,
-        Action::ClearConfirm | Action::RemoveConfirm | Action::Nl(_) => unreachable!("announced above"),
+        Action::Clear | Action::RemoveFromLibrary | Action::Nl(_) => unreachable!("announced above"),
         Action::FavoriteCurrent => favorite_current(&mut conn)?,
         Action::Unfavorite { previous } => unfavorite(&mut conn, previous)?,
         Action::ToggleMode(m) => {

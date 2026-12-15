@@ -1,6 +1,6 @@
-//! Pure NL handshake seams: request quoting/escaping, nl_echo split, token
-//! extraction, ACK-reason mapping, and plan_id -> "armed" rendering. All tested
-//! with canned strings; no network.
+//! Pure NL seams: request quoting/escaping, the answer of a read-side question,
+//! ACK-reason mapping, and plan_id -> "armed" rendering. All tested with canned
+//! strings; no network. Announcement records are read by `crate::announce`.
 
 use std::time::Duration;
 
@@ -51,48 +51,10 @@ pub fn quote_arg(value: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-/// Extract the token value (nl-<hex>) from the nl_token pair, if present.
-pub fn token_from_pairs(pairs: &[(String, String)]) -> Option<String> {
-    pairs.iter().find(|(k, _)| k == "nl_token").map(|(_, v)| v.clone())
-}
-
 /// Extract the immediate answer to a READ-side question (the daemon's
-/// `nl_answer` pair). A query has nothing to confirm, so it carries no token.
+/// `nl_answer` pair). A query changes nothing, so it is never announced.
 pub fn answer_from_pairs(pairs: &[(String, String)]) -> Option<String> {
     pairs.iter().find(|(k, _)| k == "nl_answer").map(|(_, v)| v.clone())
-}
-
-pub fn echo_from_pairs(pairs: &[(String, String)]) -> Option<String> {
-    pairs.iter().find(|(k, _)| k == "nl_echo").map(|(_, v)| v.clone())
-}
-
-/// The rendered parts of an nl_echo, split on " | ".
-#[derive(Debug, PartialEq, Eq)]
-pub struct EchoParts {
-    /// The trust footnote: "via rules" or "via local model".
-    pub trust: Option<String>,
-    /// Each numbered "[n] ..." clause on its own.
-    pub steps: Vec<String>,
-    /// A "NOTE:" clause (wake caveat) surfaced as a warning above the prompt.
-    pub note: Option<String>,
-}
-
-/// Split a pipe-joined nl_echo into trust line, numbered steps, and NOTE warning.
-pub fn split_echo(echo: &str) -> EchoParts {
-    let mut trust = None;
-    let mut steps = Vec::new();
-    let mut note = None;
-    for clause in echo.split(" | ") {
-        let c = clause.trim();
-        if c == "via rules" || c == "via local model" {
-            trust = Some(c.to_string());
-        } else if c.starts_with("NOTE:") {
-            note = Some(c.to_string());
-        } else if !c.is_empty() {
-            steps.push(c.to_string());
-        }
-    }
-    EchoParts { trust, steps, note }
 }
 
 /// Extract the `result` pair (the REAL execute-time outcome of a `plan add`'s
@@ -101,24 +63,6 @@ pub fn split_echo(echo: &str) -> EchoParts {
 /// it reports what ACTUALLY happened, not the plan-asked count.
 pub fn result_line_from_pairs(pairs: &[(String, String)]) -> Option<String> {
     pairs.iter().find(|(k, _)| k == "result").map(|(_, v)| v.clone())
-}
-
-/// The human lines for an `nl confirm` response: one per plan, its REAL `result`
-/// when the daemon ran it inline (the `result` pair follows its `plan_id`), else the
-/// plan-time [`armed_line`] for a deferred plan that has not run yet.
-pub fn confirm_lines(pairs: &[(String, String)]) -> Vec<String> {
-    let mut out = Vec::new();
-    for (k, v) in pairs {
-        match k.as_str() {
-            "plan_id" => out.push(armed_line(v)),
-            "result" => match out.last_mut() {
-                Some(last) => *last = v.clone(),
-                None => out.push(v.clone()),
-            },
-            _ => {}
-        }
-    }
-    out
 }
 
 /// Map a plan_id value to a short human "armed" line (never a raw "plan_id: 3").
@@ -269,21 +213,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn confirm_lines_prefer_the_real_outcome_per_plan() {
-        let p = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
-        assert_eq!(
-            confirm_lines(&p(&[("plan_id", "3"), ("result", "added 0 - no matches for \"x\"")])),
-            vec!["added 0 - no matches for \"x\"".to_string()]
-        );
-        // A deferred plan has no result: it reads as armed.
-        assert_eq!(
-            confirm_lines(&p(&[("plan_id", "4"), ("plan_id", "5"), ("result", "played y")])),
-            vec!["armed (plan 4)".to_string(), "played y".to_string()]
-        );
-        assert!(confirm_lines(&[]).is_empty());
-    }
-
-    #[test]
     fn nl_request_escapes_backslash_then_quote() {
         // A phrase with an embedded quote and backslash.
         // input:  a\b"c   -> escape \ first (a\\b"c), then " (a\\b\"c)
@@ -328,35 +257,6 @@ mod tests {
     #[test]
     fn nl_request_plain() {
         assert_eq!(nl_request("stop after this album"), "nl \"stop after this album\"");
-    }
-
-    #[test]
-    fn token_parse() {
-        let pairs = vec![
-            ("nl_echo".to_string(), "via rules | [1] fade out".to_string()),
-            ("nl_token".to_string(), "nl-1a2b3c".to_string()),
-        ];
-        assert_eq!(token_from_pairs(&pairs), Some("nl-1a2b3c".to_string()));
-    }
-
-    #[test]
-    fn echo_split_trust_steps_note() {
-        let echo = "via rules | [1] fade out over 10s | [2] stop after this track | NOTE: this appends tracks and fades in";
-        let parts = split_echo(echo);
-        assert_eq!(parts.trust, Some("via rules".to_string()));
-        assert_eq!(
-            parts.steps,
-            vec!["[1] fade out over 10s".to_string(), "[2] stop after this track".to_string()]
-        );
-        assert_eq!(parts.note, Some("NOTE: this appends tracks and fades in".to_string()));
-    }
-
-    #[test]
-    fn echo_split_local_model_no_note() {
-        let parts = split_echo("via local model | [1] wake at 07:00");
-        assert_eq!(parts.trust, Some("via local model".to_string()));
-        assert_eq!(parts.steps, vec!["[1] wake at 07:00".to_string()]);
-        assert_eq!(parts.note, None);
     }
 
     #[test]

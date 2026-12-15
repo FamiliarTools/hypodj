@@ -58,10 +58,14 @@ pub struct App {
     search_entry: gtk::SearchEntry,
     // State the folds need.
     art_file: RefCell<Option<String>>,
-    /// The plan dialog on screen, if any. The worker keeps ONE plan pending and
-    /// cancels the one a newer plan supersedes, so the older dialog is closed here
-    /// rather than left answering for a token that is already gone.
-    plan_dialog: RefCell<Option<adw::AlertDialog>>,
+    /// The announcement row (design section 8): every announcement, newest first,
+    /// with its countdown, Cancel and Go now, then its terminal line. The state is
+    /// the shared `hypodj_app::announce::Strip`; this only draws it.
+    strip: RefCell<hypodj_app::announce::Strip>,
+    ann_list: gtk::ListBox,
+    /// The rows drawn now, by id and whether live, so a tick only retitles them and
+    /// a hovered button is not rebuilt under the pointer.
+    ann_drawn: RefCell<Vec<(String, bool, adw::ActionRow)>>,
     cover_avg: Cell<Option<[u8; 3]>>,
     /// The music server is down: only rows the mirror holds stay active.
     down: Cell<bool>,
@@ -91,9 +95,18 @@ pub fn activate(app: &adw::Application) {
 
 fn open_player(app: &adw::Application, host: String, port: u16) {
     let (out_tx, out_rx) = async_channel::unbounded::<Msg>();
-    let handles = worker::spawn(host, port, out_tx);
+    let handles = worker::spawn(host, port, "djg", out_tx);
 
     let ui = Rc::new(build(app, handles.cmd));
+    {
+        // The countdown ticks on this app's own clock; while something counts down
+        // the row also re-reads where it stands once a second.
+        let ui = ui.clone();
+        glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+            ui.announce_tick();
+            glib::ControlFlow::Continue
+        });
+    }
     ui.restyle();
     {
         let ui = ui.clone();
@@ -422,7 +435,16 @@ fn build(app: &adw::Application, tx: Sender<Req>) -> App {
         let reply = reply.clone();
         reply_close.connect_clicked(move |_| reply.set_reveal_child(false));
     }
+    // The announcement row: what HypoDJ is about to do, and the no.
+    let ann_list = boxed_list();
+    ann_list.set_selection_mode(gtk::SelectionMode::None);
+    ann_list.set_margin_start(12);
+    ann_list.set_margin_end(12);
+    ann_list.set_margin_top(12);
+    ann_list.set_visible(false);
+    ann_list.update_property(&[gtk::accessible::Property::Label("Announced")]);
     let bottom = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    bottom.append(&ann_list);
     bottom.append(&reply);
     bottom.append(&ask_bar);
     bottom.append(&switcher_bar);
@@ -562,7 +584,9 @@ fn build(app: &adw::Application, tx: Sender<Req>) -> App {
         search_status,
         search_entry,
         art_file: RefCell::new(None),
-        plan_dialog: RefCell::new(None),
+        strip: RefCell::new(hypodj_app::announce::Strip::default()),
+        ann_list,
+        ann_drawn: RefCell::new(Vec::new()),
         cover_avg: Cell::new(None),
         down: Cell::new(false),
         gated: RefCell::new(Vec::new()),
@@ -757,44 +781,80 @@ impl App {
                 self.restyle();
             }
             Msg::Say(text) => self.say(&text),
-            Msg::Confirm { token, steps, note } => {
-                let mut body = steps.join("\n");
-                if let Some(n) = note {
-                    body.push_str("\n\n");
-                    body.push_str(&n);
+            Msg::Announced { recs, own } => {
+                let acted = recs.iter().any(|a| a.too_late());
+                self.strip.borrow_mut().absorb(recs, own, false, std::time::Instant::now());
+                self.draw_announcements();
+                if acted {
+                    self.send(Req::Refresh);
                 }
-                let d = adw::AlertDialog::new(Some("Do this?"), Some(&body));
-                d.add_responses(&[("cancel", "Cancel"), ("confirm", "Do It")]);
-                d.set_response_appearance("confirm", adw::ResponseAppearance::Suggested);
-                d.set_default_response(Some("confirm"));
-                d.set_close_response("cancel");
-                let tx = self.tx.clone();
-                d.connect_response(None, move |_, resp| {
-                    let _ = tx.send(if resp == "confirm" {
-                        Req::Confirm(token.clone())
-                    } else {
-                        Req::Cancel(token.clone())
-                    });
-                });
-                if let Some(old) = self.plan_dialog.replace(Some(d.clone())) {
-                    old.force_close();
-                }
-                d.present(Some(&self.window));
             }
-            Msg::ConfirmCommand { command, question } => {
-                let d = adw::AlertDialog::new(Some(&question), None);
-                d.add_responses(&[("cancel", "Cancel"), ("go", "Clear")]);
-                d.set_response_appearance("go", adw::ResponseAppearance::Destructive);
-                d.set_close_response("cancel");
-                let tx = self.tx.clone();
-                d.connect_response(Some("go"), move |_, _| {
-                    let _ = tx.send(Req::Command(command.clone()));
-                });
-                d.present(Some(&self.window));
+            Msg::AnnounceSync(recs) => {
+                self.strip.borrow_mut().absorb(recs, false, true, std::time::Instant::now());
+                self.draw_announcements();
             }
             Msg::ShowPlaying => self.stack.set_visible_child_name("playing"),
             Msg::Feedback { daemon, journal } => crate::support::open_feedback(self, daemon, journal),
         }
+    }
+
+    /// The row's clock: retitle the countdowns, let settled lines go, and re-read
+    /// `nl status` once a second while something counts down.
+    fn announce_tick(&self) {
+        if self.strip.borrow_mut().tick(std::time::Instant::now()) {
+            self.send(Req::AnnounceStatus);
+        }
+        self.draw_announcements();
+    }
+
+    /// Draw the announcement row. Rows are rebuilt only when the set or a live
+    /// state changes; otherwise each title is set in place.
+    fn draw_announcements(&self) {
+        let rows = self.strip.borrow().rows(std::time::Instant::now());
+        let same = {
+            let drawn = self.ann_drawn.borrow();
+            drawn.len() == rows.len() && drawn.iter().zip(&rows).all(|((id, live, _), r)| *id == r.id && *live == r.live)
+        };
+        if same {
+            for ((_, _, w), r) in self.ann_drawn.borrow().iter().zip(&rows) {
+                w.set_title(&glib::markup_escape_text(&r.line));
+            }
+            self.ann_list.set_visible(!rows.is_empty());
+            return;
+        }
+        clear(&self.ann_list);
+        let mut drawn = Vec::new();
+        for r in &rows {
+            let row = adw::ActionRow::builder()
+                .title(glib::markup_escape_text(&r.line).as_str())
+                .title_lines(2)
+                .build();
+            if !r.detail.is_empty() {
+                row.set_subtitle(&glib::markup_escape_text(&r.detail.join("\n")));
+            }
+            if r.live {
+                row.add_css_class("ember");
+                let cancel = gtk::Button::with_label("Cancel");
+                cancel.set_valign(gtk::Align::Center);
+                let go = gtk::Button::with_label("Go now");
+                go.set_valign(gtk::Align::Center);
+                go.add_css_class("flat");
+                for (b, mk) in [(&cancel, Req::CancelAnnouncement as fn(String) -> Req), (&go, Req::Go as fn(String) -> Req)] {
+                    let (tx, id) = (self.tx.clone(), r.id.clone());
+                    b.connect_clicked(move |_| {
+                        let _ = tx.send(mk(id.clone()));
+                    });
+                }
+                row.add_suffix(&go);
+                row.add_suffix(&cancel);
+            } else {
+                row.add_css_class("dim-label");
+            }
+            self.ann_list.append(&row);
+            drawn.push((r.id.clone(), r.live, row));
+        }
+        self.ann_list.set_visible(!rows.is_empty());
+        *self.ann_drawn.borrow_mut() = drawn;
     }
 
     fn now_playing(&self, now: &NowPlaying, queue: &[QueueItem]) {
@@ -1030,7 +1090,7 @@ fn average(t: &gdk::Texture) -> [u8; 3] {
 
 /// Headless proof hook: with `DJG_SCREENSHOT=<png>` the app shows `DJG_PAGE`
 /// (`playing` / `albums` / `search` / `album`), optionally runs `DJG_SEARCH` or
-/// `DJG_ASK`, renders the window to the PNG after a settle delay and quits. It
+/// `DJG_ASK` (and answers what it announced with `DJG_ANSWER`), renders the window to the PNG after a settle delay and quits. It
 /// draws through the window's own renderer, so it needs a display but never reads
 /// the screen.
 fn screenshot_hook(ui: &Rc<App>) {
@@ -1070,6 +1130,22 @@ fn screenshot_hook(ui: &Rc<App>) {
         });
     }
     let settle = std::env::var("DJG_SETTLE").ok().and_then(|v| v.parse().ok()).unwrap_or(6u32);
+    // `DJG_ANSWER=cancel|go`: answer the newest live announcement the way its
+    // Cancel or Go now button does, `DJG_ANSWER_AT` seconds in (default 2), so a
+    // headless run can show the row and then its terminal line.
+    if let Ok(answer) = std::env::var("DJG_ANSWER") {
+        let at = std::env::var("DJG_ANSWER_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(2u32);
+        let ui2 = ui.clone();
+        glib::timeout_add_seconds_local_once(at, move || {
+            let id = ui2.strip.borrow().newest_live();
+            match (answer.as_str(), id) {
+                ("cancel", Some(id)) => ui2.send(Req::CancelAnnouncement(id)),
+                ("go", Some(id)) => ui2.send(Req::Go(id)),
+                (_, None) => eprintln!("djg: DJG_ANSWER: nothing announced to answer"),
+                (other, _) => eprintln!("djg: DJG_ANSWER: {other:?} is not cancel or go"),
+            }
+        });
+    }
     if page == "album" {
         let ui2 = ui.clone();
         glib::timeout_add_seconds_local_once(settle.saturating_sub(4).max(2), move || {

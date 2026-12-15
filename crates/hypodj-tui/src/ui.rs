@@ -72,16 +72,16 @@ pub(crate) fn regions(area: Rect, state: &TuiState) -> Regions {
 
 /// Draw the Deck: the now-playing instrument (a strip, or a rail on a wide terminal),
 /// the view line, ONE body view, and the bottom line. Info, help, heard, the journal,
-/// the row menu and the confirm all open in the BODY, so the title, the transport and
-/// the next song stay in sight while the listener digs.
+/// and the row menu all open in the BODY, so the title, the transport and the next
+/// song stay in sight while the listener digs. While anything is announced, the
+/// announcement strip takes the bottom rows of the body (design section 8).
 pub fn render(f: &mut Frame, state: &TuiState) {
     // An overlay holds back every image under it (see `SixelScreen`), so whether one
     // is drawn is decided once, here, before any image is placed.
     let overlay_drawn = state.menu.is_some()
         || state.help_open
         || state.heard_open
-        || state.card.is_some()
-        || (state.mode == Mode::Confirm && state.screen != Screen::Dj);
+        || state.card.is_some();
     state.sixel_covered.set(overlay_drawn);
     state.caret.set(None);
     state.sixel_frame.borrow_mut().clear();
@@ -92,7 +92,17 @@ pub fn render(f: &mut Frame, state: &TuiState) {
         render_strip(f, r.deck, state);
     }
     render_tabs(f, r.views, state.screen, state.now.server.as_deref());
-    let body = r.body;
+    // The announcement strip sits under the view, never over it: the view gives up
+    // the rows the strip needs (and always keeps a few), so the DJ ask line and the
+    // queue cursor stay in sight while something counts down.
+    let strip = announcement_lines(state, r.body.width as usize);
+    let strip_h = if strip.is_empty() { 0 } else { (strip.len() as u16 + 1).min(r.body.height.saturating_sub(3)) };
+    let (body, strip_area) = if strip_h > 1 {
+        let v = Layout::vertical([Constraint::Min(1), Constraint::Length(strip_h)]).split(r.body);
+        (v[0], Some(v[1]))
+    } else {
+        (r.body, None)
+    };
     match state.screen {
         Screen::Queue => render_queue(f, body, state),
         Screen::Find => render_find(f, body, state),
@@ -125,10 +135,10 @@ pub fn render(f: &mut Frame, state: &TuiState) {
         f.render_widget(Clear, status_area);
     }
     render_command(f, status_area, state);
-    // Confirm is a small popup in the body so the bottom bar never grows. On the DJ
-    // screen the confirm is INLINE in the chat scrollback (pushed by enter_confirm).
-    if state.mode == Mode::Confirm && state.screen != Screen::Dj {
-        render_confirm_popup(f, body, state);
+    if let Some(area) = strip_area {
+        let block = Block::default().borders(Borders::TOP).title("announced");
+        f.render_widget(Clear, area);
+        f.render_widget(Paragraph::new(strip).block(block), area);
     }
     // The drawers share the body: heard / journal, then the info card, then the row
     // menu, then help, in the order their keys are intercepted in `key_normal`.
@@ -148,7 +158,7 @@ pub fn render(f: &mut Frame, state: &TuiState) {
 
 /// The geometry every overlay here shares: a popup sized to its CONTENT (plus the
 /// border ring and a one-column side pad), clamped inside `region` and centered in it.
-/// Extracted so the help, confirm and menu popups cannot drift into three subtly
+/// Extracted so the help, card and menu popups cannot drift into three subtly
 /// different boxes - and so a short terminal clamps them all the same way.
 fn centered_popup(region: Rect, lines: &[Line]) -> Rect {
     let content_h = lines.len() as u16 + 2;
@@ -3084,26 +3094,33 @@ mod tests {
     }
 
     #[test]
-    fn render_smoke_command_and_confirm() {
+    fn render_command_line_and_the_announcement_strip() {
         let mut s = TuiState::new();
         // Command mode: the prompt is drawn (viz yields).
         s.mode = Mode::Command;
         s.input = "pause".into();
         let cmd = render_to_lines(&s).join("\n");
         assert!(cmd.contains("> pause"), "command prompt on the bar:\n{cmd}");
-        // Confirm mode: the popup carries the prompt (bottom bar blank).
+        // A live announcement: the strip carries the sentence, the countdown and
+        // the keys; nothing asks y/N any more.
         let mut s2 = TuiState::new();
-        s2.mode = Mode::Confirm;
-        s2.pending = Some(crate::state::Pending {
-            command: Some("clear".into()),
-            token: None,
-            steps: vec!["clear the whole queue".into()],
-            note: None,
-            trust: None,
-        });
+        s2.absorb_announcements(
+            vec![hypodj_client::announce::Announcement {
+                id: "nl-a1".into(),
+                state: "announced".into(),
+                kind: "queue".into(),
+                say: "clear the whole queue".into(),
+                at: "2026-12-15T21:04:13Z".into(),
+                in_secs: 5,
+                ..Default::default()
+            }],
+            true,
+            false,
+        );
         let conf = render_to_lines(&s2).join("\n");
-        assert!(conf.contains("confirm? [y/N]"), "confirm popup shown:\n{conf}");
-        assert!(conf.contains("clear the whole queue"), "popup shows the step:\n{conf}");
+        assert!(conf.contains("clear the whole queue, in 5 s, at "), "strip shown:\n{conf}");
+        assert!(conf.contains("esc: no"), "the no is named:\n{conf}");
+        assert!(!conf.contains("[y/N]"), "no confirm prompt:\n{conf}");
     }
 
     #[test]
@@ -3189,37 +3206,6 @@ mod tests {
         for row in 0..21 {
             assert_eq!(a[row], b[row], "row {row} moved when the banner grew");
         }
-    }
-
-    #[test]
-    fn a_long_mixed_confirm_wraps_and_keeps_both_states() {
-        use hypodj_client::spoken::from_confirm;
-        let pairs = vec![
-            ("plan_id".into(), "1".into()),
-            (
-                "result".into(),
-                "added 5 tracks and then a long clause that cannot fit on one sixty column row".into(),
-            ),
-            ("plan_id".into(), "2".into()),
-        ];
-        let reply = from_confirm(&pairs);
-        let mut s = TuiState::new();
-        s.truecolor = true;
-        s.set_reply(reply);
-        let rows = render_to_lines(&s);
-        let flat = rows.join("\n");
-        assert!(flat.contains("added 5 tracks"), "{flat}");
-        assert!(flat.contains("armed (plan 2)"), "{flat}");
-        let head = rows.iter().position(|r| r.contains("added 5 tracks")).unwrap();
-        let tail = rows.iter().position(|r| r.contains("armed (plan 2)")).unwrap();
-        assert!(tail > head, "the second plan wraps onto a later row:\n{rows:#?}");
-        let live = style_of_text(&s, 60, 24, "added 5 tracks");
-        let armed = style_of_text(&s, 60, 24, "armed (plan 2)");
-        assert!(live.add_modifier.contains(ratatui::style::Modifier::BOLD));
-        assert_eq!(
-            armed.fg,
-            Some(hypodj_style::ratatui::ember_color(s.term_bg, true))
-        );
     }
 
     #[test]
@@ -3755,46 +3741,9 @@ mod tests {
     }
 
     #[test]
-    fn a_canned_plan_renders_echo_note_and_armed_through_the_real_ui() {
-        use hypodj_client::nl::split_echo;
-        use hypodj_client::spoken::plan_echo;
-        use hypodj_style::State;
-        use ratatui::style::Modifier;
-        let parts = split_echo("via rules | [1] fade out | NOTE: a wake also needs a play");
-        let spoken = plan_echo(&parts);
+    fn a_stopped_deck_still_shows_the_wake_hold_in_ember() {
         let mut s = TuiState::new();
-        s.screen = crate::state::Screen::Dj;
         s.truecolor = true;
-        s.enter_confirm(crate::state::Pending {
-            trust: parts.trust,
-            steps: parts.steps,
-            note: parts.note,
-            ..Default::default()
-        });
-        let flat = render_to_lines_sized(&s, 100, 40).join("\n");
-        for item in &spoken {
-            for line in &item.lines {
-                assert!(flat.contains(line), "missing {line}:\n{flat}");
-                let style = style_of_text(&s, 100, 40, line);
-                if item.state == State::Echo {
-                    assert!(style.add_modifier.contains(Modifier::DIM), "{line}");
-                    assert!(style.add_modifier.contains(Modifier::UNDERLINED), "{line}");
-                }
-                if item.state == State::Note {
-                    assert!(style.add_modifier.contains(Modifier::DIM), "{line}");
-                    assert!(!style.add_modifier.contains(Modifier::UNDERLINED), "{line}");
-                }
-            }
-        }
-        // Off the DJ screen the same arm result is the status-bar banner, in ember.
-        let armed = hypodj_client::spoken::from_reply(&[("plan_id".into(), "4".into())], None);
-        s.screen = crate::state::Screen::Queue;
-        s.mode = crate::state::Mode::Normal;
-        s.set_reply(armed.clone().into());
-        let bar = style_of_text(&s, 80, 24, &armed.text());
-        assert_eq!(bar.fg, Some(hypodj_style::ratatui::ember_color(s.term_bg, true)));
-        // A stopped deck still shows the wake/sleep hold, and it is ember too.
-        s.clear_status();
         s.now.state = Some("stop".into());
         s.now.armed.sleep_remaining = Some(720);
         let hud = style_of_text(&s, 100, 40, "sleep in 12m");
@@ -3802,55 +3751,22 @@ mod tests {
     }
 
     #[test]
-    fn render_dj_confirm_prompt_is_differentiated() {
-        // A confirm on the DJ screen pushes "confirm? [y/N]" into the chat; it must
-        // render DIFFERENTIATED (bold + the theme accent), not as plain chat, so it
-        // reads as an interactive prompt.
+    fn render_dj_go_and_result_lines_visible() {
+        // A go and the act's result fold into the DJ chat; both must be visible.
         let mut s = TuiState::new();
         s.screen = crate::state::Screen::Dj;
-        s.enter_confirm(crate::state::Pending {
-            command: Some("plan add x".into()),
-            token: None,
-            steps: vec!["add 5 calmer tracks".into()],
-            note: None,
-            trust: None,
-        });
-        assert!(
-            s.dj_log.iter().any(|l| l.contains(hypodj_client::spoken::CONFIRM_LINE)),
-            "prompt pushed to chat"
-        );
-        // Echo: quiet ink, underlined. No second colour.
-        use ratatui::style::Modifier;
-        let style = style_of_text(&s, 80, 30, hypodj_client::spoken::CONFIRM_LINE);
-        assert!(style.add_modifier.contains(Modifier::UNDERLINED), "echo is underlined");
-        assert!(style.add_modifier.contains(Modifier::DIM), "echo is quiet");
-        assert_eq!(style.fg, Some(ratatui::style::Color::Reset), "echo does not paint a colour");
-        // The caret stays alive during the confirm (the pane must not read as dead).
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
-        terminal.draw(|f| super::render(f, &s)).unwrap();
-        assert!(terminal.get_cursor_position().is_ok());
-    }
-
-    #[test]
-    fn render_dj_armed_line_visible_after_y() {
-        // The command-arm banner ("armed: ...") folds into the DJ chat (main.rs routes
-        // a Screen::Dj Banner to push_dj_log); it must be visible in the pane.
-        let mut s = TuiState::new();
-        s.screen = crate::state::Screen::Dj;
-        s.push_dj_log("> y".into());
-        s.push_dj_log("armed: add 5 calmer tracks".into());
+        s.push_dj_log("> go now".into());
+        s.push_dj_log("added 5 tracks".into());
         let out = render_to_lines_sized(&s, 80, 30).join("\n");
-        assert!(out.contains("> y"), "choice echo visible:\n{out}");
-        assert!(out.contains("armed: add 5 calmer tracks"), "armed line visible:\n{out}");
+        assert!(out.contains("> go now"), "go echo visible:\n{out}");
+        assert!(out.contains("added 5 tracks"), "result line visible:\n{out}");
     }
 
     #[test]
-    fn render_dj_cancelled_line_visible_after_n() {
+    fn render_dj_cancelled_line_visible_after_no() {
         let mut s = TuiState::new();
         s.screen = crate::state::Screen::Dj;
-        s.push_dj_log("> n".into());
+        s.push_dj_log("> no".into());
         s.push_dj_log("cancelled".into());
         let out = render_to_lines_sized(&s, 80, 30).join("\n");
         assert!(out.contains("cancelled"), "cancelled line visible:\n{out}");
@@ -4556,7 +4472,7 @@ fn render_dj(f: &mut Frame, area: Rect, state: &TuiState) {
     f.render_widget(Paragraph::new(phase_line), phase_row);
 
     // The ambient "btw, DJ knows" hint row (present only when a hint exists). Plain
-    // DIM - it must not compete with the confirm accent or the ask> caret; it is the
+    // DIM - it must not compete with the announcement accent or the ask> caret; it is the
     // quietest, out-of-the-way voice, just above where the user is about to type.
     if let (Some(row), Some(hint)) = (hint_row, state.now.hint.as_ref()) {
         let line = Line::from(Span::styled(
@@ -4572,9 +4488,7 @@ fn render_dj(f: &mut Frame, area: Rect, state: &TuiState) {
         Span::raw(state.dj_input.clone()),
     ]);
     f.render_widget(Paragraph::new(input_line), input_row);
-    // Keep the caret alive during the y/N confirm too (not just Normal): during
-    // Mode::Confirm the pane must not read as dead while it waits for the keypress.
-    if state.screen == Screen::Dj && matches!(state.mode, Mode::Normal | Mode::Confirm) {
+    if state.screen == Screen::Dj && state.mode == Mode::Normal {
         let caret_x = input_row.x + 5 + text_cells(&state.dj_input) as u16;
         let at = (caret_x.min(input_row.x + input_row.width.saturating_sub(1)), input_row.y);
         state.caret.set(Some(at));
@@ -4582,9 +4496,6 @@ fn render_dj(f: &mut Frame, area: Rect, state: &TuiState) {
     }
 }
 
-/// Whether a DJ scrollback line is an interactive-prompt line that should render
-/// DIFFERENTIATED (the `confirm? [y/N]` prompt and the y/n choice echo), so the
-/// confirm reads as a live prompt rather than plain chat. Pure - unit-tested.
 /// Whether to use unicode block glyphs for the ambient wave. Kept as a const so a
 /// terminal without good unicode can flip to the ASCII fallback ramp at build time.
 const USE_BLOCK_GLYPHS: bool = true;
@@ -4690,8 +4601,7 @@ fn level_wave_row(width: usize, t_secs: f64, seed: u64, a: f32, playing: bool) -
 }
 
 /// The thin, borderless bottom bar: the command/search prompt while typing, a status
-/// banner when one is set, else the dim ambient wave when truly idle. Confirm renders
-/// its own popup (see [`render_confirm_popup`]), so the bar stays blank there.
+/// banner when one is set, else the dim ambient wave when truly idle.
 fn render_command(f: &mut Frame, area: ratatui::layout::Rect, state: &TuiState) {
     // Caret only in Command/Search mode. The row is borderless now, so the caret
     // math drops the old +1 border offsets: prompt_len = 2 for "> ", 1 for "/";
@@ -4719,8 +4629,6 @@ fn render_command(f: &mut Frame, area: ratatui::layout::Rect, state: &TuiState) 
             }
             Line::from(spans)
         }
-        // Confirm's detail lives in the popup; keep the bar blank so it never grows.
-        Mode::Confirm => Line::from(""),
         Mode::Normal => match &state.status_msg {
             // WRAPPED to the rows this area actually has (one, or two when the caller
             // lent it the blank breathing row), with any remaining truncation marked in
@@ -4872,26 +4780,36 @@ fn render_command(f: &mut Frame, area: ratatui::layout::Rect, state: &TuiState) 
     f.render_widget(Paragraph::new(line), area);
 }
 
-/// The confirm surface: a small centered, bordered popup over the list/now region
-/// (trust footnote / steps / note + the `confirm? [y/N]` prompt). A popup instead of
-/// growing the thin bottom bar, so toggling into Confirm never jumps the layout.
-fn render_confirm_popup(f: &mut Frame, region: Rect, state: &TuiState) {
-    let mut lines: Vec<Line> = Vec::new();
-    if let Some(p) = &state.pending {
-        for spoken in p.utterances() {
-            lines.extend(hypodj_style::ratatui::render(
-                &spoken,
-                state.term_bg,
-                state.truecolor,
-            ));
+/// The announcement strip's lines (design section 8), newest first: each
+/// announcement's one line from the shared formatter (the sentence and a live
+/// countdown, or the terminal line once settled), the newest live one's steps where
+/// there is more than one, and the keys that answer it. Empty when nothing is
+/// shown. Formats nothing itself: every word comes from `hypodj_client::announce`.
+fn announcement_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> {
+    let items = state.board.items();
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let now = state.board_now;
+    let live = Style::default().fg(hypodj_style::ratatui::ember_color(state.term_bg, state.truecolor)).bold();
+    let newest = state.board.newest_live().map(|s| s.a.id.clone());
+    let mut out: Vec<Line<'static>> = Vec::new();
+    for s in items.iter().take(3) {
+        let style = if s.a.is_live() { live } else { Style::default().quiet() };
+        out.push(Line::from(Span::styled(ellipsize_cells(&s.line(now), width), style)));
+        if newest.as_deref() == Some(s.a.id.as_str()) || !s.a.is_live() {
+            for d in s.detail().into_iter().take(3) {
+                out.push(Line::from(Span::styled(ellipsize_cells(&format!("  {d}"), width), Style::default().quiet())));
+            }
         }
     }
-
-    // Size the popup to the content, clamped inside the region (with borders).
-    let popup = centered_popup(region, &lines);
-    let block = Block::default().borders(Borders::ALL).title("Confirm");
-    f.render_widget(Clear, popup);
-    f.render_widget(Paragraph::new(lines).block(block), popup);
+    if items.len() > 3 {
+        out.push(Line::from(Span::styled(format!("  and {} more", items.len() - 3), Style::default().quiet())));
+    }
+    if newest.is_some() {
+        out.push(Line::from(Span::styled("  esc: no   enter: go now".to_string(), Style::default().quiet())));
+    }
+    out
 }
 
 /// The Find (library query) screen: a borderless query line above a bordered

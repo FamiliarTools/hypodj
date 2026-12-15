@@ -1,7 +1,8 @@
-//! hypodj-client - the single blocking MPD-protocol client shared by the hjq CLI
-//! and the hypodj-tui jukebox. ONE persistent socket per session (the daemon
-//! stamps a per-connection owner_key, so `nl confirm`/`nl cancel` only work on the
-//! SAME socket that ran the translate). Model-free: std::net + thiserror only.
+//! hypodj-client - the single blocking MPD-protocol client shared by djc, dj-gui,
+//! djg, djq and dj-mcp. ONE persistent socket per session: the daemon counts a
+//! `nl go` only from the connection that announced or from a declared listening
+//! surface, so a client goes on the same socket it announced or declared on.
+//! Model-free: std::net + thiserror only.
 
 pub mod announce;
 pub mod art;

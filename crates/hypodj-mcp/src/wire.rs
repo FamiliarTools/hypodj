@@ -9,9 +9,9 @@
 //!   the daemon going away and coming back - a `nixos-rebuild switch` restarts it.
 //!   The socket is therefore opened on first use and dropped on any transport
 //!   error, so the next call reconnects.
-//! - **A 30s read timeout, not the interactive 5s.** `plan add` with an immediate
-//!   action runs the action INLINE in the daemon before answering (a Subsonic fetch
-//!   plus an mpv load for a `playnow`), which routinely outlives 5s. A spurious
+//! - **A 30s read timeout, not the interactive 5s.** `plan announce` validates
+//!   its plan against the daemon's current state before answering and `undo` runs
+//!   inline, and either can outlive 5s on a busy daemon. A spurious
 //!   timeout is worse than waiting: `MpdConn::command` returns WITHOUT draining the
 //!   response frame, so the socket is desynchronised and the action may well have
 //!   happened anyway.
@@ -85,6 +85,12 @@ impl Dj {
             // just keeps the 5s default, and failing the whole call over that would
             // be worse than the risk it guards.
             let _ = c.set_read_timeout(Some(NON_INTERACTIVE_TIMEOUT));
+            // Declare what this connection is (announce-then-act section 5), so the
+            // daemon's records and journal name it. It grants nothing: dj-mcp is
+            // not a listening surface and sends no go. An older daemon that does
+            // not know the verb answers ACK, which changes nothing here.
+            let mut c = c;
+            let _ = c.command("hypodj_client dj-mcp");
             self.conn = Some(c);
         }
         Ok(self.conn.as_mut().expect("just connected"))

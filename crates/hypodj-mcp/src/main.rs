@@ -2,16 +2,18 @@
 //!
 //! A stdio MCP server. It speaks JSON-RPC on stdin/stdout to one client (harn) and
 //! the MPD text protocol to one daemon (hypodj), and it is the ONLY thing an agent
-//! persona is given: fourteen tools, six of which only look.
+//! persona is given: nineteen tools, nine of which only look.
 //!
 //! The claim it is built to make true is narrow and worth stating exactly. This is
 //! NOT a security boundary - the MPD socket has no authentication, `password` is not
 //! a verb, and any local process can already do everything here with `nc`. What the
 //! surface buys is that every effect the AGENT causes is (a) attributable, because
-//! its only write channel is `plan add ... origin mcp:<sess>`, (b) described by
-//! hypodj's own words rather than by the model's claim, because `did` is read back
-//! out of the daemon's journal, and (c) retractable, because everything it can reach
-//! is a `plan::Action` and every Action is journaled. Anything that cannot be
+//! its only write channel is `plan announce ... origin mcp:<sess>`, (b) announced
+//! before it acts, so the human sees it coming and can say no during the countdown
+//! (an MCP write has no way to skip the wait), and described by hypodj's own words
+//! (the announcement and its result) rather than by the model's claim, and (c)
+//! retractable, because everything it can reach is a `plan::Action` and every
+//! Action is journaled. Anything that cannot be
 //! retracted is not exposed at all - absence, not permission. The twelve direct
 //! Navidrome writes (star, rating, playlist, station) are reachable only from wire
 //! verbs, so no tool here can reach them.
@@ -213,7 +215,7 @@ mod tests {
         // The notification is answered with silence, not with an empty result.
         assert!(serve(&mut dj, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
         let list = serve(&mut dj, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().map(|a| a.len()), Some(17));
+        assert_eq!(list["result"]["tools"].as_array().map(|a| a.len()), Some(19));
     }
 
     #[test]

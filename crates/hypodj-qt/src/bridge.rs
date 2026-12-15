@@ -47,20 +47,15 @@ pub mod qobject {
         /// The egress page as JSON (hypodj_app::egress::Page::to_json): every word
         /// is hypodj-setup's. Empty until `egressOpen`.
         #[qproperty(QString, egress)]
+        /// The announcement row as JSON, newest first: `[{id, line, detail, live,
+        /// newest}]` (hypodj_app::announce, every word the shared formatter's).
+        #[qproperty(QString, announcements)]
         /// The person said they support (honour system).
         #[qproperty(bool, supporter)]
         /// The one unasked mention is on screen.
         #[qproperty(bool, mention)]
         type Backend = super::BackendRust;
 
-        /// A plan echoed and waiting: QML asks, then calls `confirm` or `cancel`.
-        #[qsignal]
-        #[cxx_name = "confirmPlan"]
-        fn confirm_plan(self: Pin<&mut Backend>, token: QString, body: QString);
-        /// A destructive verb the router gates behind a yes/no (`clear`).
-        #[qsignal]
-        #[cxx_name = "confirmCommand"]
-        fn confirm_command(self: Pin<&mut Backend>, command: QString, question: QString);
         #[qsignal]
         #[cxx_name = "showPlaying"]
         fn show_playing(self: Pin<&mut Backend>);
@@ -108,10 +103,19 @@ pub mod qobject {
         /// The ask entry, routed exactly like `djc`.
         #[qinvokable]
         fn ask(self: &Backend, text: &QString);
+        /// Say no to an announcement (its Cancel button).
         #[qinvokable]
-        fn confirm(self: &Backend, token: &QString);
+        #[cxx_name = "announceCancel"]
+        fn announce_cancel(self: &Backend, id: &QString);
+        /// Act on an announcement now (its Go now button).
         #[qinvokable]
-        fn cancel(self: &Backend, token: &QString);
+        #[cxx_name = "announceGo"]
+        fn announce_go(self: &Backend, id: &QString);
+        /// The row's clock (QML's timer): retitle the countdowns, let settled lines
+        /// go, and re-read `nl status` once a second while something counts down.
+        #[qinvokable]
+        #[cxx_name = "announceTick"]
+        fn announce_tick(self: Pin<&mut Backend>);
         #[qinvokable]
         #[cxx_name = "openAlbum"]
         fn open_album(self: &Backend, uri: &QString, title: &QString);
@@ -202,6 +206,9 @@ pub struct BackendRust {
     instrument: QString,
     reply: QString,
     words: QString,
+    announcements: QString,
+    /// The announcement row's state (hypodj_app::announce, shared with djg).
+    strip: hypodj_app::announce::Strip,
     setup: QString,
     egress: QString,
     /// The egress page state (hypodj_app::egress, shared with djg).
@@ -228,6 +235,17 @@ pub struct BackendRust {
     setup_cfg: Option<std::path::PathBuf>,
     setup_plan: Option<hypodj_setup::Plan>,
     setup_pw: Option<hypodj_setup::Password>,
+}
+
+/// The announcement row as QML reads it.
+pub fn announcements_json(strip: &hypodj_app::announce::Strip, now: std::time::Instant) -> Value {
+    Value::Array(
+        strip
+            .rows(now)
+            .into_iter()
+            .map(|r| json!({"id": r.id, "line": r.line, "detail": r.detail.join("\n"), "live": r.live, "newest": r.newest}))
+            .collect(),
+    )
 }
 
 /// The setup pane's JSON from a spoken reply.
@@ -384,7 +402,7 @@ impl qobject::Backend {
         let env = Env { get: &|k| std::env::var(k).ok() };
         let (host, port) = config::resolve(None, None, &env);
         let (out_tx, out_rx) = async_channel::unbounded::<Msg>();
-        let handles = worker::spawn(host, port, out_tx);
+        let handles = worker::spawn(host, port, "djq", out_tx);
         let asker = Asker::open_default(app_support::today());
         let supporter = asker.is_supporter();
         {
@@ -514,12 +532,27 @@ impl qobject::Backend {
         }
     }
 
-    fn confirm(&self, token: &QString) {
-        self.send(Req::Confirm(token.to_string()));
+    fn announce_cancel(&self, id: &QString) {
+        self.send(Req::CancelAnnouncement(id.to_string()));
     }
 
-    fn cancel(&self, token: &QString) {
-        self.send(Req::Cancel(token.to_string()));
+    fn announce_go(&self, id: &QString) {
+        self.send(Req::Go(id.to_string()));
+    }
+
+    fn announce_tick(mut self: Pin<&mut Self>) {
+        let now = std::time::Instant::now();
+        if self.as_mut().rust_mut().strip.tick(now) {
+            self.send(Req::AnnounceStatus);
+        }
+        self.publish_announcements();
+    }
+
+    fn publish_announcements(mut self: Pin<&mut Self>) {
+        let v = announcements_json(&self.strip, std::time::Instant::now()).to_string();
+        if self.announcements.to_string() != v {
+            self.as_mut().set_announcements(q(&v));
+        }
     }
 
     fn open_album(&self, uri: &QString, title: &QString) {
@@ -765,15 +798,18 @@ impl qobject::Backend {
                 self.restyle();
             }
             Msg::Say(text) => self.say(&text),
-            Msg::Confirm { token, steps, note } => {
-                let mut body = steps.join("\n");
-                if let Some(n) = note {
-                    body.push_str("\n\n");
-                    body.push_str(&n);
+            Msg::Announced { recs, own } => {
+                let acted = recs.iter().any(|a| a.too_late());
+                self.as_mut().rust_mut().strip.absorb(recs, own, false, std::time::Instant::now());
+                self.as_mut().publish_announcements();
+                if acted {
+                    self.send(Req::Refresh);
                 }
-                self.confirm_plan(q(&token), q(&body));
             }
-            Msg::ConfirmCommand { command, question } => self.confirm_command(q(&command), q(&question)),
+            Msg::AnnounceSync(recs) => {
+                self.as_mut().rust_mut().strip.absorb(recs, false, true, std::time::Instant::now());
+                self.as_mut().publish_announcements();
+            }
             Msg::ShowPlaying => self.show_playing(),
             Msg::Feedback { daemon, journal } => {
                 let layout = Some(self.fb_layout.clone()).filter(|l| !l.is_empty());
@@ -837,6 +873,30 @@ mod tests {
     }
 
     /// QML reads every support word from here; none may be missing or empty.
+    #[test]
+    fn the_announcement_row_is_json_qml_can_read() {
+        let mut s = hypodj_app::announce::Strip::default();
+        let t0 = std::time::Instant::now();
+        s.absorb(
+            vec![hypodj_client::announce::Announcement {
+                id: "nl-a1".into(),
+                state: "announced".into(),
+                say: "pause".into(),
+                at: "2026-12-15T21:04:13Z".into(),
+                in_secs: 5,
+                ..Default::default()
+            }],
+            true,
+            false,
+            t0,
+        );
+        let v = announcements_json(&s, t0);
+        assert_eq!(v[0]["id"], json!("nl-a1"));
+        assert_eq!(v[0]["live"], json!(true));
+        assert_eq!(v[0]["newest"], json!(true));
+        assert!(v[0]["line"].as_str().unwrap().starts_with("pause, in 5 s, at "));
+    }
+
     #[test]
     fn support_words_are_all_present() {
         let w = words_json();

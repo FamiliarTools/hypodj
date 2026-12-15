@@ -12,10 +12,7 @@ use hypodj_style::Spoken;
 pub use hypodj_style::State;
 
 use crate::model::{fmt_remaining, ArmedFeatures};
-use crate::nl::{self, EchoParts};
-
-/// The y/N line both surfaces show under an unconfirmed plan.
-pub const CONFIRM_LINE: &str = "confirm? [y/N]";
+use crate::nl;
 
 /// A command whose success is a bare OK, so the reply itself has no sentence.
 /// The kind is the verb the client sent (`clear`, `sleep off`), not a scan of
@@ -59,26 +56,7 @@ pub fn act_from_command(command: &str) -> Option<Act> {
     }
 }
 
-/// An unconfirmed plan. Steps are echo. A wake caveat is a note, and it comes
-/// before the confirm question. The question is always the last line.
-pub fn plan_echo(parts: &EchoParts) -> Vec<Spoken> {
-    let mut lines = Vec::new();
-    if let Some(trust) = &parts.trust {
-        lines.push(format!("({trust})"));
-    }
-    lines.extend(parts.steps.iter().cloned());
-    let mut out = Vec::new();
-    if !lines.is_empty() {
-        out.push(Spoken::new(State::Echo, lines));
-    }
-    if let Some(note) = &parts.note {
-        out.push(Spoken::new(State::Note, vec![note.clone()]));
-    }
-    out.push(Spoken::new(State::Echo, vec![CONFIRM_LINE.to_string()]));
-    out
-}
-
-/// One reply. A confirm is several parts (one per plan); everything else is one.
+/// One reply: one or several parts, each in its own state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reply {
     pub parts: Vec<Spoken>,
@@ -91,7 +69,7 @@ impl Reply {
         }
     }
 
-    /// The status line: every part, joined the way master printed a confirm.
+    /// The status line: every part, joined.
     pub fn text(&self) -> String {
         self.parts
             .iter()
@@ -107,33 +85,7 @@ impl From<Spoken> for Reply {
     }
 }
 
-/// An `nl confirm` reply: one utterance, one part per plan, in wire order.
-///
-/// A `result` that follows a `plan_id` replaces that plan's armed line. The
-/// words are the daemon's. A failure or a no-match is refused. A `plan_id`
-/// with no following `result` is armed: it is waiting, it has not run.
-pub fn from_confirm(pairs: &[(String, String)]) -> Reply {
-    let mut parts = Vec::new();
-    for (k, v) in pairs {
-        match k.as_str() {
-            "plan_id" => parts.push(Spoken::new(State::Armed, vec![nl::armed_line(v)])),
-            "result" => {
-                let spoken = Spoken::new(state_of_result(v), vec![v.clone()]);
-                match parts.last_mut() {
-                    Some(last) => *last = spoken,
-                    None => parts.push(spoken),
-                }
-            }
-            _ => {}
-        }
-    }
-    if parts.is_empty() {
-        parts.push(from_reply(pairs, None));
-    }
-    Reply { parts }
-}
-
-/// What a confirm just did, from the pairs the daemon returned.
+/// What a command just did, from the pairs the daemon returned.
 ///
 /// `result` wins, even when a `plan_id` is also present: the action ran, and
 /// the words are the daemon's. `plan_id` with no `result` is armed. Anything
@@ -773,17 +725,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_note_comes_before_the_question_and_the_question_is_last() {
-        let parts = nl::split_echo("via rules | [1] fade out | NOTE: a wake also needs a play");
-        let spoken = plan_echo(&parts);
-        assert_eq!(spoken.len(), 3);
-        assert_eq!(spoken[0].state, State::Echo);
-        assert_eq!(spoken[1].state, State::Note);
-        assert_eq!(spoken[2].lines, vec![CONFIRM_LINE.to_string()]);
-        assert_eq!(spoken.last().unwrap().lines.last().unwrap(), CONFIRM_LINE);
-    }
-
-    #[test]
     fn every_handler_shape_has_one_state_and_its_words() {
         for shape in reply_shapes() {
             let spoken = speak_shape(&shape);
@@ -828,27 +769,5 @@ mod tests {
         assert!(!hint.lines[0].contains('!'));
     }
 
-    #[test]
-    fn a_mixed_confirm_keeps_each_plan() {
-        let reply = from_confirm(&[
-            ("plan_id".into(), "1".into()),
-            ("result".into(), "added 5 tracks".into()),
-            ("plan_id".into(), "2".into()),
-        ]);
-        assert_eq!(reply.parts.len(), 2);
-        assert_eq!(reply.parts[0].state, State::Live);
-        assert_eq!(reply.parts[0].lines, vec!["added 5 tracks".to_string()]);
-        assert_eq!(reply.parts[1].state, State::Armed);
-        assert_eq!(reply.parts[1].lines, vec!["armed (plan 2)".to_string()]);
-        assert_eq!(reply.text(), "added 5 tracks; armed (plan 2)");
-        let words: Vec<String> = reply.parts.iter().map(Spoken::text).collect();
-        assert_eq!(
-            words,
-            nl::confirm_lines(&[
-                ("plan_id".into(), "1".into()),
-                ("result".into(), "added 5 tracks".into()),
-                ("plan_id".into(), "2".into()),
-            ])
-        );
-    }
+}
 }
