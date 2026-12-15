@@ -222,9 +222,10 @@ plan registry.
     by the time it runs, that plan goes stale ("a row it named left the queue
     before it ran") and no later step of the batch runs.
   - *After a step that adds rows* (an enqueue, a play-now, or a wake with a
-    selector, earlier in the same batch; a wake without one adds nothing). Every step is still pinned at announce time; what it
-    may also mean are the rows this batch itself appends, which the batch
-    records where the append happens (never guessed from the queue).
+    selector, earlier in the same batch; a wake without one adds nothing).
+    Every step is still pinned at announce time; what it may also mean are
+    the rows this batch itself appends, which the batch records where the
+    append happens (never guessed from the queue).
     - A non-positional step acts on exactly its pinned rows that are still
       present plus the rows its selector names among those THIS batch
       appended; it goes stale if a pinned row has gone, and a change during
