@@ -9,8 +9,8 @@
 # Everything is private and torn down on exit: a loopback-only network namespace,
 # scripts/test-navidrome.sh (a throwaway local server, synthetic library),
 # scripts/private-keyring (private HOME, XDG dirs, D-Bus), a daemon with
-# HYPODJ_AUDIO=null, MPRIS and the store off on port 6751, an Xvfb on :97 inside
-# the namespace. The user's display, speakers and music server are never touched.
+# HYPODJ_AUDIO=null, MPRIS and the store off on port 6751, and an Xvfb that picks
+# its own free display (-displayfd) inside the namespace. The user's display, speakers and music server are never touched.
 #
 #   env -u LD_LIBRARY_PATH nix develop --command scripts/announce-gui-shots <target-dir>/debug <outdir>
 set -euo pipefail
@@ -36,8 +36,6 @@ OUT=$2
 : "${TEST_NAVIDROME_URL:?run under test-navidrome.sh run}"
 export HYPODJ_AUDIO=null
 PORT=6751
-DISP=:97
-case "$DISP" in :0 | :0.*) echo "refusing the user's display" >&2; exit 1 ;; esac
 TMP=$(mktemp -d /tmp/hypodj-gui-shots.XXXXXX)
 chmod 700 "$TMP"
 PIDS=()
@@ -67,8 +65,14 @@ enable = false
 EOF
 RUST_LOG=warn "$BIN/hypodj" "$TMP/daemon.toml" >"$OUT/daemon.log" 2>&1 &
 PIDS+=($!)
-Xvfb "$DISP" -screen 0 1280x900x24 -nolisten tcp -noreset >"$TMP/xvfb.log" 2>&1 &
+# Xvfb picks a free display itself and writes its number to fd 9 once it is
+# ready to accept clients: no fixed number shared with the host.
+Xvfb -displayfd 9 -screen 0 1280x900x24 -nolisten tcp -noreset 9>"$TMP/display" >"$TMP/xvfb.log" 2>&1 &
 PIDS+=($!)
+for _ in $(seq 1 100); do [ -s "$TMP/display" ] && break; sleep 0.1; done
+DISP=":$(tr -dc 0-9 <"$TMP/display")"
+case "$DISP" in : | :0) echo "no private display (got '$DISP')" >&2; exit 1 ;; esac
+echo "private display $DISP" >"$OUT/display.txt"
 
 # mpd <line>...: one connection, each line's reply printed as `key: value`.
 mpd() {
