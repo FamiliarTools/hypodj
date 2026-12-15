@@ -8043,7 +8043,7 @@ impl HypodjHandler {
         MpdResponse::pairs().pair(PAIR_NL_ANSWER, answer).build()
     }
 
-    /// Set `[announce]` (once; a second call is ignored). Normalized here.
+    /// Set `[announce]` (once; a second call is ignored). Normalised here.
     pub fn set_announce_config(&self, mut cfg: crate::config::AnnounceConfig) {
         cfg.normalize();
         let _ = self.announce_cfg.set(cfg);

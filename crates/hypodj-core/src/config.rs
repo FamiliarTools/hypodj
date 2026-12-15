@@ -18,7 +18,7 @@ pub struct Config {
     #[serde(default)]
     pub fade: FadeConfig,
     /// How long an announcement counts down before the daemon acts, per class
-    /// (`docs/design/announce-then-act.md` section 3). Optional; normalized TOTAL.
+    /// (`docs/design/announce-then-act.md` section 3). Optional; normalised TOTAL.
     #[serde(default)]
     pub announce: AnnounceConfig,
     /// Smooth-restart (resume) tunables. Optional; when the state dir cannot be
@@ -2520,7 +2520,7 @@ impl AnnounceConfig {
         fix(&mut self.library_secs, DEFAULT_ANNOUNCE_LIBRARY_SECS);
     }
 
-    /// The countdown for `kind`, always inside the bounds even on an unnormalized
+    /// The countdown for `kind`, always inside the bounds even on an unnormalised
     /// config (the duration parse is `try_from_secs_f64`, never a panic).
     pub fn countdown(&self, kind: crate::announce::Kind) -> std::time::Duration {
         use crate::announce::{Kind, ANNOUNCE_MAX, ANNOUNCE_MIN};

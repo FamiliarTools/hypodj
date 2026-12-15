@@ -1002,7 +1002,7 @@ pub fn stamp_caller(cmd: &mut MpdCommand, caller: crate::announce::Caller) {
     }
 }
 
-/// Parse an `nl` request. The keyword forms are recognized ONLY when the shape
+/// Parse an `nl` request. The keyword forms are recognised ONLY when the shape
 /// matches exactly: `go|confirm|cancel|status <id>` with one id-shaped argument
 /// (`nl-<hex>`), `later <id> <secs>`, and `cancel` / `status` alone. Anything else,
 /// including "nl cancel the good vibes only", is a translate request (the joined
