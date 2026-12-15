@@ -481,7 +481,7 @@ mod tests {
     }
 
     // The recurring trigger round-trips through the DSL for every day-set shape,
-    // and its human clause says it repeats (the confirm prompt must not read as a
+    // and its human clause says it repeats (the announcement must not read as a
     // one-shot).
     #[test]
     fn render_dsl_round_trips_daily_trigger() {

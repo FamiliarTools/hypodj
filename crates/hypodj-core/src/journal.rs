@@ -31,7 +31,7 @@ use std::sync::Mutex;
 
 use tokio::time::Instant;
 
-use crate::handler::{PlanOutcome, QueueItem, EFFECT_ALLOW_NONE, EFFECT_NOTHING};
+use crate::handler::{PlanOutcome, QueueItem, EFFECT_ALLOW_NONE, EFFECT_MODE_ALREADY, EFFECT_NOTHING};
 use crate::plan::Action;
 use crate::player::PlayState;
 
@@ -684,9 +684,10 @@ pub(crate) fn changed_anything(outcome: &PlanOutcome) -> bool {
         PlanOutcome::Jumped(n) => *n > 0,
         // Every immediate effect (fade / stop / pause / setvol / wake) moved the
         // transport or the level, even when the world key cannot see it yet (a
-        // fade commits its baseline only at its terminal). A noop, and an allow
-        // that found no held filter, changed nothing.
-        PlanOutcome::Effect(e) => e != EFFECT_NOTHING && e != EFFECT_ALLOW_NONE,
+        // fade commits its baseline only at its terminal). A noop, an allow
+        // that found no held filter, and a mode already set that way changed
+        // nothing.
+        PlanOutcome::Effect(e) => e != EFFECT_NOTHING && e != EFFECT_ALLOW_NONE && e != EFFECT_MODE_ALREADY,
         PlanOutcome::Failed(_) => false,
     }
 }
@@ -846,6 +847,7 @@ mod tests {
         assert!(changed_anything(&PlanOutcome::Effect("fading".into())));
         assert!(!changed_anything(&PlanOutcome::Effect(EFFECT_NOTHING.into())));
         assert!(!changed_anything(&PlanOutcome::Effect(EFFECT_ALLOW_NONE.into())));
+        assert!(!changed_anything(&PlanOutcome::Effect(EFFECT_MODE_ALREADY.into())));
         assert!(!changed_anything(&PlanOutcome::Failed("boom".into())));
     }
 

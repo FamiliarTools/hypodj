@@ -1,11 +1,9 @@
-//! Hand-rolled blocking MPD client. ONE persistent TcpStream per hjq invocation:
-//! the daemon stamps a per-connection owner_key, and `nl confirm`/`nl cancel`
-//! only work on the SAME socket that ran the translate (a connect-per-command
-//! client is silently rejected). So open once, verify the greeting, run every
-//! command on it, never reconnect. NEVER send `idle` on THIS command socket - the
-//! owner-scoped `nl confirm`/`nl cancel` handshake must own the turn. `idle` is
-//! allowed ONLY on a dedicated, separate socket (see `idle_once`) that never runs
-//! owner-scoped commands.
+//! Hand-rolled blocking MPD client. ONE persistent TcpStream per invocation: the
+//! daemon counts a `nl go` only from the connection that announced (or a declared
+//! listening surface), so open once, verify the greeting, run every command on
+//! it, never reconnect. NEVER send `idle` on THIS command socket: a parked idle
+//! would hold the turn the next command needs. `idle` is allowed ONLY on a
+//! dedicated, separate socket (see `idle_once` and `idle_on`).
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
@@ -182,7 +180,22 @@ impl MpdConn {
     /// may run on a dedicated non-command socket; it needs no owner_key. Requires
     /// [`clear_read_timeout`] first, else it self-limits to the 5s IO timeout.
     pub fn idle_once(&mut self) -> Result<Vec<String>, MpdError> {
-        self.stream.write_all(b"idle\n").map_err(|e| MpdError::Io(e.to_string()))?;
+        self.idle_on(&[])
+    }
+
+    /// [`MpdConn::idle_once`] naming the subsystems to wake on (`idle player
+    /// announce`). An empty list is a bare `idle`. Each name must be one bare word.
+    pub fn idle_on(&mut self, subsystems: &[&str]) -> Result<Vec<String>, MpdError> {
+        let mut line = String::from("idle");
+        for s in subsystems {
+            if s.is_empty() || s.bytes().any(|b| !b.is_ascii_alphanumeric()) {
+                return Err(MpdError::BadCommand);
+            }
+            line.push(' ');
+            line.push_str(s);
+        }
+        line.push('\n');
+        self.stream.write_all(line.as_bytes()).map_err(|e| MpdError::Io(e.to_string()))?;
         self.stream.flush().map_err(|e| MpdError::Io(e.to_string()))?;
         let mut body = Vec::new();
         loop {

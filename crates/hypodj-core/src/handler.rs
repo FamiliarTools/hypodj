@@ -2509,6 +2509,9 @@ pub const EFFECT_WAKING: &str = "waking";
 pub const EFFECT_NOTHING: &str = "nothing to do";
 /// An `allow` that found no held filter to lift: it changed nothing.
 pub const EFFECT_ALLOW_NONE: &str = "no filter was being held";
+/// A mode effect (`random on`) when the mode was already set that way: it
+/// changed nothing.
+pub const EFFECT_MODE_ALREADY: &str = "that mode was already set";
 
 /// `set volume to N`. The number is the volume the action set.
 pub fn effect_set_volume(v: u8) -> String {
@@ -4846,7 +4849,7 @@ impl HypodjHandler {
 
     /// Arm a single `plan add` and, when it is Immediate, EXECUTE its action inline
     /// (awaited) so the response can carry the REAL execute-time outcome (the true
-    /// resolved count/effect), not the plan-ASKED count. The y/n + arm SEMANTICS are
+    /// resolved count/effect), not the plan-ASKED count. The arm SEMANTICS are
     /// unchanged: the plan is still clamped, validated, and minted exactly as
     /// [`Self::plan_add`]; the only difference is that an Immediate action runs HERE
     /// (an inline await) instead of via the executor's on_immediate nudge, so the
@@ -5264,8 +5267,23 @@ impl HypodjHandler {
                     crate::plan::PlayMode::Single => MpdCommand::Single(*on),
                     crate::plan::PlayMode::Consume => MpdCommand::Consume(*on),
                 };
-                self.handle(cmd).await;
-                PlanOutcome::Effect(effect_mode(mode.word(), *on))
+                let was = {
+                    let st = self.state.lock().unwrap();
+                    match mode {
+                        crate::plan::PlayMode::Random => st.random,
+                        crate::plan::PlayMode::Repeat => st.repeat,
+                        crate::plan::PlayMode::Single => st.single,
+                        crate::plan::PlayMode::Consume => st.consume,
+                    }
+                };
+                if was == *on {
+                    // Already set that way: nothing changed, so it reads stale in an
+                    // announcement and is not journaled.
+                    PlanOutcome::Effect(EFFECT_MODE_ALREADY.into())
+                } else {
+                    self.handle(cmd).await;
+                    PlanOutcome::Effect(effect_mode(mode.word(), *on))
+                }
             }
         };
         (outcome, pre, mood_ramp)
@@ -8184,8 +8202,8 @@ impl HypodjHandler {
             // Loud ACK with the SPECIFIC reason (NotUnderstood / Ambiguous /
             // Unresolvable / NotAvailable), never a generic fail.
             Err(e) => return ack(ACK_ERROR_UNKNOWN, "nl", &e.to_string()),
-            // A translator that answered "do nothing" did not understand. Offering
-            // "do nothing - confirm? [y/N]" asks the human to approve an absence;
+            // A translator that answered "do nothing" did not understand. Announcing
+            // "do nothing" asks the human to wait for an absence;
             // say plainly it was not understood so the client shows what WOULD work.
             Ok(h) if !h.plans.is_empty() && h.plans.iter().all(|p| matches!(p.action, Action::Noop)) => {
                 return ack(ACK_ERROR_UNKNOWN, "nl", &NlError::NotUnderstood.to_string());
@@ -21381,9 +21399,16 @@ impl HypodjHandler {
     async fn nl_library(&self, intent: crate::trash::LibraryIntent, owner: u64) -> MpdResponse {
         use crate::mpd::LibraryCmd;
         use crate::trash::LibraryIntent;
+        let intent_id = match &intent {
+            LibraryIntent::RemoveSong(id) => Some(id.clone()),
+            _ => None,
+        };
         let (echo, cmd) = match intent {
             LibraryIntent::Refuse(line) => return ack(ACK_ERROR_UNKNOWN, "nl", &line),
-            LibraryIntent::Remove => match self.prepare_removal(None).await {
+            LibraryIntent::Remove | LibraryIntent::RemoveSong(_) => match self
+                .prepare_removal(intent_id.clone())
+                .await
+            {
                 Err(m) => return ack(ACK_ERROR_UNKNOWN, "nl", &m),
                 Ok(p) => (
                     format!(
@@ -27976,6 +28001,26 @@ mod tests {
         assert_eq!(settled(&h, &id).await, "stale");
         let resp = h.handle(nl_status(&id)).await;
         assert_eq!(steps_of(&resp), [("stale".to_string(), EFFECT_ALLOW_NONE.to_string())]);
+
+        // A mode effect when the mode is already set that way: stale, nothing done,
+        // nothing journaled; the same effect from off acts.
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        seed_queue(&h, 3).await;
+        h.handle(MpdCommand::Random(true)).await;
+        let journal_before = pairs_of(h.handle(MpdCommand::Journal).await).len();
+        let random_on = || imm(Action::SetMode { mode: crate::plan::PlayMode::Random, on: true });
+        h.set_translator(Arc::new(BatchTranslator(vec![random_on()])));
+        let id = pair(&h.handle(nl_translate("random on", 1)).await, "nl_id").unwrap().to_string();
+        assert_eq!(settled(&h, &id).await, "stale");
+        let resp = h.handle(nl_status(&id)).await;
+        assert_eq!(steps_of(&resp), [("stale".to_string(), EFFECT_MODE_ALREADY.to_string())]);
+        assert_eq!(pairs_of(h.handle(MpdCommand::Journal).await).len(), journal_before, "nothing journaled");
+        assert!(h.state.lock().unwrap().random);
+        h.handle(MpdCommand::Random(false)).await;
+        let id = pair(&h.handle(nl_translate("random on", 1)).await, "nl_id").unwrap().to_string();
+        assert_eq!(settled(&h, &id).await, "acted");
+        assert!(h.state.lock().unwrap().random);
     }
 
     /// `did_nothing` over every outcome kind, and that it never disagrees with the
@@ -28001,6 +28046,8 @@ mod tests {
             (PlanOutcome::Jumped(1), false),
             (PlanOutcome::Effect(EFFECT_NOTHING.into()), true),
             (PlanOutcome::Effect(EFFECT_ALLOW_NONE.into()), true),
+            (PlanOutcome::Effect(EFFECT_MODE_ALREADY.into()), true),
+            (PlanOutcome::Effect(effect_mode("random", true)), false),
             (PlanOutcome::Effect("allowing live versions again".into()), false),
             (PlanOutcome::Effect(EFFECT_WAKING.into()), false),
             (PlanOutcome::Effect(EFFECT_FADING.into()), false),

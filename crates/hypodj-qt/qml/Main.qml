@@ -40,10 +40,6 @@ ApplicationWindow {
         onShowPlaying: tabs.currentIndex = 0
         onSaid: replyCard.visible = true
         onAlbumOpened: albumsStack.depth < 2 ? albumsStack.push(albumPage) : null
-        // One plan waits at a time: the worker has already cancelled the plan this
-        // one supersedes, so the open dialog simply takes the newer token and body.
-        onConfirmPlan: (token, body) => { planDialog.token = token; planDialog.body = body; planDialog.open() }
-        onConfirmCommand: (command, question) => { clearDialog.command = command; clearDialog.title = question; clearDialog.open() }
         onFeedbackReady: (context, journal) => feedbackDialog.begin(context, journal)
         onSetupConnected: { setupDialog.close(); backend.start(win); proof.begin() }
         // A new snapshot may be the resting moment the mention waits for.
@@ -58,6 +54,9 @@ ApplicationWindow {
         backend.considerMention(!!f && (f instanceof TextField || f instanceof TextArea))
     }
     Timer { interval: 10000; repeat: true; running: true; onTriggered: win.considerMention() }
+    // The announcement row's clock: the countdown ticks on this app's own clock.
+    Timer { interval: 250; repeat: true; running: true; onTriggered: backend.announceTick() }
+    readonly property var announcev: backend.announcements ? JSON.parse(backend.announcements) : []
     function openFeedback() { backend.requestFeedback(win.width + "x" + win.height) }
 
     Component.onCompleted: {
@@ -119,6 +118,58 @@ ApplicationWindow {
 
     footer: ColumnLayout {
         spacing: 0
+        // What HypoDJ is about to do, newest first: the sentence and its countdown,
+        // Cancel and Go now while it counts down, then the line it settled with.
+        Frame {
+            id: announceCard
+            visible: win.announcev.length > 0
+            Layout.fillWidth: true
+            Layout.margins: 12
+            Layout.bottomMargin: 0
+            Accessible.name: "Announced"
+            ColumnLayout {
+                anchors.fill: parent
+                Repeater {
+                    model: win.announcev
+                    delegate: RowLayout {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            Label {
+                                text: modelData.line
+                                font.bold: modelData.live
+                                opacity: modelData.live ? 1.0 : 0.7
+                                wrapMode: Text.Wrap
+                                textFormat: Text.PlainText
+                                Layout.fillWidth: true
+                            }
+                            Label {
+                                visible: modelData.detail !== ""
+                                text: modelData.detail
+                                opacity: 0.7
+                                wrapMode: Text.Wrap
+                                textFormat: Text.PlainText
+                                Layout.fillWidth: true
+                            }
+                        }
+                        Button {
+                            visible: modelData.live
+                            text: "Cancel"
+                            Accessible.name: "Cancel: " + modelData.line
+                            onClicked: backend.announceCancel(modelData.id)
+                        }
+                        Button {
+                            visible: modelData.live
+                            text: "Go now"
+                            flat: true
+                            Accessible.name: "Go now: " + modelData.line
+                            onClicked: backend.announceGo(modelData.id)
+                        }
+                    }
+                }
+            }
+        }
         // HypoDJ's last reply. Answers run to several lines, so a card, not a toast.
         Frame {
             id: replyCard
@@ -541,28 +592,6 @@ ApplicationWindow {
         }
     }
 
-    Dialog {
-        id: planDialog
-        property string token: ""
-        property string body: ""
-        title: "Do this?"
-        modal: true
-        anchors.centerIn: parent
-        width: Math.min(440, win.width - 24)
-        Label {
-            width: parent.width
-            text: planDialog.body
-            wrapMode: Text.Wrap
-            textFormat: Text.PlainText
-        }
-        footer: DialogButtonBox {
-            Button { text: "Cancel"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole }
-            Button { text: "Do It"; highlighted: true; DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole }
-        }
-        onAccepted: backend.confirm(token)
-        onRejected: backend.cancel(token)
-    }
-
     // First-run setup: three fields and a store choice over hypodj-setup, the same
     // core as djc setup, dj-gui and djg. Test echoes the plan; Write applies it.
     Dialog {
@@ -649,17 +678,6 @@ ApplicationWindow {
         onTriggered: {
             if (!backend.screenshot(proof.path)) console.error("djq: screenshot failed")
             Qt.quit()
-        }
-    }
-
-    Dialog {
-        id: clearDialog
-        property string command: ""
-        modal: true
-        anchors.centerIn: parent
-        footer: DialogButtonBox {
-            Button { text: "Cancel"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole }
-            Button { text: "Clear"; DialogButtonBox.buttonRole: DialogButtonBox.DestructiveRole; onClicked: { backend.command(clearDialog.command); clearDialog.close() } }
         }
     }
 
@@ -965,6 +983,9 @@ ApplicationWindow {
             if (s !== "") searchField.text = s
             const a = backend.env("DJQ_ASK")
             if (a !== "") backend.ask(a)
+            // DJQ_ANSWER=cancel|go: answer the newest live announcement the way its
+            // Cancel or Go now button does, DJQ_ANSWER_AT seconds in (default 2).
+            if (backend.env("DJQ_ANSWER") !== "") answerLater.start()
             // DJQ_OPEN: support | feedback | about (DJQ_FEEDBACK_BODY prefills,
             // DJQ_FEEDBACK_JOURNAL ticks the box).
             const o = backend.env("DJQ_OPEN")
@@ -974,6 +995,18 @@ ApplicationWindow {
             if (o === "feedback") fillDraft.start()
             if (page === "album") openFirst.start()
             shoot.start()
+        }
+    }
+    Timer {
+        id: answerLater
+        interval: (Number(backend.env("DJQ_ANSWER_AT")) || 2) * 1000
+        onTriggered: {
+            const answer = backend.env("DJQ_ANSWER")
+            if (answer !== "go" && answer !== "cancel") { console.error("djq: DJQ_ANSWER: \"" + answer + "\" is not cancel or go"); return }
+            const live = win.announcev.filter(r => r.newest)
+            if (live.length === 0) { console.error("djq: DJQ_ANSWER: nothing announced to answer"); return }
+            if (answer === "go") backend.announceGo(live[0].id)
+            else backend.announceCancel(live[0].id)
         }
     }
     Timer {
@@ -994,6 +1027,8 @@ ApplicationWindow {
         id: shoot
         interval: proof.settle * 1000
         onTriggered: {
+            // The proof reads this: how many announcement rows were on screen.
+            console.error("djq-rows: " + win.announcev.length + " live: " + win.announcev.filter(r => r.live).length)
             if (!backend.screenshot(proof.path)) console.error("djq: screenshot failed")
             Qt.quit()
         }

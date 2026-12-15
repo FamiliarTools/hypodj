@@ -16,9 +16,10 @@ token below comes from one of them.
 2. **Warmth is the one owned colour, and it means "the furnace is working for
    you".** One ember hue, used only when HypoDJ is acting on your behalf: armed,
    on air, kept. Nowhere else.
-3. **Never a surprise.** Echo before arm is a visual grammar, not just a flow.
-   A plan you have not yet confirmed must look provisional, and nothing changes
-   state without a step you can see.
+3. **Never a surprise.** Announce then act is a visual grammar, not just a
+   flow. A plan that is still counting down must look provisional, and nothing
+   changes state without a countdown you can see and refuse
+   (`docs/design/announce-then-act.md`; this replaced echo before arm).
 4. **Startle-safe, on screen as in the ear.** The fade constants that keep the
    audio calm also govern motion. No flash, no cut, no alarm red.
 
@@ -85,7 +86,11 @@ wake timer that is counting down), what is **on air** when marked, and a
 has already started is live, not ember. If something is ember, HypoDJ is
 holding it for you.
 
-### 4. State: the echo-before-arm grammar
+### 4. State: the announcement grammar
+
+> The `echo` state is now an announcement counting down ("in 4 s, at
+> 21:04:13", Esc or Cancel says no); "how to confirm" below reads "how to say
+> no or go now" since announce-then-act (ADR 0005).
 
 | State | Look | Words |
 |---|---|---|

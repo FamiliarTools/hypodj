@@ -7,7 +7,8 @@
 //! So the musical outcome is the same file, the same keyring entry and the same words
 //! whichever surface a person (or an agent) used.
 //!
-//! The flow is echo-before-arm, like every other plan in HypoDJ:
+//! The flow is echo before write (setup keeps its echo and `--yes`; playback
+//! requests announce instead, docs/design/announce-then-act.md section 2):
 //!
 //! 1. [`plan::prepare`] validates the answers, checks what is already on disk, decides
 //!    the secret store, and runs the connection test. It writes NOTHING.

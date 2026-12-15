@@ -169,7 +169,7 @@ impl MenuItem {
             MenuItem::Radio => "start a radio from here",
             MenuItem::Favorite => "star",
             MenuItem::RemoveFromQueue => "remove from queue",
-            MenuItem::RemoveFromLibrary => "remove from library (trash, asks first)",
+            MenuItem::RemoveFromLibrary => "remove from library (trash, announced)",
         }
     }
 
@@ -213,8 +213,8 @@ pub enum MenuAction {
     Unfavorite(String),
     /// `delete <pos>`, guarded against a stale position (see [`Menu`]).
     RemoveFromQueue(usize),
-    /// `remove song/<id>`: the song's FILE into the library trash, behind a y/N
-    /// confirm. Retractable with `restore` (or `u` right after).
+    /// `remove song/<id>`: the song's FILE into the library trash, announced first
+    /// (it acts after its countdown unless cancelled). Retractable with `restore` (or `u` right after).
     RemoveFromLibrary(String),
 }
 

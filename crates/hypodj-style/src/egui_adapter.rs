@@ -182,12 +182,12 @@ mod tests {
     #[test]
     fn render_keeps_the_lines() {
         let bg = TermBg::dark_default();
-        let echo = crate::Spoken::new(crate::State::Echo, vec!["confirm? [y/N]".into()]);
+        let echo = crate::Spoken::new(crate::State::Echo, vec!["pause, in 4 s, at 21:04:13".into()]);
         let note = crate::Spoken::new(crate::State::Note, vec!["NOTE: a wake".into()]);
         let echo_row = &render(&echo, bg)[0];
         let note_row = &render(&note, bg)[0];
         assert!(echo_row.underline);
         assert!(!note_row.underline);
-        assert_eq!(echo_row.text, "confirm? [y/N]");
+        assert_eq!(echo_row.text, "pause, in 4 s, at 21:04:13");
     }
 }

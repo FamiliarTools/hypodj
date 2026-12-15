@@ -1,5 +1,5 @@
 #!/usr/bin/env nix-shell
-#! nix-shell -i bash -p bash xorg-server xterm xwininfo xdotool xwd imagemagick pngquant oxipng nix gawk coreutils gnugrep
+#! nix-shell -i bash -p bash util-linux xorg-server xterm xwininfo xdotool xwd imagemagick pngquant oxipng nix gawk coreutils gnugrep
 # Headless, SILENT README screenshots for dj-gui (sixel cover art in an xterm),
 # written under the names README.md uses and optimized in place.
 #
@@ -7,15 +7,26 @@
 # - a probe daemon with audio = null, MPRIS off, the offline store in a throwaway
 #   dir capped at ~120 MB, on port 6730 (never 6600), configured from a COPY of the
 #   runtime config's [server] block (the copy is deleted; nothing is printed from it);
-# - an Xvfb on a free display picked by -displayfd (refuses :0);
+# - an Xvfb over the run's OWN /tmp, display picked by -displayfd, never :0
+#   (scripts/private-x.sh);
 # - xterm + dj-gui under `env -i` with a private HOME / XDG_RUNTIME_DIR, no D-Bus.
 #
 # Usage: scripts/djgui-screens.sh <dj-gui-binary> <hypodj-daemon-binary> [outdir]
 # (outdir defaults to the repo's Screenshots/).
-# TEST_NAVIDROME_ENV=<envfile> takes the server from scripts/test-navidrome.sh instead
-# (e.g. scripts/test-navidrome.sh run -- scripts/djgui-screens.sh ...).
+# DJGUI_TEST_LIBRARY=synthetic|cc takes the server from scripts/test-navidrome.sh
+# instead, started INSIDE the run's own /tmp (a TEST_NAVIDROME_ENV from outside is
+# refused: its files live in the host /tmp, which this run does not see).
 # ONLY="a b" re-takes just those shots. ALBUM="album/<id>" picks the starting album.
 set -euo pipefail
+. "$(dirname "$0")/private-x.sh"
+if [ "${HYPODJ_PRIVATE_X_TMP:-}" != 1 ] && [ -n "${TEST_NAVIDROME_ENV:-}" ]; then
+  echo "djgui-screens: run with DJGUI_TEST_LIBRARY=synthetic|cc instead of under test-navidrome.sh run" >&2
+  exit 2
+fi
+private_x_enter "$(realpath "$0")" "$@"
+if [ -n "${DJGUI_TEST_LIBRARY:-}" ] && [ -z "${TEST_NAVIDROME_ENV:-}" ]; then
+  exec "$(dirname "$0")/test-navidrome.sh" run --library "$DJGUI_TEST_LIBRARY" -- "$(realpath "$0")" "$@"
+fi
 
 DJGUI=${1:?dj-gui binary}
 DAEMON=${2:?hypodj daemon binary}
@@ -66,11 +77,8 @@ for _ in $(seq 50); do
   sleep 0.2
 done
 
-Xvfb -displayfd 5 -screen 0 1600x1000x24 -nolisten tcp -noreset 5>"$TMP/display" >"$TMP/xvfb.log" 2>&1 &
-PIDS+=($!)
-for _ in $(seq 50); do [ -s "$TMP/display" ] && break; sleep 0.1; done
-DISP=":$(cat "$TMP/display")"
-case "$DISP" in :0 | :0.* | :) echo "refusing the user's display" >&2; exit 1 ;; esac
+private_x_start 1600x1000x24 "$TMP/xvfb.log"
+PIDS+=("$XVFB_PID")
 
 mpd() {
   exec 3<>/dev/tcp/127.0.0.1/$PORT || return 0
@@ -142,5 +150,7 @@ shot() {
 # P puts the cursor on the playing row, so the highlight and the marker agree.
 shot dj-gui-queue "key P"
 shot dj-gui-albums "key 2"
-AFTER=10 shot dj-gui-dj "key 4;type play something calmer;key Return;key y"
+# The ask is announced: capture mid-countdown, so the strip shows the sentence and
+# "in N s, at HH:MM:SS" (the countdown is 5 s; nothing answers it here).
+AFTER=1 shot dj-gui-dj "key 4;type play something calmer;key Return"
 shot dj-gui-find "key 5;type espranza;key Return"

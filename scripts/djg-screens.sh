@@ -1,5 +1,5 @@
 #!/usr/bin/env nix-shell
-#! nix-shell -i bash -p bash xorg-server xwininfo xdotool xwd imagemagick dbus gawk coreutils gnugrep
+#! nix-shell -i bash -p bash util-linux xorg-server xwininfo xdotool xwd imagemagick dbus gawk coreutils gnugrep
 # Headless, SILENT proof screenshots for djg (docs/gui/screens/).
 #
 # Everything this starts is private and torn down on exit:
@@ -7,19 +7,22 @@
 #   throwaway dir capped at ~120 MB, on port 6710 (never 6600; each daemon also holds port + 1, so the
 #   djg / djq / dj-gui scripts sit ten apart and can run together), configured from a COPY of the runtime
 #   config with those overrides (the copy is deleted; nothing is printed from it);
-# - an Xvfb on :93 (refuses :0 and any Wayland socket);
+# - an Xvfb over the run's OWN /tmp, display picked by -displayfd, never :0
+#   (scripts/private-x.sh), and no Wayland socket;
 # - djg under `env -i` with a private HOME / XDG_RUNTIME_DIR and its own D-Bus.
 #
 # Usage: scripts/djg-screens.sh <djg-binary> <hypodj-daemon-binary>
 # DJG_OUT=<dir> writes elsewhere, PREFIX=<p> names each shot <p><name>.png (the
 # README: DJG_OUT=Screenshots PREFIX=djg- ONLY="playing search").
 set -euo pipefail
+# Its own /tmp before anything else (scripts/private-x.sh): the Xvfb below can
+# never touch the host's /tmp/.X11-unix or take :0.
+. "$(dirname "$0")/private-x.sh"
+private_x_enter "$(realpath "$0")" "$@"
 
 DJG=${1:?djg binary}
 DAEMON=${2:?hypodj daemon binary}
-DISP=:93
 PORT=6710
-case "$DISP" in :0 | :0.*) echo "refusing the user's display" >&2; exit 1 ;; esac
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${DJG_OUT:-$REPO/docs/gui/screens}
@@ -66,8 +69,8 @@ for _ in $(seq 50); do
   sleep 0.2
 done
 
-Xvfb "$DISP" -screen 0 1280x900x24 -nolisten tcp -noreset >"$TMP/xvfb.log" 2>&1 &
-PIDS+=($!)
+private_x_start 1280x900x24 "$TMP/xvfb.log"
+PIDS+=("$XVFB_PID")
 sleep 1
 
 # One MPD exchange over bash's /dev/tcp (no nc flavour differences): send the

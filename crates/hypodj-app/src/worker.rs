@@ -1,11 +1,12 @@
 //! The IO side. Every socket lives on a std thread; the GTK main loop only ever
 //! receives [`Msg`] values over an `async_channel` and never blocks.
 //!
-//! - ONE command thread owns ONE persistent [`MpdConn`]. The daemon stamps a
-//!   per-connection owner key, so `nl confirm` / `nl cancel` only work on the socket
-//!   that ran the translate - which is why requests are serialised here rather than
-//!   each opening its own connection.
-//! - An idle thread parks on `idle` and asks the command thread to refresh.
+//! - ONE command thread owns ONE persistent [`MpdConn`], declared a listening
+//!   surface (`hypodj_client djg` or `djq`), so the app's Go now counts on any
+//!   announcement (announce-then-act section 5). Requests are serialised on it.
+//! - An idle thread parks on `idle player announce` and asks the command thread to
+//!   refresh, and on `announce` to read `nl status`, so an agent's announcement
+//!   shows in the app and can be cancelled there.
 //! - Art and search are slow and stateless, so each runs on its own short-lived
 //!   socket and can never delay a transport press.
 
@@ -15,7 +16,8 @@ use std::time::Duration;
 
 use hypodj_client::model::{now_playing, parse_journal, parse_queue, NowPlaying, QueueItem};
 use hypodj_client::mpd::{MpdConn, MpdError};
-use hypodj_client::nl::{answer_from_pairs, echo_from_pairs, quote_arg, split_echo, token_from_pairs};
+use hypodj_client::announce::{self, Announcement};
+use hypodj_client::nl::{answer_from_pairs, quote_arg};
 use hypodj_client::route::{route, Action};
 use hypodj_client::spoken;
 
@@ -31,8 +33,12 @@ pub enum Req {
     PlayUri(String),
     /// What the user typed in the ask entry: routed like `djc`.
     Ask(String),
-    Confirm(String),
-    Cancel(String),
+    /// Go now on this announcement (`nl go <id>`).
+    Go(String),
+    /// Say no to this announcement (`nl cancel <id>`).
+    CancelAnnouncement(String),
+    /// Where every announcement stands (`nl status`).
+    AnnounceStatus,
     Albums,
     Album { uri: String, title: String },
     Search(String),
@@ -54,10 +60,11 @@ pub enum Msg {
     Art { file: String, bytes: Option<Vec<u8>> },
     /// One sentence for a toast.
     Say(String),
-    /// A plan echoed and waiting: the UI asks, then sends Confirm or Cancel.
-    Confirm { token: String, steps: Vec<String>, note: Option<String> },
-    /// A destructive verb the router gates behind a yes/no (`clear`).
-    ConfirmCommand { command: String, question: String },
+    /// Announcement records for the row. `own` when they answer this app's own
+    /// request (an announce, a cancel, a go).
+    Announced { recs: Vec<Announcement>, own: bool },
+    /// A whole `nl status` listing.
+    AnnounceSync(Vec<Announcement>),
     /// Show the Playing page (the router's `now` / `queue`).
     ShowPlaying,
     /// The answer to [`Req::Feedback`]; `daemon` is `None` when unreachable.
@@ -68,17 +75,20 @@ pub struct Handles {
     pub cmd: Sender<Req>,
 }
 
-pub fn spawn(host: String, port: u16, out: async_channel::Sender<Msg>) -> Handles {
+/// Start the worker. `kind` is what this app declares itself (`djg`, `djq`): a
+/// listening surface, so its Go now counts, and the origin of what it announces.
+pub fn spawn(host: String, port: u16, kind: &'static str, out: async_channel::Sender<Msg>) -> Handles {
     let (tx, rx) = channel::<Req>();
     {
         let (h, out) = (host.clone(), out.clone());
-        thread::spawn(move || command_thread(&h, port, rx, out));
+        thread::spawn(move || command_thread(&h, port, kind, rx, out));
     }
     {
         let (h, tx) = (host.clone(), tx.clone());
         thread::spawn(move || idle_thread(&h, port, tx));
     }
     let _ = tx.send(Req::Refresh);
+    let _ = tx.send(Req::AnnounceStatus);
     let _ = tx.send(Req::Albums);
     Handles { cmd: tx }
 }
@@ -92,7 +102,10 @@ fn idle_thread(host: &str, port: u16, tx: Sender<Req>) {
         if conn.clear_read_timeout().is_err() {
             continue;
         }
-        while conn.idle_once().is_ok() {
+        while let Ok(changed) = conn.idle_on(&["player", announce::IDLE_SUBSYSTEM]) {
+            if changed.iter().any(|c| c == announce::IDLE_SUBSYSTEM) && tx.send(Req::AnnounceStatus).is_err() {
+                return;
+            }
             if tx.send(Req::Refresh).is_err() {
                 return;
             }
@@ -105,15 +118,10 @@ fn idle_thread(host: &str, port: u16, tx: Sender<Req>) {
     }
 }
 
-fn command_thread(host: &str, port: u16, rx: Receiver<Req>, out: async_channel::Sender<Msg>) {
+fn command_thread(host: &str, port: u16, kind: &str, rx: Receiver<Req>, out: async_channel::Sender<Msg>) {
     let mut conn: Option<MpdConn> = None;
     // A request read ahead while coalescing refreshes, run next - never dropped.
     let mut ahead: Option<Req> = None;
-    // The ONE plan waiting on the user. A UI shows one confirm at a time, so a
-    // newer plan supersedes the older: the older token is cancelled on the daemon
-    // here, before the UI is handed the newer one, and can never be left pending
-    // behind a dialog that no longer shows it.
-    let mut pending: Option<String> = None;
     while let Some(req) = ahead.take().or_else(|| rx.recv().ok()) {
         // Coalesce a burst of idle wakes into one refresh.
         if matches!(req, Req::Refresh) {
@@ -191,8 +199,15 @@ fn command_thread(host: &str, port: u16, rx: Receiver<Req>, out: async_channel::
             _ => {}
         }
         if conn.is_none() {
-            match MpdConn::connect(host, port) {
-                Ok(c) => conn = Some(c),
+            match open(host, port, kind) {
+                Ok((c, refill)) => {
+                    conn = Some(c);
+                    if let Some(m) = refill {
+                        if out.send_blocking(m).is_err() {
+                            return;
+                        }
+                    }
+                }
                 Err(e) => {
                     let _ = out.send_blocking(Msg::Down(format!("cannot reach the player at {host}:{port} - {e}")));
                     continue;
@@ -201,21 +216,13 @@ fn command_thread(host: &str, port: u16, rx: Receiver<Req>, out: async_channel::
         }
         let c = conn.as_mut().expect("connected above");
         let mut msgs = Vec::new();
-        if let Req::Confirm(t) | Req::Cancel(t) = &req {
-            if pending.as_deref() == Some(t.as_str()) {
-                pending = None;
-            }
-        }
-        match handle(c, req, &mut msgs) {
+        match handle(c, kind, req, &mut msgs) {
             Ok(()) => {}
             Err(MpdError::Ack(m)) => msgs.push(Msg::Say(spoken::refusal_ack(&m).text())),
             Err(e) => {
                 conn = None;
                 msgs.push(Msg::Down(format!("lost the player - {e}")));
             }
-        }
-        if let Some(c) = conn.as_mut() {
-            supersede_pending(c, &mut pending, &msgs);
         }
         for m in msgs {
             if out.send_blocking(m).is_err() {
@@ -225,21 +232,16 @@ fn command_thread(host: &str, port: u16, rx: Receiver<Req>, out: async_channel::
     }
 }
 
-/// One pending confirm at a time: when `msgs` hands the UI a new plan, cancel the
-/// one it replaces (best effort - an expired token is already gone) and remember
-/// the new one.
-fn supersede_pending(c: &mut MpdConn, pending: &mut Option<String>, msgs: &[Msg]) {
-    let Some(token) = msgs.iter().rev().find_map(|m| match m {
-        Msg::Confirm { token, .. } => Some(token.clone()),
-        _ => None,
-    }) else {
-        return;
-    };
-    if let Some(old) = pending.replace(token) {
-        if Some(&old) != pending.as_ref() {
-            let _ = c.command(&format!("nl cancel {old}"));
-        }
-    }
+/// Open the command socket: declare the listening surface, then read where every
+/// announcement stands. On a REconnect this refills the row the app cleared when
+/// the connection dropped (`Msg::Down`), as dj-gui refills its board.
+fn open(host: &str, port: u16, kind: &str) -> Result<(MpdConn, Option<Msg>), MpdError> {
+    let mut c = MpdConn::connect(host, port)?;
+    // An older daemon ACKs the verb, which changes nothing.
+    let _ = c.command(&announce::declare_line(kind));
+    // An older daemon with no desk ACKs `nl status`: nothing to show.
+    let refill = c.command("nl status").ok().map(|p| Msg::AnnounceSync(announce::from_pairs(&p)));
+    Ok((c, refill))
 }
 
 fn snapshot(c: &mut MpdConn, msgs: &mut Vec<Msg>) -> Result<(), MpdError> {
@@ -255,7 +257,38 @@ fn play_uri_id(added: &[(String, String)]) -> Option<&str> {
     hypodj_client::model::find(added, "Id").filter(|v| v.parse::<u64>().is_ok())
 }
 
-fn handle(c: &mut MpdConn, req: Req, msgs: &mut Vec<Msg>) -> Result<(), MpdError> {
+/// One line that answers with announcement records (`plan announce`, `nl`, `nl go`,
+/// `nl cancel`). A refusal is said in words; the row then re-reads where every
+/// announcement stands, since a refused go leaves its countdown running.
+fn announce_line(c: &mut MpdConn, line: &str, msgs: &mut Vec<Msg>) -> Result<(), MpdError> {
+    match c.command(line) {
+        Ok(pairs) => {
+            msgs.push(Msg::Announced { recs: announce::from_pairs(&pairs), own: true });
+            Ok(())
+        }
+        Err(MpdError::Ack(m)) => {
+            msgs.push(Msg::Say(spoken::refusal_ack(&m).text()));
+            if let Ok(pairs) = c.command("nl status") {
+                msgs.push(Msg::AnnounceSync(announce::from_pairs(&pairs)));
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The line `clear` announces from this app: the whole queue, journaled under the
+/// app's own name.
+pub fn clear_line(kind: &str) -> String {
+    format!("plan announce trigger immediate action clear all origin {kind}")
+}
+
+/// The words a typed `restore` and the remove-from-library verb announce through
+/// the daemon's library sentences, the same djc and dj-gui send.
+pub const RESTORE_PHRASE: &str = "restore the last removed song";
+pub const REMOVE_PHRASE: &str = "remove this from the library";
+
+fn handle(c: &mut MpdConn, kind: &str, req: Req, msgs: &mut Vec<Msg>) -> Result<(), MpdError> {
     match req {
         Req::Refresh => snapshot(c, msgs),
         Req::Command(line) => {
@@ -275,16 +308,21 @@ fn handle(c: &mut MpdConn, req: Req, msgs: &mut Vec<Msg>) -> Result<(), MpdError
             }
             snapshot(c, msgs)
         }
-        Req::Ask(text) => ask(c, &text, msgs),
-        Req::Confirm(token) => {
-            let pairs = c.command(&format!("nl confirm {token}"))?;
-            msgs.push(Msg::Say(spoken::from_confirm(&pairs).text()));
+        Req::Ask(text) => ask(c, kind, &text, msgs),
+        Req::Go(id) => {
+            announce_line(c, &format!("nl go {id}"), msgs)?;
             snapshot(c, msgs)
         }
-        Req::Cancel(token) => {
-            let _ = c.command(&format!("nl cancel {token}"));
-            Ok(())
-        }
+        Req::CancelAnnouncement(id) => announce_line(c, &format!("nl cancel {id}"), msgs),
+        Req::AnnounceStatus => match c.command("nl status") {
+            Ok(pairs) => {
+                msgs.push(Msg::AnnounceSync(announce::from_pairs(&pairs)));
+                Ok(())
+            }
+            // An older daemon with no desk: nothing to show.
+            Err(MpdError::Ack(_)) => Ok(()),
+            Err(e) => Err(e),
+        },
         Req::Album { uri, title } => {
             let rows = view::songs(&c.command(&format!("lsinfo {}", quote_arg(&uri)))?);
             msgs.push(Msg::Album { uri, title, rows });
@@ -296,37 +334,22 @@ fn handle(c: &mut MpdConn, req: Req, msgs: &mut Vec<Msg>) -> Result<(), MpdError
 
 /// The ask entry, routed exactly like `djc`: a bare verb (or verb plus its one
 /// scalar) runs deterministically; everything else is natural language, where a
-/// question comes back as an answer and an action comes back as a plan to confirm.
-fn ask(c: &mut MpdConn, text: &str, msgs: &mut Vec<Msg>) -> Result<(), MpdError> {
+/// question comes back as an answer and an action comes back ANNOUNCED: it acts at
+/// its deadline unless someone cancels it. `clear`, `remove` and `restore` announce
+/// too.
+fn ask(c: &mut MpdConn, kind: &str, text: &str, msgs: &mut Vec<Msg>) -> Result<(), MpdError> {
     let args: Vec<String> = text.split_whitespace().map(str::to_string).collect();
     match route(&args) {
         Action::NowPlaying | Action::Queue => {
             msgs.push(Msg::ShowPlaying);
             snapshot(c, msgs)
         }
-        Action::Command(line) => handle(c, Req::Command(line), msgs),
-        Action::ClearConfirm => {
-            msgs.push(Msg::ConfirmCommand {
-                command: "clear".into(),
-                question: "Clear the whole queue?".into(),
-            });
-            Ok(())
-        }
-        // Remove from library: the daemon names the file first (changes nothing),
-        // then the exact `remove song/<id>` is what gets confirmed.
-        Action::RemoveConfirm => {
-            let p = c.command("remove preview")?;
-            let id = hypodj_client::model::find(&p, "X-SongId").map(str::to_string);
-            let what = hypodj_client::model::find(&p, "result").unwrap_or("remove the playing song").to_string();
-            match id {
-                Some(id) => msgs.push(Msg::ConfirmCommand {
-                    command: format!("remove {}", quote_arg(&format!("song/{id}"))),
-                    question: format!("{what}? It goes to the trash for 30 days; restore brings it back."),
-                }),
-                None => msgs.push(Msg::Say("Nothing (library) is playing to remove.".into())),
-            }
-            Ok(())
-        }
+        Action::Command(line) if line == "restore" => nl(c, RESTORE_PHRASE, msgs),
+        Action::Command(line) => handle(c, kind, Req::Command(line), msgs),
+        Action::Clear => announce_line(c, &clear_line(kind), msgs),
+        // Remove from library: the daemon resolves the playing song and its file
+        // now, names both, and moves exactly that file at the deadline.
+        Action::RemoveFromLibrary => nl(c, REMOVE_PHRASE, msgs),
         Action::Help => {
             msgs.push(Msg::Say(hypodj_client::nl::not_understood_hint()));
             Ok(())
@@ -335,7 +358,7 @@ fn ask(c: &mut MpdConn, text: &str, msgs: &mut Vec<Msg>) -> Result<(), MpdError>
             let line = hypodj_client::unfavorite_target(c, previous)?
                 .and_then(|(u, _)| hypodj_client::route::unfavorite_line(&u));
             match line {
-                Some(line) => handle(c, Req::Command(line), msgs),
+                Some(line) => handle(c, kind, Req::Command(line), msgs),
                 None => {
                     msgs.push(Msg::Say("Nothing to unfavourite - no library song there.".into()));
                     Ok(())
@@ -349,7 +372,7 @@ fn ask(c: &mut MpdConn, text: &str, msgs: &mut Vec<Msg>) -> Result<(), MpdError>
             match uri {
                 Some(u) => {
                     let line = format!("playlistadd Starred {}", quote_arg(u));
-                    handle(c, Req::Command(line), msgs)
+                    handle(c, kind, Req::Command(line), msgs)
                 }
                 None => {
                     msgs.push(Msg::Say("Nothing to favourite - this is not a song in the library.".into()));
@@ -360,27 +383,27 @@ fn ask(c: &mut MpdConn, text: &str, msgs: &mut Vec<Msg>) -> Result<(), MpdError>
         Action::ToggleMode(m) => {
             let status = c.command("status")?;
             let line = now_playing(&status, &[]).modes.toggle_command(m);
-            handle(c, Req::Command(line), msgs)
+            handle(c, kind, Req::Command(line), msgs)
         }
-        Action::Nl(phrase) => {
-            let pairs = hypodj_client::nl::ask(c, &phrase)?;
-            if let Some(answer) = answer_from_pairs(&pairs) {
-                let words = spoken::command_spoken("nl", &pairs)
-                    .unwrap_or_else(|| spoken::live_text(answer));
-                msgs.push(Msg::Say(words.text()));
-                return Ok(());
-            }
-            match token_from_pairs(&pairs) {
-                Some(token) => {
-                    let parts = echo_from_pairs(&pairs).map(|e| split_echo(&e));
-                    let (steps, note) = parts.map(|p| (p.steps, p.note)).unwrap_or_default();
-                    msgs.push(Msg::Confirm { token, steps, note });
-                }
-                None => msgs.push(Msg::Say("The player returned no plan to confirm.".into())),
-            }
-            Ok(())
-        }
+        Action::Nl(phrase) => nl(c, &phrase, msgs),
     }
+}
+
+/// `nl "<words>"`: an answer, an announcement, or a refusal (said in words).
+fn nl(c: &mut MpdConn, phrase: &str, msgs: &mut Vec<Msg>) -> Result<(), MpdError> {
+    let pairs = hypodj_client::nl::ask(c, phrase)?;
+    if let Some(answer) = answer_from_pairs(&pairs) {
+        let words = spoken::command_spoken("nl", &pairs).unwrap_or_else(|| spoken::live_text(answer));
+        msgs.push(Msg::Say(words.text()));
+        return Ok(());
+    }
+    let recs = announce::from_pairs(&pairs);
+    if recs.is_empty() {
+        msgs.push(Msg::Say("The player answered without an announcement.".into()));
+    } else {
+        msgs.push(Msg::Announced { recs, own: true });
+    }
+    Ok(())
 }
 
 /// The Albums page: the server's listing joined with what is on disk. With the
@@ -443,6 +466,18 @@ mod tests {
         Some((port, log))
     }
 
+    /// Opening (and so REopening) the command socket declares the listening surface
+    /// and refills the announcement row from `nl status`.
+    #[test]
+    fn opening_declares_and_refills_the_row() {
+        let Some((port, log)) = fake_mpd() else { return };
+        let (mut c, refill) = open("127.0.0.1", port, "djq").expect("open");
+        c.command("ping").expect("ping");
+        assert!(matches!(refill, Some(Msg::AnnounceSync(_))), "the row is refilled");
+        let log = log.lock().unwrap().clone();
+        assert_eq!(&log[..2], &["hypodj_client djq".to_string(), "nl status".to_string()], "{log:?}");
+    }
+
     /// PlayUri must start the row the daemon says it added (`playid <Id>`), never a
     /// position read before the add: a concurrent add would make that the wrong row.
     #[test]
@@ -450,32 +485,27 @@ mod tests {
         let Some((port, log)) = fake_mpd() else { return };
         let mut c = MpdConn::connect("127.0.0.1", port).expect("connect");
         let mut msgs = Vec::new();
-        handle(&mut c, Req::PlayUri("song/s-1".into()), &mut msgs).expect("handled");
+        handle(&mut c, "djg", Req::PlayUri("song/s-1".into()), &mut msgs).expect("handled");
         let log = log.lock().unwrap().clone();
         assert!(log.iter().any(|l| l == "playid 7"), "{log:?}");
         assert!(!log.iter().any(|l| l.starts_with("play ") || l.starts_with("add ")), "{log:?}");
     }
 
-    fn plan(token: &str) -> Msg {
-        Msg::Confirm { token: token.into(), steps: vec![], note: None }
-    }
-
-    /// A second plan while the first is still waiting cancels the first on the
-    /// daemon: one pending confirm at a time, never an orphaned token.
+    /// `clear` and remove-from-library announce through the daemon; a second
+    /// announcement never cancels the first (each runs its own countdown).
     #[test]
-    fn a_newer_plan_cancels_the_one_it_supersedes() {
+    fn clear_and_remove_announce_and_a_newer_one_cancels_nothing() {
         let Some((port, log)) = fake_mpd() else { return };
         let mut c = MpdConn::connect("127.0.0.1", port).expect("connect");
-        let mut pending = None;
-        supersede_pending(&mut c, &mut pending, &[plan("a")]);
-        assert_eq!(pending.as_deref(), Some("a"));
-        supersede_pending(&mut c, &mut pending, &[Msg::Say("x".into())]);
-        assert_eq!(pending.as_deref(), Some("a"), "a non-plan message keeps the pending one");
-        supersede_pending(&mut c, &mut pending, &[plan("b")]);
-        assert_eq!(pending.as_deref(), Some("b"));
-        // A ping round trip so the fake has logged every line before we read it.
+        let mut msgs = Vec::new();
+        ask(&mut c, "djq", "clear", &mut msgs).expect("clear");
+        ask(&mut c, "djq", "remove", &mut msgs).expect("remove");
+        ask(&mut c, "djq", "restore", &mut msgs).expect("restore");
         c.command("ping").expect("ping");
         let log = log.lock().unwrap().clone();
-        assert_eq!(log.iter().filter(|l| l.starts_with("nl cancel")).collect::<Vec<_>>(), ["nl cancel a"]);
+        assert!(log.iter().any(|l| l == "plan announce trigger immediate action clear all origin djq"), "{log:?}");
+        assert!(log.iter().any(|l| l == "nl \"remove this from the library\""), "{log:?}");
+        assert!(log.iter().any(|l| l == "nl \"restore the last removed song\""), "{log:?}");
+        assert!(!log.iter().any(|l| l.starts_with("nl cancel") || l == "clear" || l.starts_with("remove ")), "{log:?}");
     }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env nix-shell
-#! nix-shell -i bash -p bash xorg-server xwininfo dbus gawk coreutils gnugrep
+#! nix-shell -i bash -p bash util-linux xorg-server xwininfo dbus gawk coreutils gnugrep
 # Headless, SILENT proof screenshots of Support HypoDJ, Send Feedback and the one
 # mention in djg and djq (docs/design/support-and-feedback.md).
 #
@@ -7,21 +7,24 @@
 # - a probe daemon with audio = null, MPRIS off, the offline store OFF and a
 #   private state dir, on port 6700 (never 6600), configured from a COPY of the
 #   runtime config's [server] block (the copy is deleted; nothing is printed);
-# - an Xvfb on :95 (refuses :0; GTK forced to x11 and Qt to xcb);
+# - an Xvfb over the run's OWN /tmp, display picked by -displayfd, never :0
+#   (scripts/private-x.sh); GTK forced to x11 and Qt to xcb;
 # - each app under `env -i` with a private HOME, XDG_RUNTIME_DIR, XDG_STATE_HOME
 #   and its own D-Bus, and `xdg-open` stubbed on PATH so no real browser or mail
 #   app can ever open (the stub logs the URL it was handed).
 #
 # Usage: scripts/support-screens.sh <djg> <djq> <hypodj-daemon> <out-dir>
 set -euo pipefail
+# Its own /tmp before anything else (scripts/private-x.sh): the Xvfb below can
+# never touch the host's /tmp/.X11-unix or take :0.
+. "$(dirname "$0")/private-x.sh"
+private_x_enter "$(realpath "$0")" "$@"
 
 DJG=${1:?djg binary}
 DJQ=${2:?djq binary}
 DAEMON=${3:?hypodj daemon binary}
 OUT=${4:?output dir}
-DISP=:95
 PORT=6700
-case "$DISP" in :0 | :0.*) echo "refusing the user's display" >&2; exit 1 ;; esac
 mkdir -p "$OUT"
 TMP=$(mktemp -d /tmp/support-proof.XXXXXX)
 chmod 700 "$TMP"
@@ -67,8 +70,8 @@ exit 0
 EOS
 chmod 755 "$TMP/bin/xdg-open"
 
-Xvfb "$DISP" -screen 0 1280x900x24 -nolisten tcp -noreset >"$TMP/xvfb.log" 2>&1 &
-PIDS+=($!)
+private_x_start 1280x900x24 "$TMP/xvfb.log"
+PIDS+=("$XVFB_PID")
 sleep 1
 
 # A person who has listened 14 days over 3 weeks: the mention is due.

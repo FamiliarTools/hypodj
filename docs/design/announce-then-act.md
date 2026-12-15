@@ -41,7 +41,8 @@ announced
   when it is `acted` (a deferred plan that already fired reads `acted` too) or
   `armed` (a deferred plan still waiting for its trigger). A step that ran
   but changed nothing (an add, play, remove, move, clear or jump of zero
-  rows: nothing matched; a noop; an allow with no held filter to lift) did
+  rows: nothing matched; a noop; an allow with no held filter to lift; a mode
+  such as random or repeat set to what it already was) did
   NOT do something; it reads `stale` with its
   own line as the reason. Every step did
   something: `acted`. No step did anything: `refused` if every step was
@@ -423,6 +424,10 @@ djc pending [--json]
   only way djc cuts a countdown short, and only its own (section 5).
 - `--wait` blocks (no stdin) until a terminal state and exits with its code.
 - No prompt ever reads stdin. `read_answer`, `confirm()` and `CONFIRM_LINE` go.
+- Times: every machine key (`at`) is RFC 3339 UTC; the human `message` (and
+  dj-mcp's `line`, the same formatter) shows the deadline in the machine's
+  local time with its explicit offset ("at 21:04:13 +00:00"), so no reader can
+  mistake the zone (lead decision, 2026-12-15).
 - `--json` prints ONE object, schema `hypodj.announce.v1`, every key always
   present (null when it does not apply), like `hypodj.service.v1`. Stable keys,
   golden-tested in phase 2.
@@ -433,7 +438,7 @@ djc pending [--json]
   "ok": true,
   "exit": 0,
   "error": null,
-  "message": "fade out over 30 seconds, then pause, in 5 seconds (21:04:13)",
+  "message": "fade out over 30 seconds, then pause in 5 s (at 21:04:13 +00:00)",
   "announcements": [
     {
       "id": "nl-3f9c2a61d0b8e47a",

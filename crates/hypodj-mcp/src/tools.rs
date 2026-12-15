@@ -1,5 +1,5 @@
-//! The tool surface: eight reads, nine writes, and the four rules that make the
-//! surface the whole of the agent's reach.
+//! The tool surface: nine reads, nine writes, one cancel, and the four rules that
+//! make the surface the whole of the agent's reach.
 //!
 //! 1. **`deny_unknown_fields` on EVERY args struct.** harn forwards the model's
 //!    arguments to `tools/call` verbatim; it does not validate them against the
@@ -16,19 +16,30 @@
 //!    of a raw string: the daemon's `match`/`query` selectors take exactly ONE
 //!    token, so an unquoted `good vibes` selects on `good` and acts on the wrong
 //!    rows.
-//! 4. **Every write is `plan add trigger immediate action <...> origin mcp:<sess>`.**
+//! 4. **Every write is `plan announce trigger immediate action <...> origin
+//!    mcp:<sess>`** (announce, then act: `docs/design/announce-then-act.md` section
+//!    2.1). The daemon says what it will do and when, and acts at the deadline
+//!    unless someone says no; the tool returns the ANNOUNCEMENT (id, say, at,
+//!    in_secs), not an outcome, because there is none yet. There is no go tool: an
+//!    MCP write always runs its full countdown, so the human always has the window.
+//!    `dj_cancel` says no (open to anyone), `dj_announcements` reads how it ended.
 //!    The trigger is always immediate (a deferred plan fires with nobody watching
 //!    and nothing in the preview says when), and the origin is appended LAST so the
 //!    daemon's own modifier stripper reads it as the origin rather than as part of
 //!    the action.
 //!
-//! The one exemption, stated rather than hidden: `dj_transport {"do":"resume"}`
-//! sends the wire verb `pause 0`. `plan::Action` has no resume, and `Play{Current}`
-//! reloads the track from zero, which is not what a human means by "unpause". It is
-//! ungated and unjournaled; it destroys nothing and its inverse is one keypress.
+//! Two exemptions, stated rather than hidden, act at once:
+//! - `dj_transport {"do":"resume"}` sends the wire verb `pause 0`. `plan::Action`
+//!   has no resume, and `Play{Current}` reloads the track from zero, which is not
+//!   what a human means by "unpause". It is ungated and unjournaled; it destroys
+//!   nothing and its inverse is one keypress.
+//! - `dj_undo` sends `undo <jid>`: the correction of an act, which puts back only
+//!   what that act took, and a correction that waits is a second surprise.
 
 use serde::Deserialize;
 use serde_json::{json, Value};
+
+use hypodj_client::announce::{self, Announcement};
 
 use crate::rpc::tool_text;
 use crate::wire::{blocks, find, parse_journal, Dj};
@@ -139,6 +150,19 @@ struct TransportArgs {
     act: Transport,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdArgs {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MaybeIdArgs {
+    #[serde(default)]
+    id: Option<String>,
+}
+
 #[derive(Deserialize, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 enum Scope {
@@ -177,7 +201,14 @@ pub fn catalog() -> Vec<Value> {
         json!({"name": name, "description": desc, "inputSchema": schema,
                "annotations": {"readOnlyHint": true}})
     };
+    // Every announcing write says the same thing about WHEN, so an agent never
+    // reads a returned id as a done deed.
     let write = |name: &str, desc: &str, schema: Value| {
+        let desc = format!("{desc} {ANNOUNCES}");
+        json!({"name": name, "description": desc, "inputSchema": schema,
+               "annotations": {"readOnlyHint": false}})
+    };
+    let now_write = |name: &str, desc: &str, schema: Value| {
         json!({"name": name, "description": desc, "inputSchema": schema,
                "annotations": {"readOnlyHint": false}})
     };
@@ -270,6 +301,15 @@ pub fn catalog() -> Vec<Value> {
              true the ask is a client's claim the daemon did NOT witness; say so.",
             s(json!({"id": {"type": "integer", "minimum": 1}}), json!([])),
         ),
+        read(
+            "dj_announcements",
+            "Where announcements stand: with an `id` (from a write tool's result), that one; \
+             without, every live countdown plus the ones that settled in the last 10 minutes. \
+             `state` is announced (still counting down), acted, partial, stale (nothing was \
+             done), refused (nothing was done) or cancelled; `result` and `steps` say what \
+             the act did. Read this before telling the human something happened.",
+            s(json!({"id": {"type": "string", "maxLength": MAX_STR}}), json!([])),
+        ),
         write(
             "dj_enqueue",
             "Add music to the end of the queue without interrupting what is playing. The \
@@ -306,18 +346,23 @@ pub fn catalog() -> Vec<Value> {
                 json!(["to"]),
             ),
         ),
-        write(
+        now_write(
             "dj_transport",
-            "Pause, stop, or resume playback. Resume picks up where a pause left off.",
+            "Pause, stop, or resume playback. Resume picks up where a pause left off and acts \
+             AT ONCE (it destroys nothing). Pause and stop are ANNOUNCED: the result is an \
+             announcement (id, say, at, in_secs) and the daemon acts after the countdown \
+             unless someone cancels it (dj_cancel); there is no way to skip the wait.",
             s(
                 json!({"do": {"type": "string", "enum": ["pause", "stop", "resume"]}}),
                 json!(["do"]),
             ),
         ),
-        write(
+        now_write(
             "dj_undo",
             "Retract the newest still-undoable action, but ONLY if this session caused it. Call \
-             this the moment what came back disagrees with what was asked - and say so.",
+             this the moment what came back disagrees with what was asked - and say so. Acts AT \
+             ONCE (a correction that waits is a second surprise). To stop something that has \
+             not happened yet, use dj_cancel instead.",
             s(json!({}), json!([])),
         ),
         write(
@@ -334,8 +379,23 @@ pub fn catalog() -> Vec<Value> {
                 json!(["scope"]),
             ),
         ),
+        now_write(
+            "dj_cancel",
+            "Say no to an announcement before it acts: pass its `id` (from a write tool's \
+             result or dj_announcements). Acts at once. Anyone may cancel anything still \
+             counting down, including the human's own; cancel only what you were asked to, \
+             or what you announced by mistake. Once the act has started the answer is \
+             `too_late` and nothing changes (use dj_undo then).",
+            s(json!({"id": {"type": "string", "maxLength": MAX_STR}}), json!(["id"])),
+        ),
     ]
 }
+
+/// The sentence every announcing write tool's description ends with.
+const ANNOUNCES: &str = "ANNOUNCED, not done at once: the result is an announcement (id, say, \
+     at, in_secs) and the daemon acts after the countdown unless someone cancels it \
+     (dj_cancel). There is no way to skip the wait. dj_announcements with the id reads \
+     how it ended.";
 
 // ── dispatch ────────────────────────────────────────────────────────────────────
 
@@ -391,6 +451,16 @@ fn run(dj: &mut Dj, origin: &str, name: &str, args: Value) -> Result<Value, Stri
         "dj_offline" => {
             decode::<NoArgs>(args)?;
             offline(dj)
+        }
+        "dj_announcements" => {
+            let a = decode::<MaybeIdArgs>(args)?;
+            let id = a.id.map(|i| announcement_id(&i)).transpose()?;
+            announcements(dj, id.as_deref())
+        }
+        "dj_cancel" => {
+            let a = decode::<IdArgs>(args)?;
+            let id = announcement_id(&a.id)?;
+            cancel(dj, &id)
         }
         "dj_enqueue" => {
             let a = decode::<AddArgs>(args)?;
@@ -706,15 +776,11 @@ fn add(dj: &mut Dj, origin: &str, verb: &str, a: AddArgs, default_count: i64) ->
     write_plan(dj, origin, &tail)
 }
 
-/// Rule 4, and the read-back that makes `did` trustworthy.
-///
-/// The journal is sampled BEFORE the write so the entry claimed afterwards must be
-/// NEWER than everything that existed - otherwise an action that changed nothing
-/// (and so took no ring slot) would report the previous action's sentence as its
-/// own, which is exactly the drift the whole design exists to prevent.
+/// Rule 4: every write announces. The reply is the announcement record, read
+/// through the one parser every surface uses (`hypodj_client::announce`); nothing
+/// has happened yet, so there is no `did` to report.
 fn write_plan(dj: &mut Dj, origin: &str, action: &str) -> Result<Value, String> {
-    let before = top_jid(dj);
-    let line = format!("plan add trigger immediate action {action} origin {origin}");
+    let line = format!("plan announce trigger immediate action {action} origin {origin}");
     let pairs = match dj.write(&line) {
         Ok(p) => p,
         Err(e) if e.is_unknown() => {
@@ -722,27 +788,79 @@ fn write_plan(dj: &mut Dj, origin: &str, action: &str) -> Result<Value, String> 
         }
         Err(e) => return Err(e.message()),
     };
-    // `result` is the daemon's own `PlanOutcome::render()` for THIS action (the
-    // handler puts it there), so it is authoritative in the same way `jdid` is - it
-    // is the fallback for an action that changed nothing and took no ring slot.
-    let reported = find(&pairs, "result").unwrap_or("").to_string();
-    let (jid, did, undoable) = match dj.read("journal").map(|p| parse_journal(&p)) {
-        Ok(entries) => match entries
-            .into_iter()
-            .find(|e| e.origin == origin && Some(e.id) > before)
-        {
-            Some(e) => (Some(e.id), e.did, e.undoable),
-            None => (None, reported, false),
-        },
-        Err(_) => (None, reported, false),
+    let Some(a) = announce::from_pairs(&pairs).into_iter().next() else {
+        return Err("hypodj answered without an announcement; nothing was announced".into());
     };
-    Ok(json!({
-        "ok": true,
-        "did": did,
-        "jid": jid,
-        "undoable": undoable,
-        "queue_len": queue_len_now(dj),
-    }))
+    let note = format!(
+        "nothing has happened yet: hypodj acts in {} s unless someone cancels it \
+         (dj_cancel with id {}); dj_announcements with that id reads how it ended",
+        a.in_secs, a.id
+    );
+    let mut v = record(&a);
+    v["ok"] = json!(true);
+    v["note"] = json!(note);
+    Ok(v)
+}
+
+/// The announcement record as JSON: the same keys as djc's `hypodj.announce.v1`
+/// records, so an agent on MCP and an agent on djc read one contract.
+fn record(a: &Announcement) -> Value {
+    json!({
+        "id": a.id,
+        "state": a.state,
+        "kind": a.kind,
+        "say": a.say,
+        "will": a.will,
+        "at": a.at,
+        "in_secs": a.in_secs,
+        "origin": a.origin,
+        "via": a.via,
+        "by": a.by,
+        "result": a.result,
+        "reason": a.reason,
+        "steps": a.steps.iter().map(|(state, text)| json!({"state": state, "text": text})).collect::<Vec<_>>(),
+        "line": a.state_line(),
+    })
+}
+
+/// An id the daemon could hold, checked here so a malformed one is a sentence and
+/// never a wire line.
+fn announcement_id(id: &str) -> Result<String, String> {
+    let id = text("id", id)?;
+    if announce::is_id(&id) {
+        Ok(id)
+    } else {
+        Err(format!("id must look like nl-<hex> (from a write tool's result), got {id:?}; nothing was sent"))
+    }
+}
+
+fn announcements(dj: &mut Dj, id: Option<&str>) -> Result<Value, String> {
+    let line = match id {
+        Some(id) => format!("nl status {id}"),
+        None => "nl status".to_string(),
+    };
+    let pairs = dj.read(&line).map_err(|e| e.message())?;
+    Ok(json!({"announcements": announce::from_pairs(&pairs).iter().map(record).collect::<Vec<_>>()}))
+}
+
+/// Say no. The daemon answers with where the announcement stands: `cancelled` when
+/// this no won, otherwise the state that did (too late once it started acting).
+fn cancel(dj: &mut Dj, id: &str) -> Result<Value, String> {
+    let pairs = match dj.write(&format!("nl cancel {id}")) {
+        Ok(p) => p,
+        Err(e) if e.is_unknown() => {
+            return Ok(json!({"ok": false, "outcome": "unknown", "hint": e.message()}))
+        }
+        Err(e) => return Err(e.message()),
+    };
+    let Some(a) = announce::from_pairs(&pairs).into_iter().next() else {
+        return Err("hypodj answered the cancel without a record".into());
+    };
+    let mut v = record(&a);
+    v["ok"] = json!(true);
+    v["cancelled"] = json!(a.state == "cancelled");
+    v["too_late"] = json!(a.too_late());
+    Ok(v)
 }
 
 /// The single wire verb this server emits. See the module note.
@@ -808,13 +926,6 @@ fn undo(dj: &mut Dj, origin: &str) -> Result<Value, String> {
         "undoable": false,
         "queue_len": queue_len_now(dj),
     }))
-}
-
-/// The newest journal id, or `None` when the ring is empty or unreadable. A `None`
-/// makes the `Some(e.id) > before` test above accept any entry, which is right: an
-/// empty ring before the write means anything in it after is new.
-fn top_jid(dj: &mut Dj) -> Option<u64> {
-    dj.read("journal").ok().and_then(|p| parse_journal(&p).first().map(|e| e.id))
 }
 
 fn queue_len(status: &[(String, String)]) -> Option<u64> {
@@ -893,11 +1004,11 @@ mod tests {
     fn a_multi_word_value_is_quoted_into_one_token() {
         let v = value("what", "good vibes").unwrap();
         assert_eq!(v, "\"good vibes\"");
-        let line = format!("plan add trigger immediate action enqueue query {v} 3 origin mcp:sess-1");
+        let line = format!("plan announce trigger immediate action enqueue query {v} 3 origin mcp:sess-1");
         let toks = hypodj_dsl::tokenize(&line);
         assert_eq!(
             toks,
-            ["plan", "add", "trigger", "immediate", "action", "enqueue", "query", "good vibes",
+            ["plan", "announce", "trigger", "immediate", "action", "enqueue", "query", "good vibes",
              "3", "origin", "mcp:sess-1"]
                 .map(String::from)
                 .to_vec()
@@ -925,8 +1036,9 @@ mod tests {
             "clear all",
             "clear after",
         ] {
-            let line = format!("plan add trigger immediate action {tail} origin {origin}");
+            let line = format!("plan announce trigger immediate action {tail} origin {origin}");
             let toks = hypodj_dsl::tokenize(&line);
+            assert_eq!(toks[1], "announce");
             assert_eq!(toks[2], "trigger");
             assert_eq!(toks[3], "immediate");
             assert_eq!(toks[toks.len() - 2], "origin");
@@ -960,24 +1072,39 @@ mod tests {
     }
 
     #[test]
-    fn the_catalog_is_seventeen_tools_with_honest_read_only_hints() {
+    fn the_catalog_is_nineteen_tools_with_honest_read_only_hints() {
         let c = catalog();
-        assert_eq!(c.len(), 17);
+        assert_eq!(c.len(), 19);
         let hint = |n: &str| {
             c.iter()
                 .find(|t| t["name"] == json!(n))
                 .unwrap_or_else(|| panic!("{n} missing"))["annotations"]["readOnlyHint"]
                 .clone()
         };
-        for r in ["dj_now", "dj_queue", "dj_search", "dj_heard", "dj_arcs", "dj_journal", "dj_why", "dj_offline"] {
+        for r in [
+            "dj_now", "dj_queue", "dj_search", "dj_heard", "dj_arcs", "dj_journal", "dj_why", "dj_offline",
+            "dj_announcements",
+        ] {
             assert_eq!(hint(r), json!(true), "{r} issues no write verb");
         }
         for w in [
             "dj_enqueue", "dj_play_now", "dj_play_arc", "dj_jump", "dj_volume", "dj_transport", "dj_undo",
-            "dj_remove", "dj_clear",
+            "dj_remove", "dj_clear", "dj_cancel",
         ] {
             assert_eq!(hint(w), json!(false), "{w} mutates");
         }
+        // Every announcing write says it waits; the two that act at once say so,
+        // and nothing offers a go.
+        let desc = |n: &str| c.iter().find(|t| t["name"] == json!(n)).unwrap()["description"].as_str().unwrap().to_string();
+        for w in ["dj_enqueue", "dj_play_now", "dj_play_arc", "dj_jump", "dj_volume", "dj_remove", "dj_clear"] {
+            assert!(desc(w).contains("ANNOUNCED") && desc(w).contains("dj_cancel"), "{w}");
+        }
+        for w in ["dj_undo", "dj_cancel"] {
+            assert!(desc(w).contains("at once") || desc(w).contains("AT ONCE"), "{w}");
+            assert!(!desc(w).contains("ANNOUNCED, not done"), "{w}");
+        }
+        assert!(desc("dj_transport").contains("Resume") && desc("dj_transport").contains("ANNOUNCED"));
+        assert!(!c.iter().any(|t| t["name"].as_str().unwrap().contains("go")), "no go tool for MCP");
         // Every schema closes itself, even though that is advice harn does not
         // enforce - the enforcement is `deny_unknown_fields`, tested above.
         for t in &c {
@@ -988,9 +1115,11 @@ mod tests {
     }
 
     /// THE AGENT-SURFACE INVARIANT (acquire doc 3.3): no tool is named for, or
-    /// emits a wire line of, `acquire`, `station` or `nl`, so an agent can neither
-    /// mint nor confirm a held acquire token nor write a station. The needles are
-    /// built at run time so this test's own text does not match itself.
+    /// emits a wire line of, `acquire` or `station`, and the only `nl` lines are
+    /// `nl cancel` and `nl status` (saying no and reading, open to anyone). So an
+    /// agent can neither ask in plain words, nor cut a countdown short (`go`,
+    /// `confirm`), nor write a station. The needles are built at run time so this
+    /// test's own text does not match itself.
     #[test]
     fn no_tool_reaches_acquire_station_or_nl() {
         for t in catalog() {
@@ -1007,10 +1136,21 @@ mod tests {
         ];
         for (file, src) in crate_src {
             let body = src.split("mod tests {").next().unwrap_or(src);
-            for verb in ["acquire", "station", "stations", "nl"] {
+            for verb in ["acquire", "station", "stations"] {
                 for q in ['"', '\'', '`'] {
                     let needle = format!("{q}{verb} ");
                     assert!(!body.contains(&needle), "{file} emits a `{verb}` wire line");
+                }
+            }
+            let nl = ["n", "l "].concat();
+            for q in ['"', '\'', '`'] {
+                for (i, _) in body.match_indices(&format!("{q}{nl}")) {
+                    let rest = &body[i + 1 + nl.len()..];
+                    assert!(
+                        rest.starts_with("cancel ") || rest.starts_with("status"),
+                        "{file} emits an nl wire line other than cancel or status: {}",
+                        &rest[..rest.len().min(30)]
+                    );
                 }
             }
         }
@@ -1020,7 +1160,7 @@ mod tests {
     /// no tool is named for it, and no source line emits a `restore` wire line or
     /// a top-level `remove`. The one `remove` this crate speaks is the plan DSL's
     /// QUEUE removal (`remove id <qid>`), and it only ever travels inside
-    /// `plan add`. Needles built at run time so this text does not match itself.
+    /// `plan announce`. Needles built at run time so this text does not match itself.
     #[test]
     fn no_tool_reaches_remove_from_library_or_restore() {
         for t in catalog() {
@@ -1085,6 +1225,44 @@ mod tests {
         assert_eq!(v["albums"][0]["songs"], json!(3));
         assert_eq!(v["albums"][1]["uri"], Value::Null, "`-` is no uri, not a uri named -");
         assert_eq!(v["albums"][1]["name"], json!("Loose"));
+    }
+
+    #[test]
+    fn an_announcement_reply_becomes_the_tools_result() {
+        let p = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let a = announce::from_pairs(&[
+            p("nl_id", "nl-0c5531bd491ac2b5"),
+            p("nl_state", "announced"),
+            p("nl_kind", "queue"),
+            p("nl_say", "clear the whole queue"),
+            p("nl_will", "clear the whole queue"),
+            p("nl_at", "2026-12-15T21:04:13Z"),
+            p("nl_in_secs", "5"),
+            p("nl_origin", "mcp:sess-1"),
+        ])
+        .remove(0);
+        let v = record(&a);
+        for k in ["id", "state", "kind", "say", "will", "at", "in_secs", "origin", "via", "by", "result", "reason", "steps"] {
+            assert!(v.get(k).is_some(), "{k} always present");
+        }
+        assert_eq!(v["in_secs"], json!(5));
+        assert_eq!(v["by"], Value::Null);
+    }
+
+    #[test]
+    fn a_cancel_id_is_checked_before_the_wire() {
+        let mut dj = Dj::new("127.0.0.1".into(), 0);
+        for bad in ["all", "nl-", "nl-xyz", "3"] {
+            let out = call(&mut dj, "mcp:sess-1", "dj_cancel", &json!({"id": bad}));
+            assert_eq!(out["isError"], json!(true));
+            let text = out["content"][0]["text"].as_str().unwrap_or("");
+            assert!(text.contains("nothing was sent"), "{bad}: {text}");
+        }
+        let out = call(&mut dj, "mcp:sess-1", "dj_cancel", &json!({}));
+        assert!(out["content"][0]["text"].as_str().unwrap_or("").contains("missing field `id`"));
+        // A well-formed id reaches the wire (down here).
+        let out = call(&mut dj, "mcp:sess-1", "dj_cancel", &json!({"id": "nl-0c5531bd491ac2b5"}));
+        assert!(out["content"][0]["text"].as_str().unwrap_or("").contains("not reachable"));
     }
 
     #[test]

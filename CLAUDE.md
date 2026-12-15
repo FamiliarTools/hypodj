@@ -129,6 +129,15 @@ startle-safe pause/resume/skip, first-class favorites). `subsonic.rs` is the ONL
 file that touches `opensubsonic` wire types - a one-file blast radius. The client
 tools are thin over the MPD protocol + the `nl` command and never link libmpv.
 
+**Announce then act** (docs/design/announce-then-act.md, ADR 0005): an `nl`
+request, a client-translated plan (`plan announce`), a dj-mcp write, `clear` and a
+library remove or restore are ANNOUNCED by the daemon's desk and act after a
+countdown unless cancelled (`nl cancel`, open to anyone); `nl go` acts early only
+from the owner or a declared listening surface (`hypodj_client dj-gui|djg|djq`).
+Every surface renders through `hypodj_client::announce` and formats nothing
+itself. There is no y/N confirm anywhere; egress consent and `djc service` keep
+their echo and `--yes`.
+
 ## Invariants (foundational - do not violate)
 
 Hard-won from the player/fade work; they apply to all player/state code:

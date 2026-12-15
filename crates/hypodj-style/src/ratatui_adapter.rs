@@ -235,7 +235,7 @@ mod tests {
             vec![
                 "(via rules)".into(),
                 "[1] fade out".into(),
-                "confirm? [y/N]".into(),
+                "pause, in 4 s, at 21:04:13".into(),
             ],
         );
         let lines = render(&echo, bg, true);
@@ -277,7 +277,7 @@ mod tests {
         for rgb in [[0x12, 0x12, 0x12], [0xf7, 0xf4, 0xef]] {
             let bg = TermBg::from_rgb(rgb, BgSource::Osc11);
             let lines = render(
-                &Spoken::new(State::Echo, vec!["confirm? [y/N]".into()]),
+                &Spoken::new(State::Echo, vec!["pause, in 4 s, at 21:04:13".into()]),
                 bg,
                 true,
             );

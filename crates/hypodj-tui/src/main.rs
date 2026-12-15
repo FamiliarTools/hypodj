@@ -2,8 +2,8 @@
 //! module is the RENDER thread: it owns TuiState + the terminal and does the
 //! event::poll/read drain+coalesce + draw + title sync, and NEVER touches a socket.
 //! All blocking network IO lives on the worker threads (see worker.rs): a COMMAND
-//! worker (sole owner of the persistent command socket, so owner-scoped `nl
-//! confirm`/`nl cancel` still run in submit order on ONE socket), an IDLE worker (a
+//! worker (sole owner of the persistent command socket, so the declared
+//! `nl go`/`nl cancel` still run in submit order on ONE socket), an IDLE worker (a
 //! dedicated second socket that only ever issues `idle` and pushes wakes), and an
 //! ART worker. The render thread sends [`worker::Req`]s and folds [`worker::Inbound`]
 //! messages into TuiState - no shared mutable state, no Mutex. The pure logic lives
@@ -41,7 +41,7 @@ use hypodj_client::config::{self, Env};
 use hypodj_client::mpd::MpdError;
 use hypodj_client::nl::{quote_arg, NlTranslatorPin};
 
-use state::{coalesce_intents, Intent, Mode, Screen, TuiState};
+use state::{coalesce_intents, Intent, Screen, TuiState};
 use worker::{Inbound, Req, RespKind, Workers};
 
 /// Render-loop poll floor. Short enough that an inbound wake/response is folded and
@@ -159,6 +159,7 @@ fn run() -> Result<(), MpdError> {
     // Prime the panes before the first draw: request the initial snapshot (the
     // response lands within the first few poll cycles).
     request_refresh(&workers.req_tx, &mut state);
+    let _ = workers.req_tx.send(Req::AnnounceStatus);
 
     // The client run is recorded at start (first_seen on a first run); the one
     // mention's 60 s floor counts from here.
@@ -292,6 +293,7 @@ fn event_loop(
         // + coalescing makes a held key track the finger and stop the instant it
         // is released: the loop applies the REAL summed action, never a faked UI
         // preview.
+        announce_tick(req_tx, state);
         let mut intents: Vec<Intent> = Vec::new();
         let mut quit = false;
         if event::poll(POLL).map_err(|e| MpdError::Io(e.to_string()))? {
@@ -431,18 +433,30 @@ fn update_viz(state: &mut TuiState, workers: &Workers, dt: f64) {
     }
 }
 
-/// Convert a frame's coalesced intents into worker Reqs. Command intents are sent as
-/// individual Reqs and, since a batch mutates state, ONE trailing Refresh is queued
-/// after them (so a held-key burst costs N cheap commands + a single refresh). The
-/// confirm/cancel handshake is applied to local state here but relies on the worker
-/// running `nl confirm`/`nl cancel` on the ONE command socket, in order.
-/// Is this confirm a remove-from-library: the direct `remove song/<id>` line, or
-/// a held `nl` token whose echo is the daemon's "remove ... from the library".
-fn is_library_remove(p: &state::Pending) -> bool {
-    p.command.as_deref().is_some_and(|c| c.starts_with("remove "))
-        || (p.token.is_some() && p.steps.first().is_some_and(|s| s.starts_with("remove ") && s.contains("from the library")))
+/// How often the board re-reads `nl status` while something counts down. The idle
+/// `announce` wake is the fast path; this catches a settle the wake missed (the
+/// daemon's idle keeps no backlog), so a countdown never sits at 0 s.
+const BOARD_POLL: Duration = Duration::from_secs(1);
+
+/// Per frame: move the board's clock, let settled lines go after their linger, and
+/// while anything counts down re-read where it stands at most once a [`BOARD_POLL`].
+/// Shared by the interactive loop and the headless pump.
+pub(crate) fn announce_tick(tx: &Sender<Req>, state: &mut TuiState) {
+    let now = Instant::now();
+    state.board_now = now;
+    state.board.prune(now);
+    let live = state.board.items().iter().any(|s| s.a.is_live() || s.a.state == "acting");
+    if live && state.board_polled.is_none_or(|t| now.saturating_duration_since(t) >= BOARD_POLL) {
+        state.board_polled = Some(now);
+        let _ = tx.send(Req::AnnounceStatus);
+    }
 }
 
+/// Convert a frame's coalesced intents into worker Reqs. Command intents are sent as
+/// individual Reqs and, since a batch mutates state, ONE trailing Refresh is queued
+/// after them (so a held-key burst costs N cheap commands + a single refresh).
+/// Announce, go and cancel run on the ONE command socket (declared a listening
+/// surface), in order.
 fn dispatch(
     tx: &Sender<Req>,
     cc_tx: &Sender<Req>,
@@ -495,31 +509,22 @@ fn dispatch(
             Intent::InfoMore(uri) => {
                 let _ = more_tx.send(Req::InfoMore(uri));
             }
-            Intent::ConfirmArm => {
-                // Echo the choice INTO the DJ chat immediately so the keypress is
-                // acknowledged the instant it lands (the armed result banner follows
-                // from the worker); on other screens the popup already reflects it.
-                if state.screen == Screen::Dj {
-                    state.push_dj_log("> y".to_string());
-                }
-                let pending = state.pending.take();
-                state.mode = Mode::Normal;
-                if let Some(p) = pending {
-                    // A confirmed remove-from-library (the direct verb or a held `nl`
-                    // one, whose echo starts the same way): `u` now restores it.
-                    state.restore_on_undo = is_library_remove(&p);
-                    let _ = tx.send(Req::Arm(p));
-                }
+            Intent::Announce(line) => {
+                state.restore_on_undo = false;
+                let _ = tx.send(Req::Announce(line));
             }
-            Intent::ConfirmCancel => {
+            Intent::Go(id) => {
                 if state.screen == Screen::Dj {
-                    state.push_dj_log("> n".to_string());
-                    state.push_dj_log("cancelled".to_string());
+                    state.push_dj_log("> go now".to_string());
                 }
-                let token = state.pending.as_ref().and_then(|p| p.token.clone());
-                state.pending = None;
-                state.mode = Mode::Normal;
-                let _ = tx.send(Req::Cancel(token));
+                let _ = tx.send(Req::Go(id));
+                sent_mutation = true;
+            }
+            Intent::CancelAnnouncement(id) => {
+                if state.screen == Screen::Dj {
+                    state.push_dj_log("> no".to_string());
+                }
+                let _ = tx.send(Req::CancelAnnouncement(id));
             }
             Intent::Refresh => request_refresh(tx, state),
             Intent::ShowScreen(screen) => show_screen(tx, state, screen),
@@ -532,7 +537,7 @@ fn dispatch(
                 let _ = tx.send(Req::Load(name));
             }
             // A QUESTION is the daemon's to answer (from live state, nothing to
-            // confirm); Claude only emits actions, so it would turn "what's offline"
+            // announce); Claude only emits actions, so it would turn "what's offline"
             // into "do nothing". The one question grammar decides.
             #[cfg(feature = "cc")]
             Intent::Cc(phrase)
@@ -829,7 +834,13 @@ fn apply_inbound(tx: &Sender<Req>, state: &mut TuiState, msg: Inbound) {
             }
             apply_resp(tx, state, kind);
         }
-        Inbound::Wake(_subsystems) => {
+        Inbound::Wake(subsystems) => {
+            // An announcement was made, lengthened or settled on some connection:
+            // read where they all stand, then refresh as for any wake (a settle
+            // usually changed the queue or the player too).
+            if subsystems.iter().any(|s| s == hypodj_client::announce::IDLE_SUBSYSTEM) {
+                let _ = tx.send(Req::AnnounceStatus);
+            }
             // Any wake -> a single version-gated refresh (the daemon's idle is a
             // deliberate `changed: player` stub, so liveness rides on any-wake, not
             // on subsystem granularity). Skipped if a refresh is already in flight.
@@ -892,6 +903,7 @@ fn apply_inbound(tx: &Sender<Req>, state: &mut TuiState, msg: Inbound) {
         Inbound::Connected { epoch } => {
             state.epoch = epoch;
             state.mark_connected();
+            let _ = tx.send(Req::AnnounceStatus);
         }
         Inbound::Disconnected => state.mark_disconnected(),
         Inbound::CcProgress(phase) => {
@@ -906,11 +918,11 @@ fn apply_inbound(tx: &Sender<Req>, state: &mut TuiState, msg: Inbound) {
             state.dj_phase = None;
             state.egress_needed(&id, phrase);
         }
-        Inbound::CcConfirm(pending) => {
-            // The settled, validated plan: drive the standard confirm popup. Arming
-            // on `y` runs the direct `plan add <dsl>` on the command worker.
+        Inbound::CcAnnounce(line) => {
+            // The settled, validated plan announces on the command socket like any
+            // other request; the record lands on the board.
             state.dj_phase = None;
-            state.enter_confirm(pending);
+            let _ = tx.send(Req::Announce(line));
         }
     }
 }
@@ -992,7 +1004,22 @@ fn apply_resp(tx: &Sender<Req>, state: &mut TuiState, kind: RespKind) {
             }
             clear_refresh_gate(tx, state);
         }
-        RespKind::Confirm(pending) => state.enter_confirm(pending),
+        RespKind::Announced { recs, own } => {
+            let acted = recs.iter().any(|a| a.too_late());
+            state.absorb_announcements(recs, own, false);
+            // A go that acted changed the world: read it back now.
+            if acted {
+                request_refresh(tx, state);
+            }
+        }
+        RespKind::AnnounceSync(recs) => {
+            let settled = recs.iter().any(|a| a.is_terminal())
+                && state.board.items().iter().any(|s| s.a.is_live());
+            state.absorb_announcements(recs, false, true);
+            if settled {
+                request_refresh(tx, state);
+            }
+        }
         RespKind::Banner(reply) => {
             // A refresh that ACKed lands here (not as a Snapshot); clear the gate so a
             // rare status/currentsong ACK never permanently wedges wake-driven
@@ -1566,7 +1593,6 @@ mod frame_tests {
 mod tests {
     use super::*;
     use std::sync::mpsc;
-    use state::Pending;
 
     // ── egress: the page, the once-only ask, and parity with djc ─────────────
 
@@ -2173,71 +2199,59 @@ mod tests {
         assert_eq!(tail, head + 1, "{rows:#?}");
     }
 
-    #[test]
-    fn a_confirm_keeps_every_plan_on_the_bar_and_in_the_dj_pane() {
-        use hypodj_client::spoken::from_confirm;
-        use ratatui::style::Modifier;
-
-        let (tx, _rx) = mpsc::channel::<Req>();
-        let cases = [
-            (
-                vec![
-                    ("plan_id".into(), "1".into()),
-                    ("result".into(), "added 5 tracks".into()),
-                    ("plan_id".into(), "2".into()),
-                ],
-                "added 5 tracks; armed (plan 2)",
-            ),
-            (
-                vec![("plan_id".into(), "7".into()), ("plan_id".into(), "8".into())],
-                "armed (plan 7); armed (plan 8)",
-            ),
-        ];
-        for (pairs, joined) in cases {
-            let reply = from_confirm(&pairs);
-            assert_eq!(reply.text(), joined);
-            let mut state = TuiState::new();
-            state.truecolor = true;
-            state.screen = Screen::Queue;
-            apply_resp(&tx, &mut state, RespKind::Banner(reply.clone()));
-            assert_eq!(state.status_msg.as_deref(), Some(joined));
-            assert_eq!(state.status_parts.len(), reply.parts.len());
-            let (_text, live_or_first) = frame_style(&state, reply.parts[0].text().as_str());
-            if reply.parts[0].state == hypodj_style::State::Live {
-                assert!(live_or_first.add_modifier.contains(Modifier::BOLD));
-                assert_eq!(live_or_first.fg, Some(ratatui::style::Color::Reset));
-            }
-            if reply.parts.len() > 1 {
-                let (_text, second) = frame_style(&state, reply.parts[1].text().as_str());
-                if reply.parts[1].state == hypodj_style::State::Armed {
-                    let ember = hypodj_style::ratatui::ember_color(state.term_bg, true);
-                    assert_eq!(second.fg, Some(ember));
-                }
-            }
-            state.screen = Screen::Dj;
-            state.dj_log.clear();
-            apply_resp(&tx, &mut state, RespKind::Banner(reply.clone()));
-            let flat = {
-                use ratatui::backend::TestBackend;
-                use ratatui::Terminal;
-                let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
-                terminal.draw(|f| ui::render(f, &state)).unwrap();
-                let buf = terminal.backend().buffer().clone();
-                (0..buf.area.height)
-                    .map(|y| {
-                        (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>()
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            for part in &reply.parts {
-                assert!(flat.contains(&part.text()), "missing {}:\n{flat}", part.text());
-            }
+    fn live_rec(id: &str, say: &str) -> hypodj_client::announce::Announcement {
+        hypodj_client::announce::Announcement {
+            id: id.into(),
+            state: "announced".into(),
+            kind: "playback".into(),
+            say: say.into(),
+            will: vec![say.into()],
+            at: "2026-12-15T21:04:13Z".into(),
+            in_secs: 5,
+            ..Default::default()
         }
     }
 
-    /// `u` right after a confirmed remove-from-library sends `restore`; once, and
-    /// only until another command goes out.
+    fn frame_of(state: &TuiState, w: u16, h: u16) -> String {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| ui::render(f, state)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The strip: the sentence and a live countdown on every screen, the keys that
+    /// answer it, then the terminal line once it settles.
+    #[test]
+    fn the_announcement_strip_counts_down_and_settles() {
+        let (tx, _rx) = mpsc::channel::<Req>();
+        for screen in [Screen::Queue, Screen::Dj] {
+            let mut state = TuiState::new();
+            state.screen = screen;
+            let t0 = state.board_now;
+            apply_resp(&tx, &mut state, RespKind::Announced { recs: vec![live_rec("nl-a1", "fade out over 30 seconds, then pause")], own: true });
+            let f = frame_of(&state, 100, 30);
+            assert!(f.contains("fade out over 30 seconds, then pause, in 5 s, at "), "{screen:?}:\n{f}");
+            assert!(f.contains("esc: no") && f.contains("enter: go now"), "{screen:?}:\n{f}");
+            state.board_now = t0 + Duration::from_millis(1200);
+            let f = frame_of(&state, 100, 30);
+            assert!(f.contains("pause, in 4 s, at "), "ticks on the surface clock:\n{f}");
+            let mut done = live_rec("nl-a1", "fade out over 30 seconds, then pause");
+            done.state = "cancelled".into();
+            done.by = Some("cancel".into());
+            apply_resp(&tx, &mut state, RespKind::AnnounceSync(vec![done]));
+            let f = frame_of(&state, 100, 30);
+            assert!(f.contains("cancelled: fade out over 30 seconds, then pause"), "{screen:?}:\n{f}");
+            assert!(!f.contains("enter: go now"), "nothing left to answer:\n{f}");
+        }
+    }
+
+    /// `u` right after a remove-from-library ACTED sends `restore`; once, and only
+    /// until another command goes out.
     #[test]
     fn u_right_after_a_library_remove_restores_it() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -2248,16 +2262,16 @@ mod tests {
         let (more_tx, _more_rx) = mpsc::channel::<Req>();
         let mut state = TuiState::new();
         state.now.file = Some("song/abc".into());
-        state.now.title = Some("Ether".into());
-        state.now.artist = Some("Thomas Vaquie".into());
         state.input = "remove".into();
-        state.mode = Mode::Command;
+        state.mode = crate::state::Mode::Command;
         let i = state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(i, None, "remove only opens the confirm");
-        let p = state.pending.as_ref().expect("a confirm");
-        assert_eq!(p.command.as_deref(), Some("remove song/abc"));
-        assert!(p.steps[0].contains("\"Ether\" by Thomas Vaquie from the library"), "{:?}", p.steps);
-        dispatch(&tx, &cc_tx, &find_tx, &info_tx, &more_tx, &mut state, vec![Intent::ConfirmArm]);
+        assert_eq!(i, Some(Intent::Nl("remove song/abc from the library".into())), "remove announces");
+        let mut rec = live_rec("nl-r1", "remove \"Ether\" from the library (A/b.flac), into the trash for 30 days");
+        rec.kind = "library".into();
+        apply_resp(&tx, &mut state, RespKind::Announced { recs: vec![rec.clone()], own: true });
+        assert!(!state.restore_on_undo, "nothing moved yet");
+        rec.state = "acted".into();
+        apply_resp(&tx, &mut state, RespKind::AnnounceSync(vec![rec]));
         assert!(state.restore_on_undo);
         let u = || KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE);
         let i = state.handle_key(u());
@@ -2269,18 +2283,13 @@ mod tests {
         dispatch(&tx, &cc_tx, &find_tx, &info_tx, &more_tx, &mut state, vec![Intent::Command("next".into())]);
         assert_eq!(state.handle_key(u()), Some(Intent::Command("undo".into())));
         drop(rx);
-        // A held nl remove counts too; a plan confirm does not.
-        let held = state::Pending { token: Some("nl-1".into()), steps: vec!["remove \"Ether\" from the library (A/b.flac) | via rules".into()], ..Default::default() };
-        assert!(is_library_remove(&held));
-        let plan = state::Pending { token: Some("nl-2".into()), steps: vec!["remove 2 tracks from the queue".into()], ..Default::default() };
-        assert!(!is_library_remove(&plan));
     }
 
-    /// Pressing `y` on the DJ confirm echoes "> y" into the chat immediately AND still
-    /// arms via the SAME Req::Arm path (no new arming, no double-arm) - the keypress is
-    /// acknowledged instantly while the armed banner follows from the worker.
+    /// Enter on a live announcement sends `nl go` once on the command socket, and Esc
+    /// sends `nl cancel`; on the DJ screen each is echoed into the chat at once.
     #[test]
-    fn dj_confirm_arm_echoes_choice_and_arms() {
+    fn enter_goes_and_esc_cancels_through_the_command_socket() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let (tx, rx) = mpsc::channel::<Req>();
         let (cc_tx, _cc_rx) = mpsc::channel::<Req>();
         let (find_tx, _find_rx) = mpsc::channel::<Req>();
@@ -2288,24 +2297,16 @@ mod tests {
         let (more_tx, _more_rx) = mpsc::channel::<Req>();
         let mut state = TuiState::new();
         state.screen = Screen::Dj;
-        state.enter_confirm(Pending {
-            command: Some("plan add x".into()),
-            token: None,
-            steps: vec!["add 5 calmer tracks".into()],
-            note: None,
-            trust: None,
-        });
-        dispatch(&tx, &cc_tx, &find_tx, &info_tx, &more_tx, &mut state, vec![Intent::ConfirmArm]);
-        assert!(state.dj_log.iter().any(|l| l.contains("> y")), "choice echoed to chat");
-        assert_eq!(state.mode, Mode::Normal, "confirm dismissed");
-        assert!(state.pending.is_none(), "pending consumed");
-        // Exactly one Req::Arm (no double-arm); a trailing Refresh is expected too.
+        apply_resp(&tx, &mut state, RespKind::Announced { recs: vec![live_rec("nl-a1", "add 5 calmer tracks")], own: true });
+        let go = state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)).expect("go");
+        dispatch(&tx, &cc_tx, &find_tx, &info_tx, &more_tx, &mut state, vec![go]);
+        assert!(state.dj_log.iter().any(|l| l.contains("> go now")), "echoed to chat");
+        let no = state.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).expect("cancel");
+        dispatch(&tx, &cc_tx, &find_tx, &info_tx, &more_tx, &mut state, vec![no]);
+        assert!(state.dj_log.iter().any(|l| l.contains("> no")));
         let reqs: Vec<Req> = rx.try_iter().collect();
-        assert_eq!(
-            reqs.iter().filter(|r| matches!(r, Req::Arm(_))).count(),
-            1,
-            "armed once through the same Req::Arm path"
-        );
+        assert_eq!(reqs.iter().filter(|r| matches!(r, Req::Go(id) if id == "nl-a1")).count(), 1);
+        assert_eq!(reqs.iter().filter(|r| matches!(r, Req::CancelAnnouncement(id) if id == "nl-a1")).count(), 1);
     }
 
     // ── art-request key gating (task kmrhj8m) ───────────────────────────────
@@ -2588,29 +2589,6 @@ mod tests {
         assert!(state.art.is_some(), "the current-key art is adopted");
     }
 
-    /// Pressing `n` on the DJ confirm echoes the cancellation into the chat and cancels
-    /// (Req::Cancel), leaving no pending plan.
-    #[test]
-    fn dj_confirm_cancel_echoes_cancelled() {
-        let (tx, rx) = mpsc::channel::<Req>();
-        let (cc_tx, _cc_rx) = mpsc::channel::<Req>();
-        let (find_tx, _find_rx) = mpsc::channel::<Req>();
-        let (info_tx, _info_rx) = mpsc::channel::<Req>();
-        let (more_tx, _more_rx) = mpsc::channel::<Req>();
-        let mut state = TuiState::new();
-        state.screen = Screen::Dj;
-        state.enter_confirm(Pending {
-            token: Some("nl-1".into()),
-            ..Default::default()
-        });
-        dispatch(&tx, &cc_tx, &find_tx, &info_tx, &more_tx, &mut state, vec![Intent::ConfirmCancel]);
-        assert!(state.dj_log.iter().any(|l| l.contains("cancelled")), "cancellation echoed");
-        assert_eq!(state.mode, Mode::Normal);
-        assert!(state.pending.is_none());
-        let reqs: Vec<Req> = rx.try_iter().collect();
-        assert!(reqs.iter().any(|r| matches!(r, Req::Cancel(_))), "cancel dispatched");
-    }
-
     /// Approach A headless key pump (see docs/product/agent-driven-surface-tests):
     /// KeyEvents into handle_key, dispatch onto the REAL worker, drain inbounds
     /// through apply_inbound exactly like the live loop, then assert daemon truth.
@@ -2619,7 +2597,7 @@ mod tests {
     /// twin of HYPODJ_NL_TRANSLATOR=rules, which stays out of the test process env
     /// so parallel tests cannot see it).
     #[test]
-    fn nl_key_pump_echo_confirm_arm_moves_the_deck() {
+    fn nl_key_pump_announce_then_go_moves_the_deck() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         use hypodj_client::mpd::MpdConn;
         use std::io::{BufRead, BufReader, Write};
@@ -2684,25 +2662,32 @@ mod tests {
                 }
                 let cmd = line.trim_end().to_string();
                 // Hold idle briefly so the idle worker parks instead of hot looping.
-                if cmd == "idle" {
+                if cmd.starts_with("idle") {
                     std::thread::sleep(Duration::from_millis(50));
                 }
+                let rec = |state: &str, extra: &str| {
+                    format!(
+                        "nl_id: nl-0000000000000001\nnl_state: {state}\nnl_kind: queue\nnl_say: play 5 calmer tracks now\nnl_will: play 5 calmer tracks now\nnl_at: 2026-12-15T21:04:13Z\nnl_in_secs: 5\nnl_origin: nl:rules\nnl_via: rules\n{extra}OK\n"
+                    )
+                };
                 let reply = {
                     let mut deck = deck.lock().expect("deck");
-                    if cmd.starts_with("nl confirm") {
+                    if cmd.starts_with("nl go") {
                         deck.armed = true;
-                        "plan_id: 3\nOK\n".to_string()
+                        rec("acted", "nl_by: go\nnl_result: played \"Heater\"\n")
+                    } else if cmd == "nl status" {
+                        if deck.armed { rec("acted", "nl_by: go\nnl_result: played \"Heater\"\n") } else { rec("announced", "") }
                     } else if cmd.starts_with("nl cancel") || cmd == "noidle" {
                         "OK\n".to_string()
                     } else if cmd.starts_with("nl ") {
-                        "nl_echo: via rules | [1] play 5 calmer tracks NOW (enqueue + start playback) now\nnl_token: nl-test1\nOK\n".to_string()
+                        rec("announced", "")
                     } else if cmd == "status" {
                         status_of(&deck)
                     } else if cmd == "currentsong" {
                         current_of(&deck)
                     } else if cmd == "playlistinfo" {
                         queue_of(&deck)
-                    } else if cmd == "idle" {
+                    } else if cmd.starts_with("idle") {
                         "changed: player\nOK\n".to_string()
                     } else {
                         "OK\n".to_string()
@@ -2753,13 +2738,13 @@ mod tests {
         let mut story: Vec<(String, String)> = Vec::new();
         let mut snap = |stage: &str, state: &TuiState| -> String {
             let header = format!(
-                "mode={:?} screen={:?} queue={} now={:?} status={:?} pending_steps={:?}",
+                "mode={:?} screen={:?} queue={} now={:?} status={:?} board={:?}",
                 state.mode,
                 state.screen,
                 state.queue.len(),
                 state.now.title,
                 state.status_msg,
-                state.pending.as_ref().map(|p| p.steps.clone()).unwrap_or_default()
+                state.board.items().iter().map(|s| s.a.state_line()).collect::<Vec<_>>()
             );
             let frame = format!("{header}\n{}", render_text(state));
             story.push((stage.to_string(), frame.clone()));
@@ -2825,37 +2810,26 @@ mod tests {
         assert!(state.dj_phase.is_none(), "rules pin opens no CC thinking phase");
         dispatch_all(&mut state, intents);
 
-        // The worker runs nl on the command socket; the Confirm folds to a popup.
-        drain_until(
-            &mut state,
-            &mut |s| s.mode == Mode::Confirm && s.pending.is_some(),
-            "the NL confirm",
-        );
-        let pending = state.pending.as_ref().expect("pending plan");
-        assert_eq!(pending.token.as_deref(), Some("nl-test1"), "owner token held");
-        assert_eq!(pending.trust.as_deref(), Some("via rules"), "rules trust shown");
-        assert!(
-            pending.steps.iter().any(|s| s.contains("calmer")),
-            "echo steps shown: {:?}", pending.steps
-        );
-        let confirm_frame = snap("confirm", &state);
-        assert!(confirm_frame.contains("confirm? [y/N]"), "popup prompts");
-        assert!(confirm_frame.contains("calmer"), "popup shows the echoed plan");
+        // The worker runs nl on the command socket; the announcement lands on the
+        // board and the strip shows it with its countdown.
+        drain_until(&mut state, &mut |s| s.board.newest_live().is_some(), "the announcement");
+        assert_eq!(state.board.newest_live().unwrap().a.id, "nl-0000000000000001");
+        let strip = snap("announced", &state);
+        assert!(strip.contains("play 5 calmer tracks now, in 5 s, at "), "strip shows the countdown:\n{strip}");
+        assert!(strip.contains("enter: go now"), "strip names the keys:\n{strip}");
+        assert!(!deck.lock().expect("deck").armed, "nothing acted before the go");
 
-        // The y press arms through the SAME Req::Arm contract the unit tests cover.
-        let intent = state.handle_key(ch('y'));
-        assert_eq!(intent, Some(Intent::ConfirmArm), "y arms");
+        // Enter goes now, through `nl go` on the command socket.
+        let intent = state.handle_key(key(KeyCode::Enter));
+        assert_eq!(intent, Some(Intent::Go("nl-0000000000000001".into())), "Enter goes now");
         dispatch_all(&mut state, vec![intent.unwrap()]);
-        assert_eq!(state.mode, Mode::Normal, "confirm dismissed");
-        assert!(state.pending.is_none(), "pending consumed");
         drain_until(
             &mut state,
-            &mut |s| {
-                s.status_msg.as_ref().is_some_and(|m| m.contains("armed"))
-                    && s.queue.len() == 6
-            },
-            "the armed banner and refreshed queue",
+            &mut |s| s.queue.len() == 6 && s.board.items().iter().any(|i| i.a.state == "acted"),
+            "the acted record and the refreshed queue",
         );
+        let done = snap("acted", &state);
+        assert!(done.contains("played \"Heater\""), "the terminal line:\n{done}");
 
         // Daemon truth on a second conn: the pass criterion. Queue grew 1 to 6,
         // now playing moved to the armed track. The storyboard file path rides along

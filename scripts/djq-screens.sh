@@ -1,5 +1,5 @@
 #!/usr/bin/env nix-shell
-#! nix-shell -i bash -p bash xorg-server xwininfo xdotool dbus gawk coreutils gnugrep
+#! nix-shell -i bash -p bash util-linux xorg-server xwininfo xdotool dbus gawk coreutils gnugrep
 # Headless, SILENT proof screenshots for djq (docs/gui/screens/qt/).
 #
 # Everything this starts is private and torn down on exit:
@@ -7,7 +7,8 @@
 #   throwaway dir capped at ~120 MB, on port 6720 (never 6600), configured from a
 #   COPY of the runtime config with those overrides (the copy is deleted; nothing is
 #   printed from it);
-# - an Xvfb on :94 (refuses :0; Qt is forced to xcb, never Wayland);
+# - an Xvfb over the run's OWN /tmp, display picked by -displayfd, never :0
+#   (scripts/private-x.sh); Qt is forced to xcb, never Wayland;
 # - djq under `env -i` with a private HOME / XDG_RUNTIME_DIR and its own D-Bus.
 #
 # Usage: scripts/djq-screens.sh <djq-binary> <hypodj-daemon-binary>
@@ -16,12 +17,14 @@
 # A devshell-built djq needs QML_IMPORT_PATH / QT_PLUGIN_PATH, which are passed
 # through from the calling environment when set (the nix package is wrapped).
 set -euo pipefail
+# Its own /tmp before anything else (scripts/private-x.sh): the Xvfb below can
+# never touch the host's /tmp/.X11-unix or take :0.
+. "$(dirname "$0")/private-x.sh"
+private_x_enter "$(realpath "$0")" "$@"
 
 DJQ=${1:?djq binary}
 DAEMON=${2:?hypodj daemon binary}
-DISP=:94
 PORT=6720
-case "$DISP" in :0 | :0.*) echo "refusing the user's display" >&2; exit 1 ;; esac
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${DJQ_OUT:-$REPO/docs/gui/screens/qt}
@@ -70,8 +73,8 @@ for _ in $(seq 50); do
   sleep 0.2
 done
 
-Xvfb "$DISP" -screen 0 1280x900x24 -nolisten tcp -noreset >"$TMP/xvfb.log" 2>&1 &
-PIDS+=($!)
+private_x_start 1280x900x24 "$TMP/xvfb.log"
+PIDS+=("$XVFB_PID")
 sleep 1
 
 # One MPD exchange over bash's /dev/tcp: send the command, read to OK / ACK.

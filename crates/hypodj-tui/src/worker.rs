@@ -3,21 +3,22 @@
 //!
 //! - COMMAND WORKER: sole owner of the persistent command [`MpdConn`]. It FIFO-
 //!   consumes [`Req`]s and runs each `conn.command` inline (the 5s IO timeout is
-//!   absorbed here, never on the render path). The owner-scoped `nl confirm`/`nl
-//!   cancel` handshake runs here, in submit order, on the ONE command socket - the
-//!   identical byte sequence to the old inline path, just relocated.
-//! - IDLE WORKER: owns a SECOND socket that only ever issues `idle` (with the read
-//!   timeout cleared, so it parks for minutes). Each wake becomes an [`Inbound::Wake`].
+//!   absorbed here, never on the render path). The socket declares itself
+//!   (`hypodj_client dj-gui`, a listening surface), so a go sent on it counts on any
+//!   announcement; announcing, cancelling and going all run here, in submit order.
+//! - IDLE WORKER: owns a SECOND socket that only ever issues `idle player announce`
+//!   (with the read timeout cleared, so it parks for minutes). Each wake becomes an
+//!   [`Inbound::Wake`]; an `announce` wake makes the render thread read `nl status`,
+//!   so an agent's announcement shows here and can be refused.
 //! - ART WORKER: fetches cover art off the render thread on a track-uri change.
 //!
 //! All three post back over ONE merged [`Inbound`] channel (the std substitute for a
 //! crossbeam Select), which the render loop drains with `try_recv`.
 //!
-//! INVARIANT - compound Reqs stay ATOMIC on the worker. [`Req::Enqueue`] and
-//! [`Req::Arm`] each run a read-then-write sequence (status len_before -> add ->
-//! play; nl confirm reading plan_id) as ONE Req on the FIFO socket. NEVER split them
-//! into render-side step chaining: the async boundary would break ordering and the
-//! owner_key the `nl` handshake depends on.
+//! INVARIANT - compound Reqs stay ATOMIC on the worker. [`Req::Enqueue`] runs a
+//! read-then-write sequence (status len_before -> add -> play) as ONE Req on the
+//! FIFO socket. NEVER split it into render-side step chaining: the async boundary
+//! would break ordering.
 
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,14 +32,12 @@ use hypodj_client::viz::{VizConn, VizSample};
 use hypodj_client::model::{
     journal_lines, now_playing, parse_journal, parse_queue, undo_badge, why_lines, NowPlaying, QueueItem,
 };
-use hypodj_client::nl::{
-    answer_from_pairs, echo_from_pairs, map_ack_reason, quote_arg, split_echo,
-    token_from_pairs,
-};
+use hypodj_client::announce::{self, Announcement};
+use hypodj_client::nl::{answer_from_pairs, map_ack_reason, quote_arg};
 
 use crate::art::AlbumArt;
 use crate::find::FindHits;
-use crate::state::{self, BrowseRow, Pending, Screen};
+use crate::state::{self, BrowseRow, Screen};
 
 /// Backoff ceiling for a reconnect loop: never busy-loop, never exceed 2s between
 /// attempts.
@@ -55,16 +54,21 @@ pub enum Req {
     /// Run one MPD command line. On success the render thread sends its own single
     /// batch `Refresh`, so a held-key burst costs N commands + ONE refresh.
     Command(String),
-    /// Send the phrase through the NL handshake; on a token, reply with a Confirm.
+    /// Send the phrase through `nl`: the daemon answers a question, announces an
+    /// act, or refuses.
     Nl(String),
     /// RULES FIRST: the daemon's `nl` reads the phrase (so it WITNESSES the words and
     /// `why` can show them); only a rules MISS hands it to the Claude Code worker,
     /// with the small context that worker needs.
     NlFirst { phrase: String, queue_len: usize, is_playing: bool },
-    /// Arm the pending plan (direct command OR `nl confirm <token>`), then refresh.
-    Arm(Pending),
-    /// Best-effort `nl cancel <token>` on the command socket (render already reset).
-    Cancel(Option<String>),
+    /// Send one line that announces (`plan announce ...`), and show the record.
+    Announce(String),
+    /// `nl go <id>` on this (listening surface) socket: act now.
+    Go(String),
+    /// `nl cancel <id>`: say no.
+    CancelAnnouncement(String),
+    /// `nl status`: every live announcement, from any connection.
+    AnnounceStatus,
     /// status(len_before) -> add -> play(before) -> refresh, atomically.
     Enqueue { uri: String, play: bool },
     /// `load <name>`, then refresh.
@@ -72,8 +76,9 @@ pub enum Req {
     /// Translate a DJ View NL query via the CLIENT-SIDE Claude Code CLI on the
     /// DEDICATED CC worker (never the command socket, so a multi-second call can
     /// never head-of-line-block commands). Carries the small context the client
-    /// already has. On a settled validated plan the worker posts a Confirm(Pending{
-    /// command: Some("plan add <dsl>")}), reusing the exact existing confirm path.
+    /// already has. On a settled validated plan the worker posts a
+    /// [`Inbound::CcAnnounce`] carrying the `plan announce <dsl>` line, which the
+    /// render thread sends on the command socket.
     Cc { phrase: String, queue_len: usize, is_playing: bool },
     /// Run a browse command (`lsinfo <path>` or `listplaylists`), parse rows, reply.
     Browse { target: Screen, command: String, path: String, title: String, restore_sel: Option<usize> },
@@ -143,12 +148,12 @@ pub enum Inbound {
     /// A DISCRETE full DJ View scrollback line (a result summary, a miss notice, or
     /// an error), pushed as its own line.
     CcLine(String),
-    /// A settled, validated CC plan ready to confirm. NOT epoch-tagged (the CC worker
-    /// owns no socket), so it is never dropped as stale; it drives the standard
-    /// confirm popup and arms via the command worker's direct-`command` Arm path.
-    /// Only constructed under `feature = "cc"`; the variant stays for match parity.
+    /// A settled, validated CC plan: the `plan announce <dsl> ...` line to send on
+    /// the command socket. NOT epoch-tagged (the CC worker owns no socket), so it is
+    /// never dropped as stale. Only constructed under `feature = "cc"`; the variant
+    /// stays for match parity.
     #[cfg_attr(not(feature = "cc"), allow(dead_code))]
-    CcConfirm(Pending),
+    CcAnnounce(String),
     /// A DJ View ask needed a third-party egress path that is off (`claude`): the
     /// render thread asks once, or shows the refusal sentence. Nothing was sent.
     #[cfg_attr(not(feature = "cc"), allow(dead_code))]
@@ -171,9 +176,12 @@ pub enum RespKind {
         /// same reason as `undo`: a fired or cancelled plan bumps no queue version.
         plans: Vec<hypodj_client::model::HeldPlan>,
     },
-    Confirm(Pending),
-    /// One reply. A confirm carries every plan; a later part does not replace
-    /// an earlier one.
+    /// Announcement records. `own` when they answer this surface's own request
+    /// (an announce, a cancel, a go), so a record that already settled is shown.
+    Announced { recs: Vec<Announcement>, own: bool },
+    /// A full `nl status` listing.
+    AnnounceSync(Vec<Announcement>),
+    /// One reply. A later part does not replace an earlier one.
     Banner(hypodj_client::spoken::Reply),
     /// The daemon's `heard` render, one entry per line, for the scrollable overlay.
     /// Multi-line by construction (a one-line reply is a Banner), so it always has
@@ -251,7 +259,8 @@ pub struct Workers {
 /// workers. The idle socket is best-effort: if it fails to connect now, the idle
 /// worker starts in reconnect-first mode.
 pub fn spawn(host: &str, port: u16) -> Result<Workers, MpdError> {
-    let cmd_conn = MpdConn::connect(host, port)?;
+    let mut cmd_conn = MpdConn::connect(host, port)?;
+    declare(&mut cmd_conn);
     let cmd_shutdown =
         cmd_conn.shutdown_handle().map_err(|e| MpdError::Io(e.to_string()))?;
 
@@ -388,12 +397,19 @@ pub fn spawn(host: &str, port: u16) -> Result<Workers, MpdError> {
     })
 }
 
+/// Declare the command socket a listening surface (announce-then-act section 5),
+/// so a go sent on it counts on any announcement. An older daemon ACKs the verb,
+/// which changes nothing.
+fn declare(conn: &mut MpdConn) {
+    let _ = conn.command(&announce::declare_line("dj-gui"));
+}
+
 /// The dedicated CC worker: for each [`Req::Cc`], post a coarse "thinking..." phase,
 /// run the client-side Claude Code CLI (feature = "cc"), and on a settled VALIDATED
-/// plan post a `Confirm(Pending{ command: Some("plan add <dsl>") })` - reusing the
-/// EXACT existing confirm + `Req::Arm` direct-command arm. A miss / disabled build
-/// posts a loud CcProgress line, never a fabricated plan. Owns no socket, so a
-/// multi-second call cannot block commands.
+/// plan post an [`Inbound::CcAnnounce`] with the `plan announce <dsl>` line, which
+/// the daemon announces like any other request. A miss / disabled build posts a
+/// loud CcProgress line, never a fabricated plan. Owns no socket, so a multi-second
+/// call cannot block commands.
 fn cc_worker(rx: Receiver<Req>, tx: Sender<Inbound>, host: &str, port: u16, stop: Arc<AtomicBool>) {
     while let Ok(req) = rx.recv() {
         if stop.load(Ordering::Relaxed) || matches!(req, Req::Shutdown) {
@@ -440,20 +456,13 @@ fn cc_worker(rx: Receiver<Req>, tx: Sender<Inbound>, host: &str, port: u16, stop
                 }
                 Ok(raw) => match hypodj_nl::render_dsl(&raw) {
                     Some(dsl) => {
-                        let steps = vec![hypodj_nl::describe_plan(&raw)];
-                        let _ = tx.send(Inbound::CcLine(format!("plan: {}", steps[0])));
-                        let _ = tx.send(Inbound::CcConfirm(Pending {
-                            token: None,
-                            // His words ride along as the client's CLAIM (the daemon
-                            // never read them on this path); `why` labels them so.
-                            command: Some(format!(
-                                "plan add {dsl} {}",
-                                hypodj_client::nl::claimed_plan_tail(&phrase, "dj-gui:claude-code")
-                            )),
-                            trust: Some("via Claude Code".into()),
-                            steps,
-                            note: None,
-                        }));
+                        let _ = tx.send(Inbound::CcLine(format!("plan: {}", hypodj_nl::describe_plan(&raw))));
+                        // His words ride along as the client's CLAIM (the daemon never
+                        // read them on this path); `why` labels them so.
+                        let _ = tx.send(Inbound::CcAnnounce(format!(
+                            "plan announce {dsl} {}",
+                            hypodj_client::nl::claimed_plan_tail(&phrase, "dj-gui:claude-code")
+                        )));
                     }
                     None => {
                         let _ = tx.send(Inbound::CcLine(
@@ -541,7 +550,8 @@ fn command_worker(
                 break;
             }
             match reconnect(host, port, &stop, false) {
-                Some(fresh) => {
+                Some(mut fresh) => {
+                    declare(&mut fresh);
                     conn = fresh;
                     epoch += 1;
                     if tx.send(Inbound::Connected { epoch }).is_err() {
@@ -558,7 +568,7 @@ fn command_worker(
     }
 }
 
-/// One `nl` ask on the command socket: an answer, a plan to confirm, or a refusal.
+/// One `nl` ask on the command socket: an answer, an announcement, or a refusal.
 /// `fallback` is `Some` for a RULES-FIRST ask, and then a rules miss forwards the
 /// phrase to the Claude Code worker instead of being spoken as a refusal.
 fn nl_ask(
@@ -568,12 +578,12 @@ fn nl_ask(
     phrase: String,
     fallback: Option<(usize, bool)>,
 ) -> bool {
-            // NOTE: the latent-field pull is set DAEMON-SIDE at the confirmed enqueue
-            // (`plan_enqueue`), never primed here before the user confirms - a rejected
-            // or non-enqueue ask must never leave a lingering bias behind.
+            // NOTE: the latent-field pull is set DAEMON-SIDE when the enqueue acts
+            // (`plan_enqueue`), never primed here - a cancelled or non-enqueue ask must
+            // never leave a lingering bias behind.
             match hypodj_client::nl::ask(conn, &phrase) {
             Ok(pairs) => {
-                // A READ-side question: show the answer, nothing to confirm.
+                // A READ-side question: show the answer, nothing announced.
                 if let Some(answer) = answer_from_pairs(&pairs) {
                     send(RespKind::Banner(
                         hypodj_client::spoken::command_spoken("nl", &pairs)
@@ -582,31 +592,13 @@ fn nl_ask(
                     ));
                     return false;
                 }
-                match token_from_pairs(&pairs) {
-                    Some(token) => {
-                        let (trust, steps, note) = match echo_from_pairs(&pairs) {
-                            Some(echo) => {
-                                let parts = split_echo(&echo);
-                                (parts.trust, parts.steps, parts.note)
-                            }
-                            None => (None, Vec::new(), None),
-                        };
-                        send(RespKind::Confirm(Pending {
-                            token: Some(token),
-                            command: None,
-                            trust,
-                            steps,
-                            note,
-                        }));
-                    }
-                    None => {
-                        send(RespKind::Banner(
-                            hypodj_client::spoken::refused_text(
-                                "the server returned no plan to confirm",
-                            )
-                            .into(),
-                        ));
-                    }
+                let recs = announce::from_pairs(&pairs);
+                if recs.is_empty() {
+                    send(RespKind::Banner(
+                        hypodj_client::spoken::refused_text("the daemon answered without an announcement").into(),
+                    ));
+                } else {
+                    send(RespKind::Announced { recs, own: true });
                 }
                 false
             }
@@ -804,42 +796,18 @@ fn handle_req(conn: &mut MpdConn, tx: &Sender<Inbound>, cc: &Sender<Req>, epoch:
         Req::NlFirst { phrase, queue_len, is_playing } => {
             nl_ask(conn, &send, cc, phrase, Some((queue_len, is_playing)))
         }
-        Req::Arm(pending) => {
-            let result = match (&pending.command, &pending.token) {
-                // DIRECT-COMMAND arm (the cc/DJ `plan add <dsl>` path): the daemon
-                // now returns the REAL execute-time outcome as a `result` pair for an
-                // immediate plan ("added N", "added 0 - no matches for X", "played X"),
-                // so the pane shows what ACTUALLY happened rather than the plan-asked
-                // count. Fall back to the plan-time armed line only for a deferred plan
-                // (no `result`), where nothing has executed yet.
-                (Some(cmd), _) => conn.command(cmd).map(|pairs| {
-                    hypodj_client::spoken::Reply::one(hypodj_client::spoken::from_reply(
-                        &pairs,
-                        pending
-                            .command
-                            .as_deref()
-                            .and_then(hypodj_client::spoken::act_from_command),
-                    ))
-                }),
-                (None, Some(token)) => conn
-                    .command(&format!("nl confirm {token}"))
-                    .map(|pairs| hypodj_client::spoken::from_confirm(&pairs)),
-                (None, None) => Ok(hypodj_client::spoken::Reply { parts: Vec::new() }),
-            };
-            match result {
-                Ok(reply) => {
-                    if !reply.parts.is_empty() {
-                        send(RespKind::Banner(reply));
-                    }
-                    refresh_after(conn, tx, epoch)
-                }
-                Err(MpdError::Ack(m)) => {
-                    send(RespKind::Banner(hypodj_client::spoken::refusal_ack(&m).into()));
-                    false
-                }
-                Err(_) => true,
+        Req::Announce(line) => announce_req(conn, &send, &line),
+        Req::Go(id) => announce_req(conn, &send, &format!("nl go {id}")),
+        Req::CancelAnnouncement(id) => announce_req(conn, &send, &format!("nl cancel {id}")),
+        Req::AnnounceStatus => match conn.command("nl status") {
+            Ok(pairs) => {
+                send(RespKind::AnnounceSync(announce::from_pairs(&pairs)));
+                false
             }
-        }
+            // An older daemon with no desk: nothing to show.
+            Err(MpdError::Ack(_)) => false,
+            Err(_) => true,
+        },
         Req::Egress { note, switched } => {
             // Only the daemon's own view is sent: the render thread already shows the
             // file's, and an old daemon (no `egress` verb) or an ACK leaves it be.
@@ -847,13 +815,6 @@ fn handle_req(conn: &mut MpdConn, tx: &Sender<Inbound>, cc: &Sender<Req>, epoch:
                 if let Some(status) = hypodj_setup::egress::Status::from_pairs(&pairs) {
                     send(RespKind::Egress { status, note, switched });
                 }
-            }
-            false
-        }
-        Req::Cancel(token) => {
-            if let Some(tok) = token {
-                // Best-effort: ignore any error, the render side already reset.
-                let _ = conn.command(&format!("nl cancel {tok}"));
             }
             false
         }
@@ -979,6 +940,30 @@ fn handle_req(conn: &mut MpdConn, tx: &Sender<Inbound>, cc: &Sender<Req>, epoch:
             }
             Err(_) => true,
         },
+    }
+}
+
+/// One line that answers with announcement records (`plan announce`, `nl go`,
+/// `nl cancel`). A refusal is said on the bar; a refused go still re-reads where the
+/// announcement stands, since its countdown continues.
+fn announce_req(conn: &mut MpdConn, send: &dyn Fn(RespKind) -> bool, line: &str) -> bool {
+    match conn.command(line) {
+        Ok(pairs) => {
+            send(RespKind::Announced { recs: announce::from_pairs(&pairs), own: true });
+            false
+        }
+        Err(MpdError::Ack(m)) => {
+            send(RespKind::Banner(hypodj_client::spoken::refusal_ack(&m).into()));
+            match conn.command("nl status") {
+                Ok(pairs) => {
+                    send(RespKind::AnnounceSync(announce::from_pairs(&pairs)));
+                    false
+                }
+                Err(MpdError::Ack(_)) => false,
+                Err(_) => true,
+            }
+        }
+        Err(_) => true,
     }
 }
 
@@ -1140,7 +1125,7 @@ fn idle_worker(pre: Option<MpdConn>, tx: Sender<Inbound>, host: &str, port: u16,
             break;
         }
         let parked_at = Instant::now();
-        match conn.idle_once() {
+        match conn.idle_on(&["player", announce::IDLE_SUBSYSTEM]) {
             Ok(changed) => {
                 backoff = BACKOFF_START;
                 if tx.send(Inbound::Wake(changed)).is_err() {
@@ -1562,11 +1547,13 @@ mod tests {
         (port, h)
     }
 
-    // RULES FIRST: a phrase the daemon's rules translate is confirmed off the
-    // daemon's own echo and NEVER reaches Claude Code.
+    // RULES FIRST: a phrase the daemon's rules translate is announced off the
+    // daemon's own record and NEVER reaches Claude Code.
     #[test]
     fn a_rules_handled_ask_never_reaches_claude_code() {
-        let (port, srv) = nl_daemon("nl_echo: via rules | play 5 calmer tracks NOW\nnl_token: nl-1\nOK\n");
+        let (port, srv) = nl_daemon(
+            "nl_id: nl-0a1b\nnl_state: announced\nnl_kind: queue\nnl_say: play 5 calmer tracks now\nnl_in_secs: 5\nOK\n",
+        );
         let mut conn = MpdConn::connect("127.0.0.1", port).expect("connect");
         let (cc_tx, cc_rx) = std::sync::mpsc::channel::<Req>();
         let sent = std::cell::RefCell::new(Vec::new());
@@ -1578,7 +1565,14 @@ mod tests {
         assert!(!dropped);
         assert!(srv.join().unwrap().starts_with("nl \"play something calmer\""), "the daemon read the words");
         assert!(cc_rx.try_recv().is_err(), "Claude Code was never asked");
-        assert!(matches!(sent.borrow().first(), Some(RespKind::Confirm(_))));
+        let sent = sent.into_inner();
+        match sent.first() {
+            Some(RespKind::Announced { recs, own: true }) => {
+                assert_eq!(recs[0].id, "nl-0a1b");
+                assert!(recs[0].is_live());
+            }
+            _ => panic!("the announcement reaches the board"),
+        }
     }
 
     // A rules MISS hands the phrase (with its context) to Claude Code; a specific

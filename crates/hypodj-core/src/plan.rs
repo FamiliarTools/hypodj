@@ -341,9 +341,9 @@ pub enum TrackSel {
 /// wrong-target edit). That is the guarantee this module actually enforces.
 ///
 /// It is NOT an authorization boundary, and no variant here is gated by the
-/// daemon. The `nl` route does echo a translated plan and wait for an owner's
-/// y/N before arming, but that is ONE route: `plan add trigger immediate action
-/// clear all` arms and runs the same action with no echo and no confirm, the MPD
+/// daemon. The `nl` route does announce a translated plan and act only after a
+/// countdown anyone may cancel, but that is ONE route: `plan add trigger immediate action
+/// clear all` arms and runs the same action with no announcement, the MPD
 /// socket has NO authentication of any kind, and the executor re-enters these
 /// actions internally on a timer with no client connected. So any process that
 /// can open the port can run the destructive ones. Treat the echo

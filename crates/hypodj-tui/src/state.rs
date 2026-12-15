@@ -1,6 +1,6 @@
 //! The pure, testable core of the jukebox TUI: state, the key -> intent mapping,
-//! the command-vs-NL routing reused from hypodj-client, and the confirm state
-//! machine. NO terminal, NO network - crossterm KeyEvents come in, Intents go out,
+//! the command-vs-NL routing reused from hypodj-client, and the announcement
+//! board. NO terminal, NO network - crossterm KeyEvents come in, Intents go out,
 //! and the event loop in main.rs does all the IO.
 
 use std::cell::{Cell, RefCell};
@@ -230,8 +230,6 @@ pub enum Mode {
     Command,
     /// Incremental jump-to-match search over the active list (`/`).
     Search,
-    /// The y/N confirm popup for an armed plan (NL echo) or a destructive verb.
-    Confirm,
 }
 
 /// One DJ scrollback entry. Chat text has no state. A plan or a daemon reply
@@ -261,32 +259,22 @@ impl DjEntry {
     }
 }
 
-/// A plan awaiting confirmation. Either an owner-scoped NL `token` (confirm via
-/// `nl confirm <token>`) or a direct `command` (for example `clear`).
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Pending {
-    pub token: Option<String>,
-    pub command: Option<String>,
-    pub steps: Vec<String>,
-    pub note: Option<String>,
-    /// The "via rules" / "via local model" trust footnote from the nl echo.
-    pub trust: Option<String>,
+/// The wire line `:clear` announces: the whole queue, journaled and undoable,
+/// acting after its countdown unless someone says no.
+pub const CLEAR_LINE: &str = "plan announce trigger immediate action clear all origin dj-gui";
+
+/// The `nl` sentence that announces removing exactly this library song (the
+/// daemon resolves the song and its file at announce time and acts on that id).
+pub fn library_remove_phrase(uri: &str) -> String {
+    format!("remove {uri} from the library")
 }
 
-impl Pending {
-    /// The echo (and the wake note, when there is one) this confirm is showing.
-    pub fn utterances(&self) -> Vec<hypodj_style::Spoken> {
-        hypodj_client::spoken::plan_echo(&hypodj_client::nl::EchoParts {
-            trust: self.trust.clone(),
-            steps: self.steps.clone(),
-            note: self.note.clone(),
-        })
-    }
-}
+/// The `nl` sentence a typed `restore` announces, the same words djc sends.
+pub const RESTORE_PHRASE: &str = "restore the last removed song";
 
 /// Which main view is showing. Queue is the live-refreshed default; Albums and
 /// Playlists are lazily-fetched browse screens; Dj is the Claude Code intelligence
-/// pane (right of Queue) that translates a typed NL query into a plan to confirm.
+/// pane (right of Queue) that translates a typed NL query into an announced plan.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Screen {
     Queue,
@@ -613,14 +601,16 @@ impl Panel {
 pub enum Intent {
     /// Run one MPD command line, then refresh.
     Command(String),
-    /// Send the phrase through the NL handshake, then enter_confirm on the echo.
+    /// Send the phrase through `nl`: the daemon answers, announces, or refuses.
     Nl(String),
     /// Re-read status + currentsong + playlistinfo.
     Refresh,
-    /// Confirm the pending plan (arm it).
-    ConfirmArm,
-    /// Cancel the pending plan.
-    ConfirmCancel,
+    /// Send one line that announces (`plan announce ...`).
+    Announce(String),
+    /// Act on this announcement now (Enter): `nl go <id>`.
+    Go(String),
+    /// Say no to this announcement (Esc): `nl cancel <id>`.
+    CancelAnnouncement(String),
     /// Switch the main view; main.rs lazily fetches the screen if not loaded.
     ShowScreen(Screen),
     /// Drill into a browse directory (fetch its children via lsinfo <uri>).
@@ -644,7 +634,7 @@ pub enum Intent {
     /// metadata and which are close to it. Debounced by its worker; NOT a mutation.
     Meaning(String),
     /// Translate a DJ View NL query via the Claude Code backend (on the dedicated CC
-    /// worker thread, never the command socket), ending in a Confirm popup.
+    /// worker thread, never the command socket), ending in an announcement.
     Cc(String),
     /// Write feedback: suspend the TUI for `$EDITOR` on a draft, then show it for the
     /// mail / GitHub choice. Handled by the render loop, which owns the terminal.
@@ -993,17 +983,29 @@ pub struct TuiState {
     pub offset: Cell<usize>,
     pub mode: Mode,
     pub input: String,
-    pub pending: Option<Pending>,
-    /// The last thing confirmed was a remove-from-library: `u` restores it rather
+    /// Every announcement this surface shows, its own and other connections',
+    /// newest first (the one shared [`hypodj_client::announce::Board`]).
+    pub board: hypodj_client::announce::Board,
+    /// The render clock the countdown ticks against: set each frame by the loop
+    /// (and by tests), so a frame never reads the wall clock itself.
+    pub board_now: std::time::Instant,
+    /// When `nl status` was last asked while something counted down.
+    pub board_polled: Option<std::time::Instant>,
+    /// The last thing that acted was a remove-from-library: `u` restores it rather
     /// than asking the journal (which never holds a file move). Cleared by any
     /// other command.
     pub restore_on_undo: bool,
+    /// The announcements THIS dj-gui made (the ids its own announce replies
+    /// carried). Plain Enter goes now only on one of these: an announcement from
+    /// another connection (an agent's djc or dj-mcp) is answered by Esc (no, open
+    /// to anyone) or the typed `:go`, never by an Enter meant for the screen.
+    pub own_announcements: HashSet<String>,
     pub status_msg: Option<String>,
     /// Set only when `status_msg` is a plan or daemon reply. Local notices leave it
     /// empty, so the bar does not invent a state for them.
     pub status_state: Option<hypodj_style::State>,
     /// Every part of the reply on the bar. One part for an ordinary banner.
-    /// A confirm keeps one part per plan.
+    /// A settled announcement keeps one part per result line.
     pub status_parts: Vec<hypodj_style::Spoken>,
     /// When Space last enqueued the LAST row of a list (`None` anywhere else) -
     /// only ever read to tell a held Space from a deliberate tap once the cursor
@@ -1223,7 +1225,7 @@ pub struct TuiState {
     /// inside that window disabled images for the whole session.
     pub sixel_supported: bool,
     pub sixel_cell_px: Option<(u16, u16)>,
-    /// Whether an overlay (menu, help, heard, card, confirm) is drawn on THIS frame.
+    /// Whether an overlay (menu, help, heard, card) is drawn on THIS frame.
     /// Images under it are held back rather than sent over the popup; see
     /// [`crate::ui::SixelScreen`].
     pub sixel_covered: Cell<bool>,
@@ -1299,8 +1301,11 @@ impl Default for TuiState {
             offset: Cell::new(0),
             mode: Mode::Normal,
             input: String::new(),
-            pending: None,
+            board: hypodj_client::announce::Board::default(),
+            board_now: std::time::Instant::now(),
+            board_polled: None,
             restore_on_undo: false,
+            own_announcements: HashSet::new(),
             status_msg: None,
             status_state: None,
             status_parts: Vec::new(),
@@ -1409,34 +1414,80 @@ impl TuiState {
         })
     }
 
-    /// Enter the confirm for a pending plan. On the DJ (chat) screen the echo +
-    /// y/N prompt is pushed INLINE into the chat scrollback so it reads as part of
-    /// the conversation (ui.rs skips the centered popup for Screen::Dj); on the
-    /// other screens the popup carries it.
-    ///
-    /// A plan lands ASYNCHRONOUSLY, so it can arrive with the row menu open (the user
-    /// submitted a phrase, then went on browsing). `Mode::Confirm` routes keys to
-    /// `key_confirm`, which is not where the menu's modal intercept lives, so a menu
-    /// left standing would be drawn over the y/N prompt with every one of its keys
-    /// dead. The confirm takes the screen: close it, exactly as `open_menu` closes
-    /// help in the other direction.
-    pub fn enter_confirm(&mut self, pending: Pending) {
-        self.take_screen();
-        if self.screen == Screen::Dj {
-            for spoken in pending.utterances() {
-                self.push_spoken(spoken);
+    /// Fold announcement records into the board. `own` when they answer this
+    /// surface's own request. On the DJ (chat) screen a new announcement and each
+    /// settle are also written into the scrollback, so the conversation keeps them.
+    /// A remove-from-library that acted arms `u` to restore it.
+    pub fn absorb_announcements(&mut self, recs: Vec<hypodj_client::announce::Announcement>, own: bool, full: bool) {
+        let now = self.board_now;
+        let before: Vec<(String, bool)> =
+            self.board.items().iter().map(|s| (s.a.id.clone(), s.a.is_live())).collect();
+        let was = |id: &str| before.iter().find(|(i, _)| i == id).map(|(_, live)| *live);
+        let mut said: Vec<String> = Vec::new();
+        for a in &recs {
+            if own && a.is_live() {
+                self.own_announcements.insert(a.id.clone());
+            }
+            match was(&a.id) {
+                None if a.is_live() => said.push(format!("announced: {}", a.countdown_line())),
+                Some(true) | None if a.is_terminal() && (own || was(&a.id).is_some()) => {
+                    said.push(a.state_line());
+                    // Only this dj-gui's own remove arms `u`: another connection's
+                    // remove is theirs to restore.
+                    if a.state == "acted"
+                        && a.kind == "library"
+                        && a.say.starts_with("remove ")
+                        && self.own_announcements.contains(&a.id)
+                    {
+                        self.restore_on_undo = true;
+                    }
+                }
+                _ => {}
             }
         }
-        self.pending = Some(pending);
-        self.mode = Mode::Confirm;
-        self.input.clear();
+        if full {
+            self.board.sync(recs, now);
+        } else {
+            self.board.absorb(recs, now, own);
+        }
+        if self.screen == Screen::Dj {
+            for l in said {
+                self.push_dj_log(l);
+            }
+        }
     }
 
-    /// Connection dropped: the token is owner-scoped to the dead socket, so any
-    /// pending confirm is void. Fall back to Normal and show the reconnect banner.
+    /// Whether the newest live announcement is one this dj-gui made.
+    pub fn newest_live_is_own(&self) -> bool {
+        self.board.newest_live().is_some_and(|s| self.own_announcements.contains(&s.a.id))
+    }
+
+    /// The newest live announcement takes Esc (say no, whoever made it: cancel is
+    /// open to any client) whenever no overlay owns the key. Enter goes now only
+    /// when that announcement is this dj-gui's own and no input line is being
+    /// typed; with another connection's announcement live, Enter keeps doing what
+    /// the screen does (play the row, open the album), and `:go` is the explicit
+    /// answer. The strip is not an overlay: it never takes the screen.
+    fn key_announcement(&mut self, key: KeyEvent) -> Option<Intent> {
+        if !key.modifiers.is_empty() {
+            return None;
+        }
+        let id = self.board.newest_live()?.a.id.clone();
+        let typing = (self.screen == Screen::Dj && !self.dj_input.is_empty())
+            || (self.screen == Screen::Find && self.find.focus == Focus::Query);
+        match key.code {
+            KeyCode::Esc => Some(Intent::CancelAnnouncement(id)),
+            KeyCode::Enter if !typing && self.own_announcements.contains(&id) => Some(Intent::Go(id)),
+            _ => None,
+        }
+    }
+
+    /// Connection dropped. The announcements live on in the daemon; the board is
+    /// refilled from `nl status` once the socket is back. Fall back to Normal and
+    /// show the reconnect banner.
     pub fn mark_disconnected(&mut self) {
         self.connected = false;
-        self.pending = None;
+        self.board.clear();
         self.mode = Mode::Normal;
         // A refresh outstanding on the dead socket will never land a Snapshot (a
         // Disconnected arrives instead); clear the gate so a post-reconnect wake can
@@ -1464,10 +1515,11 @@ impl TuiState {
         self.set_status("connection lost - reconnecting...".to_string());
     }
 
-    /// Reconnected on a fresh socket: any old plan is gone, ask for a re-run.
+    /// Reconnected on a fresh socket. Announcements made before the drop are
+    /// still the daemon's; the loop reads them back with `nl status`.
     pub fn mark_connected(&mut self) {
         self.connected = true;
-        self.set_status("reconnected - re-run the phrase".to_string());
+        self.set_status("reconnected".to_string());
     }
 
     /// Park the daemon's `heard` read-back and open the overlay on it.
@@ -1480,11 +1532,11 @@ impl TuiState {
     ///
     /// The ONE place the "at most one overlay is live" invariant is enforced. It exists
     /// because the pairwise version of this rule kept being incomplete: `open_menu`
-    /// closed help, then the heard panel arrived and closed the menu, and a confirm
-    /// landing over help or over the panel still stranded them - a full-frame overlay
-    /// drawn with every key dead, because `handle_key` dispatches on MODE first and
-    /// `Mode::Confirm` never reaches an overlay intercept at all. Each new overlay
-    /// multiplied the pairs someone had to remember.
+    /// closed help, then the heard panel arrived and closed the menu, and a popup
+    /// landing over help or over the panel stranded them - a full-frame overlay
+    /// drawn with every key dead. Each new overlay multiplied the pairs someone had
+    /// to remember. (The announcement strip is not an overlay: it never takes the
+    /// screen, and its Esc and Enter sit below every overlay's own.)
     ///
     /// So openers call this and then set their own flag, and the invariant holds by
     /// construction for an overlay nobody has written yet.
@@ -1622,7 +1674,7 @@ impl TuiState {
         self.draft = Some(text);
     }
 
-    /// A text input has focus: the `:` / `/` line, a confirm, the DJ ask line, or
+    /// A text input has focus: the `:` / `/` line, the DJ ask line, or
     /// the Find query. The one mention never appears over typing.
     pub fn input_focused(&self) -> bool {
         self.mode != Mode::Normal
@@ -1711,7 +1763,6 @@ impl TuiState {
             Mode::Normal => self.key_normal(key),
             Mode::Command => self.key_command(key),
             Mode::Search => self.key_search(key),
-            Mode::Confirm => self.key_confirm(key),
         };
         // The F-keys are the old view names, kept for one release. The first press
         // says once what replaces them; every later press is silent.
@@ -1831,6 +1882,12 @@ impl TuiState {
                 }
             }
             return None;
+        }
+        // A LIVE ANNOUNCEMENT (design section 8): Esc says no to the newest, Enter
+        // sends it now. Below every overlay, which keeps its own Esc; above the
+        // screens, so the no is never one more key away than it has to be.
+        if let Some(intent) = self.key_announcement(key) {
+            return Some(intent);
         }
         // The DJ View captures typing into its own "ask>" line (a DJ query is always
         // NL), so nav/verb keys never shadow the input. `1`/`2`/`3` still tab away is
@@ -2976,43 +3033,27 @@ impl TuiState {
             MenuAction::RemoveFromQueue(p) => {
                 self.guard_pos(p).map(|p| Intent::Command(format!("delete {p}")))
             }
-            MenuAction::RemoveFromLibrary(u) => {
-                let label = self.menu_label();
-                self.confirm_library_remove(&u, &label);
+            MenuAction::RemoveFromLibrary(u) => Some(self.library_remove(&u)),
+        }
+    }
+
+    /// `remove` on the command line: the PLAYING song, announced the same way the
+    /// menu row announces it.
+    fn remove_current(&mut self) -> Option<Intent> {
+        match self.now.file.clone() {
+            Some(uri) if uri.starts_with("song/") => Some(self.library_remove(&uri)),
+            _ => {
+                self.set_status("nothing (library) is playing to remove");
                 None
             }
         }
     }
 
-    /// `remove` on the command line: the PLAYING song, behind the same confirm the
-    /// menu row opens.
-    fn remove_current(&mut self) -> Option<Intent> {
-        match self.now.file.clone() {
-            Some(uri) if uri.starts_with("song/") => {
-                let label = match (&self.now.title, &self.now.artist) {
-                    (Some(t), Some(a)) => format!("\"{t}\" by {a}"),
-                    (Some(t), None) => format!("\"{t}\""),
-                    _ => uri.clone(),
-                };
-                self.confirm_library_remove(&uri, &label);
-            }
-            _ => self.set_status("nothing (library) is playing to remove"),
-        }
-        None
-    }
-
-    /// The default-No confirm for a remove-from-library. What is confirmed is the
-    /// exact `remove song/<id>` line; the daemon names the file in its answer.
-    fn confirm_library_remove(&mut self, uri: &str, label: &str) {
-        self.enter_confirm(Pending {
-            command: Some(format!("remove {uri}")),
-            token: None,
-            steps: vec![format!(
-                "remove {label} from the library (into the trash for 30 days; u or `restore` brings it back)"
-            )],
-            note: None,
-            trust: None,
-        });
+    /// A remove-from-library ANNOUNCES (15 s): the daemon resolves exactly this
+    /// song and its file now, names both in the announcement, and moves that file
+    /// into the trash at the deadline unless someone says no.
+    fn library_remove(&mut self, uri: &str) -> Intent {
+        Intent::Nl(library_remove_phrase(uri))
     }
 
     /// The open menu's target label, for status wording.
@@ -3421,6 +3462,20 @@ impl TuiState {
         // `support` and `feedback` are the person going there: intercepted before
         // route(), so a request about money or a message never reaches the translator.
         match words.as_slice() {
+            // `:go`: go now on the newest live announcement, whoever made it. Typed,
+            // so it is never an Enter meant for the screen. The daemon still decides
+            // (a go counts from a listening surface, which dj-gui declares).
+            [w] if w == "go" => {
+                self.mode = Mode::Normal;
+                self.input.clear();
+                match self.board.newest_live() {
+                    Some(s) => return Some(Intent::Go(s.a.id.clone())),
+                    None => {
+                        self.set_status("Nothing is counting down.".to_string());
+                        return None;
+                    }
+                }
+            }
             [w] if w == "support" => {
                 self.mode = Mode::Normal;
                 self.input.clear();
@@ -3444,22 +3499,15 @@ impl TuiState {
         self.input.clear();
         match action {
             Action::NowPlaying | Action::Queue => Some(Intent::Refresh),
+            // `restore` announces like djc's; `restore list` only reads.
+            Action::Command(line) if line == "restore" => Some(Intent::Nl(RESTORE_PHRASE.to_string())),
             Action::Command(line) => Some(Intent::Command(line)),
             Action::Help => {
                 self.set_status(not_understood_hint());
                 None
             }
-            Action::ClearConfirm => {
-                self.enter_confirm(Pending {
-                    command: Some("clear".to_string()),
-                    token: None,
-                    steps: vec!["clear the whole queue".to_string()],
-                    note: None,
-                    trust: None,
-                });
-                None
-            }
-            Action::RemoveConfirm => self.remove_current(),
+            Action::Clear => Some(Intent::Announce(CLEAR_LINE.to_string())),
+            Action::RemoveFromLibrary => self.remove_current(),
             Action::FavoriteCurrent => self.favorite_current(),
             Action::Unfavorite { previous } => self.unfavorite(previous),
             Action::ToggleMode(m) => self.toggle_mode(m),
@@ -3539,14 +3587,6 @@ impl TuiState {
                 self.set_status("nothing there to unfavorite");
                 None
             }
-        }
-    }
-
-    fn key_confirm(&mut self, key: KeyEvent) -> Option<Intent> {
-        match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => Some(Intent::ConfirmArm),
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Some(Intent::ConfirmCancel),
-            _ => None,
         }
     }
 
@@ -3734,21 +3774,13 @@ impl TuiState {
                     Action::FavoriteCurrent => self.favorite_current(),
             Action::Unfavorite { previous } => self.unfavorite(previous),
                     Action::ToggleMode(m) => self.toggle_mode(m),
+                    Action::Command(line) if line == "restore" => Some(Intent::Nl(RESTORE_PHRASE.to_string())),
                     Action::Command(line) => {
                         self.push_dj_log(format!("ok: {line}"));
                         Some(Intent::Command(line))
                     }
-                    Action::ClearConfirm => {
-                        self.enter_confirm(Pending {
-                            command: Some("clear".to_string()),
-                            token: None,
-                            steps: vec!["clear the whole queue".to_string()],
-                            note: None,
-                            trust: None,
-                        });
-                        None
-                    }
-                    Action::RemoveConfirm => self.remove_current(),
+                    Action::Clear => Some(Intent::Announce(CLEAR_LINE.to_string())),
+                    Action::RemoveFromLibrary => self.remove_current(),
                     Action::NowPlaying | Action::Queue => Some(Intent::Refresh),
                     Action::Help => {
                         self.push_dj_log(not_understood_hint());
@@ -4310,24 +4342,34 @@ mod tests {
         assert_eq!(s.selected, 0);
     }
 
+    fn live(id: &str, say: &str) -> hypodj_client::announce::Announcement {
+        hypodj_client::announce::Announcement {
+            id: id.into(),
+            state: "announced".into(),
+            kind: "playback".into(),
+            say: say.into(),
+            at: "2026-12-15T21:04:13Z".into(),
+            in_secs: 5,
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn dj_screen_confirm_is_inline_in_chat_not_popup() {
+    fn dj_screen_writes_announcements_and_settles_into_the_chat() {
         let mut s = TuiState::new();
         s.screen = Screen::Dj;
-        s.enter_confirm(Pending {
-            steps: vec!["[1] add 5 calmer tracks".into()],
-            note: Some("append-only".into()),
-            ..Default::default()
-        });
-        assert_eq!(s.mode, Mode::Confirm);
-        // The echo + y/N prompt landed inline in the chat scrollback, not only a popup.
-        assert!(s.dj_log.iter().any(|l| l.contains("add 5 calmer tracks")));
-        assert!(s.dj_log.iter().any(|l| l.contains("append-only")));
-        assert!(s.dj_log.iter().any(|l| l.contains("confirm? [y/N]")));
-        // On a non-DJ screen the confirm does NOT touch the chat log (popup carries it).
+        s.absorb_announcements(vec![live("nl-a1", "add 5 calmer tracks")], true, false);
+        assert!(s.dj_log.iter().any(|l| l.contains("announced: add 5 calmer tracks in 5 s")), "{:?}", s.dj_log);
+        let mut done = live("nl-a1", "add 5 calmer tracks");
+        done.state = "acted".into();
+        done.result = vec!["added 5 tracks".into()];
+        s.absorb_announcements(vec![done], false, false);
+        assert!(s.dj_log.iter().any(|l| l.contains("added 5 tracks")), "{:?}", s.dj_log);
+        // On a non-DJ screen the strip carries it and the chat stays untouched.
         let mut q = TuiState::new();
-        q.enter_confirm(Pending { steps: vec!["clear".into()], ..Default::default() });
+        q.absorb_announcements(vec![live("nl-b2", "clear the whole queue")], true, false);
         assert!(q.dj_log.is_empty());
+        assert_eq!(q.board.newest_live().unwrap().a.id, "nl-b2");
     }
 
     #[test]
@@ -4516,11 +4558,6 @@ mod tests {
         s.screen = Screen::Dj;
         assert_eq!(s.handle_key(ch('r')), None);
         assert_eq!(s.dj_input, "r");
-        // And a confirm popup still only answers y/N (never a radio behind the modal).
-        let mut s = TuiState::new();
-        s.enter_confirm(Pending { command: Some("clear".into()), ..Default::default() });
-        assert_eq!(s.handle_key(ch('r')), None);
-        assert_eq!(s.mode, Mode::Confirm);
     }
 
     #[test]
@@ -5711,33 +5748,113 @@ mod tests {
     }
 
     #[test]
-    fn confirm_flow() {
+    fn a_live_announcement_takes_esc_and_enter_newest_first() {
         let mut s = TuiState::new();
-        s.enter_confirm(Pending {
-            token: Some("nl-1".into()),
-            command: None,
-            steps: vec!["[1] fade out".into()],
-            note: Some("NOTE: caveat".into()),
-            trust: None,
-        });
-        assert_eq!(s.mode, Mode::Confirm);
-        assert_eq!(s.pending.as_ref().unwrap().steps, vec!["[1] fade out".to_string()]);
-        assert_eq!(s.handle_key(ch('x')), None); // ignored
-        assert_eq!(s.handle_key(ch('y')), Some(Intent::ConfirmArm));
-        assert_eq!(s.handle_key(ch('n')), Some(Intent::ConfirmCancel));
-        assert_eq!(s.handle_key(key(KeyCode::Esc)), Some(Intent::ConfirmCancel));
+        s.apply_snapshot(NowPlaying::default(), vec![item(0)]);
+        // Nothing live: Enter is the row's own action, Esc is nothing to cancel.
+        assert!(!matches!(s.handle_key(key(KeyCode::Enter)), Some(Intent::Go(_))));
+        s.absorb_announcements(vec![live("nl-a1", "pause")], true, false);
+        s.absorb_announcements(vec![live("nl-b2", "stop")], false, false);
+        // Esc says no to the newest, whoever made it; Enter does NOT go on another
+        // connection's announcement.
+        assert_eq!(s.handle_key(key(KeyCode::Esc)), Some(Intent::CancelAnnouncement("nl-b2".into())), "newest");
+        assert!(!matches!(s.handle_key(key(KeyCode::Enter)), Some(Intent::Go(_))), "not ours: no go");
+        // Once the newest settles, the keys reach the next one down, which is ours.
+        let mut b = live("nl-b2", "stop");
+        b.state = "cancelled".into();
+        s.absorb_announcements(vec![b], true, false);
+        assert_eq!(s.handle_key(key(KeyCode::Enter)), Some(Intent::Go("nl-a1".into())), "ours: Enter goes now");
+        assert_eq!(s.handle_key(key(KeyCode::Esc)), Some(Intent::CancelAnnouncement("nl-a1".into())));
+        // A y no longer means anything: there is nothing to confirm.
+        assert!(!matches!(s.handle_key(ch('y')), Some(Intent::Go(_) | Intent::CancelAnnouncement(_))));
+        // Typing on the DJ ask line keeps Enter for the line, Esc still says no.
+        s.screen = Screen::Dj;
+        s.dj_input = "more".into();
+        assert!(!matches!(s.handle_key(key(KeyCode::Enter)), Some(Intent::Go(_))));
+        assert_eq!(s.handle_key(key(KeyCode::Esc)), Some(Intent::CancelAnnouncement("nl-a1".into())));
+    }
+
+    /// Review at bfbe84f: with ANOTHER connection's announcement live, plain Enter
+    /// on the Queue does what the Queue does and sends no go; `:go` is the explicit
+    /// answer, and Esc still says no.
+    #[test]
+    fn a_foreign_announcement_never_takes_the_screens_enter() {
+        let mut plain = TuiState::new();
+        plain.apply_snapshot(NowPlaying::default(), vec![item(0), item(1)]);
+        let queue_enter = plain.handle_key(key(KeyCode::Enter));
+        assert!(queue_enter.is_some(), "the Queue's Enter does something");
+
+        let mut s = TuiState::new();
+        s.apply_snapshot(NowPlaying::default(), vec![item(0), item(1)]);
+        s.absorb_announcements(vec![live("nl-f1", "clear the whole queue")], false, false);
+        assert_eq!(s.screen, Screen::Queue);
+        let enter = s.handle_key(key(KeyCode::Enter));
+        assert_eq!(enter, queue_enter, "Enter is the Queue's own action");
+        assert!(!matches!(enter, Some(Intent::Go(_))));
+        assert!(!s.newest_live_is_own());
+        // The explicit answer.
+        s.mode = Mode::Command;
+        s.input = "go".into();
+        assert_eq!(s.handle_key(key(KeyCode::Enter)), Some(Intent::Go("nl-f1".into())));
+        assert_eq!(s.handle_key(key(KeyCode::Esc)), Some(Intent::CancelAnnouncement("nl-f1".into())));
+        // `:go` with nothing live says so and sends nothing.
+        let mut q = TuiState::new();
+        q.mode = Mode::Command;
+        q.input = "go".into();
+        assert_eq!(q.handle_key(key(KeyCode::Enter)), None);
+    }
+
+    /// Enter goes now on dj-gui's own announcement, on any screen.
+    #[test]
+    fn enter_goes_now_on_our_own_announcement() {
+        let mut s = TuiState::new();
+        s.apply_snapshot(NowPlaying::default(), vec![item(0)]);
+        s.absorb_announcements(vec![live("nl-o1", "clear the whole queue")], true, false);
+        assert!(s.newest_live_is_own());
+        assert_eq!(s.handle_key(key(KeyCode::Enter)), Some(Intent::Go("nl-o1".into())));
+    }
+
+    /// Review at bfbe84f: another connection's library remove that acts while this
+    /// board watched it count down does not arm `u` to restore; ours does.
+    #[test]
+    fn only_our_own_library_remove_arms_restore() {
+        let mut s = TuiState::new();
+        let mut a = live("nl-x9", "remove \"x\" from the library");
+        a.kind = "library".into();
+        s.absorb_announcements(vec![a.clone()], false, false);
+        a.state = "acted".into();
+        s.absorb_announcements(vec![a], false, true);
+        assert!(!s.restore_on_undo, "theirs to restore");
+        let mut b = live("nl-y8", "remove \"y\" from the library");
+        b.kind = "library".into();
+        s.absorb_announcements(vec![b.clone()], true, false);
+        b.state = "acted".into();
+        s.absorb_announcements(vec![b], false, true);
+        assert!(s.restore_on_undo, "ours arms u");
     }
 
     #[test]
-    fn clear_confirm_path() {
+    fn clear_announces_and_remove_names_the_exact_song() {
         let mut s = TuiState::new();
         s.mode = Mode::Command;
         s.input = "clear".into();
-        assert_eq!(s.handle_key(key(KeyCode::Enter)), None);
-        assert_eq!(s.mode, Mode::Confirm);
-        let p = s.pending.as_ref().unwrap();
-        assert_eq!(p.command, Some("clear".to_string()));
-        assert_eq!(p.token, None);
+        assert_eq!(s.handle_key(key(KeyCode::Enter)), Some(Intent::Announce(CLEAR_LINE.into())));
+        assert_eq!(s.mode, Mode::Normal);
+        s.mode = Mode::Command;
+        s.input = "restore".into();
+        assert_eq!(s.handle_key(key(KeyCode::Enter)), Some(Intent::Nl(RESTORE_PHRASE.into())));
+        s.now.file = Some("song/s-7".into());
+        s.mode = Mode::Command;
+        s.input = "remove".into();
+        assert_eq!(s.handle_key(key(KeyCode::Enter)), Some(Intent::Nl("remove song/s-7 from the library".into())));
+        // An acted remove-from-library arms `u` to restore it.
+        let mut a = live("nl-c3", "remove \"x\" from the library");
+        a.kind = "library".into();
+        s.absorb_announcements(vec![a.clone()], true, false);
+        assert!(!s.restore_on_undo);
+        a.state = "acted".into();
+        s.absorb_announcements(vec![a], false, false);
+        assert!(s.restore_on_undo);
     }
 
     fn brow(label: &str, uri: &str, is_dir: bool) -> BrowseRow {
@@ -5947,12 +6064,11 @@ mod tests {
         // Feedback is surfaced in the DJ pane scrollback.
         assert!(s.dj_log.iter().any(|l| l.contains("ok: next")));
 
-        // `clear` opens the destructive default-No confirm, NOT a silent run.
+        // `clear` ANNOUNCES (a countdown anyone can refuse), never a silent run.
         let mut s = TuiState::new();
         s.handle_key(key(KeyCode::F(4)));
         s.dj_input = "clear".into();
-        assert_eq!(s.handle_key(key(KeyCode::Enter)), None);
-        assert_eq!(s.mode, Mode::Confirm);
+        assert_eq!(s.handle_key(key(KeyCode::Enter)), Some(Intent::Announce(CLEAR_LINE.into())));
         assert_eq!(s.dj_phase, None);
 
         // A fuzzy phrase still goes to CC (the translator path).
@@ -6047,17 +6163,17 @@ mod tests {
     }
 
     #[test]
-    fn disconnect_clears_pending_reconnect_banner() {
+    fn disconnect_clears_the_board_reconnect_banner() {
         let mut s = TuiState::new();
-        s.enter_confirm(Pending { token: Some("nl-1".into()), ..Default::default() });
+        s.absorb_announcements(vec![live("nl-a1", "pause")], true, false);
         s.mark_disconnected();
         assert!(!s.connected);
-        assert!(s.pending.is_none());
+        assert!(s.board.is_empty(), "refilled from nl status once back");
         assert_eq!(s.mode, Mode::Normal);
         assert!(s.status_msg.as_ref().unwrap().contains("reconnecting"));
         s.mark_connected();
         assert!(s.connected);
-        assert!(s.status_msg.as_ref().unwrap().contains("re-run"));
+        assert!(s.status_msg.as_ref().unwrap().contains("reconnected"));
     }
     // The row context menu.
 
@@ -6588,39 +6704,32 @@ mod tests {
     }
 
     #[test]
-    fn a_confirm_arriving_over_the_menu_closes_it_instead_of_stranding_it() {
-        // A plan lands ASYNCHRONOUSLY, so it can arrive while the popup is open (the
-        // user submitted a phrase, then went on browsing). `Mode::Confirm` routes keys
-        // to `key_confirm`, and the menu's modal intercept lives in `key_normal` - so a
-        // menu left standing is drawn over the y/N prompt with every one of its keys
-        // dead, and the first Esc silently cancels the plan the user asked for while the
-        // popup sits there unchanged.
+    fn an_announcement_arriving_over_the_menu_leaves_the_menu_its_esc() {
+        // An announcement lands ASYNCHRONOUSLY, so it can arrive with the menu open.
+        // The strip is not an overlay: the menu keeps the screen and its own Esc, and
+        // the next Esc says no.
         let mut s = TuiState::new();
         s.apply_snapshot(NowPlaying::default(), vec![item(0)]);
         s.handle_key(ch('o'));
         assert!(s.menu.is_some());
-        s.enter_confirm(Pending { steps: vec!["[1] fade out".into()], ..Default::default() });
-        assert!(s.menu.is_none(), "the confirm takes the screen");
-        assert_eq!(s.mode, Mode::Confirm);
-        // And the prompt answers for itself, on the FIRST press - not after an Esc
-        // spent closing a popup the user could not act on anyway.
-        assert_eq!(s.handle_key(key(KeyCode::Esc)), Some(Intent::ConfirmCancel));
+        s.absorb_announcements(vec![live("nl-a1", "fade out")], false, false);
+        assert!(s.menu.is_some(), "the menu stays");
+        assert_eq!(s.handle_key(key(KeyCode::Esc)), None, "Esc closes the menu first");
+        assert!(s.menu.is_none());
+        assert_eq!(s.handle_key(key(KeyCode::Esc)), Some(Intent::CancelAnnouncement("nl-a1".into())));
     }
 
     #[test]
     fn at_most_one_overlay_is_ever_live_whatever_lands_over_whatever() {
-        // The pairwise version of this rule kept shipping incomplete: the menu axis was
-        // closed while a confirm landing over help or over the heard panel still left a
-        // full-frame overlay with every key dead, because `handle_key` dispatches on
-        // MODE first and `Mode::Confirm` never reaches an overlay intercept. This asserts
-        // the invariant itself over the whole cross product, so the next overlay someone
-        // adds cannot quietly reintroduce one arm of it.
+        // The pairwise version of this rule kept shipping incomplete: whatever landed
+        // last could leave an earlier overlay standing with every key dead. This
+        // asserts the invariant itself over the whole cross product, so the next
+        // overlay someone adds cannot quietly reintroduce one arm of it.
         fn live(s: &TuiState) -> Vec<&'static str> {
             let mut v = Vec::new();
             if s.menu.is_some() { v.push("menu"); }
             if s.help_open { v.push("help"); }
             if s.heard_open { v.push("heard"); }
-            if s.mode == Mode::Confirm { v.push("confirm"); }
             v
         }
         let openers: Vec<(&str, fn(&mut TuiState))> = vec![
@@ -6630,9 +6739,6 @@ mod tests {
             }),
             ("help", |s: &mut TuiState| { s.apply_act(keymap::Act::HelpToggle); }),
             ("heard", |s: &mut TuiState| s.open_heard(vec!["12:04  a mark".to_string()])),
-            ("confirm", |s: &mut TuiState| {
-                s.enter_confirm(Pending { steps: vec!["[1] fade out".into()], ..Default::default() })
-            }),
         ];
         // Every ORDERED pair and triple: whatever is already up, the next thing to land
         // must take the screen alone.
@@ -6643,15 +6749,6 @@ mod tests {
                     s.apply_snapshot(NowPlaying::default(), vec![item(0)]);
                     let mut last = "";
                     for (name, open) in [(na, a), (nb, b), (nc, c)] {
-                        // The three OVERLAYS are opened from normal-mode dispatch, which
-                        // `Mode::Confirm` never reaches - so an overlay landing on a live
-                        // confirm is not a state the app can be driven into, and forcing
-                        // it here would be testing fiction. The confirm itself DOES land
-                        // asynchronously over anything, which is the arm that shipped
-                        // broken, so it is never skipped.
-                        if s.mode == Mode::Confirm && *name != "confirm" {
-                            continue;
-                        }
                         open(&mut s);
                         last = name;
                         let l = live(&s);
