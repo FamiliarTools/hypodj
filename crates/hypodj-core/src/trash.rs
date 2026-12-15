@@ -929,11 +929,20 @@ pub(crate) mod tests {
     /// another test thread forks while it is open for writing keeps that write
     /// descriptor until its own exec, so exec'ing the script fails with ETXTBSY.
     /// `sh` only opens it for reading, which a writer does not block.
+    ///
+    /// The script is written to a fresh file and renamed over `door.sh`, never
+    /// rewritten in place: `sh` reads its script in pieces, so a door still
+    /// running from an earlier call would otherwise read the tail of this newer,
+    /// longer script. A rename leaves that `sh` reading the old file.
     #[cfg(unix)]
     pub(crate) fn fake_door(dir: &Path, body: &str, timeout_secs: Option<f64>) -> Door {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let script = dir.join("door.sh");
         let req = dir.join("request.json");
-        fs::write(&script, format!("IFS= read -r line\nprintf '%s\\n' \"$line\" > '{}'\n{body}\n", req.display())).unwrap();
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let fresh = dir.join(format!("door.sh.{}.{n}", std::process::id()));
+        fs::write(&fresh, format!("IFS= read -r line\nprintf '%s\\n' \"$line\" > '{}'\n{body}\n", req.display())).unwrap();
+        fs::rename(&fresh, &script).unwrap();
         let mut door = Door::from_config(&crate::config::DoorConfig {
             ssh: Some("music-trash@nas".into()),
             key: Some(dir.join("key")),
