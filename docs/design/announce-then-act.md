@@ -221,8 +221,8 @@ plan registry.
     the network) is never touched. If one of its pinned rows has left the queue
     by the time it runs, that plan goes stale ("a row it named left the queue
     before it ran") and no later step of the batch runs.
-  - *After a step that adds rows* (an enqueue, a play-now or a wake earlier
-    in the same batch). Every step is still pinned at announce time; what it
+  - *After a step that adds rows* (an enqueue, a play-now, or a wake with a
+    selector, earlier in the same batch; a wake without one adds nothing). Every step is still pinned at announce time; what it
     may also mean are the rows this batch itself appends, which the batch
     records where the append happens (never guessed from the queue).
     - A non-positional step acts on exactly its pinned rows that are still
@@ -235,9 +235,11 @@ plan registry.
       said, never X), and goes stale if one has gone.
     - A positional move ("enqueue X, then move the last one to the top") is
       resolved AT ANNOUNCE TIME against the queue as it will be once the
-      batch's own earlier additions land: the queue then, plus at its end as
-      many rows as those steps ask for (a play-now's first row becomes the
-      current one). It names existing rows by id and the batch's own rows as
+      batch's own earlier additions land: the queue then, plus at its end the
+      rows those steps ask for (an enqueue or a play-now of songs its count, a
+      station play-now one stream row, a wake with a selector its count; a
+      play-now's first row becomes the current one). Approved by the lead,
+      2026-12-15. It names existing rows by id and the batch's own rows as
       "the k-th row this batch adds"; when it runs it acts on exactly those,
       and goes stale if a named row has gone or the batch added fewer rows
       than it named. It is never resolved from the queue as it is then.

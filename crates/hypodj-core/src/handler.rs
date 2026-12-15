@@ -3918,11 +3918,25 @@ fn note_batch_added(qid: u64) {
     let _ = BATCH_ADDED.try_with(|v| v.borrow_mut().push(qid));
 }
 
-/// Can this immediate step append rows to the queue (so a later step of the same
-/// batch may mean them)?
+/// How many rows this immediate step asks to append (so a later step of the same
+/// batch may mean them): an enqueue or a play-now of songs its `count`, a station
+/// play-now exactly one stream row, a wake its `count` only when it has a selector
+/// (`wake_now` enqueues nothing without one), anything else none.
+fn rows_added(p: &RawPlan) -> usize {
+    if !matches!(p.trigger, RawTrigger::Immediate) {
+        return 0;
+    }
+    match &p.action {
+        Action::PlayNow { selector: Selector::Station(_), .. } => 1,
+        Action::Enqueue { count, .. } | Action::PlayNow { count, .. } => *count as usize,
+        Action::Wake { selector: Some(_), count } => *count as usize,
+        _ => 0,
+    }
+}
+
+/// Can this immediate step append rows to the queue?
 fn adds_rows(p: &RawPlan) -> bool {
-    matches!(p.trigger, RawTrigger::Immediate)
-        && matches!(p.action, Action::Enqueue { .. } | Action::PlayNow { .. } | Action::Wake { .. })
+    rows_added(p) > 0
 }
 
 /// The human name of a translator, for a reason's "read by".
@@ -8401,10 +8415,7 @@ impl HypodjHandler {
             });
             out.push(pin);
             if adds_rows(p) {
-                let n = match &p.action {
-                    Action::Enqueue { count, .. } | Action::PlayNow { count, .. } | Action::Wake { count, .. } => *count as usize,
-                    _ => 0,
-                };
+                let n = rows_added(p);
                 if matches!(p.action, Action::PlayNow { .. }) && n > 0 {
                     play_now_first = Some(to_add);
                 }
@@ -13076,6 +13087,22 @@ impl HypodjHandler {
     /// probed row as ONE stream entry and start it. Reached only through
     /// `run_action_outcome`, which snapshots before and journals after, so the tune-in
     /// is undoable (row removed, deck restored) like any play-now.
+    /// Append a tuned stream row and return (its index, its queue id). Recorded as a
+    /// row THIS batch added when a batch step runs it (station play-now), so a later
+    /// step of the same batch may name it.
+    fn append_tuned_stream(&self, url: &str, title: &str) -> (usize, u64) {
+        let (idx, id) = {
+            let mut st = self.state.lock().unwrap();
+            let id = st.next_id;
+            st.next_id += 1;
+            st.queue.push(QueueItem::queued(id, QueueEntry::Stream { url: url.to_string(), title: title.to_string() }));
+            st.playlist_version += 1;
+            (st.queue.len() - 1, id)
+        };
+        note_batch_added(id);
+        (idx, id)
+    }
+
     async fn tune_beyond(&self, lane: Option<&str>) -> Result<String, String> {
         let rep = self.suggest_stations(lane).await?;
         let Some(top) = rep.rows.into_iter().next() else {
@@ -13084,17 +13111,7 @@ impl HypodjHandler {
                 rep.lane.label
             ));
         };
-        let (idx, id) = {
-            let mut st = self.state.lock().unwrap();
-            let id = st.next_id;
-            st.next_id += 1;
-            st.queue.push(QueueItem::queued(
-                id,
-                QueueEntry::Stream { url: top.url.clone(), title: top.name.clone() },
-            ));
-            st.playlist_version += 1;
-            (st.queue.len() - 1, id)
-        };
+        let (idx, id) = self.append_tuned_stream(&top.url, &top.name);
         self.notify_change();
         self.disarm_continuation_warm().await;
         if let Err(e) = self.declare_play(idx, Cause::Gesture).await {
@@ -27983,6 +28000,48 @@ mod tests {
         let resp = h.handle(nl_go(&id, 1)).await;
         assert_eq!(pair(&resp, "nl_state"), Some("acted"), "{resp:?}");
         assert_eq!(ids(&h), ["s-1", "s-2", "s-3", "s1"], "the announced rows went; the enqueued row stayed");
+    }
+
+    /// The rows an adding step asks for, at announce time: a station play-now is one
+    /// stream row whatever its count, a wake without a selector adds none. So
+    /// "play a station, then move the last one to the top" names the row the
+    /// station play-now adds, and a move after a selector-less wake is pinned to
+    /// the rows that exist now. A tuned stream row is recorded as this batch's row.
+    #[tokio::test]
+    async fn station_play_now_and_a_bare_wake_count_the_rows_they_add() {
+        use crate::plan::{MoveDest, QueueSelector};
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        seed_queue(&h, 2).await;
+        let imm = |action: Action| RawPlan {
+            version: 1,
+            trigger: crate::plan::RawTrigger::Immediate,
+            action,
+            once: true,
+            origin: String::new(),
+        };
+        let move_last = imm(Action::Move { sel: QueueSelector::Last(1), dest: MoveDest::Position(1) });
+        let station = imm(Action::PlayNow { selector: Selector::Station(None), count: 5 });
+        assert_eq!(rows_added(&station), 1, "tune_beyond adds exactly one row");
+        let pins = h.announce_pins(&[station, move_last.clone()]);
+        assert_eq!(pins[1], Some(Pin { rows: Vec::new(), future: vec![0] }), "the station row");
+
+        let bare_wake = imm(Action::Wake { selector: None, count: 3 });
+        assert_eq!(rows_added(&bare_wake), 0);
+        assert!(!adds_rows(&bare_wake));
+        let pins = h.announce_pins(&[bare_wake, move_last]);
+        let last = qid_at(&h, 1);
+        assert_eq!(pins[1], Some(Pin { rows: vec![last], future: Vec::new() }), "the last row that exists now");
+        let woken = imm(Action::Wake { selector: Some(Selector::Starred), count: 3 });
+        assert_eq!(rows_added(&woken), 3);
+
+        // The station row is recorded as this batch's own when a step appends it.
+        let (id, recorded) = BATCH_ADDED
+            .scope(std::cell::RefCell::new(Vec::new()), async {
+                let (_, id) = h.append_tuned_stream("http://127.0.0.1:9/s", "S");
+                (id, BATCH_ADDED.with(|v| v.take()))
+            })
+            .await;
+        assert_eq!(recorded, vec![id]);
     }
 
     /// THE PINNING PROMISE across a batch: "add some jazz, then remove the songs"
