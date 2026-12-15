@@ -736,6 +736,11 @@ fn render_help_overlay(f: &mut Frame, region: Rect, state: &TuiState) {
         lines.push(row(b.keys, b.help.to_string()));
     }
     lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled("Announcements", head)));
+    for (keys, help) in keymap::ANNOUNCE_KEYS {
+        lines.push(row(keys, help.to_string()));
+    }
+    lines.push(Line::from(""));
 
     // THEN EVERYTHING ELSE, grouped. Rows already shown above are left out; rows for
     // OTHER views stay, tagged, so every binding is still reachable from any view.
@@ -4807,7 +4812,10 @@ fn announcement_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> {
         out.push(Line::from(Span::styled(format!("  and {} more", items.len() - 3), Style::default().quiet())));
     }
     if newest.is_some() {
-        out.push(Line::from(Span::styled("  esc: no   enter: go now".to_string(), Style::default().quiet())));
+        // Enter answers only this dj-gui's own announcement; another connection's
+        // takes the typed `:go`, so browsing keys never act on someone else's.
+        let keys = if state.newest_live_is_own() { "  esc: no   enter: go now" } else { "  esc: no   :go goes now" };
+        out.push(Line::from(Span::styled(keys.to_string(), Style::default().quiet())));
     }
     out
 }

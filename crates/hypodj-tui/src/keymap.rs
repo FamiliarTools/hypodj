@@ -328,6 +328,14 @@ pub const VIEW_KEYS: &[ViewKey] = &[
     ViewKey { view: HelpView::Info, matchers: &[Char('?')], keys: "?", help: "this help" },
 ];
 
+/// The keys that answer the announcement strip, on every screen. Documented in the
+/// help overlay; the dispatch is `TuiState::key_announcement` and `:go` in `submit`.
+pub const ANNOUNCE_KEYS: &[(&str, &str)] = &[
+    ("esc", "say no to the newest announcement, whoever made it"),
+    ("enter", "go now, only on an announcement this dj-gui made"),
+    (":go", "go now on the newest announcement, whoever made it"),
+];
+
 /// What a cover-grid key does. Movement is a step; Enter opens the album under the
 /// cursor (the grid is a place to look into, so the plain activation key looks in),
 /// and Alt+Enter or Shift+Enter plays it without opening it.

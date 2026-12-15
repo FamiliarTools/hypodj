@@ -995,6 +995,11 @@ pub struct TuiState {
     /// than asking the journal (which never holds a file move). Cleared by any
     /// other command.
     pub restore_on_undo: bool,
+    /// The announcements THIS dj-gui made (the ids its own announce replies
+    /// carried). Plain Enter goes now only on one of these: an announcement from
+    /// another connection (an agent's djc or dj-mcp) is answered by Esc (no, open
+    /// to anyone) or the typed `:go`, never by an Enter meant for the screen.
+    pub own_announcements: HashSet<String>,
     pub status_msg: Option<String>,
     /// Set only when `status_msg` is a plan or daemon reply. Local notices leave it
     /// empty, so the bar does not invent a state for them.
@@ -1300,6 +1305,7 @@ impl Default for TuiState {
             board_now: std::time::Instant::now(),
             board_polled: None,
             restore_on_undo: false,
+            own_announcements: HashSet::new(),
             status_msg: None,
             status_state: None,
             status_parts: Vec::new(),
@@ -1419,11 +1425,20 @@ impl TuiState {
         let was = |id: &str| before.iter().find(|(i, _)| i == id).map(|(_, live)| *live);
         let mut said: Vec<String> = Vec::new();
         for a in &recs {
+            if own && a.is_live() {
+                self.own_announcements.insert(a.id.clone());
+            }
             match was(&a.id) {
                 None if a.is_live() => said.push(format!("announced: {}", a.countdown_line())),
                 Some(true) | None if a.is_terminal() && (own || was(&a.id).is_some()) => {
                     said.push(a.state_line());
-                    if a.state == "acted" && a.kind == "library" && a.say.starts_with("remove ") {
+                    // Only this dj-gui's own remove arms `u`: another connection's
+                    // remove is theirs to restore.
+                    if a.state == "acted"
+                        && a.kind == "library"
+                        && a.say.starts_with("remove ")
+                        && self.own_announcements.contains(&a.id)
+                    {
                         self.restore_on_undo = true;
                     }
                 }
@@ -1442,9 +1457,17 @@ impl TuiState {
         }
     }
 
-    /// The newest live announcement takes Esc (say no) and Enter (go now) whenever
-    /// no overlay owns those keys and no input line is being typed. The strip is not
-    /// an overlay: it never takes the screen, so it cannot strand one.
+    /// Whether the newest live announcement is one this dj-gui made.
+    pub fn newest_live_is_own(&self) -> bool {
+        self.board.newest_live().is_some_and(|s| self.own_announcements.contains(&s.a.id))
+    }
+
+    /// The newest live announcement takes Esc (say no, whoever made it: cancel is
+    /// open to any client) whenever no overlay owns the key. Enter goes now only
+    /// when that announcement is this dj-gui's own and no input line is being
+    /// typed; with another connection's announcement live, Enter keeps doing what
+    /// the screen does (play the row, open the album), and `:go` is the explicit
+    /// answer. The strip is not an overlay: it never takes the screen.
     fn key_announcement(&mut self, key: KeyEvent) -> Option<Intent> {
         if !key.modifiers.is_empty() {
             return None;
@@ -1454,7 +1477,7 @@ impl TuiState {
             || (self.screen == Screen::Find && self.find.focus == Focus::Query);
         match key.code {
             KeyCode::Esc => Some(Intent::CancelAnnouncement(id)),
-            KeyCode::Enter if !typing => Some(Intent::Go(id)),
+            KeyCode::Enter if !typing && self.own_announcements.contains(&id) => Some(Intent::Go(id)),
             _ => None,
         }
     }
@@ -3439,6 +3462,20 @@ impl TuiState {
         // `support` and `feedback` are the person going there: intercepted before
         // route(), so a request about money or a message never reaches the translator.
         match words.as_slice() {
+            // `:go`: go now on the newest live announcement, whoever made it. Typed,
+            // so it is never an Enter meant for the screen. The daemon still decides
+            // (a go counts from a listening surface, which dj-gui declares).
+            [w] if w == "go" => {
+                self.mode = Mode::Normal;
+                self.input.clear();
+                match self.board.newest_live() {
+                    Some(s) => return Some(Intent::Go(s.a.id.clone())),
+                    None => {
+                        self.set_status("Nothing is counting down.".to_string());
+                        return None;
+                    }
+                }
+            }
             [w] if w == "support" => {
                 self.mode = Mode::Normal;
                 self.input.clear();
@@ -5718,12 +5755,15 @@ mod tests {
         assert!(!matches!(s.handle_key(key(KeyCode::Enter)), Some(Intent::Go(_))));
         s.absorb_announcements(vec![live("nl-a1", "pause")], true, false);
         s.absorb_announcements(vec![live("nl-b2", "stop")], false, false);
+        // Esc says no to the newest, whoever made it; Enter does NOT go on another
+        // connection's announcement.
         assert_eq!(s.handle_key(key(KeyCode::Esc)), Some(Intent::CancelAnnouncement("nl-b2".into())), "newest");
-        assert_eq!(s.handle_key(key(KeyCode::Enter)), Some(Intent::Go("nl-b2".into())));
-        // Once the newest settles, the keys reach the next one down.
+        assert!(!matches!(s.handle_key(key(KeyCode::Enter)), Some(Intent::Go(_))), "not ours: no go");
+        // Once the newest settles, the keys reach the next one down, which is ours.
         let mut b = live("nl-b2", "stop");
         b.state = "cancelled".into();
         s.absorb_announcements(vec![b], true, false);
+        assert_eq!(s.handle_key(key(KeyCode::Enter)), Some(Intent::Go("nl-a1".into())), "ours: Enter goes now");
         assert_eq!(s.handle_key(key(KeyCode::Esc)), Some(Intent::CancelAnnouncement("nl-a1".into())));
         // A y no longer means anything: there is nothing to confirm.
         assert!(!matches!(s.handle_key(ch('y')), Some(Intent::Go(_) | Intent::CancelAnnouncement(_))));
@@ -5732,6 +5772,65 @@ mod tests {
         s.dj_input = "more".into();
         assert!(!matches!(s.handle_key(key(KeyCode::Enter)), Some(Intent::Go(_))));
         assert_eq!(s.handle_key(key(KeyCode::Esc)), Some(Intent::CancelAnnouncement("nl-a1".into())));
+    }
+
+    /// Review at bfbe84f: with ANOTHER connection's announcement live, plain Enter
+    /// on the Queue does what the Queue does and sends no go; `:go` is the explicit
+    /// answer, and Esc still says no.
+    #[test]
+    fn a_foreign_announcement_never_takes_the_screens_enter() {
+        let mut plain = TuiState::new();
+        plain.apply_snapshot(NowPlaying::default(), vec![item(0), item(1)]);
+        let queue_enter = plain.handle_key(key(KeyCode::Enter));
+        assert!(queue_enter.is_some(), "the Queue's Enter does something");
+
+        let mut s = TuiState::new();
+        s.apply_snapshot(NowPlaying::default(), vec![item(0), item(1)]);
+        s.absorb_announcements(vec![live("nl-f1", "clear the whole queue")], false, false);
+        assert_eq!(s.screen, Screen::Queue);
+        let enter = s.handle_key(key(KeyCode::Enter));
+        assert_eq!(enter, queue_enter, "Enter is the Queue's own action");
+        assert!(!matches!(enter, Some(Intent::Go(_))));
+        assert!(!s.newest_live_is_own());
+        // The explicit answer.
+        s.mode = Mode::Command;
+        s.input = "go".into();
+        assert_eq!(s.handle_key(key(KeyCode::Enter)), Some(Intent::Go("nl-f1".into())));
+        assert_eq!(s.handle_key(key(KeyCode::Esc)), Some(Intent::CancelAnnouncement("nl-f1".into())));
+        // `:go` with nothing live says so and sends nothing.
+        let mut q = TuiState::new();
+        q.mode = Mode::Command;
+        q.input = "go".into();
+        assert_eq!(q.handle_key(key(KeyCode::Enter)), None);
+    }
+
+    /// Enter goes now on dj-gui's own announcement, on any screen.
+    #[test]
+    fn enter_goes_now_on_our_own_announcement() {
+        let mut s = TuiState::new();
+        s.apply_snapshot(NowPlaying::default(), vec![item(0)]);
+        s.absorb_announcements(vec![live("nl-o1", "clear the whole queue")], true, false);
+        assert!(s.newest_live_is_own());
+        assert_eq!(s.handle_key(key(KeyCode::Enter)), Some(Intent::Go("nl-o1".into())));
+    }
+
+    /// Review at bfbe84f: another connection's library remove that acts while this
+    /// board watched it count down does not arm `u` to restore; ours does.
+    #[test]
+    fn only_our_own_library_remove_arms_restore() {
+        let mut s = TuiState::new();
+        let mut a = live("nl-x9", "remove \"x\" from the library");
+        a.kind = "library".into();
+        s.absorb_announcements(vec![a.clone()], false, false);
+        a.state = "acted".into();
+        s.absorb_announcements(vec![a], false, true);
+        assert!(!s.restore_on_undo, "theirs to restore");
+        let mut b = live("nl-y8", "remove \"y\" from the library");
+        b.kind = "library".into();
+        s.absorb_announcements(vec![b.clone()], true, false);
+        b.state = "acted".into();
+        s.absorb_announcements(vec![b], false, true);
+        assert!(s.restore_on_undo, "ours arms u");
     }
 
     #[test]
