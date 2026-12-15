@@ -19,7 +19,9 @@
 # (0), cancel within the window (0), go in the same invocation (0), go on an id
 # from an earlier invocation (16) while the deadline still acts, too late (11),
 # unknown id (12), --wait until the deadline (0), stale when a pinned row leaves (13),
-# not understood (3) and a shorter --in (2). Last, the daemon is sent SIGTERM and
+# not understood (3), a shorter --in (2), and a partial batch (17: random on acts,
+# the favourites fetch is refused because the proof stops its own test server
+# during the countdown). Last, the daemon is sent SIGTERM and
 # an announcement on a connection still open while it stops is refused ("the
 # daemon is stopping").
 #
@@ -46,7 +48,11 @@ if [ "${HYPODJ_ANNOUNCE_NETNS:-}" != 1 ]; then
 fi
 
 if [ "${HYPODJ_PRIVATE_KEYRING:-}" != 1 ]; then
-  exec "$HERE/test-navidrome.sh" run --library synthetic -- "$HERE/private-keyring" "$SELF" "$@"
+  # The test server's own pid rides in as a HYPODJ_* variable (private-keyring
+  # passes those through), so the partial step can stop exactly that server.
+  exec "$HERE/test-navidrome.sh" run --library synthetic -- \
+    bash -c 'export HYPODJ_PROOF_NAVIDROME_PID="$TEST_NAVIDROME_PID"; exec "$@"' bash \
+    "$HERE/private-keyring" "$SELF" "$@"
 fi
 
 BIN=$1
@@ -364,6 +370,26 @@ djc_run r7 --json "conjure the dream of a lighthouse keeper"
 expect r7 3 error refused
 djc_run i7 --json nl pause --in 1
 expect i7 2 error usage
+
+step "djc 8. partial: random on acts, the favourites fetch is refused (the test server stops mid-countdown), --wait exits 17"
+NPID=${HYPODJ_PROOF_NAVIDROME_PID:-}
+if [ -n "$NPID" ] && [ "$(cat /proc/$NPID/comm 2>/dev/null)" = navidrome ]; then
+  set +e
+  "$BIN/djc" --json nl shuffle my favorites --wait </dev/null >"$TMP/p8.json" 2>"$TMP/p8.err" &
+  P8=$!
+  sleep 1.5
+  # Only this proof's own throwaway server, by its recorded pid.
+  kill -TERM "$NPID"
+  wait "$P8"; echo $? >"$TMP/p8.code"
+  set -e
+  printf '$ djc --json nl shuffle my favorites --wait  (the test server stopped during the countdown)\n  exit %s  %s\n' "$(cat "$TMP/p8.code")" "$(head -c 900 "$TMP/p8.json")" | tee -a "$OUT/proof-djc.txt"
+  expect p8 17 state partial error partial
+  python3 -I -c 'import json,sys; s=json.load(open(sys.argv[1]))["announcements"][0]["steps"]; print("  steps:", [x["state"] for x in s]); sys.exit(0 if [x["state"] for x in s]==["acted","refused"] else 1)' "$TMP/p8.json" | tee -a "$OUT/proof-djc.txt" \
+    && echo "  ok: steps [acted, refused]" | tee -a "$OUT/proof-djc.txt" \
+    || { echo "  FAIL: steps" | tee -a "$OUT/proof-djc.txt"; FAILS=$((FAILS+1)); }
+else
+  echo "  FAIL: no recorded test server pid" | tee -a "$OUT/proof-djc.txt"; FAILS=$((FAILS+1))
+fi
 
 step "stopping: once shutdown begins, a connection that is still open cannot announce"
 # The listener stops accepting at SIGTERM, but connections already open are
