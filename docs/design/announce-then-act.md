@@ -213,6 +213,15 @@ plan registry.
     the network) is never touched. If one of its pinned rows has left the queue
     by the time it runs, that plan goes stale ("a row it named left the queue
     before it ran") and no later step of the batch runs.
+  - *After a step that adds rows.* A step that comes after an enqueue or a
+    play-now in the same batch is not pinned at announce time, because it may
+    mean the rows that step adds ("enqueue X, then move the last one to the
+    top"). It resolves its selector when it runs, but may only touch rows that
+    existed at announce time or that this batch's own earlier steps appended
+    (recorded where the append happens, not guessed from the queue): a
+    non-positional selector simply leaves out a row someone else appended
+    meanwhile, and a positional one that would count such a row goes stale ("a
+    row it would count was added by someone else during the act").
   - *Positional guard.* A batch with a positional selector or destination (a
     row number, a range, the last n rows, the current row; every move, because
     its destination is a position; a clear after the current row or of a range)
@@ -224,7 +233,11 @@ plan registry.
     each step that ran did and `nl_reason` naming the step that went stale and
     that the steps after it did not run. Deferred plans in a batch are armed
     with the batch and resolve when their own trigger fires, as every armed
-    plan does; a clear of the whole queue names no rows and is not pinned.
+    plan does; when a step goes stale, every deferred plan after it is
+    cancelled again, so no later step stays armed (one that already fired
+    during the act is named in `nl_result` as having fired), while a deferred
+    plan before it stays armed and its `nl_result` line says so. A clear of the
+    whole queue names no rows and is not pinned.
   The removal preview line ("3 rows would go right now") stays a preview.
 - **Daemon restart.** Announcements are in memory and are NOT persisted in the
   resume state. When a graceful stop begins the desk CLOSES: every live
