@@ -27380,36 +27380,6 @@ mod tests {
         assert_eq!(ids(&h), ["s-7"], "only the announced rows went");
     }
 
-    /// A server that answers every Subsonic call at once with an empty ok, except a
-    /// search, which it holds until the test releases it: the network wait of an
-    /// enqueue that a batch's later step must not be confused by.
-    fn stalling_search_server() -> Option<(String, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>)> {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
-        let addr = listener.local_addr().ok()?;
-        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<()>();
-        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut sock) = stream else { continue };
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                if req.split_whitespace().nth(1).unwrap_or("").contains("search") {
-                    let _ = seen_tx.send(());
-                    let _ = go_rx.recv();
-                }
-                let body = r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#;
-                let _ = write!(
-                    sock,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-            }
-        });
-        Some((format!("http://{addr}/"), seen_rx, go_tx))
-    }
-
     /// THE PINNING PROMISE across a batch: "add some jazz, then remove the songs"
     /// is enqueue then remove. While the enqueue waits on the server, a matching row
     /// is appended by someone else. The remove acts on the rows pinned at announce
@@ -27417,7 +27387,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_batch_acts_on_its_pinned_rows_when_a_match_arrives_mid_act() {
         use crate::plan::QueueSelector;
-        let Some((url, seen, release)) = stalling_search_server() else { return };
+        let (seen_tx, seen) = std::sync::mpsc::channel::<()>();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let Some((url, _log)) = library_server_holding("search", Some((seen_tx, held))) else { return };
         let Some(h) = library_handler(url) else { return };
         let h = arced(h);
         seed_queue(&h, 2).await;
@@ -27804,6 +27776,18 @@ mod tests {
     /// a synthesized path) and every other call with an empty ok, recording each
     /// request path so a test can see the unstar, the re-star and the scan.
     fn library_server() -> Option<(String, Arc<Mutex<Vec<String>>>)> {
+        library_server_holding("", None)
+    }
+
+    /// [`library_server`] that, given `hold`, HOLDS any request whose path contains
+    /// `needle`: it signals the first channel, then waits on the second before
+    /// answering. The network wait of a step that a later step must not be confused
+    /// by. One loopback listener for both, on 127.0.0.1.
+    #[allow(clippy::type_complexity)]
+    fn library_server_holding(
+        needle: &'static str,
+        hold: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    ) -> Option<(String, Arc<Mutex<Vec<String>>>)> {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
         let addr = listener.local_addr().ok()?;
@@ -27816,6 +27800,12 @@ mod tests {
                 let n = sock.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]).to_string();
                 let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                if let Some((seen, release)) = &hold {
+                    if !needle.is_empty() && path.contains(needle) {
+                        let _ = seen.send(());
+                        let _ = release.recv();
+                    }
+                }
                 let inner = if path.contains("getSong") {
                     r#","song":{"id":"s1","parent":"al","isDir":false,"title":"Ether","album":"Ecume","artist":"Thomas","size":3,"suffix":"flac","duration":200,"type":"music","isVideo":false,"starred":"2026-12-01T10:00:00Z","path":"Thomas/Ecume/01-01 - Ether.flac"}"#
                 } else {
