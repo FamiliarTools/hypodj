@@ -11,8 +11,9 @@
 # Product-agnostic: it knows nothing about HypoDJ.
 #
 # BUNDLE_SEARCH_DIRS (optional, colon separated) adds directories dylibbundler
-# searches besides Homebrew's lib dir: it finds an @rpath library through a
-# relative LC_RPATH (@loader_path) or a search dir, never an absolute LC_RPATH.
+# searches BEFORE Homebrew's lib dir, so a same-named library in Homebrew can
+# never stand in for one from them: dylibbundler finds an @rpath library through
+# a relative LC_RPATH (@loader_path) or a search dir, never an absolute LC_RPATH.
 set -euo pipefail
 stage=${1:?usage: macos-bundle-dylibs.sh <stage-dir>}
 command -v dylibbundler >/dev/null || { echo "dylibbundler missing (brew install dylibbundler)" >&2; exit 1; }
@@ -25,11 +26,12 @@ done
 
 mkdir -p "$stage/lib"
 brew_prefix=$(brew --prefix 2>/dev/null || echo /opt/homebrew)
-search=(-s "$brew_prefix/lib")
+search=()
 IFS=: read -r -a extra <<< "${BUNDLE_SEARCH_DIRS:-}"
 for d in ${extra[@]+"${extra[@]}"}; do
   [ -n "$d" ] && search+=(-s "$d")
 done
+search+=(-s "$brew_prefix/lib")
 dylibbundler -of -cd -b "${args[@]}" -d "$stage/lib" -p @executable_path/../lib/ \
   "${search[@]}"
 
