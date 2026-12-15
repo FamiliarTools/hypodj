@@ -41,8 +41,12 @@ skip the wait, but only from the announcing connection or a listening surface
   exit-code table from 0 to 17 (16: a go refused because the announcement is
   not this invocation's; 17: a partial batch, some steps acted and some did
   not; both decided by the lead 2026-12-15). Nothing reads stdin.
-- A batch reports `acted` only if every step acted, `stale` if none did, and
-  `partial` otherwise, with one result per step on the wire and in the JSON.
+- A batch reports one result per step on the wire and in the JSON: `acted`,
+  `armed` (a deferred plan still waiting for its trigger), `stale` or
+  `refused`. Only immediate steps decide the batch: `acted` when every one
+  acted, `refused` when every one was refused, `stale` when none acted, and
+  `partial` otherwise; an armed deferred step never changes the outcome (lead
+  decisions, 2026-12-15).
 
 Not converted, and staying hard gates: egress consent (`djc egress enable
 --yes`), `djc service`, `djc setup`, spend, new accounts, outreach, secrets, and

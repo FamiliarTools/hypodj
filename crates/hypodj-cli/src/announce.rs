@@ -31,8 +31,9 @@
 //!                  result, reason, steps}], empty for an answered question;
 //!                `state` is acted (every step acted), partial (some did, some
 //!                did not), stale (none did), refused, cancelled, announced or
-//!                acting; `steps` is [{state: acted | stale | refused, text}], one
-//!                per step in order once the act ran, else []
+//!                acting; `steps` is [{state: acted | armed | stale | refused,
+//!                text}], one per step in order once the act ran, else []; `armed`
+//!                is a deferred plan still waiting for its own trigger
 //! ```
 //!
 //! ## Exit codes (stable)
@@ -136,9 +137,18 @@ impl Report {
         })
     }
 
-    /// The text a person reads: the message, then how to say no to anything live.
+    /// The text a person reads: the message, each step of a batch that has more
+    /// than one (acted, armed, stale or refused, with its line), then how to say
+    /// no to anything live.
     pub fn text(&self) -> String {
         let mut out = self.message.clone();
+        for a in &self.announcements {
+            if a.steps.len() > 1 {
+                for (i, (state, text)) in a.steps.iter().enumerate() {
+                    out.push_str(&format!("\n  step {}: {state}: {text}", i + 1));
+                }
+            }
+        }
         for a in self.announcements.iter().filter(|a| a.is_live()) {
             out.push_str(&format!("\n  id {}  (say no: djc cancel {})", a.id, a.id));
         }
@@ -571,6 +581,30 @@ mod tests {
         assert!(r.message.starts_with("partly done (1 of 2 steps)"), "{}", r.message);
         let mut w = fake(vec![Ok(partial)]);
         assert_eq!(cancel(&mut w, Some(ID)).exit, EXIT_TOO_LATE, "it acted in part: too late to say no");
+    }
+
+    /// An immediate step that acted and a deferred plan still armed: exit 0, the
+    /// JSON says `armed`, and the text lists both steps.
+    #[test]
+    fn an_armed_deferred_step_is_listed_and_does_not_stop_acted() {
+        let acted = rec(
+            ID,
+            "acted",
+            &[
+                ("nl_by", "deadline"),
+                ("nl_step", "acted"),
+                ("nl_step_text", "removed 1 track"),
+                ("nl_step", "armed"),
+                ("nl_step_text", "armed (plan 4): it acts on its own trigger; plan cancel 4 stops it"),
+            ],
+        );
+        let mut w = fake(vec![Ok(acted)]);
+        let r = follow(&mut w, &rec(ID, "announced", &[]), &Opts { wait: true, ..Opts::default() });
+        assert_eq!(r.exit, EXIT_OK);
+        assert_eq!(r.json()["announcements"][0]["steps"][1]["state"], "armed");
+        let text = r.text();
+        assert!(text.contains("step 1: acted: removed 1 track"), "{text}");
+        assert!(text.contains("step 2: armed: armed (plan 4)"), "{text}");
     }
 
     #[test]

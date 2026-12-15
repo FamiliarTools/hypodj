@@ -29,8 +29,9 @@ pub struct Announcement {
     pub result: Vec<String>,
     /// Why it was stale, refused or cancelled by the daemon.
     pub reason: Option<String>,
-    /// Each step of the act once it ran, in order: (`acted` | `stale` | `refused`,
-    /// its line).
+    /// Each step of the act once it ran, in order: (`acted` | `armed` | `stale` |
+    /// `refused`, its line). `armed` is a deferred plan still waiting for its own
+    /// trigger.
     pub steps: Vec<(String, String)>,
 }
 
@@ -182,12 +183,15 @@ mod tests {
             p("nl_step_text", "removed 1 track"),
             p("nl_step", "stale"),
             p("nl_step_text", "a row it named left the queue before it ran"),
+            p("nl_step", "armed"),
+            p("nl_step_text", "armed (plan 4): it acts on its own trigger; plan cancel 4 stops it"),
         ];
         let a = from_pairs(&pairs).remove(0);
         assert!(a.is_terminal() && a.too_late());
-        assert_eq!(a.steps.len(), 2);
+        assert_eq!(a.steps.len(), 3);
         assert_eq!(a.steps[1].0, "stale");
-        assert_eq!(a.state_line(), "partly done (1 of 2 steps): step 2 of 2: gone");
+        assert_eq!(a.steps[2].0, "armed");
+        assert_eq!(a.state_line(), "partly done (1 of 3 steps): step 2 of 2: gone");
     }
 
     #[test]

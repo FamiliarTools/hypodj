@@ -36,10 +36,13 @@ announced
   go) has claimed the announcement and its effect is being run. It is not
   terminal and no command moves it backwards.
 - Every announcement ends in exactly ONE terminal state: `acted`, `partial`,
-  `cancelled`, `stale` or `refused`. Per step: `acted` only if EVERY step
-  acted, `stale` if NO step acted (`refused` if every step was refused), and
-  `partial` otherwise (lead decision, 2026-12-15). The record lists each step
-  with its own state and line (section 6).
+  `cancelled`, `stale` or `refused`. For a batch, only its IMMEDIATE steps
+  count: `acted` when every immediate step acted (a batch of deferred plans
+  only is `acted`), otherwise, when no immediate step acted, `refused` if every
+  immediate step was refused and `stale` if not, and `partial` when some
+  immediate steps acted and some did not (lead decisions, 2026-12-15). A
+  deferred step never changes the outcome. The record lists each step with its
+  own state and line (section 6).
 - `too late` is not a state. It is the answer a cancel gets when the
   announcement is already `acting`, `acted` or `partial`. A cancel that finds
   `stale` or `refused` answers with that state (it did not happen, which is
@@ -244,22 +247,27 @@ plan registry.
     also checks the playlist version and the current row before its first step:
     ANY change of either, an append or a track change included, is stale before
     anything runs ("the rows it counted moved").
-  - *One terminal state for a batch, and one result per step.* Every step
-    gets `acted`, `stale` or `refused` with its line: an immediate step that
-    ran is `acted` (or `refused` when its path failed), a step that went
-    stale says why, and a step after it says "did not run: step k went stale".
-    The batch is `acted` only if every step acted, `stale` if none did, and
-    `partial` otherwise; `nl_reason` names the first step that did not act.
-  - *Deferred plans are steps too.* They are armed with the batch and resolve
-    when their own trigger fires, as every armed plan does. One that is still
-    armed when the act settles counts as `acted` (arming is what the
-    announcement said it would do, and it is live): its line says "armed
-    (plan N): it acts on its own trigger; plan cancel N stops it", so the
-    record never hides a live effect. When a step goes stale, every deferred
-    plan after it is cancelled again and reads `stale` ("not armed: step k
-    went stale"); one that already fired during the act reads `acted` ("had
-    already fired before the batch stopped"). A deferred plan before the stale
-    step stays armed and reads `acted`, so that batch is `partial`.
+  - *One terminal state for a batch, and one result per step.* An immediate
+    step gets `acted`, `stale` or `refused` with its line: one that ran is
+    `acted` (or `refused` when its path failed), one that went stale says
+    why, and one after it says "did not run: step k went stale". The batch
+    counts its immediate steps only: `acted` when every one acted (a batch
+    with none is `acted`); when none acted, `refused` if every one was
+    refused, else `stale`; `partial` otherwise. `nl_reason` names the first
+    immediate step that did not act.
+  - *Deferred plans are steps too, but never decide the outcome.* They are
+    armed with the batch and resolve when their own trigger fires, as every
+    armed plan does. One still armed when the act settles reads `armed` ("armed
+    (plan N): it acts on its own trigger; plan cancel N stops it"), so the
+    record never hides a live effect. One that already fired during the act
+    reads `acted` ("had already fired before the batch stopped"). When an
+    immediate step goes stale, every deferred plan after it is cancelled again
+    and reads `stale` ("not armed: step k went stale"); a deferred plan before
+    it stays armed and reads `armed`. So an armed step neither keeps a batch
+    from being `acted` nor makes it `partial`: [immediate acted, deferred
+    armed] is `acted`, and [deferred armed, immediate stale] is `stale` with
+    the deferred plan still armed, as its line says. A sleep or wind-down
+    timer is one deferred step, `armed`, and its announcement `acted`.
   - A clear of the whole queue names no rows and is not pinned.
   The removal preview line ("3 rows would go right now") stays a preview.
 - **Daemon restart.** Announcements are in memory and are NOT persisted in the
@@ -366,7 +374,7 @@ Record fields:
 | `nl_by` | absent while live; `deadline`, `go`, `cancel`, `daemon` once settled |
 | `nl_result` | repeated, after `acted`: `PlanOutcome::render()` lines, the `result` the path returned |
 | `nl_reason` | after `partial` / `stale` / `refused` / `cancelled` by daemon: the sentence |
-| `nl_step` | repeated, once the act ran: `acted`, `stale` or `refused`, one per step in order |
+| `nl_step` | repeated, once the act ran: `acted`, `armed` (a deferred plan still waiting for its trigger), `stale` or `refused`, one per step in order |
 | `nl_step_text` | follows each `nl_step`: that step's line (what it did, or why not) |
 
 ACKs: a request that cannot be announced (not understood, ambiguous, invalid)
@@ -465,9 +473,11 @@ A settled record, as `djc status <id> --json` or `--wait` prints it:
 answer) and holds one record per announcement for `pending` and bare `cancel`.
 `error` is null or one of `usage`, `io`, `refused`, `cancelled`, `too-late`,
 `unknown-id`, `stale`, `refused-at-act`, `lost`, `go-refused`, `partial`.
-Each record also carries `steps`: `[{"state": "acted" | "stale" | "refused",
-"text": "..."}]`, one per step in order once the act ran, else `[]` (an
-additive field; `acted` and `stale` follow the per-step rule of section 1).
+Each record also carries `steps`: `[{"state": "acted" | "armed" | "stale" |
+"refused", "text": "..."}]`, one per step in order once the act ran, else `[]`
+(an additive field). `armed` is a deferred plan still waiting for its own
+trigger. The record's `state` follows the batch rule of section 1, which
+counts immediate steps only.
 
 Exit codes (stable; written into `djc --help`). 0, 1 and 2 keep the meaning
 they have in `egress` and `service`; 3 keeps egress's "nothing changed"; the

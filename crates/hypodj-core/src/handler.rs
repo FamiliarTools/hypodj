@@ -4899,7 +4899,8 @@ impl HypodjHandler {
         let mut adding_seen = false;
         use crate::announce::{Step, StepState};
         let mut steps: Vec<Step> = Vec::with_capacity(ids.len());
-        let step = |state: StepState, text: String| Step { state, text };
+        let step = |state: StepState, text: String| Step { state, text, deferred: false };
+        let deferred_step = |state: StepState, text: String| Step { state, text, deferred: true };
         let gone_at = |stale: &Option<(usize, String)>| stale.as_ref().map_or(0, |(k, _)| k + 1);
         for (i, id) in ids.iter().enumerate() {
             let Some(raw) = run.remove(id) else {
@@ -4910,15 +4911,15 @@ impl HypodjHandler {
                     if self.plan_cancel(*id) {
                         dropped.insert(*id);
                         self.plan_asks.lock().unwrap().remove(&id.0);
-                        steps.push(step(StepState::Stale, format!("not armed: step {} went stale", gone_at(&stale))));
+                        steps.push(deferred_step(StepState::Stale, format!("not armed: step {} went stale", gone_at(&stale))));
                     } else {
                         // A once plan leaves the registry when it fires: it already ran.
                         fired_early.push(*id);
-                        steps.push(step(StepState::Acted, format!("plan {} had already fired before the batch stopped", id.0)));
+                        steps.push(deferred_step(StepState::Acted, format!("plan {} had already fired before the batch stopped", id.0)));
                     }
                 } else {
-                    steps.push(step(
-                        StepState::Acted,
+                    steps.push(deferred_step(
+                        StepState::Armed,
                         format!("armed (plan {0}): it acts on its own trigger; plan cancel {0} stops it", id.0),
                     ));
                 }
@@ -8398,7 +8399,8 @@ impl HypodjHandler {
     async fn announce_act(&self, rec: &crate::announce::Record, payload: Payload) -> crate::announce::Record {
         use crate::announce::State;
         let mut guard = ActGuard { desk: &self.announce, id: rec.id.clone(), settled: false };
-        let one_step = |state: crate::announce::StepState, text: String| vec![crate::announce::Step { state, text }];
+        let one_step =
+            |state: crate::announce::StepState, text: String| vec![crate::announce::Step { state, text, deferred: false }];
         let refused_or_result = |resp: MpdResponse| match resp {
             MpdResponse::Ack { message, .. } => {
                 (State::Refused, Vec::new(), Some(message.clone()), one_step(crate::announce::StepState::Refused, message))
@@ -8416,7 +8418,11 @@ impl HypodjHandler {
                 // Every step stale with one reason (nothing ran).
                 let all_stale = |why: &str| -> Vec<crate::announce::Step> {
                     (0..n)
-                        .map(|_| crate::announce::Step { state: crate::announce::StepState::Stale, text: why.to_string() })
+                        .map(|_| crate::announce::Step {
+                            state: crate::announce::StepState::Stale,
+                            text: why.to_string(),
+                            deferred: false,
+                        })
                         .collect()
                 };
                 if let Some(reason) = self.broken_guard(&guards) {
@@ -8448,7 +8454,7 @@ impl HypodjHandler {
                             let reason = reason.or_else(|| {
                                 steps
                                     .iter()
-                                    .position(|s| s.state != crate::announce::StepState::Acted)
+                                    .position(|s| !s.deferred && s.state != crate::announce::StepState::Acted)
                                     .map(|k| format!("step {} of {n}: {}", k + 1, steps[k].text))
                             });
                             (state, lines, reason, steps)
@@ -8465,7 +8471,9 @@ impl HypodjHandler {
                 Ok(id) => {
                     self.plan_asks.lock().unwrap().insert(id.0, ask);
                     let line = format!("armed (plan {})", id.0);
-                    (State::Acted, vec![line.clone()], None, one_step(crate::announce::StepState::Acted, line))
+                    // The feature arms a timer: one deferred step, armed.
+                    let step = crate::announce::Step { state: crate::announce::StepState::Armed, text: line.clone(), deferred: true };
+                    (State::Acted, vec![line], None, vec![step])
                 }
                 Err(e) => {
                     let reason = format!("{ACK_NL_STALE}: {e}");
@@ -27299,6 +27307,7 @@ mod tests {
         let resp = h.handle(nl_go(&id, 7)).await;
         assert_eq!(pair(&resp, "nl_state"), Some("acted"), "armed: {resp:?}");
         assert!(pair(&resp, "nl_result").is_some_and(|r| r.starts_with("armed (plan ")), "{resp:?}");
+        assert_eq!(pair(&resp, "nl_step"), Some("armed"), "the sleep timer is one deferred step, armed");
 
         let new = h.find_feature(ORIGIN_SLEEP).expect("the NL sleep is THE sleep feature");
         assert_ne!(new, old, "the NL sleep superseded the direct one");
@@ -27591,20 +27600,20 @@ mod tests {
         assert!(h.plan_list().is_empty());
 
         // [deferred Y, immediate remove whose pinned row is gone]: Y was armed first
-        // and stays armed, which counts as acted; the remove is stale. So the record
-        // is `partial`, with both steps.
+        // and stays armed (step `armed`); the only immediate step is stale, and a
+        // deferred step does not count, so the record is `stale`, with both steps.
         let Some((h, _events)) = handler_with_null_player() else { return };
         let h = arced(h);
         seed_queue(&h, 3).await;
         h.set_translator(Arc::new(BatchTranslator(vec![later_stop, remove_s2])));
         let id = pair(&h.handle(nl_translate("stop in 10 minutes then remove s-2", 1)).await, "nl_id").unwrap().to_string();
         h.handle(crate::mpd::parse("delete 1")).await;
-        assert_eq!(settled(&h, &id).await, "partial");
+        assert_eq!(settled(&h, &id).await, "stale");
         let resp = h.handle(nl_status(&id)).await;
         assert!(pair(&resp, "nl_result").is_some_and(|r| r.starts_with("armed (plan ")), "{resp:?}");
         let MpdResponse::Pairs(p) = &resp else { panic!() };
         let steps: Vec<&str> = p.iter().filter(|(k, _)| k == "nl_step").map(|(_, v)| v.as_str()).collect();
-        assert_eq!(steps, ["acted", "stale"]);
+        assert_eq!(steps, ["armed", "stale"]);
         assert!(pair(&resp, "nl_reason").is_some_and(|r| r.contains("step 2 of 2")), "{resp:?}");
         assert_eq!(h.plan_list().len(), 1, "Y stays armed, as the record says");
     }
@@ -27772,6 +27781,30 @@ mod tests {
         let steps = steps_of(&h.handle(nl_status(&id)).await);
         assert_eq!(steps.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), ["stale", "stale"]);
         assert_eq!(steps[1].1, "did not run: step 1 went stale");
+
+        // An immediate step that acted and a deferred plan still armed: `acted`, and
+        // the deferred step reads `armed` with how to stop it.
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        seed_queue(&h, 3).await;
+        h.set_translator(Arc::new(BatchTranslator(vec![
+            imm(Action::Remove { sel: QueueSelector::QueryMatch("Song s-1".into()) }),
+            RawPlan {
+                version: 1,
+                trigger: crate::plan::RawTrigger::SpanElapsed { secs: 600.0 },
+                action: Action::Stop,
+                once: true,
+                origin: String::new(),
+            },
+        ])));
+        let id = pair(&h.handle(nl_translate("remove one, stop in 10 minutes", 1)).await, "nl_id").unwrap().to_string();
+        assert_eq!(settled(&h, &id).await, "acted");
+        let resp = h.handle(nl_status(&id)).await;
+        let steps = steps_of(&resp);
+        assert_eq!(steps.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), ["acted", "armed"]);
+        assert!(steps[1].1.starts_with("armed (plan ") && steps[1].1.contains("plan cancel"), "{steps:?}");
+        assert!(pair(&resp, "nl_reason").is_none(), "{resp:?}");
+        assert_eq!(h.plan_list().len(), 1, "the deferred plan is armed");
     }
 
 /// A non-positional step after an adding step acts on its pinned rows (plus
