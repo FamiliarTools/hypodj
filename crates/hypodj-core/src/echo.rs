@@ -136,6 +136,8 @@ fn qselector_dsl(sel: &QueueSelector) -> Option<String> {
         QueueSelector::Range { start, end } => format!("range {start} {end}"),
         QueueSelector::QueryMatch(q) => format!("match {}", dsl_value(q)?),
         QueueSelector::Qid(id) => format!("id {id}"),
+        // Internal pinned rows have no DSL form.
+        QueueSelector::Qids(_) => return None,
         QueueSelector::Duplicates => "duplicates".into(),
         QueueSelector::Upcoming(f) => match f {
             CurateFilter::Remixes => "upcoming remixes".into(),
@@ -340,6 +342,8 @@ fn describe_qselector(sel: &QueueSelector) -> String {
         QueueSelector::Range { start, end } => format!("tracks {start} through {end}"),
         QueueSelector::QueryMatch(q) => format!("tracks matching \"{q}\""),
         QueueSelector::Qid(id) => format!("the track with id {id}"),
+        QueueSelector::Qids(ids) if ids.len() == 1 => "the track it named when it was announced".to_string(),
+        QueueSelector::Qids(ids) => format!("the {} tracks it named when it was announced", ids.len()),
         QueueSelector::Duplicates => "the repeated tracks (the first copy stays)".to_string(),
         QueueSelector::Upcoming(f) => {
             let what = match f {

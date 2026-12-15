@@ -201,22 +201,30 @@ plan registry.
   arms all or none, journals under the plan's origin with the witnessed or
   claimed ask), `nl_arm_feature`, `handle_station`, `handle_library`. A failure
   of re-validation is `stale`; a failure of the path is `refused`.
-- **Queue changes during the countdown.** Before the act runs, every plan that
-  names queue rows checks a guard taken at announce time; the first guard that
-  no longer holds makes the announcement `stale` and nothing runs:
-  - *Positional* (a row number, a range, the last n rows, the current row; every
-    move, because its destination is a position; a clear after the current row
-    or of a range): the playlist version and the current row. ANY change of
-    either, an append or a track change included, is stale ("the rows it
-    counted moved").
-  - *Non-positional* (a query, a queue id, a curation filter, duplicates): the
-    stable queue ids the selector resolved to at announce time. Stale only if,
-    at act time, the selector no longer resolves to exactly those ids: one of
-    them left the queue, or a row that was never announced would now be caught
-    ("the rows it named are not the same"). An unrelated append or a track
-    change leaves it live, and it then acts on exactly the announced rows.
-  - Plans that name no rows (fades, volume, enqueue, clear all) carry no guard;
-    the act's own re-validation still applies to every plan.
+- **Queue changes during the countdown.** Two rules, both decided at announce
+  time:
+  - *Pinned rows.* Every immediate plan that names existing queue rows (a
+    remove, a play of a row, a move), whatever its selector (a row number, a
+    range, the last n, the current row, a query, a queue id, a curation filter,
+    duplicates), is pinned to the stable queue ids that selector resolved to
+    when the announcement was made. When that plan runs it acts on exactly those
+    rows, never on its selector resolved again, so a row that arrived since
+    (during the countdown, or while an earlier step of the same batch waited on
+    the network) is never touched. If one of its pinned rows has left the queue
+    by the time it runs, that plan goes stale ("a row it named left the queue
+    before it ran") and no later step of the batch runs.
+  - *Positional guard.* A batch with a positional selector or destination (a
+    row number, a range, the last n rows, the current row; every move, because
+    its destination is a position; a clear after the current row or of a range)
+    also checks the playlist version and the current row before its first step:
+    ANY change of either, an append or a track change included, is stale before
+    anything runs ("the rows it counted moved").
+  - *One terminal state for a batch.* `stale` when nothing ran; `acted` when an
+    earlier step had already changed something, with `nl_result` saying what
+    each step that ran did and `nl_reason` naming the step that went stale and
+    that the steps after it did not run. Deferred plans in a batch are armed
+    with the batch and resolve when their own trigger fires, as every armed
+    plan does; a clear of the whole queue names no rows and is not pinned.
   The removal preview line ("3 rows would go right now") stays a preview.
 - **Daemon restart.** Announcements are in memory and are NOT persisted in the
   resume state. When a graceful stop begins the desk CLOSES: every live

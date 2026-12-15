@@ -3663,10 +3663,12 @@ pub struct HypodjHandler {
 /// them against the CURRENT snapshot. A held library or station verb is fully
 /// resolved at announce time, so the act runs exactly what was announced.
 enum Payload {
-    /// Client or translated plans, armed all or none. `guards` say, per plan that
-    /// names queue rows, what must still hold when it acts ([`RowGuard`]); one that
-    /// no longer holds makes the announcement stale rather than act on a neighbour.
-    Plans { plans: Vec<RawPlan>, ask: Option<PlanAsk>, guards: Vec<RowGuard> },
+    /// Client or translated plans, validated all or none. `guards` must still hold
+    /// when the act starts ([`RowGuard`]); `pins`, one per plan, are the stable
+    /// queue ids an immediate plan that names existing rows resolved to at
+    /// announce time: that plan acts on exactly those rows, never a re-resolved
+    /// selector, and goes stale if one of them has left the queue when it runs.
+    Plans { plans: Vec<RawPlan>, ask: Option<PlanAsk>, guards: Vec<RowGuard>, pins: Vec<Option<Vec<u64>>> },
     /// The single-instance feature (sleep / wind-down) the words named, armed
     /// through the server's own singleton path.
     Feature { session: crate::nl::NlSession, plan: RawPlan, ask: PlanAsk },
@@ -3812,20 +3814,15 @@ fn plan_kind(p: &RawPlan) -> crate::announce::Kind {
     }
 }
 
-/// What must still hold, when an announced plan acts, for it to act on the rows
-/// it named (`docs/design/announce-then-act.md` section 4).
+/// What must still hold when an announced batch starts to act
+/// (`docs/design/announce-then-act.md` section 4).
 #[derive(Debug, Clone)]
 enum RowGuard {
     /// A positional selector or destination (a row number, a range, the last n,
-    /// the current row, a move to a position): the queue as it stood at announce
-    /// time. Any change of the playlist version or of the current row is stale.
+    /// the current row, a move to a position, a clear after the current row or of
+    /// a range): the queue as it stood at announce time. Any change of the
+    /// playlist version or of the current row is stale before anything runs.
     Positions { version: u64, current: Option<QueueId> },
-    /// A non-positional selector (a query, a queue id, a curation filter,
-    /// duplicates): the stable queue ids it resolved to at announce time. Stale
-    /// only if the selector no longer resolves to exactly those rows: one of them
-    /// left the queue, or a new row would be caught that was never announced. An
-    /// unrelated append or a track change leaves it live.
-    Rows { sel: crate::plan::QueueSelector, qids: Vec<u64> },
 }
 
 /// Is this queue selector positional (its meaning shifts when rows move)?
@@ -3834,28 +3831,52 @@ fn positional(sel: &crate::plan::QueueSelector) -> bool {
     use crate::plan::QueueSelector as Q;
     match sel {
         Q::Position(_) | Q::Range { .. } | Q::Last(_) | Q::Current => true,
-        Q::QueryMatch(_) | Q::Qid(_) | Q::Upcoming(_) | Q::Duplicates => false,
+        Q::QueryMatch(_) | Q::Qid(_) | Q::Qids(_) | Q::Upcoming(_) | Q::Duplicates => false,
     }
 }
 
-/// Which guard, if any, this plan needs: positional selectors, every move (its
-/// destination is a position) and a clear relative to the current row or a
-/// range guard on the whole queue; a non-positional remove or play guards its
-/// rows; anything else names no rows.
-enum GuardNeed {
-    Positions,
-    Rows(crate::plan::QueueSelector),
-}
-
-fn guard_need(p: &RawPlan) -> Option<GuardNeed> {
+/// Does this plan need the positional guard?
+fn needs_position_guard(p: &RawPlan) -> bool {
     use crate::plan::ClearScope;
     match &p.action {
-        Action::Remove { sel } | Action::Play { sel } if positional(sel) => Some(GuardNeed::Positions),
-        Action::Remove { sel } | Action::Play { sel } => Some(GuardNeed::Rows(sel.clone())),
-        Action::Move { .. } => Some(GuardNeed::Positions),
-        Action::Clear { scope: ClearScope::AfterCurrent | ClearScope::Range { .. } } => Some(GuardNeed::Positions),
+        Action::Remove { sel } | Action::Play { sel } => positional(sel),
+        Action::Move { .. } => true,
+        Action::Clear { scope: ClearScope::AfterCurrent | ClearScope::Range { .. } } => true,
+        _ => false,
+    }
+}
+
+/// The selector of an IMMEDIATE plan that names existing queue rows, which the
+/// announcement pins to the rows' stable ids. A deferred plan is armed by the act
+/// and resolves when its own trigger fires, as every armed plan does.
+fn row_selector(p: &RawPlan) -> Option<&crate::plan::QueueSelector> {
+    if !matches!(p.trigger, RawTrigger::Immediate) {
+        return None;
+    }
+    match &p.action {
+        Action::Remove { sel } | Action::Play { sel } | Action::Move { sel, .. } => Some(sel),
         _ => None,
     }
+}
+
+/// The same action, aimed at exactly the pinned rows.
+fn pin_action(action: &Action, qids: Vec<u64>) -> Action {
+    use crate::plan::QueueSelector;
+    match action {
+        Action::Remove { .. } => Action::Remove { sel: QueueSelector::Qids(qids) },
+        Action::Play { .. } => Action::Play { sel: QueueSelector::Qids(qids) },
+        Action::Move { dest, .. } => Action::Move { sel: QueueSelector::Qids(qids), dest: dest.clone() },
+        other => other.clone(),
+    }
+}
+
+/// How one announced batch ran: the id and outcome of each plan that ran or was
+/// armed (`None` for a deferred plan, armed and not yet run; a plan that did not
+/// run is left out), and the first plan (index, reason) that went stale, after
+/// which no immediate plan ran.
+struct BatchRun {
+    ran: Vec<(PlanId, Option<PlanOutcome>)>,
+    stale: Option<(usize, String)>,
 }
 
 /// The human name of a translator, for a reason's "read by".
@@ -4789,6 +4810,23 @@ impl HypodjHandler {
         raws: Vec<RawPlan>,
         ask: Option<PlanAsk>,
     ) -> Result<Vec<(PlanId, Option<PlanOutcome>)>, PlanError> {
+        let pins = vec![None; raws.len()];
+        Ok(self.plan_add_batch_pinned(raws, ask, pins).await?.ran)
+    }
+
+    /// [`Self::plan_add_batch_asked`] for an announced batch: `pins[i]` (aligned
+    /// with `raws`) are the stable queue ids plan `i` named at announce time. Just
+    /// before such a plan runs, every pinned row must still be in the queue; it
+    /// then acts on exactly those rows (a [`crate::plan::QueueSelector::Qids`]),
+    /// never on its selector re-resolved, so a row that arrived while an earlier
+    /// step awaited the network is never touched. A pinned row that is gone makes
+    /// that plan stale and nothing after it runs.
+    async fn plan_add_batch_pinned(
+        &self,
+        raws: Vec<RawPlan>,
+        ask: Option<PlanAsk>,
+        pins: Vec<Option<Vec<u64>>>,
+    ) -> Result<BatchRun, PlanError> {
         let (pendings, ids, immediates) = self.prepare_batch(raws)?;
         if let Some(a) = &ask {
             let mut g = self.plan_asks.lock().unwrap();
@@ -4810,14 +4848,38 @@ impl HypodjHandler {
         self.plan_pending.lock().unwrap().extend(deferred);
         self.persist_plans();
         let mut outcomes = std::collections::HashMap::new();
+        let mut not_run = std::collections::HashSet::new();
+        let mut stale = None;
         for (id, raw) in immediates.iter().zip(run) {
+            if stale.is_some() {
+                not_run.insert(*id);
+                continue;
+            }
+            let i = ids.iter().position(|x| x == id).unwrap_or(0);
+            let action = match pins.get(i).cloned().flatten() {
+                None => raw.action.clone(),
+                Some(qids) => {
+                    let (_, live, _) = self.queue_rows();
+                    if qids.iter().any(|q| !live.contains(q)) {
+                        stale = Some((i, "a row it named left the queue before it ran".to_string()));
+                        not_run.insert(*id);
+                        continue;
+                    }
+                    pin_action(&raw.action, qids)
+                }
+            };
             let why = match &ask {
                 Some(a) => a.why(&raw.origin, "you asked"),
                 None => Why::claimed(&raw.origin),
             };
-            outcomes.insert(*id, self.run_action_why(&raw.action, &raw.origin, why).await);
+            outcomes.insert(*id, self.run_action_why(&action, &raw.origin, why).await);
         }
-        Ok(ids.into_iter().map(|id| (id, outcomes.remove(&id))).collect())
+        let ran = ids
+            .into_iter()
+            .filter(|id| !not_run.contains(id))
+            .map(|id| (id, outcomes.remove(&id)))
+            .collect();
+        Ok(BatchRun { ran, stale })
     }
 
     /// Execute one immediate plan [`Action`] against the existing primitives,
@@ -8134,21 +8196,14 @@ impl HypodjHandler {
             .map(plan_kind)
             .max_by_key(|k| cfg.countdown(*k))
             .unwrap_or(crate::announce::Kind::Queue);
-        let guards = plans
-            .iter()
-            .filter_map(guard_need)
-            .map(|need| match need {
-                GuardNeed::Positions => {
-                    let snap = self.queue_snapshot();
-                    RowGuard::Positions { version: snap.playlist_version, current: snap.current.map(|c| c.queue_id) }
-                }
-                GuardNeed::Rows(sel) => {
-                    let qids = self.selector_qids(&sel);
-                    RowGuard::Rows { sel, qids }
-                }
-            })
-            .collect();
-        self.announce_new(kind, say, will, origin, via, owner, Payload::Plans { plans, ask, guards })
+        let guards = if plans.iter().any(needs_position_guard) {
+            let snap = self.queue_snapshot();
+            vec![RowGuard::Positions { version: snap.playlist_version, current: snap.current.map(|c| c.queue_id) }]
+        } else {
+            Vec::new()
+        };
+        let pins = plans.iter().map(|p| row_selector(p).map(|sel| self.selector_qids(sel))).collect();
+        self.announce_new(kind, say, will, origin, via, owner, Payload::Plans { plans, ask, guards, pins })
     }
 
     /// The stable queue ids a selector names RIGHT NOW, sorted.
@@ -8170,13 +8225,6 @@ impl HypodjHandler {
                     let snap = self.queue_snapshot();
                     if snap.playlist_version != *version || snap.current.map(|c| c.queue_id) != *current {
                         return Some(format!("{ACK_NL_STALE}: the queue changed during the countdown (the rows it counted moved)"));
-                    }
-                }
-                RowGuard::Rows { sel, qids } => {
-                    if self.selector_qids(sel) != *qids {
-                        return Some(format!(
-                            "{ACK_NL_STALE}: the queue changed during the countdown (the rows it named are not the same)"
-                        ));
                     }
                 }
             }
@@ -8216,19 +8264,39 @@ impl HypodjHandler {
             _ => (State::Acted, Vec::new(), None),
         };
         let (state, result, reason) = match payload {
-            Payload::Plans { plans, ask, guards } => {
+            Payload::Plans { plans, ask, guards, pins } => {
+                let n = plans.len();
                 if let Some(reason) = self.broken_guard(&guards) {
                     (State::Stale, Vec::new(), Some(reason))
                 } else {
-                    match self.plan_add_batch_asked(plans, ask).await {
-                        Ok(armed) => (
-                            State::Acted,
-                            armed
-                                .into_iter()
-                                .map(|(id, o)| o.map(|o| o.render()).unwrap_or_else(|| format!("armed (plan {})", id.0)))
-                                .collect(),
-                            None,
-                        ),
+                    match self.plan_add_batch_pinned(plans, ask, pins).await {
+                        Ok(BatchRun { ran, stale }) => {
+                            let lines: Vec<String> = ran
+                                .iter()
+                                .map(|(id, o)| match o {
+                                    Some(o) => o.render(),
+                                    None => format!("armed (plan {})", id.0),
+                                })
+                                .collect();
+                            match stale {
+                                None => (State::Acted, lines, None),
+                                Some((i, why)) => {
+                                    let reason = if n == 1 {
+                                        format!("{ACK_NL_STALE}: {why}")
+                                    } else {
+                                        format!("{ACK_NL_STALE}: step {} of {n}: {why}; the steps after it did not run", i + 1)
+                                    };
+                                    // Exactly one terminal state: `acted` when an
+                                    // earlier step already changed something (its
+                                    // lines say what), `stale` when nothing ran.
+                                    if lines.is_empty() {
+                                        (State::Stale, Vec::new(), Some(reason))
+                                    } else {
+                                        (State::Acted, lines, Some(reason))
+                                    }
+                                }
+                            }
+                        }
                         Err(e) => (State::Stale, Vec::new(), Some(format!("{ACK_NL_STALE}: {e}"))),
                     }
                 }
@@ -27296,19 +27364,98 @@ mod tests {
         h.handle(crate::mpd::parse("delete 1")).await;
         assert_eq!(settled(&h, &id).await, "stale");
         let reason = pair(&h.handle(nl_status(&id)).await, "nl_reason").unwrap().to_string();
-        assert!(reason.contains("the rows it named are not the same"), "{reason}");
+        assert!(reason.contains("a row it named left the queue"), "{reason}");
         assert_eq!(ids(&h), ["s-1", "s-3"]);
 
-        // A matching row appended during the countdown would be caught without
-        // having been announced: stale too.
+        // A matching row appended during the countdown was never announced: the
+        // act removes exactly the pinned rows and leaves it alone.
         let Some((h, _events)) = handler_with_null_player() else { return };
         let h = arced(h);
         seed_queue(&h, 2).await;
         h.set_translator(Arc::new(BatchTranslator(vec![remove("Song s-")])));
         let id = pair(&h.handle(nl_translate("remove the songs", 1)).await, "nl_id").unwrap().to_string();
         h.enqueue_song_for_test(playlist_test_song("s-7")).await;
-        assert_eq!(settled(&h, &id).await, "stale");
-        assert_eq!(ids(&h), ["s-1", "s-2", "s-7"]);
+        assert_eq!(settled(&h, &id).await, "acted");
+        assert_eq!(ids(&h), ["s-7"], "only the announced rows went");
+    }
+
+    /// A server that answers every Subsonic call at once with an empty ok, except a
+    /// search, which it holds until the test releases it: the network wait of an
+    /// enqueue that a batch's later step must not be confused by.
+    fn stalling_search_server() -> Option<(String, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>)> {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+        let addr = listener.local_addr().ok()?;
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut sock) = stream else { continue };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                if req.split_whitespace().nth(1).unwrap_or("").contains("search") {
+                    let _ = seen_tx.send(());
+                    let _ = go_rx.recv();
+                }
+                let body = r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#;
+                let _ = write!(
+                    sock,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Some((format!("http://{addr}/"), seen_rx, go_tx))
+    }
+
+    /// THE PINNING PROMISE across a batch: "add some jazz, then remove the songs"
+    /// is enqueue then remove. While the enqueue waits on the server, a matching row
+    /// is appended by someone else. The remove acts on the rows pinned at announce
+    /// time, so the appended row survives and the record never claims it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_batch_acts_on_its_pinned_rows_when_a_match_arrives_mid_act() {
+        use crate::plan::QueueSelector;
+        let Some((url, seen, release)) = stalling_search_server() else { return };
+        let Some(h) = library_handler(url) else { return };
+        let h = arced(h);
+        seed_queue(&h, 2).await;
+        h.set_translator(Arc::new(BatchTranslator(vec![
+            RawPlan {
+                version: 1,
+                trigger: crate::plan::RawTrigger::Immediate,
+                action: Action::Enqueue { selector: Selector::Query("jazz".into()), count: 1 },
+                once: true,
+                origin: String::new(),
+            },
+            RawPlan {
+                version: 1,
+                trigger: crate::plan::RawTrigger::Immediate,
+                action: Action::Remove { sel: QueueSelector::QueryMatch("Song s-".into()) },
+                once: true,
+                origin: String::new(),
+            },
+        ])));
+        let resp = h.handle(nl_translate("add some jazz, then remove the songs", 1)).await;
+        let id = pair(&resp, "nl_id").expect("announced").to_string();
+        let go = {
+            let (h, id) = (h.clone(), id.clone());
+            tokio::spawn(async move { h.handle(nl_go(&id, 1)).await })
+        };
+        // The enqueue is now waiting on the server's search.
+        let waited = tokio::task::spawn_blocking(move || seen.recv_timeout(Duration::from_secs(20)).is_ok())
+            .await
+            .unwrap();
+        assert!(waited, "the enqueue reached the server");
+        h.enqueue_song_for_test(playlist_test_song("s-7")).await;
+        release.send(()).unwrap();
+        let resp = go.await.unwrap();
+        assert_eq!(pair(&resp, "nl_state"), Some("acted"), "{resp:?}");
+        assert_eq!(ids(&h), ["s-7"], "the row appended mid-act survives");
+        let MpdResponse::Pairs(p) = &resp else { panic!() };
+        let results: Vec<&str> = p.iter().filter(|(k, _)| k == "nl_result").map(|(_, v)| v.as_str()).collect();
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert!(results[1].contains('2') && !results[1].contains('3'), "the remove claims the two pinned rows only: {results:?}");
     }
 
     /// A positional selector goes stale on ANY move of the rows, even an append.
