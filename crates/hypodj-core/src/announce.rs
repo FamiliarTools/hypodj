@@ -116,15 +116,61 @@ impl Kind {
 }
 
 /// Where one announcement is. `Announced` is the only live state; `Acting` is the
-/// claimed, running act; the other four are terminal.
+/// claimed, running act; the other five are terminal. `Partial` is a batch in
+/// which some steps acted and some did not ([`batch_state`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Announced,
     Acting,
     Acted,
+    Partial,
     Cancelled,
     Stale,
     Refused,
+}
+
+/// How one step of an act ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepState {
+    /// It did what it was announced to do (for a deferred plan: it is armed).
+    Acted,
+    /// It did not run, or no longer fitted the queue: nothing of it happened.
+    Stale,
+    /// It ran and its path refused or failed: nothing of it happened.
+    Refused,
+}
+
+impl StepState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Acted => "acted",
+            Self::Stale => "stale",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+/// One step of an act, in announcement order, with its one line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub state: StepState,
+    pub text: String,
+}
+
+/// The one terminal state of an act from its steps: `acted` only if EVERY step
+/// acted, `partial` if some did and some did not, and otherwise `refused` when
+/// every step was refused or `stale` (no step acted).
+pub fn batch_state(steps: &[Step]) -> State {
+    let acted = steps.iter().filter(|s| s.state == StepState::Acted).count();
+    if !steps.is_empty() && acted == steps.len() {
+        State::Acted
+    } else if acted > 0 {
+        State::Partial
+    } else if !steps.is_empty() && steps.iter().all(|s| s.state == StepState::Refused) {
+        State::Refused
+    } else {
+        State::Stale
+    }
 }
 
 impl State {
@@ -133,6 +179,7 @@ impl State {
             Self::Announced => "announced",
             Self::Acting => "acting",
             Self::Acted => "acted",
+            Self::Partial => "partial",
             Self::Cancelled => "cancelled",
             Self::Stale => "stale",
             Self::Refused => "refused",
@@ -186,6 +233,8 @@ pub struct Record {
     pub by: Option<By>,
     pub result: Vec<String>,
     pub reason: Option<String>,
+    /// Each step of the act, in announcement order, once it has run.
+    pub steps: Vec<Step>,
     settled: Option<Instant>,
 }
 
@@ -218,6 +267,7 @@ impl Record {
             by: None,
             result: Vec::new(),
             reason: None,
+            steps: Vec::new(),
             settled: None,
         }
     }
@@ -255,6 +305,10 @@ impl Record {
         }
         if let Some(r) = &self.reason {
             b = b.pair("nl_reason", r.clone());
+        }
+        // One `nl_step` per step, in order, each followed by its `nl_step_text`.
+        for s in &self.steps {
+            b = b.pair("nl_step", s.state.as_str()).pair("nl_step_text", s.text.clone());
         }
         b
     }
@@ -464,9 +518,16 @@ impl<P> Desk<P> {
         out
     }
 
-    /// End an `acting` announcement in its one terminal state.
-    pub fn settle(&self, id: &str, state: State, result: Vec<String>, reason: Option<String>) -> Option<Record> {
-        debug_assert!(matches!(state, State::Acted | State::Stale | State::Refused));
+    /// End an `acting` announcement in its one terminal state, with its steps.
+    pub fn settle(
+        &self,
+        id: &str,
+        state: State,
+        result: Vec<String>,
+        reason: Option<String>,
+        steps: Vec<Step>,
+    ) -> Option<Record> {
+        debug_assert!(matches!(state, State::Acted | State::Partial | State::Stale | State::Refused));
         let mut g = self.lock();
         let rec = g.done.get_mut(id)?;
         if rec.state != State::Acting {
@@ -475,6 +536,7 @@ impl<P> Desk<P> {
         rec.close(state, None);
         rec.result = result;
         rec.reason = reason;
+        rec.steps = steps;
         let out = rec.clone();
         drop(g);
         self.wake();
@@ -604,7 +666,7 @@ mod tests {
         d.insert(rec("nl-d", 1), (), None);
         let Claim::Claimed(..) = d.claim_go("nl-d", caller(1, ClientKind::Unknown)) else { panic!() };
         assert!(matches!(d.cancel("nl-d"), Cancelled::Settled(r) if r.state == State::Acting), "too late");
-        d.settle("nl-d", State::Acted, vec!["paused".into()], None);
+        d.settle("nl-d", State::Acted, vec!["paused".into()], None, Vec::new());
         assert!(matches!(d.cancel("nl-d"), Cancelled::Settled(r) if r.state == State::Acted));
         assert!(matches!(d.cancel("nl-x"), Cancelled::Unknown));
     }
@@ -614,8 +676,8 @@ mod tests {
         let d: Desk<()> = Desk::default();
         d.insert(rec("nl-e", 1), (), None);
         let Claim::Claimed(..) = d.claim_go("nl-e", caller(1, ClientKind::Unknown)) else { panic!() };
-        assert_eq!(d.settle("nl-e", State::Stale, vec![], Some("gone".into())).unwrap().state, State::Stale);
-        assert_eq!(d.settle("nl-e", State::Acted, vec![], None).unwrap().state, State::Stale, "first terminal wins");
+        assert_eq!(d.settle("nl-e", State::Stale, vec![], Some("gone".into()), Vec::new()).unwrap().state, State::Stale);
+        assert_eq!(d.settle("nl-e", State::Acted, vec![], None, Vec::new()).unwrap().state, State::Stale, "first terminal wins");
         tokio::time::advance(SETTLED_KEEP + Duration::from_secs(1)).await;
         assert!(d.get("nl-e").is_none());
     }
@@ -661,6 +723,20 @@ mod tests {
         assert!(d.close("again").is_empty(), "idempotent");
     }
 
+    #[test]
+    fn a_batch_is_acted_only_if_every_step_acted() {
+        let s = |state: StepState| Step { state, text: String::new() };
+        use StepState::{Acted as A, Refused as R, Stale as S};
+        assert_eq!(batch_state(&[s(A), s(A)]), State::Acted);
+        assert_eq!(batch_state(&[s(A), s(S)]), State::Partial);
+        assert_eq!(batch_state(&[s(S), s(A)]), State::Partial, "a deferred plan armed before a stale step");
+        assert_eq!(batch_state(&[s(A), s(R)]), State::Partial);
+        assert_eq!(batch_state(&[s(S), s(S)]), State::Stale);
+        assert_eq!(batch_state(&[s(R), s(S)]), State::Stale);
+        assert_eq!(batch_state(&[s(R)]), State::Refused);
+        assert_eq!(batch_state(&[]), State::Stale);
+    }
+
     /// The deadline and a cancel race on many threads: exactly one terminal state
     /// every time, and the payload is handed out at most once.
     #[test]
@@ -679,7 +755,7 @@ mod tests {
                 let cancelled = matches!(no, Cancelled::Now(_));
                 assert!(claimed ^ cancelled, "iteration {i}: exactly one decides");
                 if claimed {
-                    d.settle(&id, State::Acted, vec![], None);
+                    d.settle(&id, State::Acted, vec![], None, Vec::new());
                 }
                 let fin = d.get(&id).unwrap().state;
                 assert_eq!(fin, if claimed { State::Acted } else { State::Cancelled });
