@@ -2507,6 +2507,8 @@ pub const EFFECT_STOPPED: &str = "stopped";
 pub const EFFECT_PAUSED: &str = "paused";
 pub const EFFECT_WAKING: &str = "waking";
 pub const EFFECT_NOTHING: &str = "nothing to do";
+/// An `allow` that found no held filter to lift: it changed nothing.
+pub const EFFECT_ALLOW_NONE: &str = "no filter was being held";
 
 /// `set volume to N`. The number is the volume the action set.
 pub fn effect_set_volume(v: u8) -> String {
@@ -2610,17 +2612,14 @@ impl PlanOutcome {
         }
     }
 
-    /// Did this outcome change nothing? A zero-row add, play, remove, move, clear or
-    /// jump, or an effect that had nothing to do. A sticky curation always holds its
-    /// filter, so it did something even with no row removed. A failure is not "did
-    /// nothing" here: it is refused, which a caller checks first.
+    /// Did this outcome change nothing? Defined from [`crate::journal::changed_anything`],
+    /// the one source of truth, so the journal and the announce batch never disagree:
+    /// a zero-row add, play, remove, move, clear or jump, a noop, or an allow that
+    /// found no filter to lift. A sticky curation always holds its filter, so it did
+    /// something even with no row removed. A failure is not "did nothing" here: it is
+    /// refused, which a caller checks first.
     pub fn did_nothing(&self) -> bool {
-        match self {
-            PlanOutcome::Added { n, .. } | PlanOutcome::Played { n, .. } => *n == 0,
-            PlanOutcome::Removed(n) | PlanOutcome::Moved(n) | PlanOutcome::Cleared(n) | PlanOutcome::Jumped(n) => *n == 0,
-            PlanOutcome::Effect(e) => e == EFFECT_NOTHING,
-            PlanOutcome::Curated { .. } | PlanOutcome::Failed(_) => false,
-        }
+        !matches!(self, PlanOutcome::Failed(_)) && !changed_anything(self)
     }
 }
 
@@ -5239,7 +5238,7 @@ impl HypodjHandler {
                     self.notify_change();
                 }
                 PlanOutcome::Effect(match (filter, lifted) {
-                    (_, 0) => "no filter was being held".to_string(),
+                    (_, 0) => EFFECT_ALLOW_NONE.to_string(),
                     (Some(f), _) => format!("allowing {} again", f.label()),
                     (None, n) => format!("cleared {n} held {}", if n == 1 { "filter" } else { "filters" }),
                 })
@@ -27906,6 +27905,116 @@ mod tests {
         assert!(steps[1].1.starts_with("armed (plan ") && steps[1].1.contains("plan cancel"), "{steps:?}");
         assert!(pair(&resp, "nl_reason").is_none(), "{resp:?}");
         assert_eq!(h.plan_list().len(), 1, "the deferred plan is armed");
+    }
+
+    /// A step that ran but changed nothing reads `stale` with its own line, so a
+    /// lone zero-match step is a `stale` record (djc --wait exits 13 on it, pinned in
+    /// hypodj-cli `a_zero_row_step_is_stale_or_partial_by_exit_code`), a zero-row step
+    /// beside a real one is `partial` (exit 17), and an allow that lifts nothing is
+    /// `stale` too.
+    #[tokio::test(start_paused = true)]
+    async fn a_step_that_changed_nothing_reads_stale() {
+        use crate::plan::{CurateFilter, QueueSelector};
+        let imm = |action: Action| RawPlan {
+            version: 1,
+            trigger: crate::plan::RawTrigger::Immediate,
+            action,
+            once: true,
+            origin: String::new(),
+        };
+        let steps_of = |resp: &MpdResponse| -> Vec<(String, String)> {
+            let MpdResponse::Pairs(p) = resp else { panic!("{resp:?}") };
+            let mut out = Vec::new();
+            for (k, v) in p {
+                match k.as_str() {
+                    "nl_step" => out.push((v.clone(), String::new())),
+                    "nl_step_text" => out.last_mut().unwrap().1 = v.clone(),
+                    _ => {}
+                }
+            }
+            out
+        };
+        let nothing = || imm(Action::Remove { sel: QueueSelector::QueryMatch("Song no-such-song".into()) });
+
+        // A single zero-match step: stale, its own line is the reason, nothing moved.
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        seed_queue(&h, 3).await;
+        h.set_translator(Arc::new(BatchTranslator(vec![nothing()])));
+        let id = pair(&h.handle(nl_translate("remove no such song", 1)).await, "nl_id").unwrap().to_string();
+        assert_eq!(settled(&h, &id).await, "stale");
+        let resp = h.handle(nl_status(&id)).await;
+        assert_eq!(steps_of(&resp), [("stale".to_string(), "removed 0 tracks".to_string())]);
+        assert!(pair(&resp, "nl_reason").is_some_and(|r| r.contains("removed 0 tracks")), "{resp:?}");
+        assert_eq!(ids(&h), ["s-1", "s-2", "s-3"]);
+
+        // One zero-row step and one real step: partial, and the real one acted.
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        seed_queue(&h, 3).await;
+        h.set_translator(Arc::new(BatchTranslator(vec![
+            imm(Action::Remove { sel: QueueSelector::QueryMatch("Song s-1".into()) }),
+            nothing(),
+        ])));
+        let id = pair(&h.handle(nl_translate("remove s-1 and no such song", 1)).await, "nl_id").unwrap().to_string();
+        assert_eq!(settled(&h, &id).await, "partial");
+        let resp = h.handle(nl_status(&id)).await;
+        assert_eq!(
+            steps_of(&resp),
+            [("acted".to_string(), "removed 1 track".to_string()), ("stale".to_string(), "removed 0 tracks".to_string())]
+        );
+        assert!(pair(&resp, "nl_reason").is_some_and(|r| r.contains("step 2 of 2")), "{resp:?}");
+        assert_eq!(ids(&h), ["s-2", "s-3"]);
+
+        // An allow with no held filter to lift: stale, with the daemon's own line.
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        seed_queue(&h, 3).await;
+        assert!(h.held_excludes().is_empty());
+        h.set_translator(Arc::new(BatchTranslator(vec![imm(Action::Allow { filter: Some(CurateFilter::Live) })])));
+        let id = pair(&h.handle(nl_translate("allow live versions again", 1)).await, "nl_id").unwrap().to_string();
+        assert_eq!(settled(&h, &id).await, "stale");
+        let resp = h.handle(nl_status(&id)).await;
+        assert_eq!(steps_of(&resp), [("stale".to_string(), EFFECT_ALLOW_NONE.to_string())]);
+    }
+
+    /// `did_nothing` over every outcome kind, and that it never disagrees with the
+    /// journal's `changed_anything` except on a failure (refused, never "nothing").
+    #[test]
+    fn did_nothing_covers_every_outcome_kind() {
+        let sel = || "\"x\"".to_string();
+        let cases: Vec<(PlanOutcome, bool)> = vec![
+            (PlanOutcome::Added { n: 0, selector: sel() }, true),
+            (PlanOutcome::Added { n: 2, selector: sel() }, false),
+            (PlanOutcome::Played { n: 0, selector: sel(), title: None }, true),
+            (PlanOutcome::Played { n: 1, selector: sel(), title: Some("t".into()) }, false),
+            (PlanOutcome::Removed(0), true),
+            (PlanOutcome::Removed(3), false),
+            // A sticky curation holds its filter even with no row removed.
+            (PlanOutcome::Curated { removed: 0, holding: "live versions".into() }, false),
+            (PlanOutcome::Curated { removed: 2, holding: "live versions".into() }, false),
+            (PlanOutcome::Moved(0), true),
+            (PlanOutcome::Moved(1), false),
+            (PlanOutcome::Cleared(0), true),
+            (PlanOutcome::Cleared(4), false),
+            (PlanOutcome::Jumped(0), true),
+            (PlanOutcome::Jumped(1), false),
+            (PlanOutcome::Effect(EFFECT_NOTHING.into()), true),
+            (PlanOutcome::Effect(EFFECT_ALLOW_NONE.into()), true),
+            (PlanOutcome::Effect("allowing live versions again".into()), false),
+            (PlanOutcome::Effect(EFFECT_WAKING.into()), false),
+            (PlanOutcome::Effect(EFFECT_FADING.into()), false),
+            (PlanOutcome::Effect(EFFECT_STOPPED.into()), false),
+            (PlanOutcome::Effect(EFFECT_PAUSED.into()), false),
+            (PlanOutcome::Effect(effect_set_volume(40)), false),
+            (PlanOutcome::Failed("boom".into()), false),
+        ];
+        for (o, want) in cases {
+            assert_eq!(o.did_nothing(), want, "{o:?}");
+            if !matches!(o, PlanOutcome::Failed(_)) {
+                assert_eq!(o.did_nothing(), !changed_anything(&o), "{o:?}");
+            }
+        }
     }
 
     /// A non-positional step after an adding step acts on its pinned rows (plus

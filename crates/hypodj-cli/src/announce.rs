@@ -30,7 +30,8 @@
 //! announcements  [{id, state, kind, say, will, at, in_secs, origin, via, by,
 //!                  result, reason, steps}], empty for an answered question;
 //!                `state` is acted (every step did something: acted, fired or
-//!                armed; a step that touched zero rows reads stale), partial
+//!                armed; a step that changed nothing, zero rows or an
+//!                allow with no held filter, reads stale), partial
 //!                (some did, some did not), stale (no step did anything:
 //!                nothing happened and nothing will), refused,
 //!                cancelled, announced or acting; `steps` is [{state: acted | armed | stale | refused,
@@ -583,6 +584,56 @@ mod tests {
         assert!(r.message.starts_with("partly done (1 of 2 steps)"), "{}", r.message);
         let mut w = fake(vec![Ok(partial)]);
         assert_eq!(cancel(&mut w, Some(ID)).exit, EXIT_TOO_LATE, "it acted in part: too late to say no");
+    }
+
+    /// A step that ran but changed nothing (the daemon records `removed 0 tracks` as
+    /// `stale`, pinned in hypodj-core `a_step_that_changed_nothing_reads_stale`): alone
+    /// it is `stale` and `--wait` exits 13; beside a step that acted it is `partial`
+    /// and exits 17.
+    #[test]
+    fn a_zero_row_step_is_stale_or_partial_by_exit_code() {
+        let stale = rec(
+            ID,
+            "stale",
+            &[
+                ("nl_by", "deadline"),
+                ("nl_reason", "plan no longer valid: step 1 of 1: removed 0 tracks"),
+                ("nl_step", "stale"),
+                ("nl_step_text", "removed 0 tracks"),
+            ],
+        );
+        let mut w = fake(vec![Ok(stale)]);
+        let r = follow(&mut w, &rec(ID, "announced", &[]), &Opts { wait: true, ..Opts::default() });
+        assert_eq!((r.exit, r.error), (EXIT_STALE, Some("stale")));
+        let j = r.json();
+        assert_eq!(j["exit"], 13);
+        assert_eq!(j["announcements"][0]["steps"], json!([{"state": "stale", "text": "removed 0 tracks"}]));
+
+        let partial = rec(
+            ID,
+            "partial",
+            &[
+                ("nl_by", "deadline"),
+                ("nl_result", "removed 1 track"),
+                ("nl_reason", "plan no longer valid: step 2 of 2: removed 0 tracks"),
+                ("nl_step", "acted"),
+                ("nl_step_text", "removed 1 track"),
+                ("nl_step", "stale"),
+                ("nl_step_text", "removed 0 tracks"),
+            ],
+        );
+        let mut w = fake(vec![Ok(partial)]);
+        let r = follow(&mut w, &rec(ID, "announced", &[]), &Opts { wait: true, ..Opts::default() });
+        assert_eq!((r.exit, r.error), (EXIT_PARTIAL, Some("partial")));
+        let j = r.json();
+        assert_eq!(j["exit"], 17);
+        assert_eq!(
+            j["announcements"][0]["steps"],
+            json!([
+                {"state": "acted", "text": "removed 1 track"},
+                {"state": "stale", "text": "removed 0 tracks"}
+            ])
+        );
     }
 
     /// An immediate step that acted and a deferred plan still armed: exit 0, the

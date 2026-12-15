@@ -19,6 +19,7 @@
 # (0), cancel within the window (0), go in the same invocation (0), go on an id
 # from an earlier invocation (16) while the deadline still acts, too late (11),
 # unknown id (12), --wait until the deadline (0), stale when a pinned row leaves (13),
+# stale when a step changes nothing (13: an allow with no held filter to lift),
 # not understood (3), a shorter --in (2), and a partial batch (17: random on acts,
 # the favourites fetch is refused because the proof stops its own test server
 # during the countdown). Last, the daemon is sent SIGTERM and
@@ -364,6 +365,13 @@ wait "$W6"; echo $? >"$TMP/w6.code"
 set -e
 printf '$ djc --json nl remove duplicates --wait  (the last row, a pinned duplicate, deleted during the countdown)\n  exit %s  %s\n' "$(cat "$TMP/w6.code")" "$(head -c 400 "$TMP/w6.json")" | tee -a "$OUT/proof-djc.txt"
 expect w6 13 state stale error stale
+
+step "djc 6b. a step that changes nothing: allow with no held filter to lift reads stale, --wait exits 13"
+djc_run z6 --json nl allow remixes again --wait
+expect z6 13 state stale error stale
+python3 -I -c 'import json,sys; s=json.load(open(sys.argv[1]))["announcements"][0]["steps"]; print("  steps:", s); sys.exit(0 if s==[{"state":"stale","text":"no filter was being held"}] else 1)' "$TMP/z6.json" | tee -a "$OUT/proof-djc.txt" \
+  && echo "  ok: steps [stale: no filter was being held]" | tee -a "$OUT/proof-djc.txt" \
+  || { echo "  FAIL: steps" | tee -a "$OUT/proof-djc.txt"; FAILS=$((FAILS+1)); }
 
 step "djc 7. not understood: exit 3; usage: exit 2"
 djc_run r7 --json "conjure the dream of a lighthouse keeper"

@@ -41,7 +41,8 @@ announced
   when it is `acted` (a deferred plan that already fired reads `acted` too) or
   `armed` (a deferred plan still waiting for its trigger). A step that ran
   but changed nothing (an add, play, remove, move, clear or jump of zero
-  rows: nothing matched) did NOT do something; it reads `stale` with its
+  rows: nothing matched; a noop; an allow with no held filter to lift) did
+  NOT do something; it reads `stale` with its
   own line as the reason. Every step did
   something: `acted`. No step did anything: `refused` if every step was
   refused, else `stale`; so `stale` and `refused` mean nothing happened and

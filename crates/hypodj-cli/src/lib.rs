@@ -152,7 +152,8 @@ EXIT CODES (announce verbs; stable):
   0 ok (announced; with --wait or --go: acted; cancel: it will not happen;
   status, pending: read)   1 io   2 usage   3 not announced (the daemon refused
   the request)   10 cancelled   11 too late (it already acted)   12 unknown id
-  13 stale (the queue moved, or nothing matched; nothing was done)
+  13 stale (the queue moved, or nothing matched or changed; nothing was
+  done)
   14 refused when it came to act
   15 lost (the daemon went away first; nothing acts after a restart)
   16 go refused (not this invocation's announcement)
