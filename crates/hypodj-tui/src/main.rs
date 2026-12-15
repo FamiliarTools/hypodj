@@ -1717,6 +1717,9 @@ mod tests {
             for w in [egress::CHOICE_ON, egress::CHOICE_OFF, egress::CHOICE_LATER] {
                 assert!(st.heard_lines.iter().any(|l| l.ends_with(w)), "{tag}: {w} missing from {:?}", st.heard_lines);
             }
+            // And names every key that says no: `N` and `Esc` as well as `n`.
+            let no = format!("n, N or Esc  {}", egress::CHOICE_OFF);
+            assert!(st.heard_lines.iter().any(|l| l.contains(&no)), "{tag}: {no:?} missing from {:?}", st.heard_lines);
             key(&mut st, &tx, &cc, ev);
             assert!(st.egress_ask.is_none() && !st.heard_open, "{tag}: the ask closes");
             match on {
