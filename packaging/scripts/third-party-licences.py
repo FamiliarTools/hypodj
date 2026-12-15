@@ -29,7 +29,11 @@ unpacked package or a mounted disk image) and exits 1 if it contains:
   - a licence file (LICENSE*, COPYING*, NOTICE*) whose text is a
     non-commercial (CC BY-NC*) or AGPL licence;
   - no THIRD-PARTY-CRATES.txt, or one listing a crate whose licence is
-    missing or not allowed by the rule below.
+    missing or not allowed by the rule below;
+  - a bundled library in THIRD-PARTY-NOTICES.txt (the macOS dylib notice)
+    whose licence is AGPL, non-commercial, nonfree or unknown. A GPL library
+    there is printed as a warning: it is allowed to ship, but it is a
+    decision a person makes, not one this check makes.
 
 The licence rule (the same for both commands): a crate passes if its SPDX
 expression can be satisfied with permissive licences (MIT, Apache-2.0, BSD,
@@ -55,6 +59,9 @@ import tarfile
 import tempfile
 
 NOTICE_NAME = "THIRD-PARTY-CRATES.txt"
+DYLIB_NOTICE_NAME = "THIRD-PARTY-NOTICES.txt"
+DYLIB_FORBIDDEN = re.compile(r"AGPL|NC-|NonCommercial|nonfree|unknown", re.I)
+DYLIB_GPL = re.compile(r"(?<![AL])GPL")
 
 ALLOWED = {
     "0BSD", "Apache-2.0", "BSD-1-Clause", "BSD-2-Clause", "BSD-3-Clause",
@@ -357,7 +364,7 @@ def parse_notice(text):
 
 
 def check_tree(root, exceptions):
-    problems, notices = [], []
+    problems, notices, warnings = [], [], []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames.sort()
         rel_dir = os.path.relpath(dirpath, root)
@@ -377,6 +384,16 @@ def check_tree(root, exceptions):
                 problems.append(f"forbidden component: {rel}")
             if n == NOTICE_NAME:
                 notices.append(p)
+            elif n == DYLIB_NOTICE_NAME:
+                with open(p, encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if not re.match(r"^\S+\.dylib\s", line):
+                            continue
+                        row = line.rstrip()
+                        if DYLIB_FORBIDDEN.search(row):
+                            problems.append(f"{rel}: bundled library not allowed: {row}")
+                        elif DYLIB_GPL.search(row):
+                            warnings.append(f"{rel}: GPL library ships: {row}")
             elif LICENCE_FILE.match(n) and os.path.isfile(p) and not os.path.islink(p):
                 with open(p, "rb") as f:
                     text = f.read(4 << 20).decode("utf-8", "replace")
@@ -396,7 +413,7 @@ def check_tree(root, exceptions):
             ok, why = verdict(name, lic, exceptions)
             if not ok:
                 problems.append(f"{rel}: {name} {version}: {why}")
-    return problems, notices
+    return problems, notices, warnings
 
 
 def check(a):
@@ -416,13 +433,18 @@ def check(a):
                         m.linkname = ""
                         m.type = tarfile.REGTYPE
                         m.size = 0
-                    t.extract(m, tmp)
+                    if hasattr(tarfile, "tar_filter"):
+                        t.extract(m, tmp, filter="tar")
+                    else:
+                        t.extract(m, tmp)
             root = tmp
         else:
             sys.exit(f"not a directory or tar archive: {target}")
-        problems, notices = check_tree(root, exceptions)
+        problems, notices, warnings = check_tree(root, exceptions)
         for p in notices:
             print(f"crate notice: {os.path.relpath(p, root)}")
+        for w in warnings:
+            print(f"warning: {w}")
     if problems:
         print(f"paid-bundle check FAILED for {target}:")
         for p in problems:

@@ -76,8 +76,10 @@ mounted dmg) and fails if it finds model weights (`.pb`, `.onnx`, `.h5`,
 `.tflite`, `.gguf`, `.safetensors` and similar, or the MTG model names, which
 are CC BY-NC-SA 4.0), Essentia or the local GPU inference daemon (both
 AGPL-3.0, ADR 0003) by name, a licence file holding a non-commercial or AGPL
-text, no `THIRD-PARTY-CRATES.txt`, or a crate outside the licence rule. The
-rule: a crate passes if its licence expression can be met with permissive
+text, no `THIRD-PARTY-CRATES.txt`, a crate outside the licence rule, or (in
+the macOS tarball's dylib notice) a bundled library that is AGPL,
+non-commercial, nonfree or of unknown licence. A GPL library there is printed
+as a warning, not a failure. The crate rule: a crate passes if its licence expression can be met with permissive
 licences (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode and similar) or MPL-2.0.
 Everything else fails, including GPL, LGPL, AGPL, non-commercial and unknown
 or missing licences, unless it is listed with its exact licence and a reason

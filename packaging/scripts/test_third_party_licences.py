@@ -164,6 +164,21 @@ class Check(unittest.TestCase):
         r = self.check("--exceptions", exc)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
+    def test_planted_agpl_dylib_fails_and_gpl_warns(self):
+        table = ("Library             Package       Licence (as declared)\n"
+                 "------------------  ------------  ---------------------\n"
+                 "libmpv.2.dylib      mpv 0.42.0    GPL-2.0-or-later\n"
+                 "libplacebo.dylib    libplacebo 7  LGPL-2.1-or-later\n")
+        self.write("THIRD-PARTY-NOTICES.txt", table)
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("warning: THIRD-PARTY-NOTICES.txt: GPL library ships: libmpv.2.dylib", r.stdout)
+        self.assertNotIn("libplacebo", r.stdout)
+        self.write("THIRD-PARTY-NOTICES.txt", table + "libplanted.dylib    planted 1     AGPL-3.0-only\n")
+        self.assertFails("bundled library not allowed: libplanted.dylib")
+        self.write("THIRD-PARTY-NOTICES.txt", table + "libmystery.dylib    unknown       unknown\n")
+        self.assertFails("bundled library not allowed: libmystery.dylib")
+
     def test_missing_notice_fails(self):
         os.remove(os.path.join(self.stage, tpl.NOTICE_NAME))
         self.assertFails("no " + tpl.NOTICE_NAME)
