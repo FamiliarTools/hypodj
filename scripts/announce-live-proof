@@ -12,12 +12,15 @@
 #   5. a listening surface (declared dj-gui) may go; the journal names it
 #   6. a row-targeting announcement goes stale when the queue changes under it
 #   7. `idle announce` wakes another connection when an announcement is made
+#   8. a plan pinned to a row (non-positional) stays live through an unrelated
+#      append and removes exactly that row
 #
 # Then the same contract through djc, checked by exit code and JSON: announce
 # (0), cancel within the window (0), go in the same invocation (0), go on an id
 # from an earlier invocation (16) while the deadline still acts, too late (11),
 # unknown id (12), --wait until the deadline (0), stale on a changed queue (13),
-# not understood (3) and a shorter --in (2).
+# not understood (3) and a shorter --in (2). Last, the daemon is sent SIGTERM and
+# an announcement made while it stops is refused ("the daemon is stopping").
 #
 # It runs inside a private network namespace with loopback only, under
 # scripts/test-navidrome.sh (a throwaway local server, synthetic library) and
@@ -232,6 +235,19 @@ print(f"[H dj-gui] < {line} / {okline}")
 check(line == "changed: announce", "H woke with changed: announce")
 A.cmd(f"nl cancel {i7}", show=False)
 
+step("8. a non-positional plan is pinned to its rows: an unrelated append leaves it live")
+pl = A.cmd("playlistinfo", show=False)[0]
+qids = [v for k, v in pl if k == "Id"]
+target = qids[-1]
+p, _ = A.cmd(f"plan announce trigger immediate action remove id {target} origin proof:pinned")
+i8 = get(p, "nl_id")
+B.cmd(f'add "{albums[1]}"', show=False)
+fin = wait_settled(A, i8)
+after_ids = [v for k, v in A.cmd("playlistinfo", show=False)[0] if k == "Id"]
+check(fin == "acted", "acted despite the append")
+check(target not in after_ids and len(after_ids) == len(qids) - 1 + len([1 for k, _ in A.cmd(f'lsinfo "{albums[1]}"', show=False)[0] if k == "file"]),
+      "exactly the announced row went; the appended rows stayed")
+
 print()
 if FAILS:
     print(f"FAILED: {len(FAILS)}")
@@ -335,6 +351,16 @@ djc_run r7 --json "conjure the dream of a lighthouse keeper"
 expect r7 3 error refused
 djc_run i7 --json nl pause --in 1
 expect i7 2 error usage
+
+step "stopping: once shutdown begins, a new announcement is refused"
+mpd1 play
+sleep 1
+kill -TERM "$DPID"
+sleep 0.3
+djc_run s9 --json nl pause
+expect s9 3 error refused
+grep -q "the daemon is stopping" "$TMP/s9.json" && echo "  ok: the reply says the daemon is stopping" | tee -a "$OUT/proof-djc.txt" \
+  || { echo "  FAIL: no stopping reason" | tee -a "$OUT/proof-djc.txt"; FAILS=$((FAILS+1)); }
 
 echo
 if [ "$FAILS" != 0 ]; then echo "djc FAILED: $FAILS" | tee -a "$OUT/proof-djc.txt"; exit 1; fi
