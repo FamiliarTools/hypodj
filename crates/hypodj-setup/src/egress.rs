@@ -1186,6 +1186,23 @@ mod tests {
         assert_eq!(gated, [LISTENBRAINZ, IDENTIFY, CLAUDE, STATIONS, STATION_IDENTITY]);
     }
 
+    /// The echo a person reads before arming a path and the inventory in
+    /// `docs/design/egress.md` say the same thing: each catalogue entry's `data`
+    /// appears verbatim in the "what leaves" cell of its own inventory row (the
+    /// doc may add detail after it, never different words).
+    #[test]
+    fn every_catalogue_data_string_is_in_its_egress_md_row() {
+        let doc = include_str!("../../../docs/design/egress.md");
+        for p in CATALOGUE {
+            let head = format!("| `{}` |", p.id);
+            let rows: Vec<&str> = doc.lines().filter(|l| l.starts_with(&head)).collect();
+            assert_eq!(rows.len(), 1, "{}: expected one inventory row in egress.md", p.id);
+            let cells: Vec<&str> = rows[0].split('|').map(str::trim).collect();
+            assert_eq!(cells.len(), 11, "{}: the row has a `|` inside a cell", p.id);
+            assert!(cells[5].contains(p.data), "{}: egress.md says {:?}, the catalogue {:?}", p.id, cells[5], p.data);
+        }
+    }
+
     #[test]
     fn every_third_party_path_is_off_in_a_fresh_dir() {
         let f = tmp("fresh");
