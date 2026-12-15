@@ -69,8 +69,8 @@ impl Provider {
 fn activate(host: &str, port: u16, hit: Hit) {
     match hit {
         Hit::Ask(phrase) => {
-            // Echo-before-arm: `djc <phrase>` prints the plan and asks y/N in the
-            // terminal. Nothing is ever armed from the search box itself.
+            // `djc <phrase>` announces it in the terminal, with its countdown, and it
+            // acts unless cancelled. Nothing is ever armed from the search box itself.
             let mut argv = vec![sibling("djc")];
             argv.extend(phrase.split_whitespace().map(str::to_string));
             open_terminal(&argv);

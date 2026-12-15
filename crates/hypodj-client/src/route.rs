@@ -214,8 +214,8 @@ pub const ROUTED_VERBS: &[VerbSpec] = &[
     // `save <n> <name>` routes too, but is not listed: a completion of `arc save` alone
     // is not yet a command, and this table promises every listed word routes.
     VerbSpec { word: "arc", args: &["all", "limit", "saved", "play", "forget"], help: "listening sessions as arcs: name, save, replay" },
-    VerbSpec { word: "clear", args: &[], help: "clear the queue (asks first)" },
-    VerbSpec { word: "remove", args: &[], help: "remove the playing song from the library (asks first; to the trash)" },
+    VerbSpec { word: "clear", args: &[], help: "clear the queue (announced)" },
+    VerbSpec { word: "remove", args: &[], help: "remove the playing song from the library (announced; to the trash)" },
     VerbSpec { word: "restore", args: &["list"], help: "put the last removed song back (restore list: the trash)" },
     VerbSpec { word: "help", args: &[], help: "show help" },
     VerbSpec { word: "sleep", args: &["off", "cancel", "status", "list"], help: "sleep timer status" },
