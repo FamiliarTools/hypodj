@@ -53,7 +53,8 @@ Judged on Nix buildability, maintenance, and staying on hypodj-client only.
 
 `scripts/djq-screens.sh <djq> <hypodj>` renders every view against a SILENT probe
 daemon (audio null, MPRIS off, throwaway store capped at ~120 MB, port 6691) on a
-private Xvfb `:94` with Qt forced to xcb and the software scene graph, under
+private Xvfb (its own `/tmp`, display picked by `-displayfd`, never `:0`;
+`scripts/private-x.sh`) with Qt forced to xcb and the software scene graph, under
 `env -i` with a private HOME / XDG_RUNTIME_DIR and its own D-Bus. The grab is the
 window's own frame (`QQuickWindow::grabWindow`), never the screen. Screens:
 `screens/qt/`. The dark shot uses the Material style in its dark theme to stand in

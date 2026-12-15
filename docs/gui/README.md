@@ -26,7 +26,8 @@ The words come from `hypodj-client` and `hypodj_app::view`, the same functions a
 
 `scripts/djg-screens.sh <djg> <hypodj>` renders every view against a SILENT probe
 daemon (audio null, MPRIS off, throwaway store capped at ~120 MB, port 6690) on a
-private Xvfb `:93`, with `env -i`, a private HOME / XDG_RUNTIME_DIR and its own
+private Xvfb (its own `/tmp`, display picked by `-displayfd`, never `:0`;
+`scripts/private-x.sh`), with `env -i`, a private HOME / XDG_RUNTIME_DIR and its own
 D-Bus. Screens: `screens/`.
 
 ## Keyboard and offline

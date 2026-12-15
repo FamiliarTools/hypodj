@@ -98,9 +98,11 @@ proof run shows them in its `getNowPlaying`, and they vanish with it at `stop`.
 
 ## Uses
 
-- **Screenshots.** `scripts/djgui-screens.sh` takes its server from the env file
-  when `TEST_NAVIDROME_ENV` is set (it exports itself under `run`):
-  `scripts/test-navidrome.sh run -- scripts/djgui-screens.sh <dj-gui> <hypodj>`.
+- **Screenshots.** `scripts/djgui-screens.sh` starts the test server itself, inside
+  its own `/tmp` (`scripts/private-x.sh`), when `DJGUI_TEST_LIBRARY` is set:
+  `DJGUI_TEST_LIBRARY=cc scripts/djgui-screens.sh <dj-gui> <hypodj>`. A
+  `TEST_NAVIDROME_ENV` from an outer `run` is refused, since its files live in the
+  host `/tmp` that the run does not see.
   The Deck, Albums and Find views then show real covers, titles and durations
   that anyone may publish with the attribution.
 - **Usability journeys** (`usability/`): start once, point the journey's

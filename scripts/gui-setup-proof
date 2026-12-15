@@ -1,20 +1,36 @@
 #!/usr/bin/env nix-shell
-#! nix-shell -i bash -p bash coreutils gnugrep xorg-server
+#! nix-shell -i bash -p bash coreutils gnugrep xorg-server util-linux iproute2
 # Headless, SILENT proof of the djg and djq first-run setup dialogs: each one fills
 # its fields from the test server, presses Test, and (second shot) Write, then
-# renders its own window to a PNG. Nothing reaches the user's screen: a private
-# Xvfb picked with -displayfd (refuses :0), no Wayland, the private bus and keyring
-# of scripts/private-keyring, a non-6600 port with no daemon on it.
+# renders its own window to a PNG. Nothing reaches the user's screen: the run has
+# its own /tmp and a loopback-only network (scripts/private-x.sh), an Xvfb picked
+# with -displayfd that is never :0, no Wayland, the test server and the private
+# bus and keyring of scripts/private-keyring started INSIDE that /tmp, and a
+# non-6600 port with no daemon on it.
 # The shebang brings the tools (Xvfb, timeout, grep); djg and djq are the bins under
 # test, built in the devshell, so run it inside the devshell (nix-shell keeps the
 # caller's environment):
 #
-#   scripts/test-navidrome.sh run --library synthetic -- \
-#     scripts/private-keyring scripts/gui-setup-proof <bin-dir> <outdir>
+#   scripts/gui-setup-proof <bin-dir> <outdir>
 set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+SELF="$HERE/$(basename "$0")"
+. "$HERE/private-x.sh"
+if [ "${HYPODJ_PRIVATE_X_TMP:-}" != 1 ]; then
+  if [ -n "${TEST_NAVIDROME_URL:-}${HYPODJ_PRIVATE_KEYRING:-}" ]; then
+    echo "gui-setup-proof: run it directly; it starts the test server and keyring inside its own /tmp" >&2
+    exit 2
+  fi
+  B=$(cd "${1:?bin dir with djg and djq}" && pwd)
+  mkdir -p "${2:?outdir}"
+  O=$(cd "$2" && pwd)
+  private_x_enter --net "$SELF" "$B" "$O"
+fi
+if [ "${HYPODJ_PRIVATE_KEYRING:-}" != 1 ]; then
+  exec "$HERE/test-navidrome.sh" run --library synthetic -- "$HERE/private-keyring" "$SELF" "$@"
+fi
 BIN=${1:?bin dir with djg and djq}
 OUT=${2:?outdir}
-[ "${HYPODJ_PRIVATE_KEYRING:-}" = 1 ] || { echo "refusing: run under scripts/private-keyring" >&2; exit 1; }
 : "${TEST_NAVIDROME_URL:?run under test-navidrome.sh run}"
 unset WAYLAND_DISPLAY
 mkdir -p "$OUT"
@@ -22,11 +38,9 @@ CFG=$XDG_CONFIG_HOME/hypodj/config.toml
 PW=$(cat "$TEST_NAVIDROME_PASSWORD_FILE")
 export HYPODJ_PORT=${HYPODJ_PROOF_PORT:-6730}
 
-exec 5< <(Xvfb -displayfd 1 -screen 0 1280x900x24 -nolisten tcp -noreset 2>/dev/null)
-XPID=$!
-read -r -t 10 DNUM <&5
-case "$DNUM" in "" | 0) echo "refusing display :$DNUM" >&2; kill "$XPID"; exit 1 ;; esac
-export DISPLAY=:$DNUM
+private_x_start 1280x900x24
+XPID=$XVFB_PID
+export DISPLAY=$DISP
 trap 'kill $XPID 2>/dev/null || true; wait 2>/dev/null || true' EXIT
 
 run_djg() { # name write
