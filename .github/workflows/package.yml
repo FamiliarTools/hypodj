@@ -37,14 +37,49 @@ jobs:
           - runner: macos-15
             arch: arm64
             target: aarch64-apple-darwin
+            deps: homebrew
+          # Homebrew stopped building bottles for Intel macOS (September 2026),
+          # so `brew install mpv` here compiles about 56 formulae from source
+          # (over an hour). conda-forge still publishes prebuilt osx-64 libmpv.
           - runner: macos-15-intel
             arch: x86_64
             target: x86_64-apple-darwin
+            deps: conda-forge
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Native deps
-        run: brew install mpv dylibbundler pkgconf
+      - name: Native deps (Homebrew)
+        if: matrix.deps == 'homebrew'
+        timeout-minutes: 20
+        run: |
+          brew install mpv dylibbundler pkgconf
+          echo "LIB_PREFIX=$(brew --prefix)" >> "$GITHUB_ENV"
+      - name: Native deps (conda-forge libmpv, Homebrew dylibbundler)
+        if: matrix.deps == 'conda-forge'
+        timeout-minutes: 20
+        env:
+          # dylibbundler only: never upgrade or rebuild what the image ships.
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_UPGRADE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+        # libmpv's install name is @rpath/libmpv.2.dylib, so the binaries get an
+        # LC_RPATH into the env; dylibbundler resolves @rpath through it and
+        # dylibbundler rewrites it to the bundle path.
+        run: |
+          root="$RUNNER_TEMP/micromamba"
+          mkdir -p "$root"
+          curl -fsSL https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C "$root" bin/micromamba
+          "$root/bin/micromamba" create --yes --root-prefix "$root" --prefix "$root/deps" \
+            --channel conda-forge --override-channels mpv pkgconf
+          "$root/bin/micromamba" list --prefix "$root/deps" mpv
+          brew install dylibbundler
+          {
+            echo "LIB_PREFIX=$root/deps"
+            echo "PKG_CONFIG_PATH=$root/deps/lib/pkgconfig"
+            echo "RUSTFLAGS=-C link-arg=-Wl,-rpath,$root/deps/lib"
+          } >> "$GITHUB_ENV"
+          echo "$root/deps/bin" >> "$GITHUB_PATH"
       - name: Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -52,25 +87,33 @@ jobs:
           key: ${{ matrix.target }}
       - name: Build
         # libmpv2-sys links a bare -lmpv with no search path; point the linker
-        # at Homebrew's lib dir. The deployment target matches the Homebrew
-        # bottles that get bundled, which are built for macOS 15.
+        # at the lib dir of whichever prefix supplied libmpv. The deployment
+        # target matches the Homebrew bottles that get bundled on arm64, which
+        # are built for macOS 15 (the conda-forge libraries ask for less).
         run: |
-          echo "LIBRARY_PATH=$(brew --prefix)/lib" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=$LIB_PREFIX/lib" >> "$GITHUB_ENV"
           echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
-          LIBRARY_PATH="$(brew --prefix)/lib" MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --locked --release $BINS
+          LIBRARY_PATH="$LIB_PREFIX/lib" MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --locked --release $BINS
       - name: Unit tests (hypodj-core, offline, null audio)
         run: cargo test --locked --release -p hypodj-core
       - name: Stage
         run: echo "STAGE=$(packaging/stage-hypodj.sh ${{ matrix.target }} target/release dist-stage)" >> "$GITHUB_ENV"
       - name: Bundle dylibs
-        run: packaging/scripts/macos-bundle-dylibs.sh "$STAGE"
-      - name: Test the bundle without Homebrew's mpv
-        # mpv is removed, and dyld logs every library the running daemon loads
-        # (dlopen included); any load from the Homebrew prefix fails the test.
+        # dylibbundler asks on stdin for any library it cannot find, and loops
+        # forever on an empty stdin; answer "quit" so that fails instead.
+        timeout-minutes: 15
+        run: packaging/scripts/macos-bundle-dylibs.sh "$STAGE" < <(yes quit)
+      - name: Test the bundle without the libmpv it was built against
+        # Homebrew's mpv (or the whole conda-forge env) is removed, and dyld
+        # logs every library the running daemon loads (dlopen included); any
+        # load from that prefix fails the test.
         run: |
-          prefix="$(brew --prefix)"
-          brew uninstall --ignore-dependencies mpv
-          FORBID_LIB_PREFIX="$prefix/" packaging/test-hypodj-headless.sh "$STAGE/bin"
+          if [ "${{ matrix.deps }}" = homebrew ]; then
+            brew uninstall --ignore-dependencies mpv
+          else
+            rm -rf "$LIB_PREFIX"
+          fi
+          FORBID_LIB_PREFIX="$LIB_PREFIX/" packaging/test-hypodj-headless.sh "$STAGE/bin"
       - name: Sign and notarise (manual runs of master, when the Apple secrets exist)
         # Secrets reach this one step only, never the build, and never a PR run.
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
@@ -96,9 +139,11 @@ jobs:
   macos-app:
     name: macOS app (djq) arm64
     runs-on: macos-15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Native deps
+        timeout-minutes: 20
         # Only the Qt modules djq uses, plus qttools for macdeployqt.
         run: brew install qtbase qtdeclarative qttools
       - name: Rust
@@ -171,9 +216,11 @@ jobs:
   linux:
     name: Linux x86_64 tarball
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Native deps
+        timeout-minutes: 20
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libmpv-dev pkg-config ffmpeg
       - name: Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
@@ -198,6 +245,7 @@ jobs:
     name: AUR PKGBUILD (Arch container)
     runs-on: ubuntu-24.04
     container: archlinux:base-devel
+    timeout-minutes: 60
     steps:
       - name: Arch deps
         run: pacman -Syu --noconfirm --needed git rust mpv cmake clang namcap
@@ -240,6 +288,7 @@ jobs:
   homebrew:
     name: Homebrew formula (build from source)
     runs-on: macos-15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Local tap with the formula pointed at this checkout
