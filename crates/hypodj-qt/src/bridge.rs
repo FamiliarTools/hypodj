@@ -876,7 +876,7 @@ mod tests {
         assert_eq!(v["upNext"].as_array().unwrap().len(), 1);
     }
 
-    /// QML reads every support word from here; none may be missing or empty.
+    /// The announcement row reaches QML as JSON: id, line, live and newest per row.
     #[test]
     fn the_announcement_row_is_json_qml_can_read() {
         let mut s = hypodj_app::announce::Strip::default();
@@ -901,6 +901,7 @@ mod tests {
         assert!(v[0]["line"].as_str().unwrap().starts_with("pause, in 5 s, at "));
     }
 
+    /// QML reads every support word from here; none may be missing or empty.
     #[test]
     fn support_words_are_all_present() {
         let w = words_json();
