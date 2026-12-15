@@ -44,7 +44,8 @@ skip the wait, but only from the announcing connection or a listening surface
 - A batch reports one result per step on the wire and in the JSON: `acted`,
   `armed` (a deferred plan still waiting for its trigger), `stale` or
   `refused`. The batch is decided over every step, deferred ones included:
-  `acted` when every step did something (`acted`, fired or `armed`),
+  `acted` when every step did something (`acted`, fired or `armed`; a step
+  that ran but touched zero rows, nothing matched, reads `stale`),
   `refused` when every step was refused, `stale` when no step did anything
   (nothing happened and nothing will), and `partial` otherwise (lead
   decisions, 2026-12-15).

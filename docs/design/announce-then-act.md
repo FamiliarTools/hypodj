@@ -39,7 +39,10 @@ announced
   `cancelled`, `stale` or `refused`. A batch is decided over EVERY step,
   deferred ones included (lead decision, 2026-12-15): a step did something
   when it is `acted` (a deferred plan that already fired reads `acted` too) or
-  `armed` (a deferred plan still waiting for its trigger). Every step did
+  `armed` (a deferred plan still waiting for its trigger). A step that ran
+  but changed nothing (an add, play, remove, move, clear or jump of zero
+  rows: nothing matched) did NOT do something; it reads `stale` with its
+  own line as the reason. Every step did
   something: `acted`. No step did anything: `refused` if every step was
   refused, else `stale`; so `stale` and `refused` mean nothing happened and
   nothing will. Otherwise `partial`. The record lists each step with its own
@@ -226,8 +229,8 @@ plan registry.
     Every step is still pinned at announce time; what it may also mean are
     the rows this batch itself appends, which the batch records where the
     append happens (never guessed from the queue).
-    - A non-positional step acts on exactly its pinned rows that are still
-      present plus the rows its selector names among those THIS batch
+    - A non-positional step acts on exactly its pinned rows (all of which
+      must still be present) plus the rows its selector names among those THIS batch
       appended; it goes stale if a pinned row has gone, and a change during
       the wait (another track playing, a reorder) cannot widen it.
     - A positional remove or play acts on exactly the rows it named at
@@ -260,7 +263,8 @@ plan registry.
     anything runs ("the rows it counted moved").
   - *One terminal state for a batch, and one result per step.* An immediate
     step reads `acted`, `stale` or `refused` with its line: one that ran is
-    `acted` (or `refused` when its path failed), one that went stale says
+    `acted` (or `refused` when its path failed, or `stale` when it changed
+    nothing, for example "nothing matched"), one that went stale says
     why, and one after it says "did not run: step k went stale". The batch is
     decided over every step (section 1): `acted` when every step did
     something, `stale` (or `refused`) when none did, `partial` otherwise.

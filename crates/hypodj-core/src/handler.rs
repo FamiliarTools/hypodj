@@ -2609,6 +2609,19 @@ impl PlanOutcome {
             PlanOutcome::Failed(e) => format!("{RESULT_FAILED}{e}"),
         }
     }
+
+    /// Did this outcome change nothing? A zero-row add, play, remove, move, clear or
+    /// jump, or an effect that had nothing to do. A sticky curation always holds its
+    /// filter, so it did something even with no row removed. A failure is not "did
+    /// nothing" here: it is refused, which a caller checks first.
+    pub fn did_nothing(&self) -> bool {
+        match self {
+            PlanOutcome::Added { n, .. } | PlanOutcome::Played { n, .. } => *n == 0,
+            PlanOutcome::Removed(n) | PlanOutcome::Moved(n) | PlanOutcome::Cleared(n) | PlanOutcome::Jumped(n) => *n == 0,
+            PlanOutcome::Effect(e) => e == EFFECT_NOTHING,
+            PlanOutcome::Curated { .. } | PlanOutcome::Failed(_) => false,
+        }
+    }
 }
 
 /// The baseline volume a fade [`Action`] will COMMIT when its envelope lands, or
@@ -5024,7 +5037,16 @@ impl HypodjHandler {
                 .await;
             added.extend(new_rows);
             adding_seen |= adds.get(i).copied().unwrap_or(false);
-            let state = if matches!(outcome, PlanOutcome::Failed(_)) { StepState::Refused } else { StepState::Acted };
+            // A step counts as acted only if it did something: a failure is
+            // refused, and a step that changed nothing (no row matched) is stale,
+            // with its own outcome as the reason. Later steps still run.
+            let state = if matches!(outcome, PlanOutcome::Failed(_)) {
+                StepState::Refused
+            } else if outcome.did_nothing() {
+                StepState::Stale
+            } else {
+                StepState::Acted
+            };
             steps.push(step(state, outcome.render()));
             outcomes.insert(*id, outcome);
         }
@@ -28045,9 +28067,11 @@ mod tests {
     }
 
     /// THE PINNING PROMISE across a batch: "add some jazz, then remove the songs"
-    /// is enqueue then remove. While the enqueue waits on the server, a matching row
-    /// is appended by someone else. The remove acts on the rows pinned at announce
-    /// time, so the appended row survives and the record never claims it.
+    /// is enqueue then remove. The enqueue adds one song whose title matches the
+    /// remove's selector, and while it waits on the server a matching row is
+    /// appended by someone else. The remove acts on the rows pinned at announce
+    /// time plus the row this batch added, so the foreign row survives and the
+    /// record never claims it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_batch_acts_on_its_pinned_rows_when_a_match_arrives_mid_act() {
         use crate::plan::QueueSelector;
@@ -28088,11 +28112,10 @@ mod tests {
         release.send(()).unwrap();
         let resp = go.await.unwrap();
         assert_eq!(pair(&resp, "nl_state"), Some("acted"), "{resp:?}");
-        assert_eq!(ids(&h), ["s-7"], "the row appended mid-act survives");
+        assert_eq!(ids(&h), ["s-7"], "the pinned rows and the batch's own row went; the foreign row survives");
         let MpdResponse::Pairs(p) = &resp else { panic!() };
         let results: Vec<&str> = p.iter().filter(|(k, _)| k == "nl_result").map(|(_, v)| v.as_str()).collect();
-        assert_eq!(results.len(), 2, "{results:?}");
-        assert!(results[1].contains('2') && !results[1].contains('3'), "the remove claims the two pinned rows only: {results:?}");
+        assert_eq!(results, ["added 1 track", "removed 3 tracks"], "two pinned rows plus the batch's own row");
     }
 
     /// A positional selector goes stale on ANY move of the rows, even an append.
@@ -28472,6 +28495,10 @@ mod tests {
                 }
                 let inner = if path.contains("getSong") {
                     r#","song":{"id":"s1","parent":"al","isDir":false,"title":"Ether","album":"Ecume","artist":"Thomas","size":3,"suffix":"flac","duration":200,"type":"music","isVideo":false,"starred":"2026-12-01T10:00:00Z","path":"Thomas/Ecume/01-01 - Ether.flac"}"#
+                } else if path.contains("search3") && needle == "search" {
+                    // The held search (the pinning test) finds ONE song whose title
+                    // matches a later step's "Song s-" selector.
+                    r#","searchResult3":{"song":[{"id":"s-9","parent":"al","isDir":false,"title":"Song s-9","album":"Ecume","artist":"Thomas","size":3,"suffix":"flac","duration":200,"type":"music","isVideo":false}]}"#
                 } else if path.contains("search3") {
                     // An empty but well-formed search: a search finds nothing here.
                     r#","searchResult3":{}"#

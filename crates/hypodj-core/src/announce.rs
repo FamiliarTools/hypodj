@@ -164,7 +164,8 @@ pub struct Step {
 /// The one terminal state of an act from EVERY one of its steps, deferred ones
 /// included (lead decision, 2026-12-15, 03:16). A step "did something" when it
 /// is `acted` (a deferred plan that already fired reads `acted` too) or `armed`
-/// (a deferred plan still waiting for its trigger):
+/// (a deferred plan still waiting for its trigger). A step that ran but touched
+/// zero rows (nothing matched) is recorded `stale`, so it did not:
 /// - every step did something: `acted`;
 /// - no step did anything: `refused` when every step was refused, else `stale`;
 ///   so `stale` and `refused` mean nothing happened and nothing will;
