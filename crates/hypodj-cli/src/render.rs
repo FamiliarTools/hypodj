@@ -343,6 +343,7 @@ mod tests {
                 assert!(on.contains("\u{1b}[2;4m"), "echo is quiet and underlined");
             }
             if spoken.state == State::Note {
+                assert_eq!(off, "NOTE: a wake also needs a play");
                 assert!(!on.contains("\u{1b}[4m"), "a note is not underlined");
             }
         }
