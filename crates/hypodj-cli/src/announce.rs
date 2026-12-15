@@ -29,9 +29,10 @@
 //! message        the human sentence
 //! announcements  [{id, state, kind, say, will, at, in_secs, origin, via, by,
 //!                  result, reason, steps}], empty for an answered question;
-//!                `state` is acted (every step acted), partial (some did, some
-//!                did not), stale (none did), refused, cancelled, announced or
-//!                acting; `steps` is [{state: acted | armed | stale | refused,
+//!                `state` is acted (every step did something: acted, fired or
+//!                armed), partial (some did, some did not), stale (no step did
+//!                anything: nothing happened and nothing will), refused,
+//!                cancelled, announced or acting; `steps` is [{state: acted | armed | stale | refused,
 //!                text}], one per step in order once the act ran, else []; `armed`
 //!                is a deferred plan still waiting for its own trigger
 //! ```

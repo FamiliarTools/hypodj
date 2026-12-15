@@ -43,9 +43,10 @@ skip the wait, but only from the announcing connection or a listening surface
   not; both decided by the lead 2026-12-15). Nothing reads stdin.
 - A batch reports one result per step on the wire and in the JSON: `acted`,
   `armed` (a deferred plan still waiting for its trigger), `stale` or
-  `refused`. Only immediate steps decide the batch: `acted` when every one
-  acted, `refused` when every one was refused, `stale` when none acted, and
-  `partial` otherwise; an armed deferred step never changes the outcome (lead
+  `refused`. The batch is decided over every step, deferred ones included:
+  `acted` when every step did something (`acted`, fired or `armed`),
+  `refused` when every step was refused, `stale` when no step did anything
+  (nothing happened and nothing will), and `partial` otherwise (lead
   decisions, 2026-12-15).
 
 Not converted, and staying hard gates: egress consent (`djc egress enable

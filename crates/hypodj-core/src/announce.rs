@@ -159,30 +159,23 @@ impl StepState {
 pub struct Step {
     pub state: StepState,
     pub text: String,
-    /// A deferred plan (armed by the act, acting on its own trigger). Deferred
-    /// steps do not count towards the batch state ([`batch_state`]).
-    pub deferred: bool,
 }
 
-/// The one terminal state of an act from its steps, counting only the
-/// IMMEDIATE (non-deferred) steps (lead decision, 2026-12-15):
-/// - `acted` when every immediate step acted, including a batch with no
-///   immediate step at all (only deferred plans, armed or fired);
-/// - when no immediate step acted: `refused` if every immediate step was
-///   refused, else `stale`;
-/// - `partial` otherwise (some immediate steps acted, some did not).
-///
-/// A deferred step never changes the outcome, whatever its state: `armed`,
-/// `acted` (it already fired) or `stale` (cancelled because an earlier step went
-/// stale). Its own line says where it stands.
+/// The one terminal state of an act from EVERY one of its steps, deferred ones
+/// included (lead decision, 2026-12-15, 03:16). A step "did something" when it
+/// is `acted` (a deferred plan that already fired reads `acted` too) or `armed`
+/// (a deferred plan still waiting for its trigger):
+/// - every step did something: `acted`;
+/// - no step did anything: `refused` when every step was refused, else `stale`;
+///   so `stale` and `refused` mean nothing happened and nothing will;
+/// - otherwise `partial`.
 pub fn batch_state(steps: &[Step]) -> State {
-    let immediate: Vec<&Step> = steps.iter().filter(|s| !s.deferred).collect();
-    let acted = immediate.iter().filter(|s| s.state == StepState::Acted).count();
-    if acted == immediate.len() {
+    let did = steps.iter().filter(|s| matches!(s.state, StepState::Acted | StepState::Armed)).count();
+    if !steps.is_empty() && did == steps.len() {
         State::Acted
-    } else if acted > 0 {
+    } else if did > 0 {
         State::Partial
-    } else if immediate.iter().all(|s| s.state == StepState::Refused) {
+    } else if !steps.is_empty() && steps.iter().all(|s| s.state == StepState::Refused) {
         State::Refused
     } else {
         State::Stale
@@ -740,22 +733,22 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_counts_its_immediate_steps_only() {
-        let s = |state: StepState| Step { state, text: String::new(), deferred: false };
-        let d = |state: StepState| Step { state, text: String::new(), deferred: true };
+    fn a_batch_counts_every_step_and_armed_did_something() {
+        let s = |state: StepState| Step { state, text: String::new() };
         use StepState::{Acted as A, Armed as M, Refused as R, Stale as S};
         assert_eq!(batch_state(&[s(A), s(A)]), State::Acted);
-        assert_eq!(batch_state(&[s(A), d(M)]), State::Acted, "an armed deferred step does not stop acted");
-        assert_eq!(batch_state(&[d(M)]), State::Acted, "only deferred plans, all armed");
-        assert_eq!(batch_state(&[d(A), d(M)]), State::Acted);
+        assert_eq!(batch_state(&[s(A), s(M)]), State::Acted, "an armed deferred plan did something");
+        assert_eq!(batch_state(&[s(M)]), State::Acted, "a lone timer, armed");
         assert_eq!(batch_state(&[s(A), s(S)]), State::Partial);
         assert_eq!(batch_state(&[s(A), s(R)]), State::Partial);
-        assert_eq!(batch_state(&[d(M), s(S)]), State::Stale, "no immediate step acted, though one is armed");
-        assert_eq!(batch_state(&[s(S), d(S)]), State::Stale);
-        assert_eq!(batch_state(&[s(S), s(S)]), State::Stale);
+        assert_eq!(batch_state(&[s(S), s(M)]), State::Partial, "[immediate stale, deferred armed]");
+        assert_eq!(batch_state(&[s(M), s(S)]), State::Partial, "[deferred armed, immediate stale]");
+        assert_eq!(batch_state(&[s(S), s(A)]), State::Partial, "[immediate stale, deferred fired]");
+        assert_eq!(batch_state(&[s(S), s(S)]), State::Stale, "nothing happened and nothing will");
         assert_eq!(batch_state(&[s(R), s(S)]), State::Stale);
         assert_eq!(batch_state(&[s(R)]), State::Refused);
-        assert_eq!(batch_state(&[s(R), d(M)]), State::Refused, "every immediate step refused");
+        assert_eq!(batch_state(&[s(R), s(R)]), State::Refused);
+        assert_eq!(batch_state(&[]), State::Stale);
         assert_eq!(StepState::Armed.as_str(), "armed");
     }
 

@@ -36,13 +36,14 @@ announced
   go) has claimed the announcement and its effect is being run. It is not
   terminal and no command moves it backwards.
 - Every announcement ends in exactly ONE terminal state: `acted`, `partial`,
-  `cancelled`, `stale` or `refused`. For a batch, only its IMMEDIATE steps
-  count: `acted` when every immediate step acted (a batch of deferred plans
-  only is `acted`), otherwise, when no immediate step acted, `refused` if every
-  immediate step was refused and `stale` if not, and `partial` when some
-  immediate steps acted and some did not (lead decisions, 2026-12-15). A
-  deferred step never changes the outcome. The record lists each step with its
-  own state and line (section 6).
+  `cancelled`, `stale` or `refused`. A batch is decided over EVERY step,
+  deferred ones included (lead decision, 2026-12-15): a step did something
+  when it is `acted` (a deferred plan that already fired reads `acted` too) or
+  `armed` (a deferred plan still waiting for its trigger). Every step did
+  something: `acted`. No step did anything: `refused` if every step was
+  refused, else `stale`; so `stale` and `refused` mean nothing happened and
+  nothing will. Otherwise `partial`. The record lists each step with its own
+  state and line (section 6).
 - `too late` is not a state. It is the answer a cancel gets when the
   announcement is already `acting`, `acted` or `partial`. A cancel that finds
   `stale` or `refused` answers with that state (it did not happen, which is
@@ -220,19 +221,26 @@ plan registry.
     the network) is never touched. If one of its pinned rows has left the queue
     by the time it runs, that plan goes stale ("a row it named left the queue
     before it ran") and no later step of the batch runs.
-  - *After a step that adds rows.* A step that comes after an enqueue, a
-    play-now or a wake in the same batch is pinned at announce time like any
-    other, but may also mean the rows that earlier step adds ("enqueue X, then
-    remove its duplicates"). The batch records the rows its own steps append
-    (where the append happens, never guessed from the queue). Such a step acts
-    on exactly its pinned rows that are still present plus the rows its
-    selector names among those THIS batch appended; it never acts on any other
-    row, so a change during the wait (another track playing, a reorder) cannot
-    widen it, and it goes stale if one of its pinned rows has gone. A
-    positional one ("then move the last one to the top") counts from the
-    queue as it is when it runs: the order check below must hold, and a row it
-    would count that someone else appended makes it stale ("a row it would
-    count was added by someone else during the act").
+  - *After a step that adds rows* (an enqueue, a play-now or a wake earlier
+    in the same batch). Every step is still pinned at announce time; what it
+    may also mean are the rows this batch itself appends, which the batch
+    records where the append happens (never guessed from the queue).
+    - A non-positional step acts on exactly its pinned rows that are still
+      present plus the rows its selector names among those THIS batch
+      appended; it goes stale if a pinned row has gone, and a change during
+      the wait (another track playing, a reorder) cannot widen it.
+    - A positional remove or play acts on exactly the rows it named at
+      announce time ("enqueue X, then remove the last 2" removes the two rows
+      that were last when it was announced, as its "2 rows would go right now"
+      said, never X), and goes stale if one has gone.
+    - A positional move ("enqueue X, then move the last one to the top") is
+      resolved AT ANNOUNCE TIME against the queue as it will be once the
+      batch's own earlier additions land: the queue then, plus at its end as
+      many rows as those steps ask for (a play-now's first row becomes the
+      current one). It names existing rows by id and the batch's own rows as
+      "the k-th row this batch adds"; when it runs it acts on exactly those,
+      and goes stale if a named row has gone or the batch added fewer rows
+      than it named. It is never resolved from the queue as it is then.
   - *Steps that count positions.* A positional step after an adding step, and
     every move (its destination is a position), runs only if the queue is
     exactly as announced apart from the rows this batch added: the same rows in
@@ -248,26 +256,24 @@ plan registry.
     ANY change of either, an append or a track change included, is stale before
     anything runs ("the rows it counted moved").
   - *One terminal state for a batch, and one result per step.* An immediate
-    step gets `acted`, `stale` or `refused` with its line: one that ran is
+    step reads `acted`, `stale` or `refused` with its line: one that ran is
     `acted` (or `refused` when its path failed), one that went stale says
-    why, and one after it says "did not run: step k went stale". The batch
-    counts its immediate steps only: `acted` when every one acted (a batch
-    with none is `acted`); when none acted, `refused` if every one was
-    refused, else `stale`; `partial` otherwise. `nl_reason` names the first
-    immediate step that did not act.
-  - *Deferred plans are steps too, but never decide the outcome.* They are
-    armed with the batch and resolve when their own trigger fires, as every
-    armed plan does. One still armed when the act settles reads `armed` ("armed
-    (plan N): it acts on its own trigger; plan cancel N stops it"), so the
-    record never hides a live effect. One that already fired during the act
-    reads `acted` ("had already fired before the batch stopped"). When an
-    immediate step goes stale, every deferred plan after it is cancelled again
-    and reads `stale` ("not armed: step k went stale"); a deferred plan before
-    it stays armed and reads `armed`. So an armed step neither keeps a batch
-    from being `acted` nor makes it `partial`: [immediate acted, deferred
-    armed] is `acted`, and [deferred armed, immediate stale] is `stale` with
-    the deferred plan still armed, as its line says. A sleep or wind-down
-    timer is one deferred step, `armed`, and its announcement `acted`.
+    why, and one after it says "did not run: step k went stale". The batch is
+    decided over every step (section 1): `acted` when every step did
+    something, `stale` (or `refused`) when none did, `partial` otherwise.
+    `nl_reason` names the first step that did nothing.
+  - *Deferred plans are steps.* They are armed with the batch and resolve when
+    their own trigger fires, as every armed plan does. One still armed when
+    the act settles reads `armed` ("armed (plan N): it acts on its own
+    trigger; plan cancel N stops it"); one that already fired during the act
+    reads `acted` ("had already fired before the batch stopped"). Both did
+    something. When an immediate step goes stale, every deferred plan after
+    it is cancelled again and reads `stale` ("not armed: step k went stale");
+    one before it stays armed. So [immediate acted, deferred armed] is
+    `acted`, [deferred armed, immediate stale] and [immediate stale, deferred
+    fired] are `partial`, and a `stale` batch never leaves a plan armed. A
+    sleep or wind-down timer is one `armed` step, and its announcement
+    `acted`.
   - A clear of the whole queue names no rows and is not pinned.
   The removal preview line ("3 rows would go right now") stays a preview.
 - **Daemon restart.** Announcements are in memory and are NOT persisted in the
@@ -476,8 +482,9 @@ answer) and holds one record per announcement for `pending` and bare `cancel`.
 Each record also carries `steps`: `[{"state": "acted" | "armed" | "stale" |
 "refused", "text": "..."}]`, one per step in order once the act ran, else `[]`
 (an additive field). `armed` is a deferred plan still waiting for its own
-trigger. The record's `state` follows the batch rule of section 1, which
-counts immediate steps only.
+trigger. The record's `state` follows the batch rule of section 1, decided
+over every step; `stale` and `refused` mean nothing happened and nothing
+will.
 
 Exit codes (stable; written into `djc --help`). 0, 1 and 2 keep the meaning
 they have in `egress` and `service`; 3 keeps egress's "nothing changed"; the

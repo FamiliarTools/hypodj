@@ -3676,7 +3676,7 @@ enum Payload {
         plans: Vec<RawPlan>,
         ask: Option<PlanAsk>,
         guards: Vec<RowGuard>,
-        pins: Vec<Option<Vec<u64>>>,
+        pins: Vec<Option<Pin>>,
         at_announce: (Vec<u64>, Option<u64>),
     },
     /// The single-instance feature (sleep / wind-down) the words named, armed
@@ -3879,6 +3879,16 @@ fn pin_action(action: &Action, qids: Vec<u64>) -> Action {
         Action::Move { dest, .. } => Action::Move { sel: QueueSelector::Qids(qids), dest: dest.clone() },
         other => other.clone(),
     }
+}
+
+/// The rows one step of an announced batch names, decided at announce time:
+/// stable queue ids of rows that existed then, and, for a positional move after
+/// a step that adds rows, the indices (into the rows THIS batch appends, in
+/// order) of rows it named in the queue as it will be once those rows land.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Pin {
+    rows: Vec<u64>,
+    future: Vec<usize>,
 }
 
 /// How one announced batch ran: the id and outcome of each plan that ran or was
@@ -4797,7 +4807,7 @@ impl HypodjHandler {
     /// ATOMICALLY validate + arm a BATCH of raw plans against ONE current queue
     /// snapshot: either EVERY plan is armed (in order, ascending [`PlanId`]) or
     /// NONE is (a single failing plan leaves the registry untouched). Used by
-    /// `nl confirm` for a multi-plan (wake) batch so a mid-batch failure can never
+    /// for a multi-plan (wake) batch so a mid-batch failure can never
     /// leave a partial, inconsistent arm. The whole body is await-free; the (async)
     /// Immediate actions are handed to the executor after the lock is released.
     pub fn plan_add_batch(&self, raws: Vec<RawPlan>) -> Result<Vec<PlanId>, PlanError> {
@@ -4826,7 +4836,7 @@ impl HypodjHandler {
         Ok(armed.remove(0))
     }
 
-    /// The batch form of [`Self::plan_add_reporting`], backing `nl confirm`: every
+    /// The batch form of [`Self::plan_add_reporting`], under the announcement act: every
     /// plan is validated against ONE snapshot first (all or none, as
     /// [`Self::plan_add_batch`]), the deferred ones are enrolled, and then each
     /// Immediate runs inline IN ORDER for its real outcome. An Immediate plan holds
@@ -4839,7 +4849,7 @@ impl HypodjHandler {
     }
 
     /// [`Self::plan_add_batch_reporting`] carrying the witnessed ask behind the batch
-    /// (an `nl confirm`): an Immediate runs with it as its reason now, and a deferred
+    /// (the announcement act): an Immediate runs with it as its reason now, and a deferred
     /// plan keeps it under its id until its trigger fires (see [`Self::fired_why`]).
     async fn plan_add_batch_asked(
         &self,
@@ -4861,7 +4871,7 @@ impl HypodjHandler {
         &self,
         raws: Vec<RawPlan>,
         ask: Option<PlanAsk>,
-        pins: Vec<Option<Vec<u64>>>,
+        pins: Vec<Option<Pin>>,
         at_announce: Option<(Vec<u64>, Option<u64>)>,
     ) -> Result<BatchRun, PlanError> {
         let adds: Vec<bool> = raws.iter().map(adds_rows).collect();
@@ -4899,8 +4909,8 @@ impl HypodjHandler {
         let mut adding_seen = false;
         use crate::announce::{Step, StepState};
         let mut steps: Vec<Step> = Vec::with_capacity(ids.len());
-        let step = |state: StepState, text: String| Step { state, text, deferred: false };
-        let deferred_step = |state: StepState, text: String| Step { state, text, deferred: true };
+        let step = |state: StepState, text: String| Step { state, text };
+        let deferred_step = step;
         let gone_at = |stale: &Option<(usize, String)>| stale.as_ref().map_or(0, |(k, _)| k + 1);
         for (i, id) in ids.iter().enumerate() {
             let Some(raw) = run.remove(id) else {
@@ -4944,46 +4954,47 @@ impl HypodjHandler {
                 steps.push(step(StepState::Stale, stale.as_ref().map(|s| s.1.clone()).unwrap_or_default()));
                 continue;
             }
+            let gone = |pin: &Pin| pin.rows.iter().any(|q| !live.contains(q));
             let action = match (pins.get(i).cloned().flatten(), row_selector(&raw)) {
-                (Some(p0), Some(sel)) if adding_seen => {
-                    // An earlier step of this batch appended rows, so the step may also
-                    // mean those rows. A positional one counts from the queue as it is
-                    // now (the order check above has proven nothing else moved), so
-                    // it may touch only rows that existed at announce time or that
-                    // this batch appended. A non-positional one acts on its PINNED rows
-                    // plus the rows its selector names among those THIS batch
+                (Some(pin), Some(sel)) if adding_seen && !positional(sel) => {
+                    // A non-positional step after an adding step acts on its PINNED
+                    // rows plus the rows its selector names among those THIS batch
                     // appended, and never on any other row (no plain re-resolution).
-                    let mut allowed: Vec<u64> = at_announce.as_ref().map(|a| a.0.clone()).unwrap_or_default();
-                    allowed.extend(added.iter().copied());
-                    let now = self.selector_qids(sel);
-                    if positional(sel) {
-                        if now.iter().any(|q| !allowed.contains(q)) {
-                            stale = Some((i, "a row it would count was added by someone else during the act".to_string()));
-                            dropped.insert(*id);
-                            steps.push(step(StepState::Stale, stale.as_ref().map(|s| s.1.clone()).unwrap_or_default()));
-                            continue;
-                        }
-                        pin_action(&raw.action, now)
-                    } else {
-                        if p0.iter().any(|q| !live.contains(q)) {
-                            stale = Some((i, "a row it named left the queue before it ran".to_string()));
-                            dropped.insert(*id);
-                            steps.push(step(StepState::Stale, stale.as_ref().map(|s| s.1.clone()).unwrap_or_default()));
-                            continue;
-                        }
-                        let mut target = p0.clone();
-                        target.extend(now.into_iter().filter(|q| added.contains(q) && !p0.contains(q)));
-                        pin_action(&raw.action, target)
-                    }
-                }
-                (Some(p0), Some(_)) => {
-                    if p0.iter().any(|q| !live.contains(q)) {
+                    if gone(&pin) {
                         stale = Some((i, "a row it named left the queue before it ran".to_string()));
                         dropped.insert(*id);
                         steps.push(step(StepState::Stale, stale.as_ref().map(|s| s.1.clone()).unwrap_or_default()));
                         continue;
                     }
-                    pin_action(&raw.action, p0)
+                    let mut target = pin.rows.clone();
+                    target.extend(self.selector_qids(sel).into_iter().filter(|q| added.contains(q) && !pin.rows.contains(q)));
+                    pin_action(&raw.action, target)
+                }
+                (Some(pin), Some(_)) => {
+                    // Exactly the rows decided at announce time: the pinned rows, and for
+                    // a positional move after an adding step, the k-th rows this batch
+                    // appended. Never the selector resolved again.
+                    if gone(&pin) {
+                        stale = Some((i, "a row it named left the queue before it ran".to_string()));
+                        dropped.insert(*id);
+                        steps.push(step(StepState::Stale, stale.as_ref().map(|s| s.1.clone()).unwrap_or_default()));
+                        continue;
+                    }
+                    let mut target = pin.rows.clone();
+                    let mut missing = false;
+                    for k in &pin.future {
+                        match added.get(*k) {
+                            Some(q) => target.push(*q),
+                            None => missing = true,
+                        }
+                    }
+                    if missing {
+                        stale = Some((i, "a row it named was to be added by an earlier step, which added fewer".to_string()));
+                        dropped.insert(*id);
+                        steps.push(step(StepState::Stale, stale.as_ref().map(|s| s.1.clone()).unwrap_or_default()));
+                        continue;
+                    }
+                    pin_action(&raw.action, target)
                 }
                 _ => raw.action.clone(),
             };
@@ -5227,7 +5238,7 @@ impl HypodjHandler {
     }
 
     /// The reason for a plan its TRIGGER fired: which plan, on what edge, and - when
-    /// an `nl confirm` armed it in this daemon's lifetime - his words and their
+    /// an announcement armed it in this daemon's lifetime - his words and their
     /// reader. A single-use plan's ask is consumed here; a recurring one keeps it for
     /// the next occurrence.
     pub(crate) fn fired_why(&self, id: PlanId, when: &str, origin: &str, recurring: bool) -> Why {
@@ -5478,7 +5489,7 @@ impl HypodjHandler {
                 timer_id,
             };
             // Never reserved: this is the path EVERY producer-supplied plan takes
-            // (`plan add`, `nl confirm`, a batch). Only `set_singleton` promotes.
+            // (`plan add`, an announcement act, a batch). Only `set_singleton` promotes.
             let civil_at = civil_target(&armed.raw.trigger, &armed.resolved, now, now_civil);
             pendings.push(PendingPlan { armed, guard, remaining_deadline: None, reserved: false, civil_at });
             ids.push(id);
@@ -6510,7 +6521,7 @@ impl HypodjHandler {
         // THE REWEIGHT HOOK: the single seam P4 HEURISTIC candidate selection
         // funnels through. It ALSO owns setting the latent-field pull, because a pull
         // must be registered EXACTLY when a mood enqueue is COMMITTED (this method runs
-        // only after `nl confirm`/arm), never speculatively before confirmation - so a
+        // only when the announcement acts or a plan arms), never speculatively before - so a
         // rejected or non-enqueue ask can never leave a lingering bias behind. It ONLY
         // reorders candidate ranking + edits the belief field; it never touches the
         // queue, never arms.
@@ -8344,9 +8355,63 @@ impl HypodjHandler {
         } else {
             Vec::new()
         };
-        let pins = plans.iter().map(|p| row_selector(p).map(|sel| self.selector_qids(sel))).collect();
+        let pins = self.announce_pins(&plans);
         let at_announce = (self.queue_rows().1, self.queue_snapshot().current.map(|c| c.queue_id.0));
         self.announce_new(kind, say, will, origin, via, owner, Payload::Plans { plans, ask, guards, pins, at_announce })
+    }
+
+    /// The rows each step of a batch names, decided NOW (announce time).
+    ///
+    /// Every step that names existing rows is pinned to the stable ids its selector
+    /// resolves to now. One exception: a positional MOVE after a step that adds
+    /// rows ("enqueue X, then move the last one to the top") is resolved against
+    /// the queue as it will be once this batch's own earlier additions land: the
+    /// queue now plus, at its end, as many placeholder rows as those steps ask for
+    /// (a play-now's first row becomes the current one), so it may name the k-th
+    /// row the batch adds. Deterministic, never read from the queue when it runs.
+    /// A positional remove or play after an adding step names only rows that exist
+    /// now (what the announcement showed), never a row the batch has yet to add.
+    fn announce_pins(&self, plans: &[RawPlan]) -> Vec<Option<Pin>> {
+        let (rows, qids, current) = self.queue_rows();
+        let mut to_add = 0usize;
+        let mut play_now_first: Option<usize> = None;
+        let mut out = Vec::with_capacity(plans.len());
+        for p in plans {
+            let pin = row_selector(p).map(|sel| {
+                if to_add > 0 && positional(sel) && matches!(p.action, Action::Move { .. }) {
+                    let mut sim_rows = rows.clone();
+                    sim_rows.extend(std::iter::repeat_with(crate::plan::RowMeta::default).take(to_add));
+                    let base = u64::MAX - to_add as u64;
+                    let mut sim_qids = qids.clone();
+                    sim_qids.extend((0..to_add as u64).map(|k| base + k));
+                    let sim_current = play_now_first.map(|k| rows.len() + k).or(current);
+                    let mut pin = Pin::default();
+                    for idx in crate::plan::resolve_selector_rows(sel, &sim_rows, &sim_qids, sim_current) {
+                        if idx < rows.len() {
+                            pin.rows.push(qids[idx]);
+                        } else {
+                            pin.future.push(idx - rows.len());
+                        }
+                    }
+                    pin.rows.sort_unstable();
+                    pin
+                } else {
+                    Pin { rows: self.selector_qids(sel), future: Vec::new() }
+                }
+            });
+            out.push(pin);
+            if adds_rows(p) {
+                let n = match &p.action {
+                    Action::Enqueue { count, .. } | Action::PlayNow { count, .. } | Action::Wake { count, .. } => *count as usize,
+                    _ => 0,
+                };
+                if matches!(p.action, Action::PlayNow { .. }) && n > 0 {
+                    play_now_first = Some(to_add);
+                }
+                to_add += n;
+            }
+        }
+        out
     }
 
     /// The stable queue ids a selector names RIGHT NOW, sorted.
@@ -8393,14 +8458,13 @@ impl HypodjHandler {
         self.announce_act(&rec, payload).await;
     }
 
-    /// Run a claimed announcement's act through the paths `nl confirm` used, and
+    /// Run a claimed announcement's act through the plan, feature, station and library paths, and
     /// settle it in its one terminal state: `acted`, `stale` (no longer fits the
     /// current queue; nothing ran) or `refused` (the path said no; nothing ran).
     async fn announce_act(&self, rec: &crate::announce::Record, payload: Payload) -> crate::announce::Record {
         use crate::announce::State;
         let mut guard = ActGuard { desk: &self.announce, id: rec.id.clone(), settled: false };
-        let one_step =
-            |state: crate::announce::StepState, text: String| vec![crate::announce::Step { state, text, deferred: false }];
+        let one_step = |state: crate::announce::StepState, text: String| vec![crate::announce::Step { state, text }];
         let refused_or_result = |resp: MpdResponse| match resp {
             MpdResponse::Ack { message, .. } => {
                 (State::Refused, Vec::new(), Some(message.clone()), one_step(crate::announce::StepState::Refused, message))
@@ -8418,11 +8482,7 @@ impl HypodjHandler {
                 // Every step stale with one reason (nothing ran).
                 let all_stale = |why: &str| -> Vec<crate::announce::Step> {
                     (0..n)
-                        .map(|_| crate::announce::Step {
-                            state: crate::announce::StepState::Stale,
-                            text: why.to_string(),
-                            deferred: false,
-                        })
+                        .map(|_| crate::announce::Step { state: crate::announce::StepState::Stale, text: why.to_string() })
                         .collect()
                 };
                 if let Some(reason) = self.broken_guard(&guards) {
@@ -8454,7 +8514,9 @@ impl HypodjHandler {
                             let reason = reason.or_else(|| {
                                 steps
                                     .iter()
-                                    .position(|s| !s.deferred && s.state != crate::announce::StepState::Acted)
+                                    .position(|s| {
+                                        !matches!(s.state, crate::announce::StepState::Acted | crate::announce::StepState::Armed)
+                                    })
                                     .map(|k| format!("step {} of {n}: {}", k + 1, steps[k].text))
                             });
                             (state, lines, reason, steps)
@@ -8472,7 +8534,7 @@ impl HypodjHandler {
                     self.plan_asks.lock().unwrap().insert(id.0, ask);
                     let line = format!("armed (plan {})", id.0);
                     // The feature arms a timer: one deferred step, armed.
-                    let step = crate::announce::Step { state: crate::announce::StepState::Armed, text: line.clone(), deferred: true };
+                    let step = crate::announce::Step { state: crate::announce::StepState::Armed, text: line.clone() };
                     (State::Acted, vec![line], None, vec![step])
                 }
                 Err(e) => {
@@ -27600,15 +27662,15 @@ mod tests {
         assert!(h.plan_list().is_empty());
 
         // [deferred Y, immediate remove whose pinned row is gone]: Y was armed first
-        // and stays armed (step `armed`); the only immediate step is stale, and a
-        // deferred step does not count, so the record is `stale`, with both steps.
+        // and stays armed (step `armed`, which did something); the remove is stale.
+        // So the record is `partial`: `stale` would claim nothing will happen.
         let Some((h, _events)) = handler_with_null_player() else { return };
         let h = arced(h);
         seed_queue(&h, 3).await;
         h.set_translator(Arc::new(BatchTranslator(vec![later_stop, remove_s2])));
         let id = pair(&h.handle(nl_translate("stop in 10 minutes then remove s-2", 1)).await, "nl_id").unwrap().to_string();
         h.handle(crate::mpd::parse("delete 1")).await;
-        assert_eq!(settled(&h, &id).await, "stale");
+        assert_eq!(settled(&h, &id).await, "partial");
         let resp = h.handle(nl_status(&id)).await;
         assert!(pair(&resp, "nl_result").is_some_and(|r| r.starts_with("armed (plan ")), "{resp:?}");
         let MpdResponse::Pairs(p) = &resp else { panic!() };
@@ -27807,7 +27869,7 @@ mod tests {
         assert_eq!(h.plan_list().len(), 1, "the deferred plan is armed");
     }
 
-/// A non-positional step after an adding step acts on its pinned rows (plus
+    /// A non-positional step after an adding step acts on its pinned rows (plus
     /// rows THIS batch added that it names), never on a row its selector would
     /// name only because the queue changed during the wait.
     /// (1) "enqueue, then remove the rest of the album": album A is playing, so A2
@@ -27886,6 +27948,41 @@ mod tests {
             assert!(!live.contains(&gone), "case {case}: the announced row went");
             assert!(live.contains(&keep), "case {case}: the row its selector names only after the change survives");
         }
+    }
+
+    /// A positional remove after an adding step acts on the rows it named at
+    /// announce time: "enqueue s1, then remove the last 2" with s-1..s-5 queued
+    /// removes s-4 and s-5 (what "2 rows would go right now" showed), never s-5
+    /// and the row the enqueue added.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_positional_remove_after_an_enqueue_acts_on_the_announced_rows() {
+        use crate::plan::QueueSelector;
+        let Some((url, _log)) = library_server() else { return };
+        let Some(h) = library_handler(url) else { return };
+        let h = arced(h);
+        seed_queue(&h, 5).await;
+        h.set_translator(Arc::new(BatchTranslator(vec![
+            RawPlan {
+                version: 1,
+                trigger: crate::plan::RawTrigger::Immediate,
+                action: Action::Enqueue { selector: Selector::Exact(vec![SongId("s1".into())]), count: 1 },
+                once: true,
+                origin: String::new(),
+            },
+            RawPlan {
+                version: 1,
+                trigger: crate::plan::RawTrigger::Immediate,
+                action: Action::Remove { sel: QueueSelector::Last(2) },
+                once: true,
+                origin: String::new(),
+            },
+        ])));
+        let resp = h.handle(nl_translate("enqueue s1, then remove the last 2", 1)).await;
+        assert!(pair(&resp, "nl_will").is_some(), "{resp:?}");
+        let id = pair(&resp, "nl_id").unwrap().to_string();
+        let resp = h.handle(nl_go(&id, 1)).await;
+        assert_eq!(pair(&resp, "nl_state"), Some("acted"), "{resp:?}");
+        assert_eq!(ids(&h), ["s-1", "s-2", "s-3", "s1"], "the announced rows went; the enqueued row stayed");
     }
 
     /// THE PINNING PROMISE across a batch: "add some jazz, then remove the songs"
@@ -28168,10 +28265,10 @@ mod tests {
     }
 
     /// THE AGENT-SURFACE INVARIANT for remove-from-library (`crate::trash`): a held
-    /// library token cannot be spent by any plan. Every `Action` variant, carrying
-    /// the token and the words `remove`, `restore` and `nl confirm`, runs through
-    /// `run_action_outcome`; the token stays pending, no file moves. Only the wire
-    /// `nl confirm` of the owning connection takes it.
+    /// library announcement cannot be spent by any plan. Every `Action` variant,
+    /// carrying the id and the words `remove`, `restore` and `nl go`, runs through
+    /// `run_action_outcome`; the announcement stays live, no file moves. Only the
+    /// wire `nl go` of the owning connection takes it.
     #[tokio::test(start_paused = true)]
     async fn no_plan_can_remove_or_restore_a_library_file() {
         use crate::plan::{ClearScope, CurateFilter, MoveDest, PlayMode, QueueSelector};

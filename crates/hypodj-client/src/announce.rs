@@ -72,7 +72,9 @@ impl Announcement {
             "acted" if self.result.is_empty() => format!("done: {}", self.say),
             "acted" => self.result.join("; "),
             "partial" => {
-                let did = self.steps.iter().filter(|(s, _)| s == "acted").count();
+                // Acted (including a deferred plan that fired) and armed both did
+                // something, the same count the daemon's batch rule uses.
+                let did = self.steps.iter().filter(|(s, _)| s == "acted" || s == "armed").count();
                 format!(
                     "partly done ({did} of {} steps): {}",
                     self.steps.len(),
@@ -179,19 +181,21 @@ mod tests {
             p("nl_state", "partial"),
             p("nl_say", "x, then y"),
             p("nl_reason", "step 2 of 2: gone"),
+            // A shape the daemon produces: an immediate step that acted, a deferred
+            // plan armed before the stale step, and the stale step.
             p("nl_step", "acted"),
             p("nl_step_text", "removed 1 track"),
-            p("nl_step", "stale"),
-            p("nl_step_text", "a row it named left the queue before it ran"),
             p("nl_step", "armed"),
             p("nl_step_text", "armed (plan 4): it acts on its own trigger; plan cancel 4 stops it"),
+            p("nl_step", "stale"),
+            p("nl_step_text", "a row it named left the queue before it ran"),
         ];
         let a = from_pairs(&pairs).remove(0);
         assert!(a.is_terminal() && a.too_late());
         assert_eq!(a.steps.len(), 3);
-        assert_eq!(a.steps[1].0, "stale");
-        assert_eq!(a.steps[2].0, "armed");
-        assert_eq!(a.state_line(), "partly done (1 of 3 steps): step 2 of 2: gone");
+        assert_eq!(a.steps[1].0, "armed");
+        assert_eq!(a.steps[2].0, "stale");
+        assert_eq!(a.state_line(), "partly done (2 of 3 steps): step 2 of 2: gone", "acted and armed both count");
     }
 
     #[test]
