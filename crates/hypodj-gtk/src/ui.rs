@@ -845,8 +845,9 @@ impl App {
                         let _ = tx.send(mk(id.clone()));
                     });
                 }
-                row.add_suffix(&go);
+                // Safe action first, as djq: "Cancel | Go now".
                 row.add_suffix(&cancel);
+                row.add_suffix(&go);
             } else {
                 row.add_css_class("dim-label");
             }
