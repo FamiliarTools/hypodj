@@ -373,7 +373,9 @@ expect i7 2 error usage
 
 step "djc 8. partial: random on acts, the favourites fetch is refused (the test server stops mid-countdown), --wait exits 17"
 NPID=${HYPODJ_PROOF_NAVIDROME_PID:-}
-if [ -n "$NPID" ] && [ "$(cat /proc/$NPID/comm 2>/dev/null)" = navidrome ]; then
+NCOMM=$(cat "/proc/$NPID/comm" 2>/dev/null || true)
+# The same test test-navidrome.sh applies (on Nix the process name is a wrapper's).
+if [ -n "$NPID" ] && case $NCOMM in *navidrome*) true ;; *) false ;; esac; then
   set +e
   "$BIN/djc" --json nl shuffle my favorites --wait </dev/null >"$TMP/p8.json" 2>"$TMP/p8.err" &
   P8=$!
@@ -388,7 +390,7 @@ if [ -n "$NPID" ] && [ "$(cat /proc/$NPID/comm 2>/dev/null)" = navidrome ]; then
     && echo "  ok: steps [acted, refused]" | tee -a "$OUT/proof-djc.txt" \
     || { echo "  FAIL: steps" | tee -a "$OUT/proof-djc.txt"; FAILS=$((FAILS+1)); }
 else
-  echo "  FAIL: no recorded test server pid" | tee -a "$OUT/proof-djc.txt"; FAILS=$((FAILS+1))
+  echo "  FAIL: no recorded test server pid (pid '$NPID', process '$NCOMM')" | tee -a "$OUT/proof-djc.txt"; FAILS=$((FAILS+1))
 fi
 
 step "stopping: once shutdown begins, a connection that is still open cannot announce"
