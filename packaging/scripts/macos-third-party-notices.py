@@ -21,7 +21,9 @@ of <lib-prefix>/lib/<name>, then <lib-prefix>/opt/<formula>, then the Cellar.
 
 If the bundle has an FFmpeg library, its build configuration string (the one
 `ffmpeg -buildconf` prints) is read from the bundled file and copied in, so
-GPL and codec choices are visible. Exits 1, after writing the file, if any
+GPL and codec choices are visible, and the licence those flags select (the
+rule in FFmpeg's LICENSE.md) is printed next to the declared one wherever the
+two differ: a package's metadata can understate it. Exits 1, after writing the file, if any
 dylib has no package or no licence; those are listed as "unknown".
 Product-agnostic: it knows nothing about HypoDJ. Python 3 standard library.
 """
@@ -152,6 +154,19 @@ def ffmpeg_config(libdir, names):
     return None, None
 
 
+FFMPEG_LIB = re.compile(r"lib(avcodec|avdevice|avfilter|avformat|avutil|swresample|swscale|postproc)\.")
+
+
+def ffmpeg_effective(conf):
+    """The licence FFmpeg's configure flags select, per FFmpeg's LICENSE.md."""
+    flags = set(conf.split())
+    if "--enable-nonfree" in flags:
+        return "nonfree (not redistributable)"
+    if "--enable-gpl" in flags:
+        return "GPL-3.0-or-later" if "--enable-version3" in flags else "GPL-2.0-or-later"
+    return "LGPL-3.0-or-later" if "--enable-version3" in flags else "LGPL-2.1-or-later"
+
+
 def main():
     if len(sys.argv) != 3:
         sys.exit("usage: macos-third-party-notices.py <stage-dir> <lib-prefix>")
@@ -167,6 +182,9 @@ def main():
     else:
         owners, origin = brew_owners(prefix, libdir, names), "Homebrew"
 
+    lib, conf = ffmpeg_config(libdir, names)
+    effective = ffmpeg_effective(conf) if conf else None
+
     rows, unknown = [], []
     for name in names:
         o = owners.get(name)
@@ -174,7 +192,11 @@ def main():
             unknown.append(name)
         pkg = f"{o['package']} {o['version']}" + (f" ({o['build']})" if o and o["build"] else "") \
             if o else "unknown"
-        rows.append((name, pkg, (o["licence"].strip() if o else "") or "unknown"))
+        declared = (o["licence"].strip() if o else "") or "unknown"
+        shown = declared
+        if effective and FFMPEG_LIB.match(name) and effective != declared:
+            shown = f"{declared} (declared); {effective} (from its build flags)"
+        rows.append((name, pkg, shown))
 
     w1 = max(len(r[0]) for r in rows)
     w2 = max(len(r[1]) for r in rows)
@@ -183,17 +205,18 @@ def main():
         "",
         f"These {len(names)} dynamic libraries are copied into this package unmodified",
         "(only their load paths and code signatures are changed). They came from",
-        f"{origin}; each licence below is the one the shipping package declares:",
+        f"{origin}; each licence below is the one the shipping package declares",
+        "(for FFmpeg, also the one its build flags select, where that differs):",
         "",
     ]
     out += sorted({f"  {o['source']}" for o in owners.values() if o})
-    out += ["", f"{'Library':<{w1}}  {'Package':<{w2}}  Licence (SPDX)",
-            f"{'-' * w1}  {'-' * w2}  {'-' * 14}"]
+    out += ["", f"{'Library':<{w1}}  {'Package':<{w2}}  Licence (as declared)",
+            f"{'-' * w1}  {'-' * w2}  {'-' * 21}"]
     out += [f"{a:<{w1}}  {b:<{w2}}  {c}" for a, b, c in rows]
-    lib, conf = ffmpeg_config(libdir, names)
     if conf:
         out += ["", f"FFmpeg build configuration (read from lib/{lib}):", "", f"  {conf}",
-                "", "GPL build (--enable-gpl): " + ("yes" if "--enable-gpl" in conf.split() else "no")]
+                "", "GPL build (--enable-gpl): " + ("yes" if "--enable-gpl" in conf.split() else "no"),
+                f"Effective FFmpeg licence (from these flags): {effective}"]
     out += ["", "This file names each licence; it does not reproduce the licence texts.", ""]
 
     path = os.path.join(stage, "THIRD-PARTY-NOTICES.txt")
