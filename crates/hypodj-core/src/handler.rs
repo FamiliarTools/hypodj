@@ -3675,6 +3675,32 @@ enum Payload {
     Station(crate::acquire::HeldStation),
     /// A remove or restore through the NAS trash door.
     Library(crate::mpd::LibraryCmd),
+    /// Test only: an act that panics, to prove the record still settles.
+    #[cfg(test)]
+    Panic,
+}
+
+/// Settles a claimed announcement as `refused` if its act never reached its own
+/// settle: the act panicked (it runs on a spawned task for a deadline, so the
+/// panic is caught there and nothing else would ever end the record). Without
+/// this the record would read `acting` forever and a `--wait` would never return.
+struct ActGuard<'a> {
+    desk: &'a crate::announce::Desk<Payload>,
+    id: String,
+    settled: bool,
+}
+
+impl Drop for ActGuard<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.desk.settle(
+                &self.id,
+                crate::announce::State::Refused,
+                Vec::new(),
+                Some("the act failed before it finished; part of it may have run, see the journal".into()),
+            );
+        }
+    }
 }
 
 /// Append a [`Why`] to a journal record: `jwhy` is the daemon's own one-line
@@ -8097,6 +8123,7 @@ impl HypodjHandler {
     /// current queue; nothing ran) or `refused` (the path said no; nothing ran).
     async fn announce_act(&self, rec: &crate::announce::Record, payload: Payload) -> crate::announce::Record {
         use crate::announce::State;
+        let mut guard = ActGuard { desk: &self.announce, id: rec.id.clone(), settled: false };
         let refused_or_result = |resp: MpdResponse| match resp {
             MpdResponse::Ack { message, .. } => (State::Refused, Vec::new(), Some(message)),
             MpdResponse::Pairs(p) => {
@@ -8139,7 +8166,10 @@ impl HypodjHandler {
                 refused_or_result(crate::acquire::confirm_reply(&held, resp))
             }
             Payload::Library(cmd) => refused_or_result(self.handle_library(cmd, "nl").await),
+            #[cfg(test)]
+            Payload::Panic => panic!("test: the act panics"),
         };
+        guard.settled = true;
         self.announce.settle(&rec.id, state, result, reason).unwrap_or_else(|| rec.clone())
     }
 
@@ -27225,6 +27255,32 @@ mod tests {
         assert_eq!(message, ACK_NL_STOPPING);
         assert!(h.announce.list().iter().all(|r| r.state != crate::announce::State::Announced));
         h.announce_shutdown();
+    }
+
+    /// An act that panics on its spawned task still settles: `refused`, with a
+    /// reason, never `acting` forever.
+    #[tokio::test(start_paused = true)]
+    async fn an_act_that_panics_settles_refused() {
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let h = arced(h);
+        let resp = h.announce_new(
+            crate::announce::Kind::Playback,
+            "panic".into(),
+            vec!["panic".into()],
+            "test".into(),
+            "test".into(),
+            1,
+            Payload::Panic,
+        );
+        let id = pair(&resp, "nl_id").unwrap().to_string();
+        assert_eq!(settled(&h, &id).await, "refused");
+        let resp = h.handle(nl_status(&id)).await;
+        assert_eq!(pair(&resp, "nl_by"), Some("deadline"));
+        assert!(pair(&resp, "nl_reason").is_some_and(|r| r.starts_with("the act failed before it finished")), "{resp:?}");
+        // The desk still works after it.
+        h.set_translator(Arc::new(StubTranslator(stop_plan())));
+        let id = pair(&h.handle(nl_translate("stop", 1)).await, "nl_id").unwrap().to_string();
+        assert_eq!(settled(&h, &id).await, "acted");
     }
 
     /// `plan announce` (dj-mcp writes, client-side translators) puts a DSL plan on

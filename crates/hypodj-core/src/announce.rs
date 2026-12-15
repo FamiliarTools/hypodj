@@ -332,7 +332,10 @@ impl<P> Default for Desk<P> {
 
 impl<P> Desk<P> {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner<P>> {
-        let mut g = self.inner.lock().unwrap();
+        // A poisoned lock is recovered, never unwrapped: the act's drop guard
+        // settles through here while a panic unwinds, and a second panic there
+        // would abort the daemon.
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         g.done.retain(|_, r| r.settled.is_none_or(|s| now.saturating_duration_since(s) < SETTLED_KEEP));
         g
