@@ -20,7 +20,8 @@
 # from an earlier invocation (16) while the deadline still acts, too late (11),
 # unknown id (12), --wait until the deadline (0), stale on a changed queue (13),
 # not understood (3) and a shorter --in (2). Last, the daemon is sent SIGTERM and
-# an announcement made while it stops is refused ("the daemon is stopping").
+# an announcement on a connection still open while it stops is refused ("the
+# daemon is stopping").
 #
 # It runs inside a private network namespace with loopback only, under
 # scripts/test-navidrome.sh (a throwaway local server, synthetic library) and
@@ -352,15 +353,39 @@ expect r7 3 error refused
 djc_run i7 --json nl pause --in 1
 expect i7 2 error usage
 
-step "stopping: once shutdown begins, a new announcement is refused"
+step "stopping: once shutdown begins, a connection that is still open cannot announce"
+# The listener stops accepting at SIGTERM, but connections already open are
+# served through the checkpoint and the fade: that is the window the desk closes.
 mpd1 play
 sleep 1
-kill -TERM "$DPID"
-sleep 0.3
-djc_run s9 --json nl pause
-expect s9 3 error refused
-grep -q "the daemon is stopping" "$TMP/s9.json" && echo "  ok: the reply says the daemon is stopping" | tee -a "$OUT/proof-djc.txt" \
-  || { echo "  FAIL: no stopping reason" | tee -a "$OUT/proof-djc.txt"; FAILS=$((FAILS+1)); }
+set +e
+python3 -I - "$PORT" "$DPID" <<'PY' | tee -a "$OUT/proof-djc.txt"
+import os, signal, socket, sys, time
+port, pid = int(sys.argv[1]), int(sys.argv[2])
+s = socket.create_connection(("127.0.0.1", port), timeout=10)
+f = s.makefile("rb")
+f.readline()
+def cmd(line):
+    s.sendall((line + "\n").encode())
+    out = []
+    while True:
+        l = f.readline().decode().rstrip("\n")
+        out.append(l)
+        if l == "OK" or l.startswith("ACK"):
+            return out
+cmd("hypodj_client djc")
+os.kill(pid, signal.SIGTERM)
+time.sleep(0.3)
+reply = cmd('nl "pause"')
+print("  [open connection after SIGTERM] > nl \"pause\"")
+for l in reply:
+    print("    " + l)
+ok = reply[-1].startswith("ACK") and "the daemon is stopping" in reply[-1]
+print(("  ok: " if ok else "  FAIL: ") + "refused: the daemon is stopping")
+sys.exit(0 if ok else 1)
+PY
+[ "${PIPESTATUS[0]}" = 0 ] || FAILS=$((FAILS+1))
+set -e
 
 echo
 if [ "$FAILS" != 0 ]; then echo "djc FAILED: $FAILS" | tee -a "$OUT/proof-djc.txt"; exit 1; fi
