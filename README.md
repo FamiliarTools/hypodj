@@ -74,9 +74,9 @@ daemon's idle-push socket with worker-thread IO so the UI never blocks on networ
 - Physical-potentiometer volume knob: perceptual dB detents, off-click pause
 - Queue markers on albums (fully / partially enqueued) and songs
 
-![dj-gui DJ view: "play something calmer" echoed back as "play 5 calmer tracks NOW (enqueue + start playback)" via rules, confirmed with y, answered with the song it played, and the Deck now reading "toward calmer"](Screenshots/dj-gui-dj.png)
+![dj-gui DJ view: "play something calmer" announced by the rules as "play 5 calmer tracks NOW (enqueue + start playback)", with the announcement strip under the ask line counting down "in 4 s, at 20:59:19" and naming its keys, esc: no and enter: go now](Screenshots/dj-gui-dj.png)
 
-*The DJ view: a plain-words ask is announced with a countdown and acts unless you cancel it, and the Deck takes on the new direction. (This capture predates announce-then-act and still shows the old confirm.)*
+*The DJ view: a plain-words ask is announced, and the strip counts down to the act. Esc says no, Enter goes now, and otherwise it acts at the deadline.*
 
 ![dj-gui Albums cover grid: albums as square cell-drawn covers with name and "stream only" under each, albums without a cover shown as their own sigil pattern, the Deck rail beside it](Screenshots/dj-gui-albums.png)
 
