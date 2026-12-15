@@ -242,9 +242,9 @@ plan registry.
     steps after it did not run; `stale` otherwise, even when a deferred plan
     before it stays armed or one fired early (its `nl_result` line still says
     so). A part-run batch has no exit code or JSON field of its own: an
-    `acted` record that carries an `nl_reason` is how it reads. Deferred plans in a batch are armed
-    with the batch and resolve when their own trigger fires, as every armed
-    plan does; when a step goes stale, every deferred plan after it is
+    `acted` record that carries an `nl_reason` is how it reads. Deferred plans
+    in a batch are armed with the batch and resolve when their own trigger
+    fires, as every armed plan does; when a step goes stale, every deferred plan after it is
     cancelled again, so no later step stays armed (one that already fired
     during the act is named in `nl_result` as having fired), while a deferred
     plan before it stays armed and its `nl_result` line says so. A clear of the
