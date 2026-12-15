@@ -4945,10 +4945,13 @@ impl HypodjHandler {
             }
             let action = match (pins.get(i).cloned().flatten(), row_selector(&raw)) {
                 (Some(p0), Some(sel)) if adding_seen => {
-                    // An earlier step of this batch appended rows, so the selector is
-                    // resolved NOW (it may mean those rows), but it may only touch rows
-                    // that existed at announce time or that this batch appended: never
-                    // a row someone else appended meanwhile.
+                    // An earlier step of this batch appended rows, so the step may also
+                    // mean those rows. A positional one counts from the queue as it is
+                    // now (the order check above has proven nothing else moved), so
+                    // it may touch only rows that existed at announce time or that
+                    // this batch appended. A non-positional one acts on its PINNED rows
+                    // plus the rows its selector names among those THIS batch
+                    // appended, and never on any other row (no plain re-resolution).
                     let mut allowed: Vec<u64> = at_announce.as_ref().map(|a| a.0.clone()).unwrap_or_default();
                     allowed.extend(added.iter().copied());
                     let now = self.selector_qids(sel);
@@ -4967,7 +4970,9 @@ impl HypodjHandler {
                             steps.push(step(StepState::Stale, stale.as_ref().map(|s| s.1.clone()).unwrap_or_default()));
                             continue;
                         }
-                        pin_action(&raw.action, now.into_iter().filter(|q| allowed.contains(q)).collect())
+                        let mut target = p0.clone();
+                        target.extend(now.into_iter().filter(|q| added.contains(q) && !p0.contains(q)));
+                        pin_action(&raw.action, target)
                     }
                 }
                 (Some(p0), Some(_)) => {
@@ -27767,6 +27772,87 @@ mod tests {
         let steps = steps_of(&h.handle(nl_status(&id)).await);
         assert_eq!(steps.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), ["stale", "stale"]);
         assert_eq!(steps[1].1, "did not run: step 1 went stale");
+    }
+
+/// A non-positional step after an adding step acts on its pinned rows (plus
+    /// rows THIS batch added that it names), never on a row its selector would
+    /// name only because the queue changed during the wait.
+    /// (1) "enqueue, then remove the rest of the album": album A is playing, so A2
+    ///     is announced. While the enqueue waits, another connection plays B1. A2
+    ///     goes; B2, now "the rest of the album", survives.
+    /// (2) "enqueue, then remove duplicates": X' (the second copy) is announced.
+    ///     While the enqueue waits, X' is moved to the top, so X would now be the
+    ///     duplicate. X' goes; X survives.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_step_after_an_adding_step_acts_only_on_its_pinned_rows() {
+        use crate::plan::{CurateFilter, QueueSelector};
+        let album_song = |id: &str, album: &str| {
+            let mut s = playlist_test_song(id);
+            s.album = Some(format!("Album {album}"));
+            s.album_id = Some(AlbumId(format!("al-{album}")));
+            s
+        };
+        let batch = |second: Action| {
+            vec![
+                RawPlan {
+                    version: 1,
+                    trigger: crate::plan::RawTrigger::Immediate,
+                    action: Action::Enqueue { selector: Selector::Exact(vec![SongId("s1".into())]), count: 1 },
+                    once: true,
+                    origin: String::new(),
+                },
+                RawPlan {
+                    version: 1,
+                    trigger: crate::plan::RawTrigger::Immediate,
+                    action: second,
+                    once: true,
+                    origin: String::new(),
+                },
+            ]
+        };
+        for case in 0..2 {
+            let (seen_tx, seen) = std::sync::mpsc::channel::<()>();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let Some((url, _log)) = library_server_holding("getSong", Some((seen_tx, held))) else { return };
+            let Some(h) = library_handler(url) else { return };
+            let h = arced(h);
+            let (keep, gone, second) = if case == 0 {
+                for (id, al) in [("a1", "A"), ("a2", "A"), ("b1", "B"), ("b2", "B")] {
+                    h.enqueue_song_for_test(album_song(id, al)).await;
+                }
+                h.handle(crate::mpd::parse("play 0")).await;
+                let (a2, b2) = (qid_at(&h, 1), qid_at(&h, 3));
+                (b2, a2, Action::Remove { sel: QueueSelector::Upcoming(CurateFilter::RestOfAlbum) })
+            } else {
+                for id in ["x", "y", "x"] {
+                    h.enqueue_song_for_test(playlist_test_song(id)).await;
+                }
+                let (x, x2) = (qid_at(&h, 0), qid_at(&h, 2));
+                (x, x2, Action::Remove { sel: QueueSelector::Duplicates })
+            };
+            h.set_translator(Arc::new(BatchTranslator(batch(second))));
+            let resp = h.handle(nl_translate("enqueue, then tidy", 1)).await;
+            let id = pair(&resp, "nl_id").expect("announced").to_string();
+            let go = {
+                let (h, id) = (h.clone(), id.clone());
+                tokio::spawn(async move { h.handle(nl_go(&id, 1)).await })
+            };
+            let waited = tokio::task::spawn_blocking(move || seen.recv_timeout(Duration::from_secs(20)).is_ok())
+                .await
+                .unwrap();
+            assert!(waited, "case {case}: the enqueue reached the server");
+            if case == 0 {
+                h.handle(crate::mpd::parse("play 2")).await;
+            } else {
+                h.handle(crate::mpd::parse("move 2 0")).await;
+            }
+            release.send(()).unwrap();
+            let resp = go.await.unwrap();
+            assert_eq!(pair(&resp, "nl_state"), Some("acted"), "case {case}: {resp:?}");
+            let live: Vec<u64> = h.state.lock().unwrap().queue.iter().map(|it| it.id).collect();
+            assert!(!live.contains(&gone), "case {case}: the announced row went");
+            assert!(live.contains(&keep), "case {case}: the row its selector names only after the change survives");
+        }
     }
 
     /// THE PINNING PROMISE across a batch: "add some jazz, then remove the songs"

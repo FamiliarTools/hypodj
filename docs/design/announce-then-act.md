@@ -217,15 +217,19 @@ plan registry.
     the network) is never touched. If one of its pinned rows has left the queue
     by the time it runs, that plan goes stale ("a row it named left the queue
     before it ran") and no later step of the batch runs.
-  - *After a step that adds rows.* A step that comes after an enqueue or a
-    play-now in the same batch is not pinned at announce time, because it may
-    mean the rows that step adds ("enqueue X, then move the last one to the
-    top"). It resolves its selector when it runs, but may only touch rows that
-    existed at announce time or that this batch's own earlier steps appended
-    (recorded where the append happens, not guessed from the queue): a
-    non-positional selector simply leaves out a row someone else appended
-    meanwhile, and a positional one that would count such a row goes stale ("a
-    row it would count was added by someone else during the act").
+  - *After a step that adds rows.* A step that comes after an enqueue, a
+    play-now or a wake in the same batch is pinned at announce time like any
+    other, but may also mean the rows that earlier step adds ("enqueue X, then
+    remove its duplicates"). The batch records the rows its own steps append
+    (where the append happens, never guessed from the queue). Such a step acts
+    on exactly its pinned rows that are still present plus the rows its
+    selector names among those THIS batch appended; it never acts on any other
+    row, so a change during the wait (another track playing, a reorder) cannot
+    widen it, and it goes stale if one of its pinned rows has gone. A
+    positional one ("then move the last one to the top") counts from the
+    queue as it is when it runs: the order check below must hold, and a row it
+    would count that someone else appended makes it stale ("a row it would
+    count was added by someone else during the act").
   - *Steps that count positions.* A positional step after an adding step, and
     every move (its destination is a position), runs only if the queue is
     exactly as announced apart from the rows this batch added: the same rows in
