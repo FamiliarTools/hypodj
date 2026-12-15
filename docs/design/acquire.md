@@ -127,6 +127,13 @@ Rejected: sending every sentence through granite with an `acquire` action kind a
 
 ### 3.3 Retractability: Action or human verb
 
+> Superseded in part by announce-then-act (docs/design/announce-then-act.md
+> section 2, ADR 0005): a held station add and a library remove or restore are
+> now ANNOUNCED and act after their countdown unless cancelled, so "a typed,
+> confirmed sentence" below now reads "a typed sentence plus an unrefused
+> countdown". The `nl confirm <token>` arm is replaced by the desk (`nl go`,
+> `nl cancel`). Acquire from a URL or Soulseek stays a hard gate.
+
 The rule in CLAUDE.md is "never surface to an agent an operation the journal cannot retract". Read as a seed: **a thing is an `Action` if and only if `run_action_outcome` can honestly take it back.**
 
 - **Acquire (URL or release) is NOT an Action.** It is a human verb, `MpdCommand::Acquire(AcquireCmd)`, on the exact precedent of `MpdCommand::Station(StationCmd)`. Reasons: the effect lands minutes to hours after the action returns, partly on other machines (the NAS disk, a Soulseek peer), so no snapshot taken at execute time describes it; bytes pulled from YouTube or a Soulseek peer cannot be un-pulled; deleting library files from an in-memory undo that expires on world drift is itself a destructive act nobody should get by accident; and discovery-beyond.md already set the line that a suggestion is not consent to fetch. A typed, confirmed sentence is consent; an agent tool call is not. It stays off `dj-mcp` entirely.

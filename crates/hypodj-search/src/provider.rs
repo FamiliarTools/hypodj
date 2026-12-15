@@ -34,7 +34,7 @@ pub enum Hit {
     /// A library item (artist/album/song/station uri): enqueued and played on
     /// activation. `uri` is the daemon's, verbatim; `approx` marks a "did you mean" hit.
     Library { uri: String, name: String, detail: String, approx: bool },
-    /// An open-ended phrase: opens `dj <phrase>` for echo + confirm, never armed here.
+    /// An open-ended phrase: opens `dj <phrase>`, where it is announced; never armed here.
     Ask(String),
 }
 
@@ -241,7 +241,7 @@ pub fn meta_of(hit: &Hit) -> (String, String, &'static str) {
         }
         Hit::Ask(p) => (
             format!("Ask the DJ: {p}"),
-            "hypodj - opens the plan for confirmation".into(),
+            "hypodj - opens the plan and its countdown".into(),
             "audio-x-generic-symbolic",
         ),
     }
@@ -293,7 +293,7 @@ mod tests {
 
     #[test]
     fn destructive_or_open_ended_lines_never_run_from_the_box() {
-        // `clear` routes to a confirm, never a Command; nothing here may arm it.
+        // `clear` routes to an announcement, never a Command; nothing here may arm it.
         assert!(p("clear").hits.iter().all(|h| !matches!(h, Hit::Command(_))));
         assert_eq!(hit_of("cmd\tclear"), None, "a forged id cannot smuggle a line in");
         assert_eq!(hit_of("cmd\tsetvol 900"), None);

@@ -23,8 +23,9 @@ instrument follows a dark host to its dark ground.
 
 `view.rs` and `worker.rs` moved out of `hypodj-gtk` into `crates/hypodj-app`, a
 toolkit-free crate over `hypodj-client`. Both shells run the same socket worker
-(one persistent command connection, so `nl confirm` lands on the connection that
-translated), the same ask routing and the same words; each shell only folds
+(one persistent command connection, declared `djg` or `djq` so its `nl go`
+counts as a listening surface's), the same ask routing, the same announcement
+row (Cancel and Go now, fed by `idle announce` + `nl status`) and the same words; each shell only folds
 `worker::Msg` into its own widgets. Neither depends on `hypodj-core`.
 
 ## Binding: sketch-compare

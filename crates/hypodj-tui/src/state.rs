@@ -1,6 +1,6 @@
 //! The pure, testable core of the jukebox TUI: state, the key -> intent mapping,
-//! the command-vs-NL routing reused from hypodj-client, and the confirm state
-//! machine. NO terminal, NO network - crossterm KeyEvents come in, Intents go out,
+//! the command-vs-NL routing reused from hypodj-client, and the announcement
+//! board. NO terminal, NO network - crossterm KeyEvents come in, Intents go out,
 //! and the event loop in main.rs does all the IO.
 
 use std::cell::{Cell, RefCell};
@@ -274,7 +274,7 @@ pub const RESTORE_PHRASE: &str = "restore the last removed song";
 
 /// Which main view is showing. Queue is the live-refreshed default; Albums and
 /// Playlists are lazily-fetched browse screens; Dj is the Claude Code intelligence
-/// pane (right of Queue) that translates a typed NL query into a plan to confirm.
+/// pane (right of Queue) that translates a typed NL query into an announced plan.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Screen {
     Queue,
@@ -1000,7 +1000,7 @@ pub struct TuiState {
     /// empty, so the bar does not invent a state for them.
     pub status_state: Option<hypodj_style::State>,
     /// Every part of the reply on the bar. One part for an ordinary banner.
-    /// A confirm keeps one part per plan.
+    /// A settled announcement keeps one part per result line.
     pub status_parts: Vec<hypodj_style::Spoken>,
     /// When Space last enqueued the LAST row of a list (`None` anywhere else) -
     /// only ever read to tell a held Space from a deliberate tap once the cursor
@@ -1220,7 +1220,7 @@ pub struct TuiState {
     /// inside that window disabled images for the whole session.
     pub sixel_supported: bool,
     pub sixel_cell_px: Option<(u16, u16)>,
-    /// Whether an overlay (menu, help, heard, card, confirm) is drawn on THIS frame.
+    /// Whether an overlay (menu, help, heard, card) is drawn on THIS frame.
     /// Images under it are held back rather than sent over the popup; see
     /// [`crate::ui::SixelScreen`].
     pub sixel_covered: Cell<bool>,
@@ -1651,7 +1651,7 @@ impl TuiState {
         self.draft = Some(text);
     }
 
-    /// A text input has focus: the `:` / `/` line, a confirm, the DJ ask line, or
+    /// A text input has focus: the `:` / `/` line, the DJ ask line, or
     /// the Find query. The one mention never appears over typing.
     pub fn input_focused(&self) -> bool {
         self.mode != Mode::Normal

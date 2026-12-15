@@ -42,7 +42,7 @@ daemon's idle-push socket with worker-thread IO so the UI never blocks on networ
   album, the transport line with a physical volume fader, the next song with
   whether it is on disk, and every held timer or plan in words. At 110 columns and
   wider it becomes a rail on the left with a bigger cover. Info, help, the heard
-  ledger, the journal, the row menu and the confirm all open in the body below it,
+  ledger, the journal and the row menu all open in the body below it,
   so what is playing stays in sight while you dig
 - One body view at a time, switched with `Tab` / `Shift`+`Tab` or `1`-`5`: Queue /
   Albums / Lists / DJ / Find (`F1`-`F5` still work for this release). The view line
@@ -69,13 +69,14 @@ daemon's idle-push socket with worker-thread IO so the UI never blocks on networ
   how long it is, how honestly it was cut, and the directory it is in. `:heard keep
   <n>` pins one against the sweep
 - `/` incremental search with `n`/`N` match cycling and matched-substring highlight
-- `:` command line - verbs plus natural language with echo-before-arm confirm
+- `:` command line - verbs plus natural language, announced then acted: a
+  countdown strip shows what will happen and when, `Esc` cancels, `Enter` goes now
 - Physical-potentiometer volume knob: perceptual dB detents, off-click pause
 - Queue markers on albums (fully / partially enqueued) and songs
 
 ![dj-gui DJ view: "play something calmer" echoed back as "play 5 calmer tracks NOW (enqueue + start playback)" via rules, confirmed with y, answered with the song it played, and the Deck now reading "toward calmer"](Screenshots/dj-gui-dj.png)
 
-*The DJ view: a plain-words ask is echoed as a plan and arms only after `y`, and the Deck takes on the new direction.*
+*The DJ view: a plain-words ask is announced with a countdown and acts unless you cancel it, and the Deck takes on the new direction. (This capture predates announce-then-act and still shows the old confirm.)*
 
 ![dj-gui Albums cover grid: albums as square cell-drawn covers with name and "stream only" under each, albums without a cover shown as their own sigil pattern, the Deck rail beside it](Screenshots/dj-gui-albums.png)
 
@@ -104,7 +105,8 @@ and skipped when the server is unreachable.
 
 Pure MPD/TCP, no libmpv. Bare `djc` prints a now-playing card; `djc next`,
 `djc pause`, `djc vol 40` are quick verbs; anything else is natural language with
-the same echo-before-arm confirm: `djc "play something calmer"`. `djc radio` starts
+the same announce-then-act: `djc "play something calmer"` prints what will happen
+and acts after a short countdown unless cancelled (`djc cancel`, `djc go`). `djc radio` starts
 the endless radio from whatever is playing (`djc radio random` from cold, `djc radio
 off` to stop). `djc mark` is the press; `djc heard` reads the ledger back with each
 marked row's tape segment beside it, and `djc heard keep <n>` / `djc heard drop <n>`
@@ -121,7 +123,7 @@ An `org.gnome.Shell.SearchProvider2` D-Bus service. Type `next song`, `pause`,
 `louder`, `vol 30` or an artist/album name into Activities: transport rows run on
 the spot, a library hit is enqueued and played (an artist starts its radio), and
 `dj <anything>` offers "Ask the DJ", which opens `djc <phrase>` in a terminal so
-the plan is still echoed and confirmed before it arms. Enable it with
+the plan is announced there with its countdown before it acts. Enable it with
 `services.hypodj.searchProvider.enable = true;` (it is started by D-Bus on the
 first search and exits when idle; `HYPODJ_TERMINAL` picks the terminal).
 

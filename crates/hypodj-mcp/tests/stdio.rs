@@ -23,9 +23,29 @@ struct Wire {
     /// (id, origin, act, did, undoable), newest last.
     journal: Vec<(u64, String, String, String, bool)>,
     next_jid: u64,
-    /// When true the next `plan add` reports a no-op: a `result` and NO journal
-    /// entry, which is what an action that changed nothing really does.
-    noop_next: bool,
+    /// Announcements made through `plan announce`: (id, origin, act, state).
+    announced: Vec<(String, String, String, String)>,
+}
+
+impl Wire {
+    /// The deadline passes: the announcement acts and the journal records it under
+    /// its origin, as the daemon's desk would.
+    fn act(&mut self, id: &str) {
+        let Some(a) = self.announced.iter_mut().find(|a| a.0 == id) else { return };
+        a.3 = "acted".into();
+        let (origin, act) = (a.1.clone(), a.2.clone());
+        let jid = self.next_jid;
+        self.next_jid += 1;
+        self.journal.push((jid, origin, act, format!("journal says {jid}"), true));
+    }
+}
+
+/// One announcement record on the wire, in the daemon's `nl_*` pairs.
+fn record_pairs(id: &str, origin: &str, state: &str) -> String {
+    format!(
+        "nl_id: {id}\nnl_state: {state}\nnl_kind: queue\nnl_say: add 3 tracks\n\
+         nl_at: 2026-12-15T21:04:13Z\nnl_in_secs: 5\nnl_origin: {origin}\n"
+    )
 }
 
 struct Daemon {
@@ -136,18 +156,37 @@ fn respond(w: &mut Wire, line: &str) -> String {
                 .and_then(|i| toks.get(i + 1))
                 .cloned()
                 .unwrap_or_default();
-            if w.noop_next {
-                w.noop_next = false;
-                // A `result` with NO journal entry: exactly the shape of an action
-                // that changed nothing and so took no ring slot.
-                return "plan_id: 9\nresult: added 0\nOK\n".into();
+            if toks.get(1).map(String::as_str) != Some("announce") {
+                return "ACK [5@0] {plan} this stand-in only announces\n".into();
             }
-            let id = w.next_jid;
-            w.next_jid += 1;
-            // The journal's sentence is DELIBERATELY different from the `result`
-            // pair, so a test can tell which one a tool reported.
-            w.journal.push((id, origin, act, format!("journal says {id}"), true));
-            "plan_id: 9\nresult: result pair says something else\nOK\n".into()
+            // Nothing acts here: the announcement is recorded and counts down. A
+            // test makes it act with `Wire::act`, as the deadline would.
+            let id = format!("nl-{:04x}", 0xa0 + w.announced.len());
+            w.announced.push((id.clone(), origin.clone(), act, "announced".into()));
+            format!("{}OK\n", record_pairs(&id, &origin, "announced"))
+        }
+        "nl" => {
+            let id = toks.get(2).cloned().unwrap_or_default();
+            match toks.get(1).map(String::as_str) {
+                Some("cancel") => match w.announced.iter_mut().find(|a| a.0 == id) {
+                    Some(a) => {
+                        if a.3 == "announced" {
+                            a.3 = "cancelled".into();
+                        }
+                        format!("{}OK\n", record_pairs(&a.0, &a.1, &a.3))
+                    }
+                    None => "ACK [50@0] {nl} no such announcement\n".into(),
+                },
+                Some("status") => {
+                    let mut out = String::new();
+                    for a in w.announced.iter().filter(|a| id.is_empty() || a.0 == id) {
+                        out.push_str(&record_pairs(&a.0, &a.1, &a.3));
+                    }
+                    out.push_str("OK\n");
+                    out
+                }
+                _ => "ACK [5@0] {nl} unknown\n".into(),
+            }
         }
         "undo" => {
             let want: Option<u64> = toks.get(1).and_then(|t| t.parse().ok());
@@ -268,10 +307,10 @@ fn the_whole_surface_over_a_real_pipe() {
     let mut s = Server::start(d.port);
     handshake(&mut s);
 
-    // tools/list: seventeen, with the read-only hints harn's auto-approval trusts.
+    // tools/list: nineteen, with the read-only hints harn's auto-approval trusts.
     let list = s.call(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 19);
     assert_eq!(hint_of(tools, "dj_why"), Some(true));
     let hint = |n: &str| {
         tools
@@ -284,6 +323,9 @@ fn the_whole_surface_over_a_real_pipe() {
     assert_eq!(hint("dj_clear"), Some(false));
     assert_eq!(hint("dj_arcs"), Some(true));
     assert_eq!(hint("dj_play_arc"), Some(false));
+    assert_eq!(hint("dj_cancel"), Some(false));
+    assert_eq!(hint("dj_announcements"), Some(true));
+    assert!(tools.iter().all(|t| t["name"] != "dj_go"), "no go tool for an agent");
 
     // A read reaches the wire and comes back structured, with the qid the write
     // tools take.
@@ -322,15 +364,16 @@ fn the_whole_surface_over_a_real_pipe() {
     assert_eq!(hint("dj_offline"), Some(true));
 
     // RULE 3 + RULE 4, as a wire transcript: the multi-word value arrived as ONE
-    // quoted token, the trigger is immediate, and the origin is the last thing on
-    // the line.
+    // quoted token, the trigger is immediate, the write ANNOUNCES, and the origin is
+    // the last thing on the line.
     let (err, r, text) = s.tool("dj_enqueue", serde_json::json!({"what": "good vibes"}));
     assert!(!err, "{text}");
-    let sent = log_of(&d).into_iter().find(|l| l.starts_with("plan add")).expect("a plan add");
+    let sent = log_of(&d).into_iter().find(|l| l.starts_with("plan announce")).expect("a plan announce");
+    assert!(!log_of(&d).iter().any(|l| l.starts_with("plan add")), "a write never acts at once");
     let toks = hypodj_dsl::tokenize(&sent);
     assert_eq!(
         &toks[..8],
-        &["plan", "add", "trigger", "immediate", "action", "enqueue", "query", "good vibes"]
+        &["plan", "announce", "trigger", "immediate", "action", "enqueue", "query", "good vibes"]
             .map(String::from)
     );
     assert_eq!(toks[8], "3", "the default count");
@@ -339,24 +382,41 @@ fn the_whole_surface_over_a_real_pipe() {
     assert!(origin.starts_with("mcp:sess-"), "{origin}");
     assert_eq!(toks.len(), 11, "nothing after the origin: {sent}");
 
-    // `did` is the JOURNAL's sentence, not the `result` pair the same reply carried
-    // and not anything the caller said. The stand-in makes the two differ on purpose.
-    assert_eq!(r["did"], "journal says 1");
-    assert_eq!(r["jid"], 1);
-    assert_eq!(r["undoable"], true);
-    assert_eq!(r["queue_len"], 2);
+    // The tool returns the announcement, not an outcome: nothing has happened yet.
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["state"], "announced");
+    assert_eq!(r["say"], "add 3 tracks");
+    assert_eq!(r["in_secs"], 5);
+    assert_eq!(r["at"], "2026-12-15T21:04:13Z");
+    assert!(r.get("did").is_none(), "no outcome before the act: {r}");
+    let first = r["id"].as_str().expect("an id").to_string();
 
-    // An action that changed nothing takes no ring slot, and must NOT inherit the
-    // previous entry's sentence. This is the before/after id gate doing its job.
-    d.wire.lock().expect("wire").noop_next = true;
+    // dj_cancel says no before the deadline, and the record says so.
     let (err, r, text) = s.tool("dj_enqueue", serde_json::json!({"what": "nothing at all"}));
     assert!(!err, "{text}");
-    assert_eq!(r["did"], "added 0", "the daemon's own result pair, not entry 1");
-    assert_eq!(r["jid"], serde_json::Value::Null);
-    assert_eq!(r["undoable"], false);
+    let second = r["id"].as_str().expect("an id").to_string();
+    let (err, c, text) = s.tool("dj_cancel", serde_json::json!({"id": second}));
+    assert!(!err, "{text}");
+    assert!(log_of(&d).iter().any(|l| l == &format!("nl cancel {second}")));
+    assert_eq!(c["cancelled"], true);
+    assert_eq!(c["state"], "cancelled");
+    let (err, _, text) = s.tool("dj_cancel", serde_json::json!({"id": "song/42\nclear"}));
+    assert!(err, "a malformed id is a sentence, never a wire line: {text}");
+
+    // The first one's deadline passes: it acts and the journal records it under
+    // this session's origin. A cancel now is too late and changes nothing.
+    d.wire.lock().expect("wire").act(&first);
+    let (err, c, text) = s.tool("dj_cancel", serde_json::json!({"id": first}));
+    assert!(!err, "{text}");
+    assert_eq!(c["too_late"], true);
+    assert_eq!(c["cancelled"], false);
+    let (err, st, text) = s.tool("dj_announcements", serde_json::json!({"id": first}));
+    assert!(!err, "{text}");
+    assert_eq!(st["announcements"][0]["state"], "acted");
 
     // dj_undo retracts this session's own entry, and reports the daemon's words for
     // the retraction.
+    // dj_undo stays immediate: a correction that waits is a second surprise.
     let (err, r, text) = s.tool("dj_undo", serde_json::json!({}));
     assert!(!err, "{text}");
     assert!(log_of(&d).iter().any(|l| l == "undo 1"), "it named the entry");
@@ -374,7 +434,7 @@ fn the_whole_surface_over_a_real_pipe() {
     assert!(text.contains("not this session's"), "{text}");
     assert!(text.contains("cleared 9"), "it says what it saw: {text}");
 
-    // The one wire verb, and the honest claim about it.
+    // The one wire verb, and the honest claim about it: resume stays immediate.
     let (err, r, text) = s.tool("dj_transport", serde_json::json!({"do": "resume"}));
     assert!(!err, "{text}");
     assert!(log_of(&d).iter().any(|l| l == "pause 0"));
@@ -416,7 +476,7 @@ fn nothing_reaches_the_wire_that_should_not() {
 
     let log = log_of(&d);
     assert!(!log.iter().any(|l| l.contains("setvol")), "no injected verb: {log:?}");
-    assert!(!log.iter().any(|l| l.starts_with("plan add")), "no write at all: {log:?}");
+    assert!(!log.iter().any(|l| l.starts_with("plan ")), "no write at all: {log:?}");
     assert!(!log.iter().any(|l| l.contains("clear")), "no clear: {log:?}");
 }
 

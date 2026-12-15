@@ -8202,8 +8202,8 @@ impl HypodjHandler {
             // Loud ACK with the SPECIFIC reason (NotUnderstood / Ambiguous /
             // Unresolvable / NotAvailable), never a generic fail.
             Err(e) => return ack(ACK_ERROR_UNKNOWN, "nl", &e.to_string()),
-            // A translator that answered "do nothing" did not understand. Offering
-            // "do nothing - confirm? [y/N]" asks the human to approve an absence;
+            // A translator that answered "do nothing" did not understand. Announcing
+            // "do nothing" asks the human to wait for an absence;
             // say plainly it was not understood so the client shows what WOULD work.
             Ok(h) if !h.plans.is_empty() && h.plans.iter().all(|p| matches!(p.action, Action::Noop)) => {
                 return ack(ACK_ERROR_UNKNOWN, "nl", &NlError::NotUnderstood.to_string());

@@ -2,8 +2,8 @@
 //! module is the RENDER thread: it owns TuiState + the terminal and does the
 //! event::poll/read drain+coalesce + draw + title sync, and NEVER touches a socket.
 //! All blocking network IO lives on the worker threads (see worker.rs): a COMMAND
-//! worker (sole owner of the persistent command socket, so owner-scoped `nl
-//! confirm`/`nl cancel` still run in submit order on ONE socket), an IDLE worker (a
+//! worker (sole owner of the persistent command socket, so the declared
+//! `nl go`/`nl cancel` still run in submit order on ONE socket), an IDLE worker (a
 //! dedicated second socket that only ever issues `idle` and pushes wakes), and an
 //! ART worker. The render thread sends [`worker::Req`]s and folds [`worker::Inbound`]
 //! messages into TuiState - no shared mutable state, no Mutex. The pure logic lives
@@ -537,7 +537,7 @@ fn dispatch(
                 let _ = tx.send(Req::Load(name));
             }
             // A QUESTION is the daemon's to answer (from live state, nothing to
-            // confirm); Claude only emits actions, so it would turn "what's offline"
+            // announce); Claude only emits actions, so it would turn "what's offline"
             // into "do nothing". The one question grammar decides.
             #[cfg(feature = "cc")]
             Intent::Cc(phrase)
