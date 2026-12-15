@@ -201,7 +201,7 @@ pub const CATALOGUE: &[PathInfo] = &[
         trigger: "when you ask to remove a song from your library or restore one from its trash, and only when [acquire.door] sets both ssh and key",
         destinations: &["the host you set in [acquire.door] ssh"],
         owner: "you",
-        data: "the song's path in your library and the remove or restore request, over ssh with the key you configured",
+        data: "one JSON line with the remove or restore request, the song's path in your library, its id, title and artist, whether it is starred, who asked and when, and the date of its trash folder, over ssh with the key you configured",
         runs_in: RunsIn::Daemon,
         needs: Some("[acquire.door] ssh and key"),
     },

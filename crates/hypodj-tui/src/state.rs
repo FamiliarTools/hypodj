@@ -2168,7 +2168,7 @@ impl TuiState {
 
     /// Show the core's enable echo for `id` on the Egress page and wait for `y`.
     /// `retry` is the DJ View phrase that needed it: that ask has three answers
-    /// (`y`, `n`/`Esc`, anything else), the page's own enable has two.
+    /// (`y`, `n`/`N`/`Esc`, anything else), the page's own enable has two.
     pub fn ask_egress(&mut self, id: &str, retry: Option<String>) {
         use hypodj_setup::egress::{CHOICE_LATER, CHOICE_OFF, CHOICE_ON};
         let Ok(p) = hypodj_setup::egress::switchable(id) else { return };
@@ -2176,7 +2176,7 @@ impl TuiState {
         lines.push(String::new());
         lines.push(format!("y  {CHOICE_ON}"));
         if retry.is_some() {
-            lines.push(format!("n or Esc  {CHOICE_OFF}"));
+            lines.push(format!("n, N or Esc  {CHOICE_OFF}"));
             lines.push(format!("any other key  {CHOICE_LATER}"));
         } else {
             lines.push(format!("any other key  {CHOICE_OFF}"));

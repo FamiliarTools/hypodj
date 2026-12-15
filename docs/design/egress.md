@@ -35,7 +35,7 @@ source scan can (see "What the guard enforces" below), and the live proof
 | `stations` | third-party | `stations suggest [lane]` | `all.api.radio-browser.info` (Radio Browser community), `www.nts.live` (NTS Radio), `musicbrainz.org` (MetaBrainz Foundation), and a header-only probe of each candidate stream host | the lane tags (genre words), an artist name for the MusicBrainz lane lookup; your IP address | on | off | `djc egress enable stations`, panes as above | `stations suggest` ACKs with the refusal sentence; no connection |
 | `station-identity` | third-party | a raw stream starts playing and no `[[stream]]` entry names it fully | `www.nts.live` (NTS Radio) for NTS streams; the saved station's own homepage host for its favicon | which NTS channel or mixtape plays; your IP address | on | off | `djc egress enable station-identity`, panes as above | the station keeps its `[[stream]]` or saved name and no picture; no connection |
 | `server` | your-server | everything the music library does: browse, search, play, cover art, star, scrobble, saved stations, the offline store, `djc setup`'s connection test | your `[server] url` (you) | your username and a salted token, requests for your library | on | on, never gated | `djc setup` | not applicable |
-| `trash-door` | your-server | `remove` a song from your library, or `restore` one from its trash, and only when `[acquire.door]` sets both `ssh` and `key` | the host you set in `[acquire.door] ssh` (you), reached with `ssh -i <key> ... <ssh> music-trash-door` | the song's path in your library and the remove or restore request (one JSON line), over ssh with the key you configured | on when configured | on when configured, not gated; the row says `configured` or `not configured` (the daemon's view) | you write `[acquire.door]` | without `[acquire.door]`, `remove` answers that the door is not configured and nothing is moved or sent |
+| `trash-door` | your-server | `remove` a song from your library, or `restore` one from its trash, and only when `[acquire.door]` sets both `ssh` and `key` | the host you set in `[acquire.door] ssh` (you), reached with `ssh -i <key> ... <ssh> music-trash-door` | one JSON line with the remove or restore request, the song's path in your library, its id, title and artist, whether it is starred, who asked and when, and the date of its trash folder, over ssh with the key you configured | on when configured | on when configured, not gated; the row says `configured` or `not configured` (the daemon's view) | you write `[acquire.door]` | without `[acquire.door]`, `remove` answers that the door is not configured and nothing is moved or sent |
 | `streams` | user-directed | playing a radio stream URL you added or chose from a suggestion | that stream's host (the station) | an ordinary stream request; your IP address. If `yt-dlp` is installed, mpv may ask it to resolve a URL it cannot open, which contacts that same site | on | on, not gated | you add the station | not applicable |
 | `pasted-url` | user-directed | a URL you paste into a sentence ("play this radio https://...") | the host you pasted, the hosts it redirects to (at most 3 hops, global addresses only), and for BBC Sounds pages the BBC networks API | an ordinary page or stream request; your IP address | on | on, not gated | you paste it | not applicable |
 | `stream-logo` | user-directed | a `[[stream]]` entry with `logo = "https://..."` in your config | the host you wrote | an image request; your IP address | on | on, not gated | you write it | not applicable |
@@ -116,8 +116,11 @@ included. It finds:
 - every code reference to another network client crate (`ureq`, `hyper`,
   `hyper-util`, `isahc`, `surf`, `attohttpc`, `curl`, `tungstenite` and its
   async forms, `h2`, `h3`, `quinn`, `tonic`, `socket2`, the DNS resolvers,
-  `libp2p`, `lettre`, `ssh2`, `russh`, `hf-hub`, `opensubsonic`; one list in the
-  test);
+  `libp2p`, `lettre`, `ssh2`, `russh`, `hf-hub`, `opensubsonic`) or to a crate
+  that opens sockets itself as a server, database, message-queue or FTP client
+  (`tiny_http`, `rouille`, `axum`, `warp`, `actix-web`, `redis`, `postgres`,
+  `tokio-postgres`, `mysql`, `rumqttc`, `async-nats`, `suppaftp`); one list in
+  the test;
 - every socket and name lookup: `TcpStream::connect` and `connect_timeout`,
   `TcpListener::bind`, `UdpSocket`, `TcpSocket`, anything from `tokio::net`
   (also through imports), `lookup_host`, `to_socket_addrs`, and raw `libc`
