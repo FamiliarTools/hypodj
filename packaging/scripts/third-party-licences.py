@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+"""Familiar Tools packaging: Rust crate licences, and the paid-bundle check.
+
+    third-party-licences.py generate --bin <name> [--bin <name> ...]
+        [--target <triple>] [--manifest-path Cargo.toml]
+        [--exceptions <file>] [--cargo-arg <arg> ...] <out-file>
+
+    third-party-licences.py check [--exceptions <file>] <dir | .tar.gz | .tar>
+
+`generate` writes the licence notice for every third-party crate compiled into
+the named binaries: name, version, licence (SPDX, as the crate declares it),
+source, and the text of every licence file the published crate carries. The
+crate set is `cargo tree -e normal` for the packages that own those binaries,
+on that target, so build and dev dependencies are out and every crate a
+shipped binary links is in. The product's own workspace crates are left out
+(its own LICENSE covers them). Licence details and files come from
+`cargo metadata`, which points into the registry or vendor directory, so it
+runs offline (the Nix sandbox, a `cargo fetch`ed AUR build) once the sources
+are there. The output is sorted and carries no timestamp or local path, so two
+runs on the same lock give the same file. It exits 1, after writing the file,
+if any crate's licence is missing or not allowed by the rule below.
+
+`check` inspects what actually ships (a staged directory, a tarball, an
+unpacked package or a mounted disk image) and exits 1 if it contains:
+
+  - model weights by file type (.pb .onnx .h5 .tflite .gguf .safetensors
+    and the like), or any file named after the MTG Essentia models;
+  - Essentia or the AGPL local GPU inference daemon, by file name;
+  - a licence file (LICENSE*, COPYING*, NOTICE*) whose text is a
+    non-commercial (CC BY-NC*) or AGPL licence;
+  - no THIRD-PARTY-CRATES.txt, or one listing a crate whose licence is
+    missing or not allowed by the rule below.
+
+The licence rule (the same for both commands): a crate passes if its SPDX
+expression can be satisfied with permissive licences (MIT, Apache-2.0, BSD,
+ISC, Zlib and the others in ALLOWED) or MPL-2.0, whose copyleft is per file
+and is met by naming the unmodified crate source, which the notice does.
+OR takes any allowed branch, AND needs every branch, and `/` is read as OR
+(old Cargo syntax). Everything else fails: GPL, LGPL, AGPL, SSPL, BUSL, any
+non-commercial licence, an empty or unparsable licence. A crate outside the
+rule ships only if it is named, with its exact licence string and a reason,
+in the exceptions file (`name<TAB>licence<TAB>reason`, # comments), which is
+reviewed like code.
+
+Product-agnostic apart from FORBIDDEN_NAMES. Python 3.8+, standard library.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+NOTICE_NAME = "THIRD-PARTY-CRATES.txt"
+
+ALLOWED = {
+    "0BSD", "Apache-2.0", "BSD-1-Clause", "BSD-2-Clause", "BSD-3-Clause",
+    "BSL-1.0", "CC0-1.0", "CDLA-Permissive-2.0", "ISC", "MIT", "MIT-0",
+    "MPL-2.0", "NCSA", "Unicode-3.0", "Unicode-DFS-2016", "Unlicense",
+    "Zlib", "bzip2-1.0.6", "X11",
+}
+ALLOWED_EXCEPTIONS = {"LLVM-exception"}
+
+MODEL_EXTENSIONS = {
+    ".pb", ".pbtxt", ".onnx", ".h5", ".hdf5", ".keras", ".tflite", ".gguf",
+    ".ggml", ".safetensors", ".pt", ".pth", ".ckpt", ".mlmodel", ".mlmodelc",
+    ".mlpackage", ".npz",
+}
+# Lower-case substrings of a path component that must never ship: the MTG
+# Essentia models (CC BY-NC-SA 4.0) and their families, Essentia itself
+# (AGPL-3.0) and the local GPU inference daemon (AGPL-3.0, ADR 0003).
+FORBIDDEN_NAMES = (
+    "essentia", "discogs-effnet", "msd-musicnn", "musicnn", "mir-models",
+    "spirivia-gpud",
+)
+FORBIDDEN_EXACT = {"gpud"}
+LICENCE_FILE = re.compile(r"^(LICEN[CS]E|COPYING|NOTICE|UNLICENSE|COPYRIGHT)([-_. ].*)?$", re.I)
+FORBIDDEN_TEXT = (
+    ("GNU AFFERO GENERAL PUBLIC LICENSE", "AGPL licence text"),
+    ("Attribution-NonCommercial", "non-commercial (CC BY-NC) licence text"),
+    ("CC BY-NC", "non-commercial (CC BY-NC) licence text"),
+    ("CC-BY-NC", "non-commercial (CC BY-NC) licence text"),
+)
+
+
+# ---------------------------------------------------------------- licence rule
+
+def tokens(expr):
+    out = []
+    for t in re.findall(r"\(|\)|[^\s()]+", expr.replace("/", " OR ")):
+        out.append(t)
+    return out
+
+
+def allowed(expr):
+    """True, False, or None when the expression is empty or unparsable."""
+    toks = tokens(expr or "")
+    if not toks:
+        return None
+    pos = 0
+
+    def peek():
+        return toks[pos] if pos < len(toks) else None
+
+    def take():
+        nonlocal pos
+        pos += 1
+        return toks[pos - 1]
+
+    def primary():
+        t = take() if peek() is not None else None
+        if t is None or t in ("AND", "OR", "WITH", ")"):
+            raise ValueError
+        if t == "(":
+            v = disj()
+            if take() != ")":
+                raise ValueError
+            return v
+        lic = t.rstrip("+")
+        ok = lic in ALLOWED
+        if peek() == "WITH":
+            take()
+            exc = take() if peek() is not None else None
+            if exc is None or exc in ("AND", "OR", "(", ")"):
+                raise ValueError
+            ok = ok and exc in ALLOWED_EXCEPTIONS
+        return ok
+
+    def conj():
+        v = primary()
+        while peek() == "AND":
+            take()
+            v = primary() and v
+        return v
+
+    def disj():
+        v = conj()
+        while peek() == "OR":
+            take()
+            v = conj() or v
+        return v
+
+    try:
+        v = disj()
+        if pos != len(toks):
+            return None
+        return v
+    except (ValueError, IndexError):
+        return None
+
+
+def read_exceptions(path):
+    exc = {}
+    if not path:
+        return exc
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            line = line.rstrip("\n")
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) != 3 or not all(p.strip() for p in parts):
+                sys.exit(f"{path}:{n}: want name<TAB>licence<TAB>reason")
+            exc[(parts[0].strip(), parts[1].strip())] = parts[2].strip()
+    return exc
+
+
+def verdict(name, licence, exceptions):
+    """(ok, why) for one crate under the rule and the exception list."""
+    if not (licence or "").strip():
+        return False, "no licence declared"
+    if (name, licence) in exceptions:
+        return True, "exception: " + exceptions[(name, licence)]
+    v = allowed(licence)
+    if v is None:
+        return False, f"licence not understood: {licence}"
+    if not v:
+        return False, f"licence not allowed in a paid bundle: {licence}"
+    return True, ""
+
+
+# ---------------------------------------------------------------- generate
+
+def cargo(args, manifest):
+    return subprocess.run(["cargo"] + args + ["--manifest-path", manifest],
+                          check=True, capture_output=True, text=True).stdout
+
+
+def host_target():
+    out = subprocess.run(["rustc", "-vV"], check=True, capture_output=True, text=True).stdout
+    return re.search(r"^host: (\S+)", out, re.M).group(1)
+
+
+def licence_files(pkg):
+    root = os.path.dirname(pkg["manifest_path"])
+    names = set()
+    for n in os.listdir(root):
+        p = os.path.join(root, n)
+        if LICENCE_FILE.match(n) and os.path.isfile(p):
+            names.add(n)
+        elif re.match(r"^LICEN[CS]ES?$", n, re.I) and os.path.isdir(p):
+            for m in os.listdir(p):
+                if os.path.isfile(os.path.join(p, m)):
+                    names.add(os.path.join(n, m))
+    lf = pkg.get("license_file")
+    if lf:
+        p = os.path.normpath(os.path.join(root, lf))
+        if os.path.isfile(p):
+            names.add(os.path.relpath(p, root) if p.startswith(root + os.sep) else lf)
+    out = []
+    for n in sorted(names):
+        p = os.path.normpath(os.path.join(root, n))
+        with open(p, "rb") as f:
+            out.append((os.path.basename(n) if n.startswith("..") else n,
+                        f.read().decode("utf-8", "replace").replace("\r\n", "\n")))
+    return out
+
+
+def source_of(pkg):
+    src = pkg.get("source") or ""
+    if src.startswith("registry+") or src.startswith("sparse+"):
+        if "crates.io" in src:
+            return f"https://crates.io/crates/{pkg['name']}/{pkg['version']}"
+        return f"{src.split('+', 1)[1]} ({pkg['name']} {pkg['version']})"
+    if src.startswith("git+"):
+        return src[4:]
+    return pkg.get("repository") or "local path dependency"
+
+
+def generate(a):
+    manifest = os.path.abspath(a.manifest_path)
+    target = a.target or host_target()
+    meta = json.loads(cargo(["metadata", "--locked", "--format-version", "1",
+                             "--filter-platform", target], manifest))
+    members = set(meta["workspace_members"])
+    bin_owner = {}
+    for pkg in meta["packages"]:
+        if pkg["id"] not in members:
+            continue
+        for t in pkg["targets"]:
+            if "bin" in t["kind"]:
+                bin_owner[t["name"]] = pkg["name"]
+    missing = [b for b in a.bin if b not in bin_owner]
+    if missing:
+        sys.exit("no workspace package has these binaries: " + ", ".join(missing))
+    owners = sorted({bin_owner[b] for b in a.bin})
+    args = ["tree", "--locked", "-e", "normal", "--target", target,
+            "--prefix", "none", "-f", "{p}"]
+    for o in owners:
+        args += ["-p", o]
+    args += a.cargo_arg or []
+    linked = set()
+    for line in cargo(args, manifest).splitlines():
+        m = re.match(r"^(\S+) v(\S+)", line.strip())
+        if m:
+            linked.add((m.group(1), m.group(2)))
+    member_names = {p["name"] for p in meta["packages"] if p["id"] in members}
+    by_key = {}
+    for pkg in meta["packages"]:
+        if pkg["id"] not in members:
+            by_key.setdefault((pkg["name"], pkg["version"]), pkg)
+    crates = []
+    for key in sorted(linked):
+        if key[0] in member_names:
+            continue
+        pkg = by_key.get(key)
+        if pkg is None:
+            sys.exit(f"cargo tree lists {key[0]} {key[1]} but cargo metadata has no such package")
+        crates.append(pkg)
+
+    exceptions = read_exceptions(a.exceptions)
+    texts, text_ids, rows, bad = [], {}, [], []
+    entries = []
+    for pkg in crates:
+        lic = (pkg.get("license") or "").strip()
+        if not lic and pkg.get("license_file"):
+            lic = ""
+        ok, why = verdict(pkg["name"], lic, exceptions)
+        if not ok:
+            bad.append(f"{pkg['name']} {pkg['version']}: {why}")
+        files = licence_files(pkg)
+        refs = []
+        for fname, text in files:
+            h = hashlib.sha256(text.strip().encode()).hexdigest()
+            if h not in text_ids:
+                text_ids[h] = len(texts) + 1
+                texts.append(text.strip())
+            refs.append((fname, text_ids[h]))
+        rows.append((pkg["name"], pkg["version"], lic or "unknown"))
+        entries.append((pkg, lic, why, refs))
+
+    w1 = max([len(r[0]) for r in rows] + [5])
+    w2 = max([len(r[1]) for r in rows] + [7])
+    out = [
+        "Third-party Rust crates compiled into this package",
+        "",
+        "Binaries: " + ", ".join(sorted(a.bin)),
+        f"Target: {target}",
+        "",
+        f"These {len(crates)} crates are compiled into the binaries above. Each is",
+        "listed with the licence its Cargo.toml declares and the source it was",
+        "built from (unmodified), followed by the text of every licence file the",
+        "published crate carries. Identical texts are printed once, at the end,",
+        "and referred to by number. Where a crate offers a choice of licences",
+        "(OR), it is redistributed under any one of them that the rule in",
+        "packaging/README.md allows.",
+        "",
+        f"{'Crate':<{w1}}  {'Version':<{w2}}  Licence",
+        f"{'-' * w1}  {'-' * w2}  {'-' * 7}",
+    ]
+    out += [f"{n:<{w1}}  {v:<{w2}}  {l}" for n, v, l in rows]
+    out += ["", ""]
+    for pkg, lic, why, refs in entries:
+        out += [
+            "=" * 72,
+            f"Crate: {pkg['name']} {pkg['version']}",
+            f"Licence: {lic or 'unknown'}",
+            f"Source: {source_of(pkg)}",
+        ]
+        if pkg.get("repository"):
+            out.append(f"Repository: {pkg['repository']}")
+        if why.startswith("exception: "):
+            out.append("Note: " + why[len("exception: "):])
+        if refs:
+            out += [f"Licence file {f}: text {i}" for f, i in refs]
+        else:
+            out.append("Licence file: none in the published crate; the licence above is "
+                       "the one its Cargo.toml declares, and its standard text is "
+                       "reproduced under that name in another crate's entry.")
+        out.append("")
+    out += ["=" * 72, "Licence texts", ""]
+    for i, t in enumerate(texts, 1):
+        out += ["-" * 72, f"Text {i}", "-" * 72, "", t, ""]
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+    with open(a.out, "w", encoding="utf-8") as f:
+        f.write("\n".join(out))
+    print(f"wrote {a.out}: {len(crates)} crates, {len(texts)} distinct licence texts")
+    if bad:
+        sys.exit("crates outside the licence rule:\n  " + "\n  ".join(bad))
+
+
+# ---------------------------------------------------------------- check
+
+def parse_notice(text):
+    crates, cur = [], None
+    for line in text.splitlines():
+        if line.startswith("Crate: "):
+            parts = line[len("Crate: "):].split(" ")
+            cur = [parts[0], parts[1] if len(parts) > 1 else "?", None]
+            crates.append(cur)
+        elif line.startswith("Licence: ") and cur is not None and cur[2] is None:
+            cur[2] = line[len("Licence: "):].strip()
+    return [(n, v, "" if l in (None, "unknown") else l) for n, v, l in crates]
+
+
+def check_tree(root, exceptions):
+    problems, notices = [], []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        rel_dir = os.path.relpath(dirpath, root)
+        for d in list(dirnames):
+            low = d.lower()
+            if os.path.splitext(low)[1] in MODEL_EXTENSIONS:
+                problems.append(f"model bundle: {os.path.join(rel_dir, d)}")
+            if any(x in low for x in FORBIDDEN_NAMES) or low in FORBIDDEN_EXACT:
+                problems.append(f"forbidden component: {os.path.join(rel_dir, d)}")
+        for n in sorted(filenames):
+            p = os.path.join(dirpath, n)
+            rel = os.path.normpath(os.path.join(rel_dir, n))
+            low = n.lower()
+            if os.path.splitext(low)[1] in MODEL_EXTENSIONS:
+                problems.append(f"model weights: {rel}")
+            if any(x in low for x in FORBIDDEN_NAMES) or low in FORBIDDEN_EXACT:
+                problems.append(f"forbidden component: {rel}")
+            if n == NOTICE_NAME:
+                notices.append(p)
+            elif LICENCE_FILE.match(n) and os.path.isfile(p) and not os.path.islink(p):
+                with open(p, "rb") as f:
+                    text = f.read(4 << 20).decode("utf-8", "replace")
+                for needle, what in FORBIDDEN_TEXT:
+                    if needle.lower() in text.lower():
+                        problems.append(f"{what}: {rel}")
+                        break
+    if not notices:
+        problems.append(f"no {NOTICE_NAME} in the bundle")
+    for p in notices:
+        rel = os.path.relpath(p, root)
+        with open(p, encoding="utf-8", errors="replace") as f:
+            crates = parse_notice(f.read())
+        if not crates:
+            problems.append(f"{rel}: lists no crates")
+        for name, version, lic in crates:
+            ok, why = verdict(name, lic, exceptions)
+            if not ok:
+                problems.append(f"{rel}: {name} {version}: {why}")
+    return problems, notices
+
+
+def check(a):
+    exceptions = read_exceptions(a.exceptions)
+    target = a.artefact
+    with tempfile.TemporaryDirectory() as tmp:
+        if os.path.isdir(target):
+            root = target
+        elif tarfile.is_tarfile(target):
+            with tarfile.open(target) as t:
+                for m in t.getmembers():
+                    if m.isdev() or os.path.isabs(m.name) or ".." in m.name.split("/"):
+                        sys.exit(f"refusing unsafe member {m.name!r} in {target}")
+                    if (m.issym() or m.islnk()) and (os.path.isabs(m.linkname)
+                                                     or ".." in m.linkname.split("/")):
+                        # A link out of the tree is listed by name but not followed.
+                        m.linkname = ""
+                        m.type = tarfile.REGTYPE
+                        m.size = 0
+                    t.extract(m, tmp)
+            root = tmp
+        else:
+            sys.exit(f"not a directory or tar archive: {target}")
+        problems, notices = check_tree(root, exceptions)
+        for p in notices:
+            print(f"crate notice: {os.path.relpath(p, root)}")
+    if problems:
+        print(f"paid-bundle check FAILED for {target}:")
+        for p in problems:
+            print(f"  {p}")
+        sys.exit(1)
+    print(f"paid-bundle check passed for {target}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    g = sub.add_parser("generate")
+    g.add_argument("--bin", action="append", required=True)
+    g.add_argument("--target")
+    g.add_argument("--manifest-path", default="Cargo.toml")
+    g.add_argument("--exceptions")
+    g.add_argument("--cargo-arg", action="append")
+    g.add_argument("out")
+    c = sub.add_parser("check")
+    c.add_argument("--exceptions")
+    c.add_argument("artefact")
+    a = ap.parse_args()
+    generate(a) if a.cmd == "generate" else check(a)
+
+
+if __name__ == "__main__":
+    main()

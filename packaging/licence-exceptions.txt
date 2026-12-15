@@ -1,0 +1,6 @@
+# Crates that ship in a paid HypoDJ bundle although their licence is outside
+# the rule in packaging/scripts/third-party-licences.py. One per line:
+# name<TAB>exact licence string from Cargo.toml<TAB>reason. Reviewed like code.
+# The licence string must match exactly, so a relicensed release fails again.
+libmpv2	LGPL-2.1	Rust bindings to libmpv, compiled in. LGPL-2.1 section 6 is met because the complete source of HypoDJ and of this crate is public, so a user can change the crate and rebuild and relink the binaries.
+libmpv2-sys	LGPL-2.1	Raw FFI declarations for libmpv, compiled in. Same terms as libmpv2: the complete source of HypoDJ and of this crate is public, so a user can change it and rebuild and relink.

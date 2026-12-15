@@ -24,6 +24,11 @@ class Hypodj < Formula
       (fish_completion/"#{b}.fish").write Utils.safe_popen_read(bin/b, "--completions", "fish")
     end
     pkgshare.install "packaging/config.toml.example"
+    # The Rust crates compiled into those binaries, with their licence texts.
+    system "python3", "packaging/scripts/third-party-licences.py", "generate",
+           "--exceptions", "packaging/licence-exceptions.txt",
+           *bins.flat_map { |b| ["--bin", b] }, "THIRD-PARTY-CRATES.txt"
+    prefix.install "THIRD-PARTY-CRATES.txt"
   end
 
   def post_install

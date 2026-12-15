@@ -47,6 +47,11 @@ while IFS= read -r f; do
     case "$rp" in @executable_path/*|@loader_path/*) ;; *) install_name_tool -delete_rpath "$rp" "$f" ;; esac
   done
 done < <(find "$app" -type f)
+# The Rust crates compiled into djq, before signing seals Resources.
+python3 "$root/packaging/scripts/third-party-licences.py" generate \
+  --manifest-path "$root/Cargo.toml" \
+  --exceptions "$root/packaging/licence-exceptions.txt" \
+  --bin djq "$app/Contents/Resources/THIRD-PARTY-CRATES.txt" >&2
 codesign --force --deep --sign - "$app"
 
 bad=0

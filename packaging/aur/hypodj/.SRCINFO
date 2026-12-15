@@ -11,6 +11,7 @@ pkgbase = hypodj-git
 	makedepends = pkgconf
 	makedepends = cmake
 	makedepends = clang
+	makedepends = python
 	depends = mpv
 	depends = libgcc
 	depends = glibc

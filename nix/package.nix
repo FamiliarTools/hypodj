@@ -1,5 +1,7 @@
 { lib
+, stdenv
 , rustPlatform
+, python3
 , pkg-config
 , mpv-unwrapped
 , makeWrapper
@@ -34,7 +36,7 @@ rustPlatform.buildRustPackage {
 
   cargoLock.lockFile = ../Cargo.lock;
 
-  nativeBuildInputs = [ pkg-config makeWrapper ];
+  nativeBuildInputs = [ pkg-config makeWrapper python3 ];
   # mpv.pc (for libmpv2-sys at build) + libmpv.so (DT_NEEDED at runtime).
   buildInputs = [ mpv-unwrapped ];
 
@@ -87,6 +89,19 @@ rustPlatform.buildRustPackage {
     # The TF heads helper hypodj-mir runs under --tf-python (the module's
     # services.hypodj.features.models points --tf-script here).
     install -Dm444 tools/mir/mir_tf.py $out/share/hypodj/mir_tf.py
+
+    # The Rust crates compiled into these binaries, with their licence texts
+    # (offline, from the vendored sources), then the paid-bundle check on what
+    # this package installs: no model weights, no AGPL or non-commercial part.
+    python3 packaging/scripts/third-party-licences.py generate \
+      --target ${stdenv.hostPlatform.rust.rustcTarget} \
+      --exceptions packaging/licence-exceptions.txt \
+      "--cargo-arg=--features=hypodj-daemon/llm-gpud" \
+      --bin hypodj --bin hypodj-mir \
+      $out/share/doc/hypodj/THIRD-PARTY-CRATES.txt
+    install -Dm444 LICENSE.md $out/share/doc/hypodj/LICENSE.md
+    python3 packaging/scripts/third-party-licences.py check \
+      --exceptions packaging/licence-exceptions.txt $out
   '';
 
   meta = {
