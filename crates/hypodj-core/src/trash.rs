@@ -818,6 +818,9 @@ pub fn pick(items: Vec<Trashed>, sel: Option<&str>) -> Result<Trashed, TrashErro
 pub enum LibraryIntent {
     /// Remove the PLAYING song's file from the library.
     Remove,
+    /// Remove the file of exactly this song (`song/<id>` named in the sentence,
+    /// as a surface's row menu sends it). The id is the target, never a guess.
+    RemoveSong(String),
     /// Put the newest trashed file back.
     Restore,
     /// A remove-from-library sentence naming something other than the playing
@@ -856,6 +859,19 @@ pub fn parse_nl(raw: &str) -> Option<LibraryIntent> {
     let place = has("library") || has("trash") || has("disk") || has("collection") || words.first() == Some(&"trash");
     if !(verb && place) {
         return None;
+    }
+    // An exact `song/<id>` names its target; every other word must still be filler.
+    let named: Vec<&str> = raw.split_whitespace().filter_map(|t| t.strip_prefix("song/")).collect();
+    if let [id] = named.as_slice() {
+        let id_ok = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        let rest = raw.split_whitespace().filter(|t| !t.starts_with("song/")).collect::<Vec<_>>().join(" ").to_lowercase();
+        let rest_filler = rest
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .all(|w| is_filler(w) || matches!(w, "remove" | "delete" | "erase"));
+        if id_ok && rest_filler {
+            return Some(LibraryIntent::RemoveSong((*id).to_string()));
+        }
     }
     if words.iter().all(|w| is_filler(w) || matches!(*w, "remove" | "delete" | "erase")) {
         return Some(LibraryIntent::Remove);
@@ -1377,6 +1393,11 @@ pub(crate) mod tests {
         }
         // Another target is never guessed at.
         assert!(matches!(parse_nl("remove radiohead from the library"), Some(Refuse(_))));
+        // An exact song id is a target, not a guess.
+        assert_eq!(parse_nl("remove song/abc-12 from the library"), Some(RemoveSong("abc-12".into())));
+        assert!(matches!(parse_nl("remove song/abc radiohead from the library"), Some(Refuse(_))));
+        assert!(matches!(parse_nl("remove song/a song/b from the library"), Some(Refuse(_))));
+        assert_eq!(parse_nl("remove song/abc from the queue"), None);
         // The parser's sole input is the raw string.
         let f: fn(&str) -> Option<LibraryIntent> = parse_nl;
         assert!(f("trash this").is_some());
