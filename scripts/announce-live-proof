@@ -18,7 +18,7 @@
 # Then the same contract through djc, checked by exit code and JSON: announce
 # (0), cancel within the window (0), go in the same invocation (0), go on an id
 # from an earlier invocation (16) while the deadline still acts, too late (11),
-# unknown id (12), --wait until the deadline (0), stale on a changed queue (13),
+# unknown id (12), --wait until the deadline (0), stale when a pinned row leaves (13),
 # not understood (3) and a shorter --in (2). Last, the daemon is sent SIGTERM and
 # an announcement on a connection still open while it stops is refused ("the
 # daemon is stopping").
@@ -326,7 +326,7 @@ djc_run w5 --json nl pause --wait
 expect w5 0 state acted by deadline
 mpd1 play
 
-step "djc 6. stale: the queue changes during the countdown, --wait exits 13"
+step "djc 6. stale: a row the announcement pinned leaves the queue during the countdown, --wait exits 13"
 mpd1 'add "'"$(printf 'lsinfo albums/all\nclose\n' | python3 -I -c '
 import socket,sys
 s=socket.create_connection(("127.0.0.1",int(sys.argv[1])));s.sendall(sys.stdin.buffer.read())
@@ -341,10 +341,22 @@ set +e
 "$BIN/djc" --json nl remove duplicates --wait </dev/null >"$TMP/w6.json" 2>"$TMP/w6.err" &
 W6=$!
 sleep 1.5
-mpd1 "delete 0"
+# The last row is a second copy of the album just appended, so it is one of the
+# duplicates the announcement pinned.
+LAST=$(printf 'status\nclose\n' | python3 -I -c '
+import socket,sys
+s=socket.create_connection(("127.0.0.1",int(sys.argv[1])));s.sendall(sys.stdin.buffer.read())
+b=b""
+while True:
+    c=s.recv(65536)
+    if not c: break
+    b+=c
+for l in b.decode().splitlines():
+    if l.startswith("playlistlength: "): print(int(l.split(": ",1)[1])-1)' "$PORT")
+mpd1 "delete $LAST"
 wait "$W6"; echo $? >"$TMP/w6.code"
 set -e
-printf '$ djc --json nl remove duplicates --wait  (row 0 deleted during the countdown)\n  exit %s  %s\n' "$(cat "$TMP/w6.code")" "$(head -c 400 "$TMP/w6.json")" | tee -a "$OUT/proof-djc.txt"
+printf '$ djc --json nl remove duplicates --wait  (the last row, a pinned duplicate, deleted during the countdown)\n  exit %s  %s\n' "$(cat "$TMP/w6.code")" "$(head -c 400 "$TMP/w6.json")" | tee -a "$OUT/proof-djc.txt"
 expect w6 13 state stale error stale
 
 step "djc 7. not understood: exit 3; usage: exit 2"
