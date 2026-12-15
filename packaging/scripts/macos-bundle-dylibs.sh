@@ -9,6 +9,10 @@
 # paths breaks the linker's signature, and arm64 refuses to run unsigned code),
 # then fails if any binary still points outside the system or the bundle.
 # Product-agnostic: it knows nothing about HypoDJ.
+#
+# BUNDLE_SEARCH_DIRS (optional, colon separated) adds directories dylibbundler
+# searches besides Homebrew's lib dir: it finds an @rpath library through a
+# relative LC_RPATH (@loader_path) or a search dir, never an absolute LC_RPATH.
 set -euo pipefail
 stage=${1:?usage: macos-bundle-dylibs.sh <stage-dir>}
 command -v dylibbundler >/dev/null || { echo "dylibbundler missing (brew install dylibbundler)" >&2; exit 1; }
@@ -21,8 +25,13 @@ done
 
 mkdir -p "$stage/lib"
 brew_prefix=$(brew --prefix 2>/dev/null || echo /opt/homebrew)
+search=(-s "$brew_prefix/lib")
+IFS=: read -r -a extra <<< "${BUNDLE_SEARCH_DIRS:-}"
+for d in ${extra[@]+"${extra[@]}"}; do
+  [ -n "$d" ] && search+=(-s "$d")
+done
 dylibbundler -of -cd -b "${args[@]}" -d "$stage/lib" -p @executable_path/../lib/ \
-  -s "$brew_prefix/lib"
+  "${search[@]}"
 
 shopt -s nullglob
 # dylibbundler can add the same LC_RPATH more than once (one per bundled
