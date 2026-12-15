@@ -13,6 +13,12 @@
 #   6. a row-targeting announcement goes stale when the queue changes under it
 #   7. `idle announce` wakes another connection when an announcement is made
 #
+# Then the same contract through djc, checked by exit code and JSON: announce
+# (0), cancel within the window (0), go in the same invocation (0), go on an id
+# from an earlier invocation (16) while the deadline still acts, too late (11),
+# unknown id (12), --wait until the deadline (0), stale on a changed queue (13),
+# not understood (3) and a shorter --in (2).
+#
 # It runs inside a private network namespace with loopback only, under
 # scripts/test-navidrome.sh (a throwaway local server, synthetic library) and
 # scripts/private-keyring (private HOME, XDG dirs and D-Bus). The daemon runs with
@@ -236,5 +242,101 @@ set +e
 python3 -I "$TMP/client.py" "$PORT" | tee "$OUT/proof.txt"
 code=${PIPESTATUS[0]}
 set -e
+[ "$code" = 0 ] || { echo "daemon section failed"; exit "$code"; }
+
+# ── djc: the same contract through the agent CLI, by exit code and JSON ──────
+export HYPODJ_HOST=127.0.0.1 HYPODJ_PORT=$PORT HYPODJ_NL_TRANSLATOR=rules
+FAILS=0
+step() { printf '\n== %s\n' "$*" | tee -a "$OUT/proof-djc.txt"; }
+# djc_run <tag> <args...>: run djc with no stdin, record its exit and JSON.
+djc_run() {
+  local tag=$1; shift
+  set +e
+  "$BIN/djc" "$@" </dev/null >"$TMP/$tag.json" 2>"$TMP/$tag.err"
+  local c=$?
+  set -e
+  echo "$c" >"$TMP/$tag.code"
+  printf '$ djc %s\n  exit %s  %s\n' "$*" "$c" "$(head -c 400 "$TMP/$tag.json")" | tee -a "$OUT/proof-djc.txt"
+}
+jget() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); a=d["announcements"]; k=sys.argv[2]; print(d.get(k) if k in d else (a[0].get(k) if a else ""))' "$TMP/$1.json" "$2"; }
+expect() { # expect <tag> <exit> [<key> <value>]...
+  local tag=$1 want=$2; shift 2
+  local got; got=$(cat "$TMP/$tag.code")
+  if [ "$got" != "$want" ]; then echo "  FAIL: $tag exit $got, wanted $want" | tee -a "$OUT/proof-djc.txt"; FAILS=$((FAILS+1)); return; fi
+  while [ $# -ge 2 ]; do
+    local v; v=$(jget "$tag" "$1")
+    if [ "$v" != "$2" ]; then echo "  FAIL: $tag $1=$v, wanted $2" | tee -a "$OUT/proof-djc.txt"; FAILS=$((FAILS+1)); fi
+    shift 2
+  done
+  echo "  ok: $tag exit $want" | tee -a "$OUT/proof-djc.txt"
+}
+mpd1() { printf '%s\nclose\n' "$1" | python3 -I -c '
+import socket,sys
+s=socket.create_connection(("127.0.0.1",int(sys.argv[1])));s.sendall(sys.stdin.buffer.read());s.recv(65536);s.close()' "$PORT"; }
+
+step "djc 1. announce returns at once, exit 0"
+djc_run a1 --json nl pause
+expect a1 0 state announced kind playback schema hypodj.announce.v1
+ID1=$(jget a1 id)
+
+step "djc 2. cancel within the window, exit 0, never acts"
+djc_run c2 --json cancel "$ID1"
+expect c2 0 state cancelled by cancel
+sleep 6
+djc_run s2 --json status "$ID1"
+expect s2 0 state cancelled
+
+step "djc 3. go in the same invocation, exit 0, acted"
+djc_run g3 --json nl pause --go
+expect g3 0 state acted by go
+mpd1 play
+
+step "djc 4. go on an id from an earlier invocation: refused, exit 16; the deadline still acts"
+djc_run a4 --json nl pause
+ID4=$(jget a4 id)
+djc_run g4 --json go "$ID4"
+expect g4 16 error go-refused
+djc_run w4 --json status "$ID4" --wait
+expect w4 0 state acted by deadline
+djc_run t4 --json cancel "$ID4"
+expect t4 11 error too-late
+djc_run u4 --json cancel nl-00000000dead
+expect u4 12 error unknown-id
+mpd1 play
+
+step "djc 5. --wait blocks until the deadline fires, exit 0"
+djc_run w5 --json nl pause --wait
+expect w5 0 state acted by deadline
+mpd1 play
+
+step "djc 6. stale: the queue changes during the countdown, --wait exits 13"
+mpd1 'add "'"$(printf 'lsinfo albums/all\nclose\n' | python3 -I -c '
+import socket,sys
+s=socket.create_connection(("127.0.0.1",int(sys.argv[1])));s.sendall(sys.stdin.buffer.read())
+b=b""
+while True:
+    c=s.recv(65536)
+    if not c: break
+    b+=c
+for l in b.decode().splitlines():
+    if l.startswith("directory: album/"): print(l.split(": ",1)[1]); break' "$PORT")"'"'
+set +e
+"$BIN/djc" --json nl remove duplicates --wait </dev/null >"$TMP/w6.json" 2>"$TMP/w6.err" &
+W6=$!
+sleep 1.5
+mpd1 "delete 0"
+wait "$W6"; echo $? >"$TMP/w6.code"
+set -e
+printf '$ djc --json nl remove duplicates --wait  (row 0 deleted during the countdown)\n  exit %s  %s\n' "$(cat "$TMP/w6.code")" "$(head -c 400 "$TMP/w6.json")" | tee -a "$OUT/proof-djc.txt"
+expect w6 13 state stale error stale
+
+step "djc 7. not understood: exit 3; usage: exit 2"
+djc_run r7 --json "conjure the dream of a lighthouse keeper"
+expect r7 3 error refused
+djc_run i7 --json nl pause --in 1
+expect i7 2 error usage
+
+echo
+if [ "$FAILS" != 0 ]; then echo "djc FAILED: $FAILS" | tee -a "$OUT/proof-djc.txt"; exit 1; fi
+echo "djc: ALL CHECKS PASSED" | tee -a "$OUT/proof-djc.txt"
 echo "daemon log: $OUT/daemon.log"
-exit "$code"
