@@ -74,8 +74,23 @@ enable = false
 [store]
 enable = false
 EOF
-RUST_LOG=warn "$BIN/hypodj" "$TMP/daemon.toml" >"$OUT/daemon.log" 2>&1 &
-PIDS+=($!)
+# This proof's OWN throwaway daemon (never the user's): its pid is kept so the
+# down run stops exactly this process and nothing else.
+DPID=
+start_daemon() {
+  RUST_LOG=warn "$BIN/hypodj" "$TMP/daemon.toml" >>"$OUT/daemon.log" 2>&1 &
+  DPID=$!
+  PIDS+=("$DPID")
+}
+stop_daemon() {
+  [ -n "$DPID" ] || return 0
+  kill -TERM "$DPID" 2>/dev/null || true
+  for _ in $(seq 1 60); do kill -0 "$DPID" 2>/dev/null || break; sleep 0.25; done
+  kill -KILL "$DPID" 2>/dev/null || true
+  wait "$DPID" 2>/dev/null || true
+  DPID=
+}
+start_daemon
 # Never start an X server over the shared /tmp (see the header).
 if [ ! -e /tmp/.hypodj-shots-private-tmp ] || [ "$(findmnt -n -o SOURCE /tmp)" != hypodj-shots-tmp ]; then
   echo "refusing: /tmp is not this run's private tmpfs" >&2
@@ -146,7 +161,7 @@ shot() {
   if [ "$app" = djg ]; then
     extra+=(GDK_BACKEND=x11 GSK_RENDERER=cairo NO_AT_BRIDGE=1 GTK_A11Y=none "DJG_SETTLE=$settle")
   else
-    extra+=(QT_QPA_PLATFORM=xcb QT_QUICK_BACKEND=software QT_ACCESSIBILITY=0 "DJQ_SETTLE=$settle")
+    extra+=(QT_QPA_PLATFORM=xcb QT_QUICK_BACKEND=software QT_ACCESSIBILITY=0 QT_FORCE_STDERR_LOGGING=1 "DJQ_SETTLE=$settle")
     [ -z "${QML_IMPORT_PATH:-}" ] || extra+=("QML_IMPORT_PATH=$QML_IMPORT_PATH")
     [ -z "${QT_PLUGIN_PATH:-}" ] || extra+=("QT_PLUGIN_PATH=$QT_PLUGIN_PATH")
   fi
@@ -171,11 +186,63 @@ expect() { # expect <got> <want-prefix>
   if [[ "$1" == "$2"* ]]; then echo "  ok: $2" | tee -a "$OUT/shots.txt"; else echo "  FAIL: wanted $2, got $1" | tee -a "$OUT/shots.txt"; FAILS=$((FAILS+1)); fi
 }
 
+# down <app>: the app asks "clear"; once the daemon holds it live, this proof's
+# own daemon is stopped mid-countdown. When the app captures, its row must be
+# gone (no Cancel or Go now that could no longer act): the app logs the row
+# count at capture time (`<app>-rows: N live: M`).
+down() {
+  local app=$1 up
+  up=$(echo "$app" | tr a-z A-Z)
+  seed
+  ids >"$TMP/before"
+  local extra=()
+  if [ "$app" = djg ]; then
+    extra+=(GDK_BACKEND=x11 GSK_RENDERER=cairo NO_AT_BRIDGE=1 GTK_A11Y=none DJG_SETTLE=12)
+  else
+    extra+=(QT_QPA_PLATFORM=xcb QT_QUICK_BACKEND=software QT_ACCESSIBILITY=0 QT_FORCE_STDERR_LOGGING=1 DJQ_SETTLE=12)
+    [ -z "${QML_IMPORT_PATH:-}" ] || extra+=("QML_IMPORT_PATH=$QML_IMPORT_PATH")
+    [ -z "${QT_PLUGIN_PATH:-}" ] || extra+=("QT_PLUGIN_PATH=$QT_PLUGIN_PATH")
+  fi
+  env -i PATH="$PATH" HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" DISPLAY="$DISP" LANG=C.UTF-8 \
+    XDG_DATA_DIRS="${XDG_DATA_DIRS:-}" FONTCONFIG_FILE="$TMP/fonts.conf" \
+    HYPODJ_HOST=127.0.0.1 HYPODJ_PORT=$PORT HYPODJ_NL_TRANSLATOR=rules \
+    "${up}_SCREENSHOT=$OUT/$app-down.png" "${up}_PAGE=playing" "${up}_ASK=clear" "${extra[@]}" \
+    dbus-run-session -- "$BIN/$app" >"$OUT/$app-down.log" 2>&1 &
+  local apid=$! live=
+  for _ in $(seq 1 60); do
+    live=$(comm -13 "$TMP/before" <(ids) | head -1)
+    [ -n "$live" ] && break
+    sleep 0.1
+  done
+  if [ -z "$live" ]; then
+    echo "  FAIL: $app announced nothing before the stop" | tee -a "$OUT/shots.txt"; FAILS=$((FAILS+1))
+  fi
+  # Lengthen it so it is surely still counting down when the daemon stops, let
+  # the row draw, then stop this proof's daemon.
+  [ -z "$live" ] || mpd "nl later $live 60" >/dev/null
+  sleep 2
+  local st
+  st=$(mpd "nl status $live" | awk -F': ' '/^nl_state/{print $2}')
+  stop_daemon
+  wait "$apid" 2>/dev/null || true
+  local rows
+  rows=$(grep -a -o "${app}-rows: [0-9]* live: [0-9]*" "$OUT/$app-down.log" | tail -1 || true)
+  printf '%s down       %s was %s when the daemon stopped -> at capture: %s %s\n' "$app" "${live:-none}" "${st:-?}" "${rows:-no row count}" \
+    "$([ -s "$OUT/$app-down.png" ] && echo "png ok" || echo "NO PNG")" | tee -a "$OUT/shots.txt"
+  if [ "$st" = announced ] && [ "$rows" = "${app}-rows: 0 live: 0" ]; then
+    echo "  ok: the row was live, the daemon stopped, the row is gone" | tee -a "$OUT/shots.txt"
+  else
+    echo "  FAIL: $app down (was ${st:-?}, ${rows:-no row count})" | tee -a "$OUT/shots.txt"; FAILS=$((FAILS+1))
+  fi
+  start_daemon
+}
+
 for app in djg djq; do
   # The live row mid-countdown, then the deadline acts (the shot lands at 2 s).
   expect "$(shot "$app" announced - 2 | tail -1)" "acted deadline"
   expect "$(shot "$app" cancelled cancel 4 | tail -1)" "cancelled cancel"
   expect "$(shot "$app" go go 4 | tail -1)" "acted go"
+  down "$app"
 done
 
 echo

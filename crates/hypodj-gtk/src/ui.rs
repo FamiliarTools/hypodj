@@ -758,6 +758,10 @@ impl App {
             }
             Msg::Down(why) => {
                 eprintln!("djg: down - {why}");
+                // The row's Cancel and Go now cannot reach a daemon that is gone:
+                // clear it (the worker refills it from `nl status` on reconnect).
+                self.strip.borrow_mut().fold(&Msg::Down(why.clone()), std::time::Instant::now());
+                self.draw_announcements();
                 self.banner.set_title(&glib::markup_escape_text(&why));
                 self.banner.set_revealed(true);
                 self.server.set_text("Not connected");
@@ -1157,6 +1161,9 @@ fn screenshot_hook(ui: &Rc<App>) {
     }
     let ui = ui.clone();
     glib::timeout_add_seconds_local_once(settle, move || {
+        // The proof reads this: how many announcement rows were on screen.
+        let rows = ui.strip.borrow().rows(std::time::Instant::now());
+        eprintln!("djg-rows: {} live: {}", rows.len(), rows.iter().filter(|r| r.live).count());
         let win = ui.window.clone();
         let (w, h) = (win.width(), win.height());
         let paintable = gtk::WidgetPaintable::new(Some(&win));

@@ -1001,9 +1001,11 @@ ApplicationWindow {
         id: answerLater
         interval: (Number(backend.env("DJQ_ANSWER_AT")) || 2) * 1000
         onTriggered: {
+            const answer = backend.env("DJQ_ANSWER")
+            if (answer !== "go" && answer !== "cancel") { console.error("djq: DJQ_ANSWER: \"" + answer + "\" is not cancel or go"); return }
             const live = win.announcev.filter(r => r.newest)
             if (live.length === 0) { console.error("djq: DJQ_ANSWER: nothing announced to answer"); return }
-            if (backend.env("DJQ_ANSWER") === "go") backend.announceGo(live[0].id)
+            if (answer === "go") backend.announceGo(live[0].id)
             else backend.announceCancel(live[0].id)
         }
     }
@@ -1025,6 +1027,8 @@ ApplicationWindow {
         id: shoot
         interval: proof.settle * 1000
         onTriggered: {
+            // The proof reads this: how many announcement rows were on screen.
+            console.error("djq-rows: " + win.announcev.length + " live: " + win.announcev.filter(r => r.live).length)
             if (!backend.screenshot(proof.path)) console.error("djq: screenshot failed")
             Qt.quit()
         }

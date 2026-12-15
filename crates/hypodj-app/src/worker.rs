@@ -199,11 +199,14 @@ fn command_thread(host: &str, port: u16, kind: &str, rx: Receiver<Req>, out: asy
             _ => {}
         }
         if conn.is_none() {
-            match MpdConn::connect(host, port) {
-                Ok(mut c) => {
-                    // An older daemon ACKs the verb, which changes nothing.
-                    let _ = c.command(&announce::declare_line(kind));
+            match open(host, port, kind) {
+                Ok((c, refill)) => {
                     conn = Some(c);
+                    if let Some(m) = refill {
+                        if out.send_blocking(m).is_err() {
+                            return;
+                        }
+                    }
                 }
                 Err(e) => {
                     let _ = out.send_blocking(Msg::Down(format!("cannot reach the player at {host}:{port} - {e}")));
@@ -227,6 +230,18 @@ fn command_thread(host: &str, port: u16, kind: &str, rx: Receiver<Req>, out: asy
             }
         }
     }
+}
+
+/// Open the command socket: declare the listening surface, then read where every
+/// announcement stands. On a REconnect this refills the row the app cleared when
+/// the connection dropped (`Msg::Down`), as dj-gui refills its board.
+fn open(host: &str, port: u16, kind: &str) -> Result<(MpdConn, Option<Msg>), MpdError> {
+    let mut c = MpdConn::connect(host, port)?;
+    // An older daemon ACKs the verb, which changes nothing.
+    let _ = c.command(&announce::declare_line(kind));
+    // An older daemon with no desk ACKs `nl status`: nothing to show.
+    let refill = c.command("nl status").ok().map(|p| Msg::AnnounceSync(announce::from_pairs(&p)));
+    Ok((c, refill))
 }
 
 fn snapshot(c: &mut MpdConn, msgs: &mut Vec<Msg>) -> Result<(), MpdError> {
@@ -449,6 +464,18 @@ mod tests {
             }
         });
         Some((port, log))
+    }
+
+    /// Opening (and so REopening) the command socket declares the listening surface
+    /// and refills the announcement row from `nl status`.
+    #[test]
+    fn opening_declares_and_refills_the_row() {
+        let Some((port, log)) = fake_mpd() else { return };
+        let (mut c, refill) = open("127.0.0.1", port, "djq").expect("open");
+        c.command("ping").expect("ping");
+        assert!(matches!(refill, Some(Msg::AnnounceSync(_))), "the row is refilled");
+        let log = log.lock().unwrap().clone();
+        assert_eq!(&log[..2], &["hypodj_client djq".to_string(), "nl status".to_string()], "{log:?}");
     }
 
     /// PlayUri must start the row the daemon says it added (`playid <Id>`), never a

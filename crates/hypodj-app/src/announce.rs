@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use hypodj_client::announce::{Announcement, Board};
 
+use crate::worker::Msg;
+
 /// How often the row re-reads `nl status` while something counts down. The idle
 /// `announce` wake is the fast path; this catches a settle the wake missed.
 pub const POLL: Duration = Duration::from_secs(1);
@@ -43,6 +45,24 @@ impl Strip {
         } else {
             self.board.absorb(recs, now, own);
         }
+    }
+
+    /// Fold one worker message into the row; true when the row should be redrawn.
+    /// Both apps call this, so they cannot disagree on what a message does to the
+    /// row: records are absorbed, and a dropped connection CLEARS it (its Cancel
+    /// and Go now could no longer reach the daemon). The worker refills it from
+    /// `nl status` when it reconnects, as dj-gui's board does.
+    pub fn fold(&mut self, msg: &Msg, now: Instant) -> bool {
+        match msg {
+            Msg::Announced { recs, own } => self.absorb(recs.clone(), *own, false, now),
+            Msg::AnnounceSync(recs) => self.absorb(recs.clone(), false, true, now),
+            Msg::Down(_) => {
+                self.clear();
+                self.polled = None;
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Per UI tick: let settled lines go after their linger, and say whether it is
@@ -102,6 +122,22 @@ mod tests {
             in_secs: 5,
             ..Default::default()
         }
+    }
+
+    /// A dropped connection clears the row (no Cancel or Go now that cannot act),
+    /// and the refill on reconnect brings back what still counts down.
+    #[test]
+    fn a_dropped_connection_clears_the_row_and_the_refill_restores_it() {
+        let t0 = Instant::now();
+        let mut s = Strip::default();
+        assert!(s.fold(&Msg::Announced { recs: vec![rec("nl-a1", "announced")], own: true }, t0));
+        assert_eq!(s.newest_live().as_deref(), Some("nl-a1"));
+        assert!(s.fold(&Msg::Down("lost the player".into()), t0));
+        assert!(s.is_empty() && s.newest_live().is_none() && s.rows(t0).is_empty());
+        assert!(!s.tick(t0), "nothing left to poll for");
+        assert!(!s.fold(&Msg::Say("hello".into()), t0), "other messages leave the row");
+        assert!(s.fold(&Msg::AnnounceSync(vec![rec("nl-a1", "announced")]), t0));
+        assert_eq!(s.newest_live().as_deref(), Some("nl-a1"), "the refill brings it back");
     }
 
     #[test]

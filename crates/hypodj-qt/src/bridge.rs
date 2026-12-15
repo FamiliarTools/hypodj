@@ -722,6 +722,10 @@ impl qobject::Backend {
             }
             Msg::Down(why) => {
                 eprintln!("djq: down - {why}");
+                // The row's Cancel and Go now cannot reach a daemon that is gone:
+                // clear it (the worker refills it from `nl status` on reconnect).
+                self.as_mut().rust_mut().strip.fold(&Msg::Down(why.clone()), std::time::Instant::now());
+                self.as_mut().publish_announcements();
                 let v = json!({
                     "title": "Nothing playing", "artist": "", "album": "", "held": "",
                     "playing": false, "verb": "play", "volume": -1, "upNext": [],
