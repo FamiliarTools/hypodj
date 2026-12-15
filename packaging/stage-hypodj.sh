@@ -8,6 +8,8 @@
 #   lib/       bundled dylibs (macOS only, added by macos-bundle-dylibs.sh)
 #   share/     completions, unit/agent files, icon, example config
 #   LICENSE.md README.md
+#   THIRD-PARTY-NOTICES.txt  bundled dylibs and their licences (macOS only,
+#              added by macos-third-party-notices.py)
 set -euo pipefail
 target=${1:?target}; rel=${2:?cargo release dir}; out=${3:?out dir}
 root=$(cd "$(dirname "$0")/.." && pwd)
