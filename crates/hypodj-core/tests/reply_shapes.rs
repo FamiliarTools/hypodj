@@ -7,7 +7,7 @@
 
 use hypodj_client::spoken::{reply_shapes, Act, State};
 use hypodj_core::handler::{
-    effect_set_volume, PlanOutcome, ACK_NL_GO_REFUSED, ACK_NL_INVALID, ACK_NL_NO_ANNOUNCEMENT, ACK_NL_STALE, ACK_NO_PLAN,
+    effect_set_volume, PlanOutcome, ACK_NL_GO_REFUSED, ACK_NL_INVALID, ACK_NL_NO_ANNOUNCEMENT, ACK_NL_STALE, ACK_NL_STOPPING, ACK_NO_PLAN,
     ACK_TRANSLATOR_TASK, ACK_WAKE_DURATION, ACK_WAKE_TIME, EFFECT_FADING, EFFECT_NOTHING,
     EFFECT_PAUSED, EFFECT_STOPPED, EFFECT_WAKING, PAIR_JDID, PAIR_NL_ANSWER, PAIR_OFFLINE_ALBUM, PAIR_OFFLINE_ALBUM_URI, PAIR_PLAN_ID,
     PAIR_RESULT, PAIR_SLEEP, PAIR_SLEEP_REMAINING, PAIR_WAKE, PAIR_WAKE_REMAINING,
@@ -144,6 +144,7 @@ fn the_catalog_speaks_the_handlers_sentences() {
     let acks = [
         ACK_NL_NO_ANNOUNCEMENT.to_string(),
         ACK_NL_GO_REFUSED.to_string(),
+        ACK_NL_STOPPING.to_string(),
         format!("{ACK_NL_STALE}: {}", PlanError::PastDeadline),
         format!("{ACK_NL_INVALID}: {}", PlanError::Unresolvable),
         ACK_TRANSLATOR_TASK.to_string(),

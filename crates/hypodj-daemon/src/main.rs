@@ -842,6 +842,9 @@ async fn graceful_shutdown(handler: Arc<HypodjHandler>, resume_enabled: bool, bu
         _ = tokio::time::sleep(budget) => {}
         _ = second => tracing::info!("second shutdown signal; exiting immediately"),
     }
+    // The listener served through the checkpoint and the fade; the desk was closed
+    // at the start, so this finds nothing, but it is the last word before exit.
+    handler.announce_shutdown();
     std::process::exit(0);
 }
 

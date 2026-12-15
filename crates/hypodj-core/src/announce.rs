@@ -309,6 +309,9 @@ struct Live<P> {
 struct Inner<P> {
     live: HashMap<String, Live<P>>,
     done: HashMap<String, Record>,
+    /// Set when the daemon begins to stop: nothing new is put on the desk and
+    /// nothing is claimed after it.
+    closed: bool,
 }
 
 /// The desk: every live and recently settled announcement.
@@ -321,7 +324,7 @@ pub struct Desk<P> {
 impl<P> Default for Desk<P> {
     fn default() -> Self {
         Self {
-            inner: Mutex::new(Inner { live: HashMap::new(), done: HashMap::new() }),
+            inner: Mutex::new(Inner { live: HashMap::new(), done: HashMap::new(), closed: false }),
             changed: tokio::sync::Notify::new(),
         }
     }
@@ -339,16 +342,39 @@ impl<P> Desk<P> {
         self.changed.notify_waiters();
     }
 
-    /// Put a new announcement on the desk with its armed deadline timer.
-    pub fn insert(&self, rec: Record, payload: P, timer: Option<(TimerId, TimerGuard)>) {
-        self.lock().live.insert(rec.id.clone(), Live { rec, payload, timer });
+    /// Put a new announcement on the desk with its armed deadline timer. `false`
+    /// (and nothing kept, the timer disarmed) once the desk is closed.
+    pub fn insert(&self, rec: Record, payload: P, timer: Option<(TimerId, TimerGuard)>) -> bool {
+        let mut g = self.lock();
+        if g.closed {
+            return false;
+        }
+        g.live.insert(rec.id.clone(), Live { rec, payload, timer });
+        drop(g);
         self.wake();
+        true
+    }
+
+    /// The daemon is stopping: refuse every new announcement and every claim from
+    /// now on, and cancel what is live, by the daemon, with `reason`. Idempotent:
+    /// a second call cancels anything that slipped in (nothing can, once closed).
+    pub fn close(&self, reason: &str) -> Vec<Record> {
+        self.lock().closed = true;
+        self.cancel_all(By::Daemon, Some(reason.to_string()))
+    }
+
+    /// Closed by [`Desk::close`].
+    pub fn is_closed(&self) -> bool {
+        self.lock().closed
     }
 
     /// The deadline fired for `tid`: claim it if it is still live AND still on
     /// that timer (a lengthened announcement fires on its new timer only).
     pub fn claim_fired(&self, tid: TimerId) -> Option<(Record, P)> {
         let mut g = self.lock();
+        if g.closed {
+            return None;
+        }
         let id = g.live.iter().find(|(_, l)| l.timer.as_ref().is_some_and(|(t, _)| *t == tid))?.0.clone();
         let out = Self::claim_locked(&mut g, &id, By::Deadline);
         drop(g);
@@ -368,6 +394,12 @@ impl<P> Desk<P> {
     /// `go`: claim now, if `caller` announced it or is a listening surface.
     pub fn claim_go(&self, id: &str, caller: Caller) -> Claim<P> {
         let mut g = self.lock();
+        if g.closed {
+            return match g.done.get(id) {
+                Some(r) => Claim::Settled(r.clone()),
+                None => Claim::Unknown,
+            };
+        }
         match g.live.get(id) {
             Some(l) if l.rec.owner != caller.owner && !caller.kind.is_listening_surface() => {
                 return Claim::NotYours(l.rec.clone());
@@ -610,6 +642,20 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(|r| r.state == State::Cancelled && r.by == Some(By::Daemon) && r.reason.is_some()));
         assert_eq!(d.live_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_desk_takes_nothing_new_and_claims_nothing() {
+        let d: Desk<u8> = Desk::default();
+        d.insert(rec("nl-c1", 1), 1, None);
+        let gone = d.close("the daemon is stopping");
+        assert_eq!(gone.len(), 1);
+        assert_eq!((gone[0].state, gone[0].by), (State::Cancelled, Some(By::Daemon)));
+        assert!(d.is_closed());
+        assert!(!d.insert(rec("nl-c2", 1), 2, None), "nothing new once closed");
+        assert!(d.get("nl-c2").is_none());
+        assert!(matches!(d.claim_go("nl-c1", caller(1, ClientKind::Djc)), Claim::Settled(r) if r.state == State::Cancelled));
+        assert!(d.close("again").is_empty(), "idempotent");
     }
 
     /// The deadline and a cancel race on many threads: exactly one terminal state

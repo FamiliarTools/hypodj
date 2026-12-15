@@ -2527,6 +2527,9 @@ pub const ACK_NL_NO_ANNOUNCEMENT: &str = "no such announcement";
 pub const ACK_NL_GO_REFUSED: &str = "go refused: only the connection that announced it or a listening surface (dj-gui, djg, djq) may cut its countdown short; it continues";
 /// A `later` that would not move the deadline later.
 pub const ACK_NL_LATER: &str = "later can only lengthen";
+/// Any new announcement once the daemon has begun to stop: nothing new is
+/// accepted, and nothing acts after a restart.
+pub const ACK_NL_STOPPING: &str = "the daemon is stopping; nothing new is announced";
 pub const ACK_NL_STALE: &str = "plan no longer valid";
 pub const ACK_NL_INVALID: &str = "plan invalid";
 pub const ACK_TRANSLATOR_TASK: &str = "translator task failed";
@@ -7807,6 +7810,11 @@ impl HypodjHandler {
     /// announcement desk; it acts at the deadline (re-validating against the
     /// CURRENT snapshot), or earlier on an allowed `nl go`, or never on a cancel.
     async fn nl_translate(&self, req: String, owner: u64) -> MpdResponse {
+        // Stopping: refuse before any resolve or translate runs (the desk refuses
+        // again under its lock, for one that races this check).
+        if self.announce.is_closed() {
+            return ack(ACK_ERROR_UNKNOWN, "nl", ACK_NL_STOPPING);
+        }
         // Remove-from-library / restore sentences are held human verbs, read from
         // the RAW request before any translator or model sees it.
         if let Some(intent) = crate::trash::parse_nl(&req) {
@@ -8022,7 +8030,11 @@ impl HypodjHandler {
         let rec = crate::announce::Record::new(self.mint_nl_token(), kind, say, will, origin, via, owner, countdown);
         let armed = timers.arm(rec.deadline);
         let reply = rec.pairs(MpdResponse::pairs(), Instant::now()).build();
-        self.announce.insert(rec, payload, Some(armed));
+        // Refused under the desk's own lock once shutdown began (the timer guard is
+        // dropped with it, so nothing fires).
+        if !self.announce.insert(rec, payload, Some(armed)) {
+            return ack(ACK_ERROR_UNKNOWN, "nl", ACK_NL_STOPPING);
+        }
         reply
     }
 
@@ -8190,6 +8202,9 @@ impl HypodjHandler {
     /// `plan announce <dsl>`: a client-translated or agent plan, announced like an
     /// `nl` one. Clamped and dry-run validated now; re-validated when it acts.
     fn plan_announce(&self, raw: RawPlan, asked: Option<(String, String)>, owner: u64) -> MpdResponse {
+        if self.announce.is_closed() {
+            return ack(ACK_ERROR_UNKNOWN, "plan", ACK_NL_STOPPING);
+        }
         let bounds = self.plan_bounds();
         let clamped = clamp_raw(&raw, &bounds);
         if let Err(e) = validate(&clamped, &self.queue_snapshot(), Instant::now(), crate::clock::civil_now(), &bounds) {
@@ -8202,13 +8217,13 @@ impl HypodjHandler {
         self.announce_plans(vec![clamped], ask, step.clone(), vec![step], origin, via, owner)
     }
 
-    /// The daemon is stopping: every live announcement is cancelled, by the daemon,
-    /// and the feed says so before the socket closes. Nothing acts after a restart.
+    /// The daemon is stopping: the desk closes (no new announcement is accepted
+    /// and nothing is claimed from here on), every live announcement is
+    /// cancelled, by the daemon, and the feed says so before the socket closes.
+    /// Nothing acts after a restart. Idempotent: the daemon calls it again just
+    /// before it exits.
     pub fn announce_shutdown(&self) {
-        let gone = self.announce.cancel_all(
-            crate::announce::By::Daemon,
-            Some("the daemon stopped before acting".into()),
-        );
+        let gone = self.announce.close("the daemon stopped before acting");
         if !gone.is_empty() {
             tracing::info!(n = gone.len(), "announcements cancelled at shutdown");
         }
@@ -27200,6 +27215,16 @@ mod tests {
         let resp = h.handle(nl_status(&id)).await;
         assert_eq!((pair(&resp, "nl_state"), pair(&resp, "nl_by")), (Some("cancelled"), Some("daemon")));
         assert_eq!(pair(&resp, "nl_reason"), Some("the daemon stopped before acting"));
+        // Once stopping, nothing new is announced, by words or by plan, and the reply
+        // says why in its own words.
+        let resp = h.handle(nl_translate("stop", 1)).await;
+        let MpdResponse::Ack { message, .. } = resp else { panic!("{resp:?}") };
+        assert_eq!(message, ACK_NL_STOPPING);
+        let resp = h.handle(crate::mpd::parse("plan announce trigger immediate action pause origin t")).await;
+        let MpdResponse::Ack { message, .. } = resp else { panic!("{resp:?}") };
+        assert_eq!(message, ACK_NL_STOPPING);
+        assert!(h.announce.list().iter().all(|r| r.state != crate::announce::State::Announced));
+        h.announce_shutdown();
     }
 
     /// `plan announce` (dj-mcp writes, client-side translators) puts a DSL plan on

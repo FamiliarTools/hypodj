@@ -636,6 +636,11 @@ pub fn reply_shapes() -> Vec<ReplyShape> {
             "that announcement is gone (it acted, was cancelled or expired)",
         ),
         (
+            "stopping",
+            "the daemon is stopping; nothing new is announced",
+            "the daemon is stopping; nothing new is announced",
+        ),
+        (
             "go refused",
             "go refused: only the connection that announced it or a listening surface (dj-gui, djg, djq) may cut its countdown short; it continues",
             "go refused: only the connection that announced it or a listening surface (dj-gui, djg, djq) may cut its countdown short; it continues",
