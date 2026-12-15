@@ -1,5 +1,5 @@
 #!/usr/bin/env nix-shell
-#! nix-shell -i bash -p bash coreutils gnugrep gawk iproute2 util-linux python3
+#! nix-shell -i bash -p bash coreutils gnugrep gawk iproute2 util-linux "python3.withPackages (p: [ p.pyte ])"
 # LIVE, SILENT proof of announce-then-act, unit 1 (the daemon desk and its wire
 # commands, docs/design/announce-then-act.md), driven over the MPD socket by a
 # small client that holds several connections at once:
@@ -14,6 +14,13 @@
 #   7. `idle announce` wakes another connection when an announcement is made
 #   8. a plan pinned to a row (non-positional) stays live through an unrelated
 #      append and removes exactly that row
+#
+# Then the surfaces (scripts/announce-surfaces-proof.py): dj-gui in a private
+# pseudo-terminal rendered with pyte, the desktop apps' shared worker and row
+# (the hypodj-app `announce_pump` example) and the dj-mcp stdio server, each with
+# the same three runs (let it act, cancel, go now) and an agent's dj-mcp
+# announcement cancelled from another surface. HYPODJ_PROOF_ONLY=surfaces runs
+# only that section.
 #
 # Then the same contract through djc, checked by exit code and JSON: announce
 # (0), cancel within the window (0), go in the same invocation (0), go on an id
@@ -263,10 +270,23 @@ if FAILS:
 print("ALL CHECKS PASSED")
 PY
 set +e
-python3 -I "$TMP/client.py" "$PORT" | tee "$OUT/proof.txt"
-code=${PIPESTATUS[0]}
+if [ "${HYPODJ_PROOF_ONLY:-}" != surfaces ]; then
+  python3 -I "$TMP/client.py" "$PORT" | tee "$OUT/proof.txt"
+  code=${PIPESTATUS[0]}
+else
+  for _ in $(seq 1 160); do python3 -I -c 'import socket,sys; socket.create_connection(("127.0.0.1",int(sys.argv[1])),timeout=2)' "$PORT" 2>/dev/null && break; sleep 0.5; done
+  code=0
+fi
 set -e
 [ "$code" = 0 ] || { echo "daemon section failed"; exit "$code"; }
+
+# ── surfaces: dj-gui, the desktop apps' row, dj-mcp ──────────────────────────
+set +e
+python3 -I "$HERE/announce-surfaces-proof.py" "$PORT" "$BIN" "$TMP" "$OUT"
+code=$?
+set -e
+[ "$code" = 0 ] || { echo "surfaces section failed"; exit "$code"; }
+[ "${HYPODJ_PROOF_ONLY:-}" != surfaces ] || exit 0
 
 # ── djc: the same contract through the agent CLI, by exit code and JSON ──────
 export HYPODJ_HOST=127.0.0.1 HYPODJ_PORT=$PORT HYPODJ_NL_TRANSLATOR=rules
