@@ -3360,9 +3360,10 @@ pub struct HypodjHandler {
     announce_timers: OnceLock<TimerHandle>,
     /// `[announce]`: the countdown per class. Default when never set.
     announce_cfg: OnceLock<crate::config::AnnounceConfig>,
-    /// Held ACQUIRE verbs (a station add from a pasted URL), keyed by an `nl`
-    /// token. Its own registry: only the `nl confirm` wire arm reaches it, never a
-    /// plan, the executor or `run_action_outcome` (see [`crate::acquire`]).
+    /// The ACQUIRE resolver (a station add from a pasted URL). It holds nothing: a
+    /// resolved station add waits on the announcement desk, which alone acts on
+    /// it, never a plan, the executor or `run_action_outcome` (see
+    /// [`crate::acquire`]).
     acquire: crate::acquire::AcquireDesk,
     /// `[acquire].library_dir` and the configured store dir it must stay disjoint
     /// from, for the human `remove` / `restore` verbs ([`crate::trash`]).
@@ -3374,7 +3375,7 @@ pub struct HypodjHandler {
     /// The remove fallback's (size, suffix) index of the library; see
     /// [`crate::trash::locate_indexed`].
     library_index: Arc<crate::trash::LibraryIndex>,
-    /// The witnessed ask behind each DEFERRED plan an `nl confirm` armed, by plan id,
+    /// The witnessed ask behind each DEFERRED plan an announcement armed, by plan id,
     /// so the journal entry its trigger produces later still carries his words.
     /// In memory only: a plan restored after a restart fires without one, and its
     /// reason says so rather than guessing.
@@ -7909,8 +7910,8 @@ impl HypodjHandler {
     }
 
     /// Dispatch a parsed `nl` command. Async so a model-backed translate can run
-    /// under `spawn_blocking`; the std `Mutex<nl_pending>` is only ever locked in
-    /// short, await-free scopes.
+    /// under `spawn_blocking` and an act can await its paths; the announcement
+    /// desk's std mutex is only ever locked in short, await-free scopes.
     async fn handle_nl(&self, cmd: NlCmd) -> MpdResponse {
         match cmd {
             NlCmd::Translate { req, who } => self.nl_translate(req, who.owner).await,

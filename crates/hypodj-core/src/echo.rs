@@ -1,6 +1,6 @@
 //! Echo rendering: a [`RawPlan`] back to the keyword `plan add` DSL (so
-//! `nl confirm` and `plan add <dsl>` provably converge - the echo re-parses to
-//! the same IR), plus a short human sentence for the confirmation prompt.
+//! an announced plan and `plan add <dsl>` provably converge - the rendering
+//! re-parses to the same IR), plus a short human sentence for the announcement.
 
 use crate::nl::NlSource;
 use crate::plan::{
@@ -151,7 +151,8 @@ fn qselector_dsl(sel: &QueueSelector) -> Option<String> {
 
 /// Render `<trigger> ... action ... [once]` for a `plan add`. `None` when a
 /// variant is not keyword-DSL-expressible (Calmer/Similar/TimeRemaining), in which
-/// case `nl confirm` still arms it directly - only the DSL round-trip is skipped.
+/// case the announcement desk still acts on it directly - only the DSL round-trip
+/// is skipped.
 pub fn render_dsl(raw: &RawPlan) -> Option<String> {
     let t = trigger_dsl(&raw.trigger)?;
     let a = action_dsl(&raw.action)?;

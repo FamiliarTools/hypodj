@@ -254,10 +254,12 @@ pub enum MpdCommand {
     /// a hypodj extension.
     Why(Option<String>),
 
-    /// `nl "<request>"` / `nl confirm <token>` / `nl cancel <token>` - the P3
-    /// OPTIONAL natural-language surface. Translate EMITS a validated plan echoed
-    /// for confirmation; confirm arms it via the P2 registry; cancel drops the
-    /// token. NOT a standard MPD command; a hypodj extension. See [`NlCmd`].
+    /// `nl "<request>"` / `nl go|cancel|status <id>` / `nl later <id> <secs>` - the
+    /// P3 OPTIONAL natural-language surface, announce then act. Translate EMITS a
+    /// validated plan and puts it on the announcement desk, which acts at its
+    /// deadline; go acts now (announcer or listening surface only), cancel says no
+    /// (any connection), later lengthens, status reads. NOT a standard MPD
+    /// command; a hypodj extension. See [`NlCmd`].
     Nl(NlCmd),
     /// `hypodj_client <kind>` - the connection declares what it is (djc, dj-gui,
     /// djg, djq, dj-mcp, unknown). Answered by the serve loop, which holds it for
@@ -412,7 +414,7 @@ pub enum MpdCommand {
     /// `remove [preview] [<song id>]` / `restore [list|<what>]` - move one song's
     /// FILE out of the library into `<library>/.trash/<date>/` and back. A HUMAN
     /// verb: never a `plan::Action`, never on `dj-mcp`, reachable from `nl` only as
-    /// a held token confirmed by `nl confirm` (see [`crate::trash`]). Not the MPD
+    /// an announcement the desk acts on (see [`crate::trash`]). Not the MPD
     /// queue `delete`. See [`LibraryCmd`] and [`parse_library`].
     Library(LibraryCmd),
 
@@ -3323,8 +3325,6 @@ pub(crate) fn write_response(buf: &mut Vec<u8>, resp: &MpdResponse, list_ok: boo
     }
 }
 
-/// Drive one client connection: greeting, then a request loop honoring command
-/// lists and idle.
 /// Answer `hypodj_client <kind>` for one connection: a known kind is held for the
 /// connection's life; the same kind again is a no-op; a different kind after a
 /// declaration, or an unknown word, is refused and changes nothing.
@@ -3341,6 +3341,8 @@ fn declare_kind(caller: &mut crate::announce::Caller, declared: &mut bool, kind:
     MpdResponse::ok()
 }
 
+/// Drive one client connection: greeting, then a request loop honoring command
+/// lists and idle.
 async fn serve_conn<H>(sock: tokio::net::TcpStream, handler: Arc<H>) -> anyhow::Result<()>
 where
     H: MpdHandler + 'static,
