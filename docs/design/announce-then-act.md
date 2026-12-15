@@ -222,16 +222,27 @@ plan registry.
     non-positional selector simply leaves out a row someone else appended
     meanwhile, and a positional one that would count such a row goes stale ("a
     row it would count was added by someone else during the act").
+  - *Steps that count positions.* A positional step after an adding step, and
+    every move (its destination is a position), runs only if the queue is
+    exactly as announced apart from the rows this batch added: the same rows in
+    the same order, and the same current row (or a current row the batch
+    added). A delete, a move or a track change during an earlier step's wait
+    makes it stale ("the queue moved during the act"). A batch whose own
+    earlier step removed or moved rows also fails this check, which is the
+    safe direction.
   - *Positional guard.* A batch with a positional selector or destination (a
     row number, a range, the last n rows, the current row; every move, because
     its destination is a position; a clear after the current row or of a range)
     also checks the playlist version and the current row before its first step:
     ANY change of either, an append or a track change included, is stale before
     anything runs ("the rows it counted moved").
-  - *One terminal state for a batch.* `stale` when nothing ran; `acted` when an
-    earlier step had already changed something, with `nl_result` saying what
-    each step that ran did and `nl_reason` naming the step that went stale and
-    that the steps after it did not run. Deferred plans in a batch are armed
+  - *One terminal state for a batch.* `acted` only when an immediate step ran
+    before the one that went stale, with `nl_result` saying what each step
+    that ran did and `nl_reason` naming the step that went stale and that the
+    steps after it did not run; `stale` otherwise, even when a deferred plan
+    before it stays armed or one fired early (its `nl_result` line still says
+    so). A part-run batch has no exit code or JSON field of its own: an
+    `acted` record that carries an `nl_reason` is how it reads. Deferred plans in a batch are armed
     with the batch and resolve when their own trigger fires, as every armed
     plan does; when a step goes stale, every deferred plan after it is
     cancelled again, so no later step stays armed (one that already fired

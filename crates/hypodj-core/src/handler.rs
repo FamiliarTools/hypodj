@@ -3669,14 +3669,15 @@ enum Payload {
     /// queue ids an immediate plan that names existing rows resolved to at
     /// announce time: that plan acts on exactly those rows, never a re-resolved
     /// selector, and goes stale if one of them has left the queue when it runs.
-    /// `at_announce` is every queue id at announce time (what a step after an
-    /// adding step may still touch, with the rows the batch itself added).
+    /// `at_announce` is every queue id at announce time, in order, and the current
+    /// row then: what a step after an adding step may still touch (with the rows
+    /// the batch itself added), and the order a positional step checks.
     Plans {
         plans: Vec<RawPlan>,
         ask: Option<PlanAsk>,
         guards: Vec<RowGuard>,
         pins: Vec<Option<Vec<u64>>>,
-        at_announce: Vec<u64>,
+        at_announce: (Vec<u64>, Option<u64>),
     },
     /// The single-instance feature (sleep / wind-down) the words named, armed
     /// through the server's own singleton path.
@@ -4858,7 +4859,7 @@ impl HypodjHandler {
         raws: Vec<RawPlan>,
         ask: Option<PlanAsk>,
         pins: Vec<Option<Vec<u64>>>,
-        at_announce: Option<Vec<u64>>,
+        at_announce: Option<(Vec<u64>, Option<u64>)>,
     ) -> Result<BatchRun, PlanError> {
         let adds: Vec<bool> = raws.iter().map(adds_rows).collect();
         let (pendings, ids, immediates) = self.prepare_batch(raws)?;
@@ -4913,13 +4914,25 @@ impl HypodjHandler {
                 continue;
             }
             let (_, live, _) = self.queue_rows();
+            // A step that counts positions (a positional selector after an adding
+            // step, or any move, whose destination is a position) needs the queue
+            // exactly as announced, apart from the rows this batch added: same rows
+            // in the same order, same current row (or one this batch added). A
+            // delete, move or track change during an earlier step's wait is stale.
+            let counts_positions = matches!(raw.action, Action::Move { .. })
+                || (adding_seen && row_selector(&raw).is_some_and(positional));
+            if counts_positions && !self.order_holds(at_announce.as_ref(), &added) {
+                stale = Some((i, "the queue moved during the act (a row was removed or moved, or the track changed)".to_string()));
+                dropped.insert(*id);
+                continue;
+            }
             let action = match (pins.get(i).cloned().flatten(), row_selector(&raw)) {
                 (Some(p0), Some(sel)) if adding_seen => {
                     // An earlier step of this batch appended rows, so the selector is
                     // resolved NOW (it may mean those rows), but it may only touch rows
                     // that existed at announce time or that this batch appended: never
                     // a row someone else appended meanwhile.
-                    let mut allowed: Vec<u64> = at_announce.clone().unwrap_or_default();
+                    let mut allowed: Vec<u64> = at_announce.as_ref().map(|a| a.0.clone()).unwrap_or_default();
                     allowed.extend(added.iter().copied());
                     let now = self.selector_qids(sel);
                     if positional(sel) {
@@ -4971,6 +4984,16 @@ impl HypodjHandler {
             .map(|id| (id, outcomes.remove(&id)))
             .collect();
         Ok(BatchRun { ran, stale, fired_early })
+    }
+
+    /// Is the queue exactly as it was announced, apart from the rows this batch
+    /// added? Same rows in the same order, and the same current row (or a current
+    /// row this batch added). `None` (not an announced batch) always holds.
+    fn order_holds(&self, at_announce: Option<&(Vec<u64>, Option<u64>)>, added: &[u64]) -> bool {
+        let Some((ids0, cur0)) = at_announce else { return true };
+        let rest: Vec<u64> = self.queue_rows().1.into_iter().filter(|q| !added.contains(q)).collect();
+        let cur = self.queue_snapshot().current.map(|c| c.queue_id.0);
+        rest == *ids0 && (cur == *cur0 || cur.is_some_and(|c| added.contains(&c)))
     }
 
     /// Execute one immediate plan [`Action`] against the existing primitives,
@@ -8294,7 +8317,7 @@ impl HypodjHandler {
             Vec::new()
         };
         let pins = plans.iter().map(|p| row_selector(p).map(|sel| self.selector_qids(sel))).collect();
-        let at_announce = self.queue_rows().1;
+        let at_announce = (self.queue_rows().1, self.queue_snapshot().current.map(|c| c.queue_id.0));
         self.announce_new(kind, say, will, origin, via, owner, Payload::Plans { plans, ask, guards, pins, at_announce })
     }
 
@@ -8381,13 +8404,16 @@ impl HypodjHandler {
                                     } else {
                                         format!("{ACK_NL_STALE}: step {} of {n}: {why}; the steps after it did not run", i + 1)
                                     };
-                                    // Exactly one terminal state: `acted` when an
-                                    // earlier step already changed something (its
-                                    // lines say what), `stale` when nothing ran.
-                                    if lines.is_empty() {
-                                        (State::Stale, Vec::new(), Some(reason))
-                                    } else {
+                                    // Exactly one terminal state: `acted` only when an
+                                    // immediate step before the stale one ran; `stale`
+                                    // otherwise, whatever deferred plan was armed
+                                    // before it or fired early (its line still says so,
+                                    // so the record stays true).
+                                    let any_ran = ran.iter().any(|(_, o)| o.is_some());
+                                    if any_ran {
                                         (State::Acted, lines, Some(reason))
+                                    } else {
+                                        (State::Stale, lines, Some(reason))
                                     }
                                 }
                             }
@@ -27477,7 +27503,7 @@ mod tests {
         assert_eq!(ids(&h), ["s-7"], "only the announced rows went");
     }
 
-/// A step that goes stale stops the batch: a deferred plan AFTER it is never left
+    /// A step that goes stale stops the batch: a deferred plan AFTER it is never left
     /// armed; one BEFORE it stays armed and the record says so.
     #[tokio::test(start_paused = true)]
     async fn a_stale_step_drops_the_deferred_plans_after_it() {
@@ -27512,14 +27538,15 @@ mod tests {
         assert!(h.plan_list().is_empty());
 
         // [deferred Y, immediate remove whose pinned row is gone]: Y was armed first
-        // and stays armed; the record is `acted` and says so, and why it stopped.
+        // and stays armed. No immediate step ran, so the record is `stale`; its
+        // result line still says Y is armed, so it stays true.
         let Some((h, _events)) = handler_with_null_player() else { return };
         let h = arced(h);
         seed_queue(&h, 3).await;
         h.set_translator(Arc::new(BatchTranslator(vec![later_stop, remove_s2])));
         let id = pair(&h.handle(nl_translate("stop in 10 minutes then remove s-2", 1)).await, "nl_id").unwrap().to_string();
         h.handle(crate::mpd::parse("delete 1")).await;
-        assert_eq!(settled(&h, &id).await, "acted");
+        assert_eq!(settled(&h, &id).await, "stale");
         let resp = h.handle(nl_status(&id)).await;
         assert!(pair(&resp, "nl_result").is_some_and(|r| r.starts_with("armed (plan ")), "{resp:?}");
         assert!(pair(&resp, "nl_reason").is_some_and(|r| r.contains("step 2 of 2")), "{resp:?}");
@@ -27557,6 +27584,63 @@ mod tests {
         assert_eq!(pair(&resp, "nl_state"), Some("acted"), "{resp:?}");
         assert!(pair(&resp, "nl_reason").is_none(), "{resp:?}");
         assert_eq!(ids(&h), ["s1", "s-1", "s-2"], "the row the enqueue added moved, not the old last row");
+    }
+
+/// A step that counts positions after an earlier step's network wait needs the
+    /// queue exactly as announced apart from the batch's own rows. "Enqueue, then
+    /// remove the current song" with row 0 (the current one) deleted while the
+    /// enqueue is held: the remove goes stale instead of removing the next song;
+    /// a move's destination is checked the same way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_positional_step_after_a_wait_needs_the_announced_order() {
+        use crate::plan::{MoveDest, QueueSelector};
+        for second in [
+            Action::Remove { sel: QueueSelector::Current },
+            Action::Move { sel: QueueSelector::QueryMatch("Song s-3".into()), dest: MoveDest::Position(1) },
+        ] {
+            let (seen_tx, seen) = std::sync::mpsc::channel::<()>();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let Some((url, _log)) = library_server_holding("getSong", Some((seen_tx, held))) else { return };
+            let Some(h) = library_handler(url) else { return };
+            let h = arced(h);
+            seed_queue(&h, 3).await;
+            h.handle(crate::mpd::parse("play 0")).await;
+            h.set_translator(Arc::new(BatchTranslator(vec![
+                RawPlan {
+                    version: 1,
+                    trigger: crate::plan::RawTrigger::Immediate,
+                    action: Action::Enqueue { selector: Selector::Exact(vec![SongId("s1".into())]), count: 1 },
+                    once: true,
+                    origin: String::new(),
+                },
+                RawPlan {
+                    version: 1,
+                    trigger: crate::plan::RawTrigger::Immediate,
+                    action: second.clone(),
+                    once: true,
+                    origin: String::new(),
+                },
+            ])));
+            let id = pair(&h.handle(nl_translate("enqueue, then edit", 1)).await, "nl_id").unwrap().to_string();
+            let go = {
+                let (h, id) = (h.clone(), id.clone());
+                tokio::spawn(async move { h.handle(nl_go(&id, 1)).await })
+            };
+            let waited = tokio::task::spawn_blocking(move || seen.recv_timeout(Duration::from_secs(20)).is_ok())
+                .await
+                .unwrap();
+            assert!(waited, "the enqueue reached the server");
+            h.handle(crate::mpd::parse("delete 0")).await;
+            release.send(()).unwrap();
+            let resp = go.await.unwrap();
+            // The enqueue ran, so the record is `acted`; its reason names the stale step.
+            assert_eq!(pair(&resp, "nl_state"), Some("acted"), "{second:?}: {resp:?}");
+            assert!(
+                pair(&resp, "nl_reason").is_some_and(|r| r.contains("step 2 of 2") && r.contains("the queue moved during the act")),
+                "{second:?}: {resp:?}"
+            );
+            assert_eq!(ids(&h), ["s-2", "s-3", "s1"], "{second:?}: only the foreign delete and the enqueue happened");
+        }
     }
 
     /// THE PINNING PROMISE across a batch: "add some jazz, then remove the songs"
