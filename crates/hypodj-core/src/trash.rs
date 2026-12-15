@@ -1254,6 +1254,15 @@ pub(crate) mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let dir = tmp("door-busy");
         let stop = std::sync::Arc::new(AtomicBool::new(false));
+        /// Sets `stop` on any exit from the test, a panic included, so the
+        /// spawners never outlive it forking in a tight loop.
+        struct StopOnDrop(std::sync::Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let stop_guard = StopOnDrop(stop.clone());
         let spawners: Vec<_> = (0..2)
             .map(|_| {
                 let stop = stop.clone();
@@ -1274,7 +1283,7 @@ pub(crate) mod tests {
                 other => *wrong.entry(format!("{other:?}")).or_default() += 1,
             }
         }
-        stop.store(true, Ordering::Relaxed);
+        drop(stop_guard);
         for s in spawners {
             s.join().unwrap();
         }
