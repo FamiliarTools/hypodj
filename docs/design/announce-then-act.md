@@ -245,7 +245,9 @@ keeps the contract legible in the journal; it does not stop a determined caller.
 a new connection and not the owner. `djc` therefore goes only on its own
 announcement, in the same invocation: `djc "<request>" --go` announces and then
 sends `nl go` on the same connection (with `--wait` it then stays open until the
-terminal state). There is no standalone `djc go <id>`.
+terminal state). `djc go <id>` exists so the refusal is legible: from a later
+invocation it is a new connection, the daemon refuses it, the countdown
+continues, and djc exits 16 (go refused) rather than doing nothing silently.
 
 Ids stay unguessable (`mint_nl_token`, `nl-<16 hex>`) because they already are;
 secrecy is not what protects anything.
@@ -318,6 +320,7 @@ meanings.
 
 ```
 djc "<request>" [--in <secs>] [--go] [--wait] [--json]
+djc go <id> [--json]
 djc cancel [<id>] [--json]
 djc status <id> [--wait] [--json]
 djc pending [--json]
@@ -392,7 +395,7 @@ A settled record, as `djc status <id> --json` or `--wait` prints it:
 `announcements` is empty for an answered question (the `message` carries the
 answer) and holds one record per announcement for `pending` and bare `cancel`.
 `error` is null or one of `usage`, `io`, `refused`, `cancelled`, `too-late`,
-`unknown-id`, `stale`, `refused-at-act`, `lost`.
+`unknown-id`, `stale`, `refused-at-act`, `lost`, `go-refused`.
 
 Exit codes (stable; written into `djc --help`). 0, 1 and 2 keep the meaning
 they have in `egress` and `service`; 3 keeps egress's "nothing changed"; the
@@ -410,6 +413,7 @@ outcome codes start at 10 so they never collide with a sub-verb's own table.
 | 13 | stale: nothing ran (`--wait`) |
 | 14 | refused at act time: nothing ran (`--wait`) |
 | 15 | lost: the daemon went away before a terminal state (`--wait`) |
+| 16 | go refused: not an announcement of this invocation (`go`) |
 
 ## 8. Surface contract
 
