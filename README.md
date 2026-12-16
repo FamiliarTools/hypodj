@@ -27,7 +27,8 @@ MPD client ──MPD text/TCP──▶ hypodj daemon ──OpenSubsonic REST─�
 Driving music should be human-native and **natural-language-first**: say what you
 want in plain words ("play something calmer", "fade out in 20 minutes") and the
 server handles the complexity. Natural language is translated server-side into a
-validated plan and echoed back before it arms - never a surprise. Playback is
+validated plan, announced with what it will do and when, and acted after a
+short countdown unless someone says no - never a surprise. Playback is
 **startle-safe**: pause, resume, and skip fade instead of cutting, and volume
 moves like a physical fader, not a step function.
 

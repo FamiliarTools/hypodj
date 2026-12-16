@@ -1,6 +1,7 @@
 # Announce, then act
 
-Status: decided 2026-12-09 (section 12); unit 1, the daemon desk, is built
+Status: decided 2026-12-09 (section 12); built: unit 1, the daemon desk (PR #39,
+`70c153e`), and phase 2, every surface (PR #43, `6e2aae4`)
 Created: 2026-12-09
 Replaces, when phase 2 lands: parity rule 2 "Echo before arm" in
 `docs/product/stance-2026-10-06.md`, the echo-and-confirm text in `README.md`,
