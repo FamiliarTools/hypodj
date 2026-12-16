@@ -892,11 +892,15 @@ ApplicationWindow {
         }
     }
 
+    // The clipboard, written only on the person's "Copy Full Text".
+    TextEdit { id: clip; visible: false }
+
     // The explicit confirm before the draft leaves the app for the person's own
     // mail app or browser.
     Dialog {
         id: handoff
         property string url: ""
+        property string cutText: ""
         property bool failed: false
         modal: true
         anchors.centerIn: parent
@@ -904,18 +908,36 @@ ApplicationWindow {
         function ask(mail) {
             url = backend.feedbackUrl(mail, draft.text, attach.checked)
             if (url === "") return
+            cutText = backend.feedbackCutText(mail, draft.text, attach.checked)
             failed = false
             title = mail ? win.words.confirmMail : win.words.confirmIssue
             open()
         }
-        Label {
+        ColumnLayout {
             width: parent.width
-            text: handoff.failed ? handoff.url : win.words.confirmBody || ""
-            textFormat: Text.PlainText
-            wrapMode: Text.WrapAnywhere
+            Label {
+                Layout.fillWidth: true
+                text: handoff.failed ? handoff.url
+                    : (win.words.confirmBody || "") + (handoff.cutText !== "" ? "\n\n" + (win.words.cutNote || "") : "")
+                textFormat: Text.PlainText
+                wrapMode: handoff.failed ? Text.WrapAnywhere : Text.WordWrap
+            }
         }
         footer: DialogButtonBox {
             Button { text: handoff.failed ? (win.words.close || "Close") : (win.words.cancel || "Cancel"); DialogButtonBox.buttonRole: DialogButtonBox.RejectRole }
+            Button {
+                visible: !handoff.failed && handoff.cutText !== ""
+                text: win.words.copyFull || "Copy Full Text"
+                DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
+                onClicked: {
+                    clip.text = handoff.cutText
+                    clip.selectAll()
+                    clip.copy()
+                    clip.text = ""
+                    backend.reply = win.words.copied
+                    replyCard.visible = true
+                }
+            }
             Button {
                 visible: !handoff.failed
                 text: win.words.open || "Open"
@@ -987,7 +1009,7 @@ ApplicationWindow {
             // Cancel or Go now button does, DJQ_ANSWER_AT seconds in (default 2).
             if (backend.env("DJQ_ANSWER") !== "") answerLater.start()
             // DJQ_OPEN: support | feedback | about (DJQ_FEEDBACK_BODY prefills,
-            // DJQ_FEEDBACK_JOURNAL ticks the box).
+            // DJQ_FEEDBACK_JOURNAL ticks the box, DJQ_FEEDBACK_SEND presses a send).
             const o = backend.env("DJQ_OPEN")
             if (o === "support") supportDialog.open()
             else if (o === "about") aboutDialog.open()
@@ -1016,6 +1038,10 @@ ApplicationWindow {
             draft.text = backend.env("DJQ_FEEDBACK_BODY")
             if (backend.env("DJQ_FEEDBACK_JOURNAL") !== "") attach.checked = true
             showContext.checked = true
+            // DJQ_FEEDBACK_SEND=mail|issue presses that button (the confirm opens;
+            // nothing is handed over until Open).
+            var send = backend.env("DJQ_FEEDBACK_SEND")
+            if (send !== "") handoff.ask(send === "mail")
         }
     }
     Timer {

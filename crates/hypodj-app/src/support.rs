@@ -65,12 +65,17 @@ pub struct Asker {
     counted: Option<Day>,
     /// The last snapshot was a resting moment.
     resting: bool,
+    /// The `open_secs` at which the current resting moment was first asked about.
+    /// A restarting daemon answers stopped and empty for the seconds before its
+    /// resume restores the deck, so a moment younger than
+    /// [`support::RESUME_SETTLE_SECS`] counts as a resume, never as rest.
+    resting_since: std::cell::Cell<Option<u64>>,
 }
 
 impl Asker {
     /// Record the client run (creates the file with `first_seen` on a first run).
     pub fn open(path: Option<PathBuf>, today: Day) -> Asker {
-        let mut a = Asker { path, state: SupportState::new(today), counted: None, resting: false };
+        let mut a = Asker { path, state: SupportState::new(today), counted: None, resting: false, resting_since: std::cell::Cell::new(None) };
         a.write(today, |s| s.advance(today));
         a
     }
@@ -129,13 +134,31 @@ impl Asker {
             self.write(today, |s| s.observe_listening(today));
         }
         self.resting = stopped_and_done(now, queue_len);
+        if !self.resting {
+            self.resting_since.set(None);
+        }
+    }
+
+    /// The daemon went away (or the connection dropped). Whatever it says when it
+    /// answers again is a fresh moment: a resume is likely, rest is not known.
+    pub fn lost(&mut self) {
+        self.resting = false;
+        self.resting_since.set(None);
     }
 
     /// Show the one mention now? Re-reads the file (small) before deciding.
+    /// `open_secs` is the only clock: the resting moment's age is measured on it.
     pub fn should_mention(&self, open_secs: u64, input_focused: bool) -> bool {
+        let since = match (self.resting, self.resting_since.get()) {
+            (false, _) => None,
+            (true, Some(t)) => Some(t.min(open_secs)),
+            (true, None) => Some(open_secs),
+        };
+        self.resting_since.set(since);
+        let settled = since.is_some_and(|t| open_secs - t >= support::RESUME_SETTLE_SECS);
         support::should_mention(
             &self.current(),
-            Moment { stopped_and_done: self.resting, resuming: false, open_secs, input_focused },
+            Moment { stopped_and_done: self.resting, resuming: !settled, open_secs, input_focused },
         )
     }
 
@@ -269,6 +292,57 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn due_at(tag: &str) -> (PathBuf, PathBuf, Day) {
+        let dir = tmp(tag);
+        let path = dir.join("hypodj/support.toml");
+        let d0 = Day(20_000);
+        let mut st = SupportState::new(d0);
+        for d in 0..14 {
+            st.observe_listening(Day(d0.0 + d));
+        }
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, st.to_toml()).unwrap();
+        (dir, path, Day(d0.0 + THRESHOLD_SPAN_DAYS))
+    }
+
+    /// A daemon restart answers stopped and empty until its resume restores the
+    /// deck. The rest must hold for the settle window, on the caller's clock
+    /// (`open_secs`), before the mention may show; any play, or a lost
+    /// connection, starts the window again.
+    #[test]
+    fn a_resume_is_never_a_resting_moment() {
+        use hypodj_client::support::RESUME_SETTLE_SECS as SETTLE;
+        let (dir, path, today) = due_at("resume");
+        let stopped = now_playing(&p(&[("state", "stop")]), &[]);
+        let playing = now_playing(&p(&[("state", "play")]), &[]);
+        let mut a = Asker::open(Some(path.clone()), today);
+        // Long open, playing, then the daemon restarts: lost, then back stopped.
+        a.snapshot(&playing, 2, today);
+        assert!(!a.should_mention(600, false));
+        a.lost();
+        assert!(!a.should_mention(601, false), "no snapshot yet");
+        a.snapshot(&stopped, 0, today);
+        for t in 602..602 + SETTLE {
+            assert!(!a.should_mention(t, false), "shown {}s into a resume", t - 602);
+        }
+        // The resume lands: the deck plays again, so the window starts over.
+        a.snapshot(&playing, 2, today);
+        assert!(!a.should_mention(700, false));
+        a.snapshot(&stopped, 0, today);
+        assert!(!a.should_mention(800, false));
+        assert!(!a.should_mention(800 + SETTLE - 1, false));
+        assert!(a.should_mention(800 + SETTLE, false), "a rest that held is a rest");
+        // A lost connection mid-window starts it over too.
+        let mut b = Asker::open(Some(path.clone()), today);
+        b.snapshot(&stopped, 0, today);
+        assert!(!b.should_mention(100, false));
+        b.lost();
+        b.snapshot(&stopped, 0, today);
+        assert!(!b.should_mention(100 + SETTLE, false), "the window restarted at the reconnect");
+        assert!(b.should_mention(100 + 2 * SETTLE, false));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_day_is_written_once_and_supporter_round_trips() {
         let dir = tmp("days");
@@ -328,6 +402,8 @@ mod tests {
         let stopped = now_playing(&p(&[("state", "stop")]), &[]);
         a.snapshot(&stopped, 0, today);
         b.snapshot(&stopped, 0, today);
+        // The rest begins in both apps (it must hold RESUME_SETTLE_SECS).
+        assert!(!a.should_mention(0, false) && !b.should_mention(0, false));
         assert!(a.should_mention(120, false));
         a.retire(today);
         assert_eq!(support::load(&path).unwrap().mention, Mention::Retired);
@@ -381,6 +457,7 @@ mod tests {
                 a.snapshot(&playing, 1, Day(today.0 + d));
             }
             a.snapshot(&stopped, 0, Day(today.0 + 40));
+            a.should_mention(0, false); // the rest begins, so 120 is a settled rest
             let shows = a.should_mention(120, false);
             std::fs::remove_dir_all(&dir).unwrap();
             assert!(!shows, "corrupt file {i:?} brought the mention");
@@ -401,6 +478,8 @@ mod tests {
             a.snapshot(&stopped, 0, back);
             let mut b = Asker::open(Some(path.clone()), back);
             b.snapshot(&stopped, 0, back);
+            a.should_mention(0, false); // the rest begins, so 120 is a settled rest
+            b.should_mention(0, false);
             assert!(!a.should_mention(120, false) && !b.should_mention(120, false), "{back:?}");
         }
         assert_eq!(support::load(&path).unwrap().mention, Mention::Retired);

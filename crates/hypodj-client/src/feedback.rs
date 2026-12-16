@@ -266,6 +266,13 @@ pub fn issue_url(text: &str) -> String {
     )
 }
 
+/// The hand-off URL `url` (from [`mailto_url`] or [`issue_url`]) dropped part of
+/// `text` to stay under [`URL_CAP`]. Only then does a front end offer to copy the
+/// full text, and only when the person asks for it.
+pub fn is_cut(url: &str, text: &str) -> bool {
+    !url.ends_with(&encode(text))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -391,6 +398,18 @@ mod tests {
             assert_eq!(u.matches("%C3").count(), u.matches("%A9").count());
         }
         assert!(!mailto_url("short").contains(&encode(copy::CUT)));
+    }
+
+    #[test]
+    fn is_cut_only_when_the_url_dropped_text() {
+        let long = "word ".repeat(3_000);
+        for (u, t) in [(mailto_url(&long), &long), (issue_url(&long), &long)] {
+            assert!(is_cut(&u, t));
+        }
+        for t in ["short", "", "a line\nand (cut, paste the rest)"] {
+            assert!(!is_cut(&mailto_url(t), t), "{t}");
+            assert!(!is_cut(&issue_url(t), t), "{t}");
+        }
     }
 }
 
