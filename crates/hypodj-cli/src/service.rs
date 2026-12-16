@@ -25,7 +25,8 @@
 //! schema        "hypodj.service.v1"
 //! action        "install" | "status" | "uninstall", or null for a usage error
 //!               that named none
-//! platform      "systemd" | "launchd" | null (unsupported)
+//! platform      "systemd" | "launchd" | null (an unsupported platform, or a
+//!               usage error)
 //! ok            bool, true when exit is 0
 //! exit          the process exit code (see below)
 //! error         null | "usage" | "refused-foreign" | "unsupported-platform"
@@ -33,17 +34,20 @@
 //! message       the human sentence
 //! armed         bool for install/uninstall (false = plan only), null for status
 //! changed       bool for install/uninstall, null for status
-//! unit          "hypodj.service" | "tech.familiartools.HypoDJ"
-//! path          the unit / plist path this verb owns
+//! unit          "hypodj.service" | "tech.familiartools.HypoDJ" | null (an
+//!               unsupported platform, or a usage error)
+//! path          the unit / plist path this verb owns; null when it could not be
+//!               resolved (a usage error, an unsupported platform, no HOME)
 //! installed     bool, the file exists at path
 //! owned         bool, it carries the djc marker; null when not installed
 //! enabled       bool | null (unknown: the service manager did not answer)
 //! active        bool | null
 //! pid           int | null
-//! daemon        the daemon binary (from the installed file, else the resolved one)
-//! config        the config file the service reads
+//! daemon        the daemon binary (from the installed file, else the resolved
+//!               one); null when neither is known (always on a usage error)
+//! config        the config file the service reads; null when unresolved
 //! config_exists bool
-//! host, port    the MPD address status probes
+//! host, port    the MPD address status probes; "" and 0 on a usage error
 //! port_answers  bool for status (an MPD greeting came back), null otherwise
 //! steps         [{"mkdir": path} | {"write": path, "content": text}
 //!                | {"run": [argv]} | {"wait_gone": target} | {"remove": path}],
@@ -75,10 +79,6 @@ pub const MARKER: &str = "djc-service-marker";
 pub const UNIT_NAME: &str = "hypodj.service";
 /// The launchd label, shared with the packaged installer (`packaging/macos`).
 pub const LABEL: &str = "tech.familiartools.HypoDJ";
-/// The label early test builds used (djc and the packaging both). On the default
-/// case-insensitive APFS its plist is the same file as [`LABEL`]'s. djc boots it
-/// out and removes its plist only when that plist is one djc wrote.
-pub const OLD_LABEL: &str = "tech.familiartools.hypodj";
 /// How long `wait_gone` waits for a booted-out job to leave launchd.
 pub const WAIT_GONE: Duration = Duration::from_secs(10);
 const WAIT_TICK: Duration = Duration::from_millis(200);
@@ -475,7 +475,7 @@ impl Report {
     }
 }
 
-// ---------------------------------------------------------------- paths
+// == paths ==
 
 fn nonempty(get: &dyn Fn(&str) -> Option<String>, k: &str) -> Option<String> {
     get(k).filter(|v| !v.is_empty())
@@ -578,7 +578,7 @@ pub fn resolve_daemon(
     })
 }
 
-// ---------------------------------------------------------------- rendering
+// == rendering ==
 
 /// The program of a systemd command line: `%` doubled (specifiers apply
 /// everywhere), and quoted when it holds whitespace, a quote or a backslash.
@@ -656,7 +656,7 @@ pub fn daemon_in(p: Platform, content: &str) -> Option<String> {
     }
 }
 
-// ---------------------------------------------------------------- inspection
+// == inspection ==
 
 /// What sits at the service path.
 #[derive(Debug, Clone, PartialEq)]
@@ -761,47 +761,6 @@ fn target_of(uid: u32, label: &str) -> String {
     format!("gui/{uid}/{label}")
 }
 
-/// Is `label` loaded in the user's launchd domain? `None`: launchctl did not run.
-fn launchd_loaded(r: &mut dyn Runner, uid: u32, label: &str) -> Option<bool> {
-    r.run(&launchctl(&["print", &target_of(uid, label)])).ok().map(|o| o.code == 0)
-}
-
-/// The early lowercase-label agent djc may clean up: its plist, when that is a
-/// different file from ours (a case-sensitive volume) and djc wrote it, and
-/// whether its job is loaded. On a case-insensitive volume the two names are
-/// one file, which [`inspect`] of our own path already judged. A foreign old
-/// plist is left alone, and so is its job.
-struct OldAgent {
-    /// The distinct old plist to remove.
-    remove: Option<PathBuf>,
-    /// The old job is loaded and is ours to boot out.
-    loaded: bool,
-}
-
-fn same_file(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
-        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
-        _ => false,
-    }
-}
-
-fn old_agent(ctx: &Ctx, r: &mut dyn Runner, ours: &Path, existing: &Existing) -> OldAgent {
-    let Ok(home) = home(ctx.get) else {
-        return OldAgent { remove: None, loaded: false };
-    };
-    let old = home.join("Library/LaunchAgents").join(format!("{OLD_LABEL}.plist"));
-    let (mine, remove) = if same_file(&old, ours) {
-        (matches!(existing, Existing::Owned(_)), None)
-    } else {
-        match inspect(&old) {
-            Existing::Owned(_) => (true, Some(old)),
-            _ => (false, None),
-        }
-    };
-    let loaded = mine && launchd_loaded(r, ctx.uid, OLD_LABEL) == Some(true);
-    OldAgent { remove, loaded }
-}
 
 pub fn query(ctx: &Ctx, r: &mut dyn Runner, path: &Path) -> MgrState {
     match ctx.platform {
@@ -861,7 +820,7 @@ pub fn port_answers(host: &str, port: u16) -> bool {
     ok
 }
 
-// ---------------------------------------------------------------- actions
+// == actions ==
 
 fn foreign_sentence(p: Platform, at: &Path) -> String {
     let how = match p {
@@ -1057,10 +1016,6 @@ pub fn install(ctx: &Ctx, r: &mut dyn Runner, opts: &Opts) -> Report {
     if file_changes {
         steps.push(Step::Write { path: path.clone(), content });
     }
-    let old = match ctx.platform {
-        Platform::Launchd => old_agent(ctx, r, &path, &existing),
-        Platform::Systemd => OldAgent { remove: None, loaded: false },
-    };
     match ctx.platform {
         Platform::Systemd => {
             if file_changes {
@@ -1082,19 +1037,10 @@ pub fn install(ctx: &Ctx, r: &mut dyn Runner, opts: &Opts) -> Report {
             let mut loaded = st.loaded == Some(true);
             // With --no-start nothing running is stopped: the new plist takes
             // effect at the next login.
-            if start {
-                if old.loaded {
-                    steps.push(Step::Run(launchctl(&["bootout", &target_of(ctx.uid, OLD_LABEL)])));
-                    steps.push(Step::WaitGone(target_of(ctx.uid, OLD_LABEL)));
-                }
-                if loaded && file_changes {
-                    steps.push(Step::Run(launchctl(&["bootout", &target(ctx.uid)])));
-                    steps.push(Step::WaitGone(target(ctx.uid)));
-                    loaded = false;
-                }
-            }
-            if let Some(p) = &old.remove {
-                steps.push(Step::Remove(p.clone()));
+            if start && loaded && file_changes {
+                steps.push(Step::Run(launchctl(&["bootout", &target(ctx.uid)])));
+                steps.push(Step::WaitGone(target(ctx.uid)));
+                loaded = false;
             }
             if st.enabled != Some(true) {
                 steps.push(Step::Run(launchctl(&["enable", &target(ctx.uid)])));
@@ -1137,11 +1083,15 @@ pub fn install(ctx: &Ctx, r: &mut dyn Runner, opts: &Opts) -> Report {
     rep.owned = Some(true);
     let after = query(ctx, r, &path);
     fill_state(&mut rep, &after);
-    let pending = ctx.platform == Platform::Launchd && file_changes && running;
+    // Without a start nothing is stopped: a daemon already running keeps the definition it
+    // was started with, on either platform (systemd only reloaded the unit).
+    let pending = file_changes && running;
     rep.message = if !start && pending {
-        format!(
-            "installed and enabled; the running daemon keeps its old definition until your next login.{config_note}"
-        )
+        let until = match ctx.platform {
+            Platform::Systemd => "it restarts (systemctl --user restart hypodj.service, or your next login)",
+            Platform::Launchd => "your next login",
+        };
+        format!("installed and enabled; the running daemon keeps its old definition until {until}.{config_note}")
     } else if !start {
         format!("installed and enabled; it starts at your next login.{config_note}")
     } else if rep.config_exists {
@@ -1180,16 +1130,11 @@ pub fn uninstall(ctx: &Ctx, r: &mut dyn Runner, opts: &Opts) -> Report {
             Step::Run(systemctl(&["daemon-reload"])),
         ],
         Platform::Launchd => {
-            let old = old_agent(ctx, r, &path, &existing);
             let mut v = Vec::new();
-            if old.loaded {
-                v.push(Step::Run(launchctl(&["bootout", &target_of(ctx.uid, OLD_LABEL)])));
-            }
             if st.loaded == Some(true) {
                 v.push(Step::Run(launchctl(&["bootout", &target(ctx.uid)])));
             }
             v.push(Step::Remove(path.clone()));
-            v.extend(old.remove.map(Step::Remove));
             v
         }
     };
