@@ -92,10 +92,22 @@ run time, and fails on any of these:
   - TensorFlow GraphDef `.pb` graphs, as Essentia's models are: field 1
     (node) whose NodeDef op is `Const`, `Placeholder` or `VarHandleOp`.
 
-  Any file of **16 MiB or more** that is neither an executable or library
-  (ELF, Mach-O) nor mostly text is reported as a suspicious blob and fails.
-  Nothing in a HypoDJ bundle besides the binaries comes near that size, and
-  a quantised model rarely comes under it.
+  The content rules above catch small models of those formats at any size.
+  The **16 MiB** threshold is a separate backstop: any file of 16 MiB or more
+  that is neither an executable or library (ELF, Mach-O) nor mostly text, and
+  that no content rule recognised, is reported as a suspicious blob and
+  fails. It only catches big unrecognised blobs. Nothing in a HypoDJ bundle
+  besides the binaries comes near that size.
+
+  **Zips are inspected whatever their file name:**
+  - every entry's name goes through the same model-name rules as a file
+    (model extensions, MTG model names);
+  - the first 1 MiB of every entry goes through the content rules;
+  - a zip entry inside the zip is opened one level deep (up to 64 MiB); a
+    zip nested deeper is reported as suspicious;
+  - a zip whose entries total 16 MiB or more uncompressed is suspicious
+    unless every entry starts as mostly text or as an ELF or Mach-O header:
+    the blob rule, applied to the zip's contents.
 - **Qt in the dmg:** Qt frameworks in the bundle need
   `Contents/Resources/QT-NOTICE.txt`, which must list every Qt framework the
   bundle carries, carry the LGPL-3.0 text and say where the Qt source is. A
@@ -382,10 +394,13 @@ changed for this; whoever merges runs them on the final head.
 **Known limit: what content detection cannot see.**
 - It skips any file that starts with ELF or Mach-O magic, so weights
   embedded in a binary are not detected.
-- It cannot see weights that are compressed, or nested inside an archive
-  (tar, gzip, a zip other than a PyTorch or NumPy one), when the file is
-  under 16 MiB.
-- At 16 MiB and above, such a file is caught as an unrecognised blob.
+- It inspects zips (entry names, the first 1 MiB of each entry, one nested
+  level), but no other archive or compression format. Weights inside a tar,
+  gzip, xz or similar file under 16 MiB are not seen; at 16 MiB and above,
+  such a file is caught as an unrecognised blob.
+- Inside a zip it reads only the first 1 MiB of each entry, so weights in an
+  entry whose first 1 MiB looks like text are caught only by the entry's
+  name or by the 16 MiB rule.
 
 ## Conventions for Familiar Tools products
 

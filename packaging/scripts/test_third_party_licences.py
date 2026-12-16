@@ -872,6 +872,27 @@ class ReviewFindings(Fixture):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("OPEN DECISION [fdk-aac-in-nix-closure]", r.stdout)
 
+    def test_gpud_by_glob_or_version_is_refused(self):
+        # Review of 3a54fcf: gpud-1.0 passed through allow gpud-* and allow gpud-1.0.
+        closure = self.closure(("gpud-1.0", None))
+        self.assertFails("reaches gpud-1.0 (runtime closure)", "--closure", closure)
+        for line in ("allow\tgpud-*\tMIT\tmay-ship\treviewed\n",
+                     "allow\tgpud-1.0\tMIT\tmay-ship\treviewed\n",
+                     "allow\tgpud\tMIT\tnever-shipped\treviewed\n",
+                     "dep\tgpud-1.0\tMIT\treviewed\n",
+                     "pending\tmacos-gpl-dylibs\tgpud-*\topen\n"):
+            with self.subTest(line=line):
+                r = self.check("--closure", closure, "--exceptions", self.exc(line))
+                self.assertNotEqual(r.returncode, 0, r.stdout)
+                self.assertIn("forbidden component", r.stderr)
+                self.assertNotIn("passed", r.stdout)
+        # Names that merely contain the letters are not gpud.
+        for name in ("libgpudevice-1.0", "gpudata-2.0", "mygpud-1.0"):
+            with self.subTest(name=name):
+                self.assertFalse(tpl.runtime_hit(name))
+        r = self.check("--closure", self.closure(("libgpudevice-1.0", "MIT")))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_pending_runtime_takes_only_the_known_ids_and_names(self):
         # Review of a2b2874: any pending-runtime line let an unlicensed name pass.
         closure = self.closure(("foobar-agpl-tool-1.0", None))
@@ -1529,6 +1550,28 @@ class QtNotice(Fixture):
         with open(p) as f:
             self.assertNotIn("PlugIns/platforms/libqcocoa.dylib", f.read())
 
+    def test_a_stale_notice_version_fails(self):
+        # Review of 3a54fcf: the version was only compared with the notice's own URL.
+        subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app, "--qt-prefix", self.keg],
+                       check=True, capture_output=True)
+        p = os.path.join(self.app, "Contents/Resources/QT-NOTICE.txt")
+        with open(p) as f:
+            text = f.read()
+        with open(p, "w") as f:
+            f.write(text.replace("6.10.1", "6.9.0").replace("6.10/", "6.9/"))
+        self.assertFails("names Qt 6.9.0, but the bundle's QtCore.framework Info.plist says 6.10.1 "
+                         "(a stale notice)")
+        # Where the plist holds only x.y, the notice must agree on x.y.
+        import plistlib
+        plist = os.path.join(self.app, "Contents/Frameworks/QtCore.framework/Resources/Info.plist")
+        with open(plist, "wb") as f:
+            plistlib.dump({"CFBundleShortVersionString": "6.10"}, f)
+        self.assertFails("says 6.10 (a stale notice)")
+        with open(p, "w") as f:
+            f.write(text)
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_notice_missing_a_framework_fails(self):
         subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app, "--qt-prefix", self.keg], check=True, capture_output=True)
         self.write_bin("HypoDJ.app/Contents/Frameworks/QtNetwork.framework/Versions/A/QtNetwork", "\xcf\xfa\xed\xfe")
@@ -1576,6 +1619,57 @@ class ContentSniffing(Fixture):
             z.writestr("archive/data.pkl", b"\x80\x02}q\x00.")
             z.writestr("archive/data/0", b"\0" * 16)
         self.assertFails("model weights by content (PyTorch (zip with data.pkl)): share/cache.dat")
+
+    def make_zip(self, rel, entries, nested=None):
+        import zipfile
+        p = os.path.join(self.stage, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with zipfile.ZipFile(p, "w", zipfile.ZIP_STORED) as z:
+            for name, data in entries:
+                z.writestr(name, data)
+        return p
+
+    def test_zips_are_inspected_whatever_their_name(self):
+        # Review of 3a54fcf: a 20 MiB zip named assets.dat holding an Essentia
+        # model passed, as did assets.zip and a small zip with a .pb.
+        big = os.urandom(1 << 20) * 20
+        for rel in ("assets/assets.dat", "assets/assets.zip"):
+            with self.subTest(rel=rel):
+                self.make_zip(rel, [("weights/discogs-effnet-bs64-1.pb", big)])
+                self.assertFails(f"zip entry weights/discogs-effnet-bs64-1.pb): {rel}")
+                os.remove(os.path.join(self.stage, rel))
+        self.make_zip("share/res.dat", [("model.pb", os.urandom(2048))])
+        self.assertFails("model weights by name: zip entry model.pb")
+        os.remove(os.path.join(self.stage, "share/res.dat"))
+        # A zip named after a model fails by its own name.
+        self.make_zip("share/msd-musicnn-1.zip", [("README.txt", b"hello\n")])
+        self.assertFails("model files: share/msd-musicnn-1.zip")
+        os.remove(os.path.join(self.stage, "share/msd-musicnn-1.zip"))
+        # Content of an innocently named entry.
+        import json
+        import struct
+        hdr = json.dumps({"w": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}}).encode()
+        self.make_zip("share/icons.zip", [("cover.jpg", struct.pack("<Q", len(hdr)) + hdr + b"\0" * 8)])
+        self.assertFails("safetensors in zip entry cover.jpg")
+        os.remove(os.path.join(self.stage, "share/icons.zip"))
+        # One level of nesting is opened.
+        import io
+        import zipfile
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("deep/model.onnx", b"\x08\x07\x12\x07pytorch")
+        self.make_zip("share/outer.zip", [("inner.zip", buf.getvalue())])
+        self.assertFails("model weights by name: zip entry deep/model.onnx, inside zip entry inner.zip")
+        os.remove(os.path.join(self.stage, "share/outer.zip"))
+        # A zip of 16 MiB or more of unrecognised binary entries is suspicious.
+        self.make_zip("share/pack.bin", [("data.bin", os.urandom(1 << 20) * 17)])
+        self.assertFails("zip of 17 MiB uncompressed with unrecognised binary entries (suspicious")
+        os.remove(os.path.join(self.stage, "share/pack.bin"))
+        # An ordinary zip of text and resources passes, even a big one.
+        self.make_zip("share/docs.zip", [("README.txt", b"hello\n"), ("icons/app.svg", b"<svg/>"),
+                                         ("strings/big.txt", b"text line\n" * ((17 << 20) // 10))])
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_big_unrecognised_blob_is_suspicious(self):
         self.write_bytes("share/blob.dat", os.urandom(1024) * (tpl.SUSPICIOUS_BYTES // 1024))

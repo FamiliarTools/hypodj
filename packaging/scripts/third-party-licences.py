@@ -175,7 +175,7 @@ LICENCE_PLACEHOLDERS = {"unknown", "custom", "free", "other", "none", "noasserti
 # Names an allow glob must not be able to match: a glob that covers any of
 # these is rejected when the exceptions file is read.
 FORBIDDEN_SAMPLES = ("essentia", "essentia-extractor-2.1", "essentia_streaming_extractor_music",
-                     "streaming_extractor", "hypodj-mir", "gpud", "spirivia-gpud",
+                     "streaming_extractor", "hypodj-mir", "gpud", "gpud-1.0", "spirivia-gpud",
                      "spirivia-gpud-1.0")
 DYLIB_FORBIDDEN = re.compile(LICENCE_FORBIDDEN.pattern + r"|\bunknown\b", re.I)
 
@@ -225,7 +225,8 @@ FORBIDDEN_NAMES = ("discogs-effnet", "msd-musicnn", "musicnn", "mir-models")
 # depend on: Essentia and its extractor (AGPL-3.0), the local GPU inference
 # daemon (AGPL-3.0, ADR 0003), and hypodj-mir, which runs the extractor.
 # "essentia" only as a whole word, never inside "essential".
-RUNTIME_RE = re.compile(r"essentia(?![a-z])|streaming_extractor|spirivia-gpud|hypodj-mir", re.I)
+RUNTIME_RE = re.compile(r"essentia(?![a-z])|streaming_extractor|spirivia-gpud|hypodj-mir|"
+                        r"(?:^|[-_/])gpud(?:$|[-_.0-9])", re.I)
 RUNTIME_EXACT = {"gpud"}
 # Executable names searched for inside binaries, stricter still: binaries are
 # full of English (Brotli's built-in dictionary has "essential"). Not
@@ -289,6 +290,10 @@ SCOPE_LABEL = {"never-shipped": "never-shipped", "os-provided": "os-provided, ne
 HELPER_NAMES = ("ffmpeg", "ffprobe", "songrec", "ssh", "claude", "xdg-open", "systemctl",
                 "launchctl", "sh", "xdg-terminal-exec", "kgx", "gnome-terminal", "pw-record")
 SUSPICIOUS_BYTES = 16 << 20
+# How much of a file or zip entry content detection reads (the safetensors
+# header can be up to 1 MiB), and the largest nested zip opened in memory.
+SNIFF_BYTES = (1 << 20) + 8
+NESTED_ZIP_BYTES = 64 << 20
 KNOWN_BINARY_MAGIC = (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe",
                       b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce")
 TORCH_LEGACY_MAGIC = b"\x8a\x0a\x6c\xfc\x9c\x46\xf9\x20\x6a\xa8\x50\x19"
@@ -526,6 +531,11 @@ def read_exceptions(path):
                 bad = [g for g in parts[2].split() if name_glob_refusal(g)]
                 if bad:
                     sys.exit(f"{path}:{n}: pending entry rejected: {name_glob_refusal(bad[0])}")
+                forbidden = [g for g in parts[2].split() if runtime_hit(g)
+                             or any(fnmatch.fnmatchcase(x, g) for x in FORBIDDEN_SAMPLES)]
+                if forbidden:
+                    sys.exit(f"{path}:{n}: pending entry rejected: {forbidden[0]} would cover a "
+                             "forbidden component")
                 exc.pending.append((parts[1], parts[2].split(), parts[3]))
             elif kind == "pending-runtime" and len(parts) == 4 and all(parts):
                 globs = parts[2].split()
@@ -812,34 +822,21 @@ def varint(buf, i):
     return None, i
 
 
-def sniff_model(path, size):
-    """The model format a file's content shows, or None."""
-    with open(path, "rb") as f:
-        head = f.read(1 << 16)
-    if len(head) < 4 or head.startswith(KNOWN_BINARY_MAGIC):
+def sniff_bytes(data, size):
+    """The model format the first bytes of a file or zip entry show (data
+    holds up to SNIFF_BYTES of it; size is its full length), or None. Zips
+    are handled by sniff_zip."""
+    if len(data) < 4 or data.startswith(KNOWN_BINARY_MAGIC):
         return None
+    head = data[:1 << 16]
     if head[:4] == b"GGUF":
         return "GGUF"
     if size >= 10:
         n = int.from_bytes(head[:8], "little")
         if 2 <= n <= size - 8 and head[8:9] == b"{":
-            with open(path, "rb") as f:
-                f.seek(8)
-                hdr = f.read(min(n, 1 << 20))
+            hdr = data[8:8 + min(n, 1 << 20)]
             if b'"dtype"' in hdr or b'"__metadata__"' in hdr:
                 return "safetensors"
-    if head[:4] == b"PK\x03\x04":
-        import zipfile
-        try:
-            with zipfile.ZipFile(path) as z:
-                names = z.namelist()
-        except (zipfile.BadZipFile, OSError):
-            names = []
-        if any(n == "data.pkl" or n.endswith("/data.pkl") for n in names):
-            return "PyTorch (zip with data.pkl)"
-        if any(n.endswith(".npy") for n in names):
-            return "NumPy array archive (.npz)"
-        return None
     if head[:1] == b"\x80" and TORCH_LEGACY_MAGIC in head[:32]:
         return "PyTorch (legacy pickle)"
     # ONNX ModelProto: field 1 (ir_version, varint, tag 0x08), then field 2
@@ -860,14 +857,98 @@ def sniff_model(path, size):
         for op in TF_OPS:
             if b"\x12" + bytes([len(op)]) + op in head:
                 return "TensorFlow graph (GraphDef)"
-    if size >= SUSPICIOUS_BYTES:
-        sample = head[:8192]
-        printable = sum(1 for c in sample if c in b"\t\n\r" or 32 <= c < 127)
-        if printable < len(sample) * 0.9:
-            return f"unrecognised binary blob of {size >> 20} MiB (suspicious; threshold " \
-                   f"{SUSPICIOUS_BYTES >> 20} MiB)"
     return None
 
+
+def mostly_text(sample):
+    sample = sample[:8192]
+    if not sample:
+        return True
+    printable = sum(1 for c in sample if c in b"\t\n\r" or 32 <= c < 127)
+    return printable >= len(sample) * 0.9
+
+
+def model_name(name):
+    """The model-name rules the tree walk applies to a file name."""
+    low = os.path.basename(name).lower()
+    if os.path.splitext(low)[1] in MODEL_EXTENSIONS:
+        return "model weights by name"
+    if any(x in low for x in FORBIDDEN_NAMES):
+        return "model files by name"
+    return None
+
+
+def sniff_zip(z, depth=0):
+    """Model weights inside a zip, or None. Every entry's name goes through
+    the model-name rules; the first SNIFF_BYTES of every entry go through
+    sniff_bytes; a zip entry inside the zip is opened one level deep (up to
+    NESTED_ZIP_BYTES). A zip whose entries total SUSPICIOUS_BYTES or more
+    uncompressed is suspicious unless every entry's first 8 KiB is mostly
+    text or an ELF or Mach-O header: the blob rule, applied to the contents."""
+    import io
+    import zipfile
+    infos = [i for i in z.infolist() if not i.is_dir()]
+    names = [i.filename for i in infos]
+    if any(n == "data.pkl" or n.endswith("/data.pkl") for n in names):
+        return "PyTorch (zip with data.pkl)"
+    if any(n.endswith(".npy") for n in names):
+        return "NumPy array archive (.npz)"
+    all_benign = True
+    for info in infos:
+        why = model_name(info.filename)
+        if why:
+            return f"{why}: zip entry {info.filename}"
+        try:
+            with z.open(info) as f:
+                data = f.read(SNIFF_BYTES)
+        except Exception:
+            return f"unreadable zip entry {info.filename} (suspicious)"
+        kind = sniff_bytes(data, info.file_size)
+        if kind:
+            return f"{kind} in zip entry {info.filename}"
+        if data[:4] == b"PK\x03\x04":
+            if depth >= 1:
+                return f"zip nested more than one level deep: {info.filename} (suspicious)"
+            if info.file_size > NESTED_ZIP_BYTES:
+                return f"nested zip {info.filename} of {info.file_size >> 20} MiB (suspicious)"
+            try:
+                with z.open(info) as f:
+                    inner = zipfile.ZipFile(io.BytesIO(f.read()))
+            except (zipfile.BadZipFile, OSError):
+                return f"unreadable nested zip {info.filename} (suspicious)"
+            kind = sniff_zip(inner, depth + 1)
+            if kind:
+                return f"{kind}, inside zip entry {info.filename}"
+            continue
+        if not (mostly_text(data) or data.startswith(KNOWN_BINARY_MAGIC)):
+            all_benign = False
+    total = sum(i.file_size for i in infos)
+    if total >= SUSPICIOUS_BYTES and not all_benign:
+        return (f"zip of {total >> 20} MiB uncompressed with unrecognised binary entries "
+                f"(suspicious; threshold {SUSPICIOUS_BYTES >> 20} MiB)")
+    return None
+
+
+def sniff_model(path, size):
+    """The model format a file's content shows, or None."""
+    with open(path, "rb") as f:
+        data = f.read(SNIFF_BYTES)
+    if len(data) < 4 or data.startswith(KNOWN_BINARY_MAGIC):
+        return None
+    if data[:4] == b"PK\x03\x04":
+        import zipfile
+        try:
+            with zipfile.ZipFile(path) as z:
+                return sniff_zip(z)
+        except (zipfile.BadZipFile, OSError):
+            pass  # not a readable zip: judged as a plain file below
+    kind = sniff_bytes(data, size)
+    if kind:
+        return kind
+    if size >= SUSPICIOUS_BYTES and not mostly_text(data):
+        return f"unrecognised binary blob of {size >> 20} MiB (suspicious; threshold " \
+               f"{SUSPICIOUS_BYTES >> 20} MiB)"
+    return None
 
 SHELLS = {"sh", "bash", "dash", "zsh", "ksh"}
 # Keywords: the command follows them. Builtins: no separate program runs.
@@ -1326,6 +1407,27 @@ def read_closure(path):
     return out
 
 
+def bundle_qt_version(notice_path):
+    """The Qt version in the Info.plist of the QtCore.framework of the bundle
+    whose Contents/Resources holds this notice, or None."""
+    import plistlib
+    contents = os.path.dirname(os.path.dirname(notice_path))
+    fw = os.path.join(contents, "Frameworks", "QtCore.framework")
+    for rel in ("Resources/Info.plist", "Versions/A/Resources/Info.plist",
+                "Versions/Current/Resources/Info.plist"):
+        p = os.path.join(fw, rel)
+        if os.path.isfile(p):
+            try:
+                with open(p, "rb") as f:
+                    info = plistlib.load(f)
+            except Exception:
+                return None
+            for key in ("CFBundleShortVersionString", "CFBundleVersion"):
+                if info.get(key):
+                    return str(info[key]).strip()
+    return None
+
+
 def check_tree(root, exceptions, rep):
     notices, qt_notices, qt_frameworks = [], [], []
     for dirpath, dirnames, filenames in os.walk(root):
@@ -1462,6 +1564,13 @@ def check_tree(root, exceptions, rep):
                 rep.problems.append(f"{rel}: no exact Qt version (Qt version: x.y.z)")
             if not url:
                 rep.problems.append(f"{rel}: no Qt source archive URL")
+            bundled = bundle_qt_version(p)
+            if ver and bundled:
+                v = ver.group(1)
+                exact = re.fullmatch(r"\d+\.\d+\.\d+", bundled)
+                if (exact and v != bundled) or (not exact and not v.startswith(bundled + ".")):
+                    rep.problems.append(f"{rel}: names Qt {v}, but the bundle's QtCore.framework "
+                                        f"Info.plist says {bundled} (a stale notice)")
             if ver and url:
                 v = ver.group(1)
                 want = QT_ARCHIVE_URL.format(series=".".join(v.split(".")[:2]), version=v)
