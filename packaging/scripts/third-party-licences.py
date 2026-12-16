@@ -131,8 +131,9 @@ The exceptions file is reviewed like code. Tab-separated, # comments:
       or `may-ship`. Every executable the artefact ships that is not one of
       PRODUCT_BINARIES (ELF with the exec bit, Mach-O MH_EXECUTE, executable
       script), and every shipped library outside the crate rule, passes only
-      through a may-ship entry that names that one file exactly (no
-      wildcard counts for a shipped file) and, for a library with a notice
+      through a may-ship (or bundled) entry that names that one library,
+      exactly or with a wildcard in the version part only (broader ones are
+      rejected on read) and, for a library with a notice
       row, records exactly the row's licence. Shipped GPL-only files pass
       only through pending macos-gpl-dylibs.
 
@@ -237,6 +238,25 @@ PRODUCT_BINARIES = {"hypodj", "djc", "dj", "dj-gui", "dj-mcp", "dj-search-provid
 ALLOW_SCOPES = ("never-shipped", "os-provided", "may-ship")
 NEVER_SHIPPED_SCOPES = ("never-shipped", "os-provided")
 GLOB_CHARS = re.compile(r"[*?\[]")
+# A name for a SHIPPED file may carry a wildcard only in the version part, the
+# library name exact: libfreetype.*.dylib, libglib-2.0.*.dylib, libfoo.so.*.
+# lib*.dylib, *.dylib, libglib*, lib[a-z]*.dylib and the like are rejected.
+SHIPPED_VERSION_GLOB = re.compile(
+    r"(?P<name>[A-Za-z0-9_+-][A-Za-z0-9_+.-]*?)"
+    r"(?:\.\*(?:\.(?:dylib|so))?|\.so\.\*)")
+LIBRARY_NAME = re.compile(r"\.(dylib|so)(\.|$)|\.so\.\*$")
+
+
+def shipped_name_refusal(g):
+    """Why `g` cannot name a shipped file, or None: an exact name, or a
+    wildcard only in the version part after an exact library name."""
+    if not GLOB_CHARS.search(g):
+        return None
+    m = SHIPPED_VERSION_GLOB.fullmatch(g)
+    if not m or GLOB_CHARS.search(m.group("name")) or m.group("name").lower() in ("lib", ""):
+        return (f"{g} has a wildcard outside the version part; a shipped file is named "
+                "exactly or as <library name>.*.dylib / <library name>.so.*")
+    return None
 SCOPE_LABEL = {"never-shipped": "never-shipped", "os-provided": "os-provided, never-shipped",
                "may-ship": "may-ship"}
 # Programs a shipped binary may run from the user's PATH.
@@ -431,13 +451,16 @@ class Exceptions:
 
     def shipped_allow(self, name, licence=None):
         """The named exception for ONE file the artefact SHIPS: a may-ship
-        entry that names exactly that file (no wildcard ever counts for a
-        shipped file), records a licence that is not GPL-only (shipped GPL
-        passes only through pending macos-gpl-dylibs) and, when the file has
-        a notice row, records exactly the row's licence."""
+        entry that names exactly that file or that library with a wildcard
+        in its version part only (no wildcard counts for a
+        shipped file beyond the version part), records a licence that is not
+        GPL-only (shipped GPL passes only through pending macos-gpl-dylibs)
+        and, when the file has a notice row, records exactly the row's
+        licence."""
         norm = " ".join((licence or "").split())
         return next(((g, lic, f"{SCOPE_LABEL[scope]}; {why}") for g, lic, scope, why in self.allow
-                     if scope == "may-ship" and not GLOB_CHARS.search(g) and g == name
+                     if scope == "may-ship" and shipped_name_refusal(g) is None
+                     and fnmatch.fnmatchcase(name, g)
                      and not gpl_forced(lic)
                      and (licence is None or " ".join(lic.split()) == norm)), None)
 
@@ -465,6 +488,9 @@ def read_exceptions(path):
             if kind == "crate" and len(parts) == 4 and all(parts):
                 exc.crates[(parts[1], parts[2])] = parts[3]
             elif kind == "pending" and len(parts) == 4 and all(parts):
+                bad = [g for g in parts[2].split() if shipped_name_refusal(g)]
+                if bad:
+                    sys.exit(f"{path}:{n}: pending entry rejected: {shipped_name_refusal(bad[0])}")
                 exc.pending.append((parts[1], parts[2].split(), parts[3]))
             elif kind == "pending-runtime" and len(parts) == 4 and all(parts):
                 globs = parts[2].split()
@@ -474,8 +500,17 @@ def read_exceptions(path):
                     sys.exit(f"{path}:{n}: pending-runtime entry rejected: {', '.join(bad)} "
                              "would cover a forbidden component")
                 exc.pending_runtime_entries.append((parts[1], globs, parts[3]))
+            elif kind == "bundled" and len(parts) == 4 and all(parts):
+                # The shipped-library form of a may-ship allow entry.
+                why = shipped_name_refusal(parts[1]) or \
+                    allow_entry_refusal(parts[1], parts[2], parts[3])
+                if why:
+                    sys.exit(f"{path}:{n}: bundled entry rejected: {why}")
+                exc.allow.append((parts[1], parts[2], "may-ship", parts[3]))
             elif kind == "allow" and len(parts) == 5 and all(parts):
                 why = allow_entry_refusal(parts[1], parts[2], parts[4])
+                if not why and parts[3] == "may-ship" and LIBRARY_NAME.search(parts[1]):
+                    why = shipped_name_refusal(parts[1])
                 if not why and parts[3] not in ALLOW_SCOPES:
                     why = f"scope {parts[3]!r} is not one of {', '.join(ALLOW_SCOPES)}"
                 if why:
@@ -490,6 +525,7 @@ def read_exceptions(path):
                 sys.exit(f"{path}:{n}: want crate<TAB>name<TAB>licence<TAB>reason, "
                          "pending<TAB>id<TAB>globs<TAB>text, "
                          "pending-runtime<TAB>id<TAB>globs<TAB>text, "
+                         "bundled<TAB>library<TAB>licence<TAB>reason, "
                          "dep<TAB>name<TAB>recorded licence<TAB>reason or "
                          "allow<TAB>name or glob<TAB>recorded licence<TAB>"
                          "never-shipped|may-ship<TAB>reason")
@@ -862,7 +898,7 @@ def scan_dylib_notice(path, rel, exceptions, rep):
             else:
                 rep.problems.append(f"{rel}: bundled library {lib}: {licence} is not accepted "
                                     "by the crate rule, and no may-ship entry names this file "
-                                    "with this licence (wildcards never count for shipped files)")
+                                    "with this licence (a wildcard only in the version part)")
 
 
 def pacman_licences(field):
