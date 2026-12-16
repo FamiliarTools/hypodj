@@ -104,7 +104,7 @@ shot() { # app name settle [env...]
   fi
   local pid=$!
   sleep 3
-  DISPLAY=$DISP xwininfo -root -tree | grep -ci hypodj | sed "s/^/$app-$name windows on $DISP: /"
+  echo "$app-$name windows on $DISP: $(DISPLAY=$DISP xwininfo -root -tree | grep -ci hypodj || true)"
   wait "$pid" || true
   echo "$OUT/$app-$name.png"
   [ -f "$home/state/hypodj/support.toml" ] && sed "s/^/  $app-$name support.toml: /" "$home/state/hypodj/support.toml"
