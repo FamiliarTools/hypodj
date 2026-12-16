@@ -251,7 +251,12 @@ exists (`--replace` overwrites it), 4 secret store, 5 write failed, 6 no config,
 7 password unresolved, 8 local failure (this machine cannot start the HTTP
 client), 10 unreachable, 11 TLS, 12 wrong username or password,
 13 not a Subsonic server, 14 server too old, 15 token sign-in unsupported, 16 other
-server error.
+server error. A server that is down blocks `--yes` (exit 10) unless you add
+`--offline`: the config is written with the sign-in untested (the daemon starts
+without its server and connects when it is back), and `djc setup --check` tests it
+later. A server that answers and refuses still stops setup. `--replace` onto
+another server or user removes the old keyring entry when setup wrote the old
+config, and names it otherwise.
 
 Setup writes `~/.config/hypodj/config.toml` (on Linux `$XDG_CONFIG_HOME/hypodj/config.toml`
 when set; macOS always uses `~/.config`, like the launchd agent), mode 0600, the path the packaged service reads. The password goes into
