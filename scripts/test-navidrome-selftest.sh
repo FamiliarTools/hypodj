@@ -81,6 +81,7 @@ expect_rc usage-run-no-dashes 2 "$SCRIPT" run true
 expect_rc usage-run-badlib 2 "$SCRIPT" run --library x -- true
 expect_rc usage-api-noendpoint 2 "$SCRIPT" api
 expect_rc usage-no-verb 2 "$SCRIPT"
+expect_rc usage-relative-tmpdir 2 env TEST_NAVIDROME_TMPDIR=rel "$SCRIPT" start --library synthetic
 expect_rc api-nothing-running 1 env TEST_NAVIDROME_ENV= "$SCRIPT" api ping
 
 ok_if() { # ok_if <name> <test...>
@@ -169,6 +170,18 @@ if [ "$LIVE" = 1 ]; then
   else
     echo "FAIL run-sigterm: rc=$rc dir=$(cat "$T/run.dir" 2>/dev/null): $(tr '\n' ' ' <"$T/runterm.out")"; fail=1
   fi
+  # A trailing-slash TEST_NAVIDROME_TMPDIR: the run's dir is still removed.
+  mkdir -p "$T/base"
+  # shellcheck disable=SC2016 # expanded by the inner sh, on purpose
+  expect_rc run-trailing-slash-base 0 env TEST_NAVIDROME_TMPDIR="$T/base/" "$SCRIPT" run --library synthetic -- \
+    sh -c 'case $TEST_NAVIDROME_DIR in *//*) exit 9 ;; esac; echo "$TEST_NAVIDROME_DIR" >"$0"' "$T/slash.dir"
+  ok_if trailing-slash-dir-removed [ -s "$T/slash.dir" ] && [ ! -e "$(cat "$T/slash.dir")" ]
+  ok_if trailing-slash-nothing-left [ -z "$(ls -A "$T/base")" ]
+  # A stop that fails under run is said, not swallowed (the status still stands).
+  # shellcheck disable=SC2016 # expanded by the inner sh, on purpose
+  expect_rc run-stop-failure-warns 7 env SCRIPT="$SCRIPT" "$SCRIPT" run --library synthetic -- \
+    sh -c '"$SCRIPT" stop "$TEST_NAVIDROME_ENV" >/dev/null 2>&1; exit 7'
+  ok_if run-stop-failure-warning grep -q 'warning: the teardown' "$T/run-stop-failure-warns.out"
   expect_rc stop-first 0 "$SCRIPT" stop
   [ -d "$(dirname "$E1")" ] || rm -f "$T/start1.env"
   ok_if pointer-removed-by-stop [ ! -e "$T/run/hypodj-test-navidrome.current" ]

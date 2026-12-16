@@ -41,6 +41,9 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ASSETS=${TEST_NAVIDROME_ASSETS:-$HERE/test-library}
 CACHE=${HYPODJ_TEST_LIBRARY_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/hypodj-test-library}
 BASE=${TEST_NAVIDROME_TMPDIR:-/tmp}
+# No trailing slash (a macOS-style TMPDIR has one): mktemp would make
+# BASE//hypodj-test-navidrome.X, which `stop`'s guard refuses to remove.
+while [ "$BASE" != / ] && [ "${BASE%/}" != "$BASE" ]; do BASE=${BASE%/}; done
 POINTER=${XDG_RUNTIME_DIR:-$BASE}/hypodj-test-navidrome.current
 ADMIN="admin"
 
@@ -226,6 +229,7 @@ cmd_start() {
     esac
   done
   case $library in auto | cc | synthetic) ;; *) usage "library must be auto, cc or synthetic" ;; esac
+  case $BASE in /*) ;; *) usage "TEST_NAVIDROME_TMPDIR must be an absolute path, not $BASE" ;; esac
 
   local dir port url pwfile envf pid served i status count expected
   # Its own process group, so stop can signal anything it spawns. macOS has no
@@ -342,9 +346,11 @@ cmd_start() {
 
 cmd_stop() {
   local envf dir pid i
-  envf=$(resolve_env "${1:-}")
-  dir=$(state_dir "$envf")
-  pid=$(env_get "$envf" TEST_NAVIDROME_PID)
+  # Explicit `|| exit 1`: under run's EXIT trap this runs in `( ) || ...`,
+  # where set -e is off and a refusal would otherwise fall through to rm -rf.
+  envf=$(resolve_env "${1:-}") || exit 1
+  dir=$(state_dir "$envf") || exit 1
+  pid=$(env_get "$envf" TEST_NAVIDROME_PID) || pid=""
   if is_navidrome "$pid"; then
     signal_server TERM "$pid"
     for i in $(seq 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
@@ -387,9 +393,10 @@ cmd_run() {
   local envf rc=0
   envf=$(TEST_NAVIDROME_NO_POINTER=1 cmd_start ${args[@]+"${args[@]}"})
   # The stop runs in a subshell: if it refuses (the command already stopped the
-  # server, say), its exit must not replace the command's status.
+  # server, say), its exit must not replace the command's status, but the
+  # failure is said, never swallowed: a refused stop can leave a server running.
   # shellcheck disable=SC2064
-  trap "(TEST_NAVIDROME_ENV='' cmd_stop '$envf') || true" EXIT
+  trap "(TEST_NAVIDROME_ENV='' cmd_stop '$envf') || say 'warning: the teardown of $envf did not complete (see above); check for a leftover server'" EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
   set -a
