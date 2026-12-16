@@ -377,10 +377,8 @@ platform, 5 the service manager failed, 6 daemon binary not found.
 
 djc only ever replaces or removes a file it wrote (it carries a
 `djc-service-marker` line). A unit it did not write, such as the one the Nix
-module installs or one a package ships, is refused with exit 3 and left alone. An
-agent an early test build of djc wrote under the lowercase label
-`tech.familiartools.hypodj` is booted out and replaced; one djc did not write
-is left alone.
+module installs or one a package ships, is refused with exit 3 and left alone.
+
 On Nix, the NixOS / Home-Manager module above remains the way. The canonical
 unit and plist templates live in `service/`.
 

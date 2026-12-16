@@ -46,8 +46,6 @@ struct Fake {
     source: Option<PathBuf>,
     /// Any call whose argv contains this word fails with exit 1.
     fail_on: Option<&'static str>,
-    /// The early lowercase-label job is loaded.
-    old_loaded: bool,
     /// After a bootout, this many `print`s still find the job (launchd has not
     /// finished tearing it down); `u32::MAX` never lets it go.
     linger: u32,
@@ -95,14 +93,6 @@ impl Runner for Fake {
                 self.active = true;
                 ok(String::new())
             }
-            ["launchctl", "print", t] if t.ends_with(OLD_LABEL) => {
-                if self.old_loaded || self.lingering > 0 {
-                    self.lingering = self.lingering.saturating_sub(1);
-                    ok(format!("{t} = {{\n\tstate = running\n}}\n"))
-                } else {
-                    Ok(CmdOut { code: 113, stdout: String::new(), stderr: "Could not find service".into() })
-                }
-            }
             ["launchctl", "print", _] if self.lingering > 0 => {
                 self.lingering = self.lingering.saturating_sub(1);
                 ok("state = running\n".into())
@@ -127,11 +117,6 @@ impl Runner for Fake {
                 self.loaded = true;
                 self.active = true;
                 self.source = Some(PathBuf::from(p));
-                ok(String::new())
-            }
-            ["launchctl", "bootout", t] if t.ends_with(OLD_LABEL) => {
-                self.old_loaded = false;
-                self.lingering = self.linger;
                 ok(String::new())
             }
             ["launchctl", "bootout", _] => {
@@ -214,7 +199,7 @@ fn runs(steps: &[Step]) -> Vec<String> {
         .collect()
 }
 
-// ------------------------------------------------------------- rendering
+// == rendering ==
 
 #[test]
 fn unit_golden() {
@@ -332,7 +317,6 @@ fn templates_keep_the_packaging_contract() {
     // The label packaging/macos uses (PR #24), exactly.
     assert!(PLIST_TEMPLATE.contains("<key>Label</key>\n  <string>tech.familiartools.HypoDJ</string>"));
     assert_eq!(LABEL, "tech.familiartools.HypoDJ");
-    assert!(LABEL.eq_ignore_ascii_case(OLD_LABEL), "on APFS the two plists are one file");
     assert!(PLIST_TEMPLATE.contains("<key>HYPODJ_AUDIO</key>\n    <string>device</string>"));
     assert!(PLIST_TEMPLATE.contains("<key>SuccessfulExit</key>\n    <false/>"));
     assert!(PLIST_TEMPLATE.contains("<key>STATE_DIRECTORY</key>\n    <string>@STATE@</string>"));
@@ -348,7 +332,7 @@ fn templates_keep_the_packaging_contract() {
     assert!(!UNIT_TEMPLATE.contains(MARKER) && !PLIST_TEMPLATE.contains(MARKER));
 }
 
-// ------------------------------------------------------------- paths
+// == paths ==
 
 #[test]
 fn paths_follow_xdg_and_home() {
@@ -445,9 +429,15 @@ fn usage_error_action_is_parsed_or_null() {
     let r = parse_or_report(&w("install --bogus")).unwrap_err();
     assert_eq!(r.json()["action"], "install");
     assert_eq!(keys(&r.json()), KEYS);
+    // What the module doc promises for a usage error.
+    let j = r.json();
+    for k in ["platform", "unit", "path", "daemon", "config", "armed", "changed", "port_answers"] {
+        assert_eq!(j[k], Value::Null, "{k}");
+    }
+    assert_eq!((j["host"].as_str(), j["port"].as_u64()), (Some(""), Some(0)));
 }
 
-// ------------------------------------------------------------- systemd flows
+// == systemd flows ==
 
 #[test]
 fn systemd_install_echoes_then_arms() {
@@ -493,6 +483,28 @@ fn systemd_no_start_enables_without_starting() {
     assert_eq!(rep.exit, 0);
     assert_eq!(runs(&rep.steps), ["systemctl --user daemon-reload", "systemctl --user enable hypodj.service"]);
     assert!(f.enabled && !f.active);
+}
+
+#[test]
+fn systemd_no_start_says_a_running_daemon_keeps_its_old_definition() {
+    // The unit changes under a running service: only daemon-reload runs, so the
+    // daemon still runs the old ExecStart and must not be called "starts at login".
+    let w = World::new();
+    let mut f = Fake::default();
+    assert_eq!(w.with(Platform::Systemd, |c| install(c, &mut f, &yes())).exit, 0);
+    f.source = Some(w.unit());
+    exe(&w.root().join("other/hypodj"));
+    let o = Opts { daemon: Some("other/hypodj".into()), no_start: true, ..yes() };
+    let rep = w.with(Platform::Systemd, |c| install(c, &mut f, &o));
+    assert_eq!(rep.exit, 0, "{}", rep.message);
+    assert_eq!(runs(&rep.steps), ["systemctl --user daemon-reload"]);
+    assert!(f.active, "the running daemon was left running");
+    assert!(
+        rep.message.contains("the running daemon keeps its old definition until it restarts"),
+        "{}",
+        rep.message
+    );
+    assert!(!rep.message.contains("starts at your next login"), "{}", rep.message);
 }
 
 #[test]
@@ -643,7 +655,7 @@ fn status_with_no_service_manager_says_unknown() {
     assert!(rep.human().contains("enabled:   unknown"));
 }
 
-// ------------------------------------------------------------- launchd flows
+// == launchd flows ==
 
 #[test]
 fn launchd_install_status_uninstall() {
@@ -766,70 +778,6 @@ fn launchd_no_start_never_stops_a_running_agent() {
     assert!(rep.message.contains("keeps its old definition until your next login"), "{}", rep.message);
 }
 
-/// An early djc-written plist under the old lowercase label.
-fn old_plist(w: &World) -> (PathBuf, String) {
-    let old = w.root().join(format!("home/Library/LaunchAgents/{OLD_LABEL}.plist"));
-    let st = w.root().join("s");
-    let body = render_plist(&w.root().join("bin/hypodj"), Path::new("/c"), &st, Path::new("/l"))
-        .replace(LABEL, OLD_LABEL);
-    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
-    std::fs::write(&old, &body).unwrap();
-    (old, body)
-}
-
-#[test]
-fn launchd_replaces_an_early_lowercase_agent_djc_wrote() {
-    // Case-sensitive volume: two files.
-    let w = World::new();
-    let (old, _) = old_plist(&w);
-    let mut f = Fake { old_loaded: true, linger: 2, ..Default::default() };
-    let rep = w.with(Platform::Launchd, |c| install(c, &mut f, &yes()));
-    assert_eq!(rep.exit, 0, "{}", rep.message);
-    let t_old = format!("gui/501/{OLD_LABEL}");
-    assert!(rep.steps.contains(&Step::Run(launchctl(&["bootout", &t_old]))));
-    assert!(rep.steps.contains(&Step::WaitGone(t_old)));
-    assert!(rep.steps.contains(&Step::Remove(old.clone())));
-    assert!(!old.exists() && w.plist().exists() && !f.old_loaded && f.loaded);
-
-    // Uninstall also takes an old one djc left behind.
-    let (old, _) = old_plist(&w);
-    f.old_loaded = true;
-    let rep = w.with(Platform::Launchd, |c| uninstall(c, &mut f, &rm_yes()));
-    assert_eq!(rep.exit, 0);
-    assert!(!old.exists() && !w.plist().exists() && !f.old_loaded && !f.loaded);
-}
-
-#[test]
-fn launchd_same_file_lowercase_agent_is_ours_when_marked() {
-    // Case-insensitive APFS: both names are one file (a hard link stands in).
-    let w = World::new();
-    let (old, _) = old_plist(&w);
-    std::fs::hard_link(&old, w.plist()).unwrap();
-    let mut f = Fake { old_loaded: true, ..Default::default() };
-    let rep = w.with(Platform::Launchd, |c| install(c, &mut f, &yes()));
-    assert_eq!(rep.exit, 0, "{}", rep.message);
-    assert!(!rep.steps.iter().any(|s| matches!(s, Step::Remove(_))), "never delete the file just written");
-    assert!(!f.old_loaded && f.loaded);
-    assert!(std::fs::read_to_string(w.plist()).unwrap().contains(&format!("<string>{LABEL}</string>")));
-}
-
-#[test]
-fn launchd_foreign_lowercase_agent_is_left_alone() {
-    let w = World::new();
-    let old = w.root().join(format!("home/Library/LaunchAgents/{OLD_LABEL}.plist"));
-    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
-    let foreign = PLIST_TEMPLATE.replace(LABEL, OLD_LABEL);
-    std::fs::write(&old, &foreign).unwrap();
-    let mut f = Fake { old_loaded: true, ..Default::default() };
-    let rep = w.with(Platform::Launchd, |c| install(c, &mut f, &yes()));
-    assert_eq!(rep.exit, 0, "{}", rep.message);
-    assert!(f.old_loaded, "not ours to boot out");
-    assert_eq!(std::fs::read_to_string(&old).unwrap(), foreign);
-    let rep = w.with(Platform::Launchd, |c| uninstall(c, &mut f, &rm_yes()));
-    assert_eq!(rep.exit, 0);
-    assert!(f.old_loaded && old.exists());
-}
-
 #[test]
 fn launchd_foreign_plist_is_refused() {
     // What packaging's install-launchd.sh writes carries no marker: not ours.
@@ -853,7 +801,7 @@ fn launchd_parsers() {
     assert!(launchd_disabled("\t\"tech.familiartools.HypoDJ\" => true\n", LABEL));
 }
 
-// ------------------------------------------------------------- JSON
+// == JSON ==
 
 const KEYS: &[&str] = &[
     "action", "active", "armed", "changed", "config", "config_exists", "daemon", "enabled", "error", "exit",
