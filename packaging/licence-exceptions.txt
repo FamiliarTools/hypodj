@@ -1,0 +1,148 @@
+# Exceptions to the paid-bundle check (packaging/scripts/third-party-licences.py).
+# Reviewed like code. Tab-separated; the exact formats are in the script's
+# docstring and in packaging/README.md. Every name or glob is exact or has *
+# only in the version part (coreutils-*, libmpv.*.dylib); broader patterns
+# are rejected when this file is read.
+#
+# crate<TAB>name<TAB>exact licence from Cargo.toml<TAB>reason
+#   The licence string must match exactly, so a relicensed release fails again.
+crate	libmpv2	LGPL-2.1	Safe Rust bindings to libmpv. libmpv itself is linked dynamically in every artefact (NEEDED libmpv.so.2 on Linux and Nix, @executable_path/../lib/libmpv.2.dylib on macOS; mpv symbols undefined in the binaries, verified by the HypoDJ Lead). Like every Rust crate, these bindings are compiled into the binaries; LGPL-2.1 section 6 is met because the complete source of HypoDJ and of this crate is public, so a user can change the crate and rebuild and relink. Accepted by the HypoDJ Lead, 15 Dec 2026.
+crate	libmpv2-sys	LGPL-2.1	Raw FFI declarations for libmpv; its build script links mpv dynamically (cargo:rustc-link-lib=mpv, no static kind or feature). The declarations are compiled into the binaries like any crate; same terms as libmpv2: the complete source is public, so a user can change it and rebuild and relink. Accepted by the HypoDJ Lead, 15 Dec 2026.
+#
+# pending<TAB>id<TAB>globs<TAB>text
+#   NOT an approval. GPL libraries bundled in the macOS tarballs (Homebrew on
+#   arm64, conda-forge on x86_64): mpv and FFmpeg (GPL builds), x264, x265,
+#   rubberband and lzo, and fribidi, gettext's libintl and xz's liblzma, whose
+#   package metadata declares GPL in an AND. Every run prints them under this
+#   id; a GPL library not named here fails, and removing this line fails them all.
+pending	macos-gpl-dylibs	libmpv.*.dylib libavcodec.*.dylib libavdevice.*.dylib libavfilter.*.dylib libavformat.*.dylib libavutil.*.dylib libswresample.*.dylib libswscale.*.dylib libpostproc.*.dylib libx264.*.dylib libx265.*.dylib librubberband.*.dylib liblzo2.*.dylib libfribidi.*.dylib libintl.*.dylib liblzma.*.dylib	pending Guilherme's open macOS licence decision
+#
+# dep<TAB>name<TAB>recorded SPDX licence<TAB>reason
+#   A REQUIRED runtime dependency whose licence the check cannot read (it is
+#   not in the distribution's repositories), with the licence a reviewer
+#   found. The recorded licence is judged like a readable one: AGPL,
+#   non-commercial, nonfree or unparsable licences, a reason naming one, and
+#   the forbidden names (Essentia, its extractor, hypodj-mir, the GPU daemon)
+#   are rejected when this file is read. An entry never applies to an
+#   optional dependency or to one the artefact ships or runs itself. None
+#   today: optional ones (Arch optdepends such as songrec and claude-code)
+#   are reported, not failed.
+#
+# allow<TAB>name or glob<TAB>recorded SPDX licence<TAB>scope<TAB>reason
+#   Deny by default: every name an artefact reaches at run time (a helper its
+#   binaries name, a wrapper PATH or library entry, a program a service
+#   starts, an optional dependency, a Nix closure member) needs licence data
+#   that passes (pacman, brew, nixpkgs metadata through nix/licence-map.nix)
+#   or an entry here. The recorded licence is judged like a readable one:
+#   AGPL, non-commercial, nonfree, proprietary, SSPL, BUSL, Commons Clause,
+#   Elastic, placeholder (unknown, custom, free, LicenseRef) or unparsable
+#   licences, a reason
+#   naming one, and a glob that would cover Essentia, its extractor,
+#   hypodj-mir or the GPU daemon are rejected when this file is read.
+#   scope is never-shipped (the user installs it; a paid artefact that ships
+#   a file or directory of that name fails, wherever it sits), os-provided
+#   (part of the operating system; also never shipped) or may-ship
+#   (needed for any executable an artefact ships that is not one of the
+#   product's own; Nix closure members, which ship in the closure).
+#
+# Helpers the shipped binaries name, run from the user's PATH (Linux and
+# macOS tarballs, dmg, Homebrew, AUR; Nix puts some on its wrapper PATH).
+allow	ffmpeg	LGPL-2.1-or-later AND GPL-2.0-or-later	never-shipped	Tape recording and now-playing capture run the user's ffmpeg as a separate program; never shipped. Distribution builds are usually GPL (--enable-gpl), so both are recorded.
+allow	ffprobe	LGPL-2.1-or-later AND GPL-2.0-or-later	never-shipped	Part of FFmpeg, as ffmpeg above.
+allow	songrec	GPL-3.0-or-later	never-shipped	Now-playing recognition runs the user's songrec as a separate program; never shipped. Licence as nixpkgs records it (songrec 0.7.4).
+allow	ssh	SSH-OpenSSH	os-provided	The NAS trash door runs the OpenSSH client as a separate program. Part of the operating system: macOS ships it, and mainstream Linux installs carry the distribution's OpenSSH client; never shipped. OpenSSH's own licence (nixpkgs records BSD-2-Clause).
+allow	xdg-open	MIT	os-provided	djc opens a link or file with the user's xdg-open (xdg-utils) as a separate program; never shipped. nixpkgs licence.
+allow	systemctl	BSD-2-Clause AND BSD-3-Clause AND CC0-1.0 AND LGPL-2.1-or-later AND LGPL-2.0-or-later AND MIT AND MIT-0 AND OFL-1.1 AND publicDomain	os-provided	djc service runs the system's systemctl (systemd) on Linux as a separate program; never shipped. systemd's licence as nixpkgs records it.
+allow	launchctl	OS-provided	os-provided	djc service and bin/hypodj-install-launchd run macOS's launchctl as a separate program; part of macOS, not redistributed. Current launchctl is not published source, so no licence is recorded beyond OS-provided.
+allow	sh	GPL-3.0-or-later OR (BSD-3-Clause AND GPL-2.0-or-later)	os-provided	The CLI and TUI run a command line through the system shell /bin/sh as a separate program; never shipped. Usually bash (GPL-3.0-or-later) or dash (BSD-3-Clause AND GPL-2.0-or-later), as nixpkgs records them.
+allow	xdg-terminal-exec	GPL-3.0-or-later	os-provided	dj-search-provider opens dj-gui in the user's terminal through xdg-terminal-exec when it is on PATH; never shipped. nixpkgs licence.
+allow	kgx	GPL-3.0-or-later	os-provided	The same, through GNOME Console when it is on PATH; never shipped. nixpkgs licence (gnome-console).
+allow	gnome-terminal	GPL-3.0-or-later	os-provided	The same, through GNOME Terminal when it is on PATH; never shipped. nixpkgs licence.
+allow	pw-record	MIT	os-provided	Tape capture from PipeWire runs the user's pw-record as a separate program; never shipped. PipeWire's licence as nixpkgs records it.
+# Programs the shipped macOS script bin/hypodj-install-launchd runs (found by
+# the check's script scan). Part of macOS, never shipped; macOS's userland
+# commands are Apple's open-source file_cmds, shell_cmds and text_cmds,
+# derived from FreeBSD under the BSD-3-Clause licence. plutil and launchctl
+# are Apple's own, unpublished: their recorded licence is the OS-provided
+# marker, allowed only with scope os-provided and only for a program the
+# artefact runs, never for a shipped file.
+allow	chmod	BSD-3-Clause	os-provided	Run by bin/hypodj-install-launchd; macOS's chmod (file_cmds, derived from FreeBSD), part of the operating system, never shipped.
+allow	cp	BSD-3-Clause	os-provided	Run by bin/hypodj-install-launchd; macOS's cp (file_cmds, derived from FreeBSD), part of the operating system, never shipped.
+allow	mkdir	BSD-3-Clause	os-provided	Run by bin/hypodj-install-launchd; macOS's mkdir (file_cmds, derived from FreeBSD), part of the operating system, never shipped.
+allow	rm	BSD-3-Clause	os-provided	Run by bin/hypodj-install-launchd; macOS's rm (file_cmds, derived from FreeBSD), part of the operating system, never shipped.
+allow	dirname	BSD-3-Clause	os-provided	Run by bin/hypodj-install-launchd; macOS's dirname (shell_cmds, derived from FreeBSD), part of the operating system, never shipped.
+allow	id	BSD-3-Clause	os-provided	Run by bin/hypodj-install-launchd; macOS's id (shell_cmds, derived from FreeBSD), part of the operating system, never shipped.
+allow	sleep	BSD-3-Clause	os-provided	Run by bin/hypodj-install-launchd; macOS's sleep (shell_cmds, derived from FreeBSD), part of the operating system, never shipped.
+allow	sed	BSD-3-Clause	os-provided	Run by bin/hypodj-install-launchd; macOS's sed (text_cmds, derived from FreeBSD), part of the operating system, never shipped.
+allow	plutil	OS-provided	os-provided	Run by bin/hypodj-install-launchd to check the generated plist; part of macOS, not redistributed. Apple does not publish its source, so no licence is recorded beyond OS-provided.
+#
+# pending-runtime<TAB>id<TAB>globs<TAB>text
+#   NOT an approval: a program the user installs whose licence this rule
+#   cannot pass (proprietary terms), under an open decision. Every run prints
+#   it under the id; it is never-shipped (a paid artefact that ships it
+#   fails), and removing the entry fails every artefact that reaches it.
+pending-runtime	fdk-aac-in-nix-closure	fdk-aac-*	pending Guilherme's decision on the Fraunhofer FDK AAC library (FDK-AAC licence: redistribution allowed, no patent licence; the FSF and Debian treat it as non-free), reached by the Nix packages' closure through mpv, pipewire, fdk-aac; it is in no tarball, dmg, Homebrew or AUR package today
+pending-runtime	claude-proprietary-backend	claude claude-code	pending Guilherme's decision on the optional client-side planning backend (Claude Code), a proprietary program the user installs under Anthropic's terms; HypoDJ runs it only when present and never ships it
+#
+# Nix hypodj-clients runtime closure members that nix/licence-map.nix cannot
+# explain (reached through runtime paths, not host build inputs) or whose
+# nixpkgs licence field is empty. Recorded licences are nixpkgs' own where
+# it has one.
+allow	alsa-topology-conf-*	BSD-3-Clause	may-ship	ALSA configuration data in libmpv's closure; nixpkgs licence.
+allow	alsa-ucm-conf-*	BSD-3-Clause	may-ship	ALSA configuration data in libmpv's closure; nixpkgs licence.
+allow	coreutils-*	GPL-3.0-or-later	may-ship	Standard tools referenced by store scripts in the closure; separate programs; nixpkgs licence.
+allow	dejavu-fonts-minimal-*	Bitstream-Vera	may-ship	Fallback font data for libmpv's subtitle renderer. nixpkgs records only "free"; DejaVu's licence is the Bitstream Vera licence with public-domain changes.
+allow	dns-root-data-*	GPL-3.0-or-later	may-ship	DNS root hints data in the closure; nixpkgs licence.
+allow	freefont-ttf-*	GPL-3.0-or-later	may-ship	Font data in libmpv's closure; nixpkgs licence (with the font exception).
+allow	hwdata-*	GPL-2.0-or-later	may-ship	Hardware id data in the closure; nixpkgs licence.
+allow	kbd-*	GPL-2.0-or-later	may-ship	Keymap data and tools in the closure; nixpkgs licence.
+allow	lua-5.2.*	MIT	may-ship	Lua runtime libmpv loads; nixpkgs licence.
+allow	lua5.2-luasocket-*	MIT	may-ship	Lua socket module in libmpv's closure; nixpkgs licence.
+allow	mailcap-*	MIT	may-ship	MIME type data in the closure; nixpkgs licence.
+allow	xgcc-*-libgcc	GPL-3.0-or-later WITH GCC-exception-3.1	may-ship	The GCC runtime library; the GCC runtime exception applies to it.
+allow	icu4c-*	Unicode-3.0	may-ship	ICU, used by libraries in libmpv's closure. nixpkgs' licence field is empty; ICU is under the Unicode licence v3 since ICU 74.
+allow	zvbi-*	LGPL-2.0-or-later AND GPL-2.0-or-later	may-ship	Teletext decoding library in FFmpeg's closure. nixpkgs' licence has no SPDX id; zvbi's library is LGPL and its tools GPL.
+#
+# Libraries that SHIP inside a paid artefact under a licence the crate rule
+# does not list and that are not GPL-only: one may-ship entry per shipped
+# file, named exactly (a glob never covers a shipped file), with the
+# licence the dylib notice row states; the check matches both, so a renamed
+# or relicensed library fails again. Shipped GPL-only libraries pass only
+# through pending macos-gpl-dylibs. Rows as printed by the macOS jobs of CI
+# run 49734017406 (a1d81db). The LGPL ones are dynamically linked and
+# replaceable in the bundle. They are named exceptions, not open decisions;
+# their source obligation is part of the open question on upstream source
+# pointers for Qt and the bundled LGPL dylibs.
+allow	libdbus-1.3.dylib	AFL-2.1 OR GPL-2.0-or-later	may-ship	dbus 1.16.4, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the dmg (Homebrew, via Qt); a permissive licence outside the crate list; licence as the dylib notice records it.
+allow	libfreetype.6.dylib	FTL	may-ship	freetype 2.15.0, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the dmg (Homebrew, via Qt), macOS arm64 tarball (Homebrew); a permissive licence outside the crate list; licence as the dylib notice records it.
+allow	libgio-2.0.0.dylib	LGPL-2.1-or-later	may-ship	glib 2.90.2, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the dmg (Homebrew, via Qt), macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libglib-2.0.0.dylib	LGPL-2.1-or-later	may-ship	glib 2.90.2, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the dmg (Homebrew, via Qt), macOS arm64 tarball (Homebrew), macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libgmodule-2.0.0.dylib	LGPL-2.1-or-later	may-ship	glib 2.90.2, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the dmg (Homebrew, via Qt), macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libgobject-2.0.0.dylib	LGPL-2.1-or-later	may-ship	glib 2.90.2, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the dmg (Homebrew, via Qt), macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libgthread-2.0.0.dylib	LGPL-2.1-or-later	may-ship	glib 2.90.2, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the dmg (Homebrew, via Qt); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libjpeg.8.dylib	IJG AND Zlib AND BSD-3-Clause	may-ship	jpeg-turbo 3.2.1, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the dmg (Homebrew, via Qt); a permissive licence outside the crate list; licence as the dylib notice records it.
+allow	libpng16.16.dylib	libpng-2.0	may-ship	libpng 1.6.59, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the dmg (Homebrew, via Qt), macOS arm64 tarball (Homebrew); a permissive licence outside the crate list; licence as the dylib notice records it.
+allow	libbluray.4.dylib	LGPL-2.1-or-later	may-ship	libbluray 1.5.0, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the macOS arm64 tarball (Homebrew); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libfontconfig.1.dylib	HPND-sell-variant AND Unicode-3.0 AND MIT-Modern-Variant AND MIT AND LicenseRef-Homebrew-public-domain	may-ship	fontconfig 2.18.4, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the macOS arm64 tarball (Homebrew); a permissive licence outside the crate list; licence as the dylib notice records it.
+allow	libjpeg.8.3.2.dylib	IJG AND Zlib AND BSD-3-Clause	may-ship	jpeg-turbo 3.2.1, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the macOS arm64 tarball (Homebrew); a permissive licence outside the crate list; licence as the dylib notice records it.
+allow	libmp3lame.0.dylib	LGPL-2.0-or-later	may-ship	lame 4.0, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the macOS arm64 tarball (Homebrew); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libmpg123.0.dylib	LGPL-2.1-only	may-ship	mpg123 1.34.1, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the macOS arm64 tarball (Homebrew), macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libplacebo.387.dylib	LGPL-2.1-or-later	may-ship	libplacebo 7.387.0, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the macOS arm64 tarball (Homebrew), macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libuchardet.0.0.8.dylib	MPL-1.1 OR GPL-2.0-or-later OR LGPL-2.1-or-later	may-ship	uchardet 0.0.8, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the macOS arm64 tarball (Homebrew); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libudfread.3.dylib	LGPL-2.1-or-later	may-ship	libudfread 1.2.0, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the macOS arm64 tarball (Homebrew); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libvmaf.3.dylib	BSD-2-Clause-Patent	may-ship	libvmaf 3.2.1, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the macOS arm64 tarball (Homebrew); a permissive licence outside the crate list; licence as the dylib notice records it.
+allow	libzimg.2.dylib	WTFPL	may-ship	zimg 3.0.6, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the macOS arm64 tarball (Homebrew); a permissive licence outside the crate list; licence as the dylib notice records it.
+allow	libcairo.2.dylib	LGPL-2.1-only OR MPL-1.1	may-ship	cairo 1.18.6, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libfreetype.6.dylib	GPL-2.0-only OR FTL	may-ship	libfreetype6 2.15.0, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the macOS x86_64 tarball (conda-forge); a permissive licence outside the crate list; licence as the dylib notice records it.
+allow	libfribidi.0.dylib	LGPL-2.1-or-later	may-ship	fribidi 1.0.18, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libgdk_pixbuf-2.0.0.dylib	LGPL-2.1-or-later	may-ship	gdk-pixbuf 2.44.8, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libgraphite2.3.3.1.dylib	LGPL-2.0-or-later	may-ship	graphite2 1.3.15, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libiconv.2.dylib	LGPL-2.1-only	may-ship	libiconv 1.18, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libintl.8.dylib	LGPL-2.1-or-later	may-ship	libintl 1.0, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libjpeg.8.3.2.dylib	IJG AND BSD-3-Clause AND Zlib	may-ship	libjpeg-turbo 3.2.1, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the macOS x86_64 tarball (conda-forge); a permissive licence outside the crate list; licence as the dylib notice records it.
+allow	libmp3lame.0.dylib	LGPL-2.0-only	may-ship	lame 4.0, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libpango-1.0.0.dylib	LGPL-2.1-or-later	may-ship	libpango 1.58.3, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libpangocairo-1.0.0.dylib	LGPL-2.1-or-later	may-ship	libpango 1.58.3, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libpangoft2-1.0.0.dylib	LGPL-2.1-or-later	may-ship	libpango 1.58.3, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libpng16.16.dylib	zlib-acknowledgement	may-ship	libpng 1.6.59, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the macOS x86_64 tarball (conda-forge); a permissive licence outside the crate list; licence as the dylib notice records it.
+allow	librsvg-2.2.dylib	LGPL-2.1-or-later	may-ship	librsvg 2.62.4, shipped as the package built it (the bundling step rewrites only its install names), dynamically linked, in the macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.

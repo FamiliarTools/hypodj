@@ -105,6 +105,39 @@
           touch $out
         '';
 
+        # The paid-bundle check over each package's whole runtime closure (store
+        # path names; the packages' own check covers their files and direct
+        # runtime inputs with licences). hypodj is NON-PAID, with the reason
+        # nix/package.nix states; hypodj-clients is held to the paid rule.
+        checks.licence-closure-hypodj = let p = self.packages.${system}.hypodj; in
+          pkgs.runCommand "licence-closure-hypodj" {
+            nativeBuildInputs = [ pkgs.python3 ];
+            closure = pkgs.closureInfo { rootPaths = [ p ]; };
+            # nixpkgs licence data for the closure: deny by default.
+            licenceMap = pkgs.callPackage ./nix/licence-map.nix { } "hypodj-closure"
+              ([ p pkgs.stdenv.cc.libc pkgs.stdenv.cc.cc.lib pkgs.bash ] ++ (p.passthru.runtimeRoots or [ ]));
+          } ''
+            python3 ${./packaging/scripts/third-party-licences.py} check \
+              --exceptions ${./packaging/licence-exceptions.txt} \
+              --closure $closure/store-paths --licence-map $licenceMap \
+              --non-paid ${pkgs.lib.escapeShellArg p.passthru.nonPaidReason} ${p} > $out \
+              || { cat $out; exit 1; }
+            cat $out
+          '';
+        checks.licence-closure-hypodj-clients = let p = self.packages.${system}.hypodj-clients; in
+          pkgs.runCommand "licence-closure-hypodj-clients" {
+            nativeBuildInputs = [ pkgs.python3 ];
+            closure = pkgs.closureInfo { rootPaths = [ p ]; };
+            # nixpkgs licence data for the closure: deny by default.
+            licenceMap = pkgs.callPackage ./nix/licence-map.nix { } "hypodj-clients-closure"
+              ([ p pkgs.stdenv.cc.libc pkgs.stdenv.cc.cc.lib pkgs.bash ] ++ (p.passthru.runtimeRoots or [ ]));
+          } ''
+            python3 ${./packaging/scripts/third-party-licences.py} check \
+              --exceptions ${./packaging/licence-exceptions.txt} \
+              --closure $closure/store-paths --licence-map $licenceMap ${p} > $out || { cat $out; exit 1; }
+            cat $out
+          '';
+
         apps.hypodj = {
           type = "app";
           program = "${self.packages.${system}.hypodj}/bin/hypodj";

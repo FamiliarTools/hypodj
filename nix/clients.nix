@@ -1,5 +1,9 @@
 { lib
+, stdenv
+, callPackage
+, bash
 , rustPlatform
+, python3
 , pkg-config
 , mpv-unwrapped
 , makeWrapper
@@ -35,7 +39,7 @@ rustPlatform.buildRustPackage {
 
   cargoLock.lockFile = ../Cargo.lock;
 
-  nativeBuildInputs = [ pkg-config makeWrapper installShellFiles ];
+  nativeBuildInputs = [ pkg-config makeWrapper python3 installShellFiles ];
   # mpv.pc (for libmpv2-sys at build, pulled transitively via hypodj-core) +
   # libmpv.so (DT_NEEDED at link/runtime).
   buildInputs = [ mpv-unwrapped ];
@@ -112,6 +116,24 @@ rustPlatform.buildRustPackage {
       $out/share/dbus-1/services/tech.familiartools.HypoDJ.SearchProvider.service
     substituteInPlace $out/share/dbus-1/services/tech.familiartools.HypoDJ.SearchProvider.service \
       --replace-fail "@bindir@" "$out/bin"
+
+    # The Rust crates compiled into these binaries, with their licence texts
+    # (offline, from the vendored sources), then the paid-bundle check, strict
+    # (PAID class), on what this package installs and the libmpv its wrappers
+    # load. flake.nix checks its whole closure.
+    python3 packaging/scripts/third-party-licences.py generate \
+      --target ${stdenv.hostPlatform.rust.rustcTarget} \
+      --exceptions packaging/licence-exceptions.txt \
+      --bin djc --bin dj --bin dj-gui --bin dj-mcp --bin dj-search-provider \
+      $out/share/doc/hypodj-clients/THIRD-PARTY-CRATES.txt
+    install -Dm444 LICENSE.md $out/share/doc/hypodj-clients/LICENSE.md
+    printf '%s\t%s\t%s\n' ${lib.getName mpv-unwrapped} \
+      ${lib.escapeShellArg (lib.concatMapStringsSep " AND " (x: x.spdxId or x.shortName or "") (lib.toList (mpv-unwrapped.meta.license or [ ])))} \
+      "wrapper LD_LIBRARY_PATH" > runtime-deps.tsv
+    python3 packaging/scripts/third-party-licences.py check \
+      --exceptions packaging/licence-exceptions.txt --deps runtime-deps.tsv \
+      --licence-map ${callPackage ./licence-map.nix { } "hypodj-clients-runtime"
+        [ mpv-unwrapped stdenv.cc.libc stdenv.cc.cc.lib bash ]} $out
   '';
 
   meta = {
