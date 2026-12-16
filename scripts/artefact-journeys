@@ -244,7 +244,8 @@ state_dir = "{self.dir / 'state'}"
     # dj-gui in a private tmux server: its own socket, no config file, an empty
     # environment, so it never attaches to (or shows up on) anyone's terminal.
     def tmux(self, *args, check=True):
-        return subprocess.run(["tmux", "-S", str(self.tmux_sock), "-f", "/dev/null", *args],
+        # -u: UTF-8 whatever the locale says (macOS has no C.UTF-8 locale).
+        return subprocess.run(["tmux", "-u", "-S", str(self.tmux_sock), "-f", "/dev/null", *args],
                               env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                                    "HOME": str(self.dir / "home"), "TERM": "xterm-256color",
                                    "TMUX_TMPDIR": str(self.dir / "tmp"), "LANG": "C.UTF-8"},
@@ -370,6 +371,8 @@ def journey_gui(w, album, tracks):
     scr = wait_for(lambda: (lambda s: s if all(on_screen(s, t) for t in want) else None)(w.screen()))
     missing = [t for t in want if not on_screen(w.screen(), t)]
     check(j, "the Queue view lists every queued title", bool(scr), f"missing={missing}")
+    if not scr:
+        log("Queue view screen:\n" + w.screen())
 
     w.keys("q")
     dead = wait_for(w.gui_dead, timeout=10)
