@@ -8,15 +8,27 @@ bundle, states the terms they are used under (LGPL-3.0, unmodified, linked
 dynamically, replaceable inside the bundle), says where the corresponding Qt
 source is, and appends the LGPL-3.0 text (which includes the GPL-3.0 text it
 supplements) from packaging/licences/. Writes
-<App.app>/Contents/Resources/QT-NOTICE.txt. The Qt version comes from the
-argument or QtCore.framework's Info.plist. Exits 1 if the bundle holds no Qt.
+<App.app>/Contents/Resources/QT-NOTICE.txt. The exact Qt version (x.y.z) is
+read from QtCore.framework's Info.plist in the bundle; if that holds only
+x.y, the version the build's qmake reports (the argument) is used when it
+agrees with it. The source archive URL is built from that version with the
+pattern ARCHIVE_URL. Exits 1 if the bundle holds no Qt or no exact version
+can be established.
 Python 3 standard library.
 """
 import os
 import plistlib
+import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# The Qt Project's single source archive for one exact release.
+ARCHIVE_URL = "https://download.qt.io/archive/qt/{series}/{version}/single/qt-everywhere-src-{version}.tar.xz"
+EXACT = re.compile(r"^\d+\.\d+\.\d+$")
+
+
+def archive_url(version):
+    return ARCHIVE_URL.format(series=".".join(version.split(".")[:2]), version=version)
 LGPL = os.path.join(HERE, "..", "licences", "LGPL-3.0-only.txt")
 
 
@@ -45,8 +57,15 @@ def main():
         if os.path.isdir(frameworks_dir) else []
     if not frameworks:
         sys.exit(f"no Qt frameworks in {frameworks_dir}")
-    version = (sys.argv[2] if len(sys.argv) == 3 and sys.argv[2] else "") \
-        or qt_version(frameworks_dir) or "unknown"
+    bundled = qt_version(frameworks_dir)
+    built = sys.argv[2].strip() if len(sys.argv) == 3 else ""
+    if EXACT.match(bundled):
+        version, source = bundled, "QtCore.framework Info.plist in this bundle"
+    elif EXACT.match(built) and (not bundled or built.startswith(bundled + ".")):
+        version, source = built, "qmake of the build" + (f", matching the bundle's {bundled}"
+                                                         if bundled else "")
+    else:
+        sys.exit(f"no exact Qt version: bundle says {bundled!r}, qmake says {built!r}")
     plugins = []
     pdir = os.path.join(contents, "PlugIns")
     for dirpath, _, files in os.walk(pdir):
@@ -64,6 +83,9 @@ def main():
     out = [
         "Qt in this application",
         "",
+        f"Qt version: {version} (read from {source})",
+        f"Qt source archive: {archive_url(version)}",
+        "",
         f"This application uses the Qt framework, version {version}, from The Qt Company",
         "and the Qt Project. Qt is available under the GNU Lesser General Public",
         "License version 3 (LGPL-3.0), the GNU General Public License (GPL) or a",
@@ -75,12 +97,12 @@ def main():
         "Contents/Frameworks and Contents/PlugIns, so you may replace them with your",
         "own build of the same Qt version or a compatible one.",
         "",
-        "Corresponding source: the complete Qt source code for this version is",
-        f"published by the Qt Project at https://download.qt.io/archive/qt/{series}/{version}/",
-        "(the qtbase, qtdeclarative and other *-everywhere-src archives named after",
-        "the modules below), and at https://code.qt.io/ under the tag",
-        f"v{version}. The application's own source is public at",
-        "https://github.com/FamiliarTools/hypodj.",
+        "Corresponding source: the complete Qt source code for exactly this version",
+        "is the Qt Project's source archive",
+        f"  {archive_url(version)}",
+        f"(the per-module archives are in https://download.qt.io/archive/qt/{series}/{version}/submodules/),",
+        f"and the same source is at https://code.qt.io/ under the tag v{version}.",
+        "The application's own source is public at https://github.com/FamiliarTools/hypodj.",
         "",
         "Qt frameworks in this bundle:",
     ]

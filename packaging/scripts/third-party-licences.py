@@ -41,7 +41,8 @@ What ships:
     that big has no business in a CLI bundle;
   - Qt frameworks without QT-NOTICE.txt (the Qt modules, the LGPL-3.0 terms
     and text, and where the Qt source is), or a notice that misses a
-    framework the bundle carries;
+    framework the bundle carries, an exact `Qt version: x.y.z` line, or the
+    `Qt source archive:` URL of exactly that version (QT_ARCHIVE_URL);
   - a licence file (LICENSE*, COPYING*, NOTICE*) whose text is a
     non-commercial (CC BY-NC*) or AGPL licence;
   - no THIRD-PARTY-CRATES.txt, or one listing a crate outside the crate rule;
@@ -63,11 +64,15 @@ What it reaches at run time (the runtime findings):
     `--deps` files (name<TAB>licence<TAB>via) and a `--closure` file (one
     store path per line, optionally <TAB>licence, e.g. a Nix closure).
 
-Helper programs the shipped binaries name (ffmpeg, ffprobe, songrec, ssh,
-claude) and optional dependencies (an Arch optdepend) are REPORTED, with
-whether they ship or are installed by the user; they fail only when they are
-one of the forbidden components or AGPL or non-commercial. Nix wrapper
-scripts have their PATH and LD_LIBRARY_PATH entries listed.
+DENY BY DEFAULT. Every name an artefact reaches at run time must have
+licence data that passes the rule (pacman, brew, a --deps list, or nixpkgs
+metadata through a --licence-map from nix/licence-map.nix) or an `allow`
+entry with a recorded licence; anything else is a runtime finding. Reached
+names are: helper programs the shipped binaries name (ffmpeg, ffprobe,
+songrec, ssh, claude) unless they ship, wrapper PATH and LD_LIBRARY_PATH
+entries, programs a systemd or D-Bus service, desktop entry or launchd plist
+starts unless they ship, package dependencies and optional dependencies,
+and Nix closure members.
 
 A runtime finding fails a paid artefact, always. `--non-paid <reason>` marks
 an artefact that is never sold (the Nix flake): its runtime findings are then
@@ -103,6 +108,10 @@ The exceptions file is reviewed like code. Tab-separated, # comments:
       or runs itself (a shipped file, a helper its binaries name, a wrapper
       path entry), and a readable AGPL or non-commercial licence always
       fails.
+  allow<TAB>name or glob<TAB>recorded SPDX licence<TAB>reason
+      a reached name with no licence data (deny by default). The recorded
+      licence is judged like dep's; a glob that would cover Essentia, its
+      extractor, hypodj-mir or the GPU daemon is rejected when read.
 
 Product-agnostic apart from FORBIDDEN_NAMES, RUNTIME_RE and BINARY_RE. Python 3.8+,
 standard library.
@@ -121,8 +130,15 @@ import tempfile
 
 NOTICE_NAME = "THIRD-PARTY-CRATES.txt"
 QT_NOTICE_NAME = "QT-NOTICE.txt"
+# Must equal ARCHIVE_URL in packaging/macos/qt-notice.py (a test checks it).
+QT_ARCHIVE_URL = "https://download.qt.io/archive/qt/{series}/{version}/single/qt-everywhere-src-{version}.tar.xz"
 DYLIB_NOTICE_NAME = "THIRD-PARTY-NOTICES.txt"
-LICENCE_FORBIDDEN = re.compile(r"AGPL|CC[- ]BY-NC|NonCommercial|nonfree|non-free", re.I)
+LICENCE_FORBIDDEN = re.compile(r"AGPL|CC[- ]BY-NC|NonCommercial|nonfree|non-free|\bunfree", re.I)
+# Names an allow glob must not be able to match: a glob that covers any of
+# these is rejected when the exceptions file is read.
+FORBIDDEN_SAMPLES = ("essentia", "essentia-extractor-2.1", "essentia_streaming_extractor_music",
+                     "streaming_extractor", "hypodj-mir", "gpud", "spirivia-gpud",
+                     "spirivia-gpud-1.0")
 DYLIB_FORBIDDEN = re.compile(LICENCE_FORBIDDEN.pattern + r"|\bunknown\b", re.I)
 
 ALLOWED = {
@@ -264,9 +280,23 @@ def dep_entry_refusal(name, licence, reason):
     return None
 
 
+def allow_entry_refusal(glob, licence, reason):
+    """Why an allow entry can never be accepted, or None. Same rule as dep,
+    and the glob may not cover any forbidden component."""
+    hit = [x for x in FORBIDDEN_SAMPLES if fnmatch.fnmatchcase(x, glob)]
+    if hit or runtime_hit(glob):
+        return f"{glob} would cover a forbidden component ({', '.join(hit) or glob}); " \
+               "Essentia, its extractor, hypodj-mir and the GPU daemon can never be allowed"
+    return dep_entry_refusal("allow-entry", licence, reason)
+
+
 class Exceptions:
     def __init__(self):
-        self.crates, self.pending, self.deps = {}, [], {}
+        self.crates, self.pending, self.deps, self.allow = {}, [], {}, []
+
+    def allowed_runtime(self, name):
+        return next(((g, lic, why) for g, lic, why in self.allow
+                     if fnmatch.fnmatchcase(name, g)), None)
 
 
 def read_exceptions(path):
@@ -284,6 +314,11 @@ def read_exceptions(path):
                 exc.crates[(parts[1], parts[2])] = parts[3]
             elif kind == "pending" and len(parts) == 4 and all(parts):
                 exc.pending.append((parts[1], parts[2].split(), parts[3]))
+            elif kind == "allow" and len(parts) == 4 and all(parts):
+                why = allow_entry_refusal(parts[1], parts[2], parts[3])
+                if why:
+                    sys.exit(f"{path}:{n}: allow entry rejected: {why}")
+                exc.allow.append((parts[1], parts[2], parts[3]))
             elif kind == "dep" and len(parts) == 4 and all(parts):
                 why = dep_entry_refusal(parts[1], parts[2], parts[3])
                 if why:
@@ -291,8 +326,9 @@ def read_exceptions(path):
                 exc.deps[parts[1]] = (parts[2], parts[3])
             else:
                 sys.exit(f"{path}:{n}: want crate<TAB>name<TAB>licence<TAB>reason, "
-                         "pending<TAB>id<TAB>globs<TAB>text or "
-                         "dep<TAB>name<TAB>recorded licence<TAB>reason")
+                         "pending<TAB>id<TAB>globs<TAB>text, "
+                         "dep<TAB>name<TAB>recorded licence<TAB>reason or "
+                         "allow<TAB>name or glob<TAB>recorded licence<TAB>reason")
     return exc
 
 
@@ -573,6 +609,11 @@ class Report:
         self.helpers, self.optional, self.wrappers = {}, [], []
         self.shipped_names = set()
         self.deps = []
+        self.reached = []          # (name, licence or "", how)
+        self.allowed_seen = []     # printed allowlist hits
+        self.licence_map = {}
+        self.services = []         # (file, program)
+        self.reached_ok = 0
 
 
 def is_binary_exe(head):
@@ -670,6 +711,50 @@ def reached_by_artefact(name, rep):
     return None
 
 
+def collect_reached(rep):
+    """What the artefact's own files make it run or load: helpers its binaries
+    name, wrapper PATH and library entries, programs its services start."""
+    wrapped = set()
+    for w in dict.fromkeys(rep.wrappers):
+        rel_var, entry = w.rsplit(" += ", 1)
+        wrapped.add(entry)
+        rep.reached.append((entry, rep.licence_map.get(entry, ""), f"wrapper {rel_var}"))
+    for h, where in sorted(rep.helpers.items()):
+        if h in rep.shipped_names:
+            continue
+        if any(e.startswith(h + "-") or e.startswith("open" + h + "-") for e in wrapped):
+            continue  # judged through its wrapper entry, with that entry's licence
+        rep.reached.append((h, "", "helper named by " + ", ".join(sorted(set(where)))))
+    for rel, prog in rep.services:
+        if prog not in rep.shipped_names:
+            rep.reached.append((prog, "", f"started by {rel}"))
+
+
+def judge_reached(exceptions, rep):
+    """Deny by default: every name the artefact reaches needs licence data that
+    passes, or an allow entry with a recorded licence."""
+    seen = set()
+    for name, lic, how in rep.reached:
+        if (name, how) in seen:
+            continue
+        seen.add((name, how))
+        if runtime_hit(name):
+            rep.runtime.append(f"reaches {name} ({how})" + (f", {lic}" if lic else ""))
+        elif lic.strip():
+            if LICENCE_FORBIDDEN.search(lic):
+                rep.runtime.append(f"reaches {name} ({how}), which is {lic}")
+            else:
+                rep.reached_ok += 1
+        else:
+            hit = exceptions.allowed_runtime(name)
+            if hit:
+                rep.allowed_seen.append(f"{name} ({how}): allowlisted as {hit[0]}, recorded "
+                                        f"licence {hit[1]} ({hit[2]})")
+            else:
+                rep.runtime.append(f"reaches {name} ({how}): no licence data and not on the "
+                                   "allowlist (deny by default)")
+
+
 def judge_deps(exceptions, rep):
     for name, lic, via in rep.deps:
         if runtime_hit(name):
@@ -677,8 +762,18 @@ def judge_deps(exceptions, rep):
         elif lic and LICENCE_FORBIDDEN.search(lic):
             rep.runtime.append(f"runtime dependency {name} is {lic} via {via}")
         elif "optdepend" in via:
-            rep.optional.append(f"{name} ({lic or 'licence not readable here'}): optional, "
-                                f"installed by the user, not shipped ({via})")
+            if lic.strip():
+                rep.optional.append(f"{name} ({lic}): optional, installed by the user, "
+                                    f"not shipped ({via})")
+            else:
+                hit = exceptions.allowed_runtime(name)
+                if hit:
+                    rep.optional.append(f"{name}: optional, installed by the user, not shipped "
+                                        f"({via}); no licence data here, allowlisted as "
+                                        f"{hit[0]}: recorded licence {hit[1]} ({hit[2]})")
+                else:
+                    rep.runtime.append(f"optional dependency {name} via {via}: no licence data "
+                                       "and not on the allowlist (deny by default)")
         elif not lic.strip():
             if name in exceptions.deps:
                 recorded, reason = exceptions.deps[name]
@@ -791,6 +886,13 @@ def check_tree(root, exceptions, rep):
                 with open(p, "rb") as f:
                     text = f.read(4 << 20).decode("utf-8", "replace")
                 m = RUNTIME_RE.search(text)
+                if low.endswith((".service", ".desktop")):
+                    for prog in re.findall(r"^\s*Exec(?:Start(?:Pre|Post)?)?=[-@:+!]*(\S+)", text, re.M):
+                        rep.services.append((rel, os.path.basename(prog)))
+                if ".plist" in low:
+                    for prog in re.findall(r"<key>(?:Program|ProgramArguments)</key>\s*(?:<array>\s*)?"
+                                           r"<string>([^<]+)</string>", text):
+                        rep.services.append((rel, os.path.basename(prog.strip())))
                 for var, entry in wrapper_paths(text):
                     rep.wrappers.append(f"{rel}: {var} += {entry}")
                 if m:
@@ -811,6 +913,20 @@ def check_tree(root, exceptions, rep):
                 rep.problems.append(f"{rel}: no LGPL-3.0 text")
             if "Corresponding source" not in text:
                 rep.problems.append(f"{rel}: no statement of where the Qt source is")
+            ver = re.search(r"^Qt version: (\d+\.\d+\.\d+)\b", text, re.M)
+            url = re.search(r"^Qt source archive: (\S+)$", text, re.M)
+            if not ver:
+                rep.problems.append(f"{rel}: no exact Qt version (Qt version: x.y.z)")
+            if not url:
+                rep.problems.append(f"{rel}: no Qt source archive URL")
+            if ver and url:
+                v = ver.group(1)
+                want = QT_ARCHIVE_URL.format(series=".".join(v.split(".")[:2]), version=v)
+                if url.group(1) != want:
+                    rep.problems.append(f"{rel}: the source archive URL {url.group(1)} is not "
+                                        f"the archive of Qt {v} ({want})")
+                else:
+                    rep.notes.append(f"Qt {v}, source archive {want}")
             missing = [n for n in names if f"  {n}\n" not in text]
             if missing:
                 rep.problems.append(f"{rel}: does not list {', '.join(missing)}")
@@ -840,21 +956,15 @@ def report(a, rep, notices, root):
         print(f"crate notice: {os.path.relpath(p, root)}")
     for n in rep.notes:
         print(f"note: {n}")
-    wrapped = []
     for w in dict.fromkeys(rep.wrappers):
         print(f"wrapper: {w}")
-        wrapped.append(w.rsplit(" += ", 1)[1])
-    shipped = rep.shipped_names
     for h, where in sorted(rep.helpers.items()):
-        via = [e for e in wrapped if e.startswith(h + "-") or e.startswith("open" + h + "-")
-               or e.startswith(h + "-headless-")]
-        if h in shipped:
-            state = "ships in this artefact"
-        elif via:
-            state = "reached through the wrapper PATH (" + ", ".join(sorted(set(via))) + ")"
-        else:
-            state = "not shipped: run from the user's PATH if installed (optional)"
+        state = "ships in this artefact" if h in rep.shipped_names else "not shipped"
         print(f"helper program: {h} named by {', '.join(sorted(set(where)))}; {state}")
+    if rep.reached_ok:
+        print(f"runtime names with licence data that passes: {rep.reached_ok}")
+    for x in rep.allowed_seen:
+        print(f"allowlisted runtime name: {x}")
     for o in rep.optional:
         print(f"optional dependency: {o}")
     for f in rep.runtime:
@@ -919,13 +1029,18 @@ def check(a):
         for d in a.deps or []:
             check_deps(read_tsv_deps(d), exceptions, rep)
         judge_deps(exceptions, rep)
+        for m in a.licence_map or []:
+            with open(m, encoding="utf-8") as f:
+                for line in f:
+                    parts = line.rstrip("\n").split("\t")
+                    if parts[0]:
+                        rep.licence_map[parts[0]] = parts[1].strip() if len(parts) > 1 else ""
         if a.closure:
             for name, lic in read_closure(a.closure):
-                if runtime_hit(name):
-                    rep.runtime.append(f"runtime closure contains {name}"
-                                       + (f" ({lic})" if lic else ""))
-                elif lic and LICENCE_FORBIDDEN.search(lic):
-                    rep.runtime.append(f"runtime closure contains {name}, which is {lic}")
+                rep.reached.append((name, lic or rep.licence_map.get(name, ""),
+                                    "runtime closure"))
+        collect_reached(rep)
+        judge_reached(exceptions, rep)
         report(a, rep, notices, root)
 
 
@@ -943,6 +1058,8 @@ def main():
     c.add_argument("--exceptions")
     c.add_argument("--deps", action="append", help="name<TAB>licence<TAB>via per line")
     c.add_argument("--closure", help="one store path per line, optionally <TAB>licence")
+    c.add_argument("--licence-map", action="append",
+                   help="store name<TAB>licence per line (nix/licence-map.nix)")
     c.add_argument("--non-paid", metavar="REASON",
                    help="mark an artefact that is never sold; runtime findings are then "
                         "reported as accepted with this reason")

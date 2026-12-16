@@ -298,14 +298,90 @@ class Check(Fixture):
     def test_planted_agpl_package_in_closure_fails_paid(self):
         closure = os.path.join(self.tmp, "closure")
         with open(closure, "w") as f:
-            f.write("/nix/store/00000000000000000000000000000000-glibc-2.42\n"
+            f.write("/nix/store/00000000000000000000000000000000-glibc-2.42\tLGPL-2.1-or-later\n"
                     "/nix/store/11111111111111111111111111111111-planted-daemon-1.0\tAGPL-3.0-or-later\n")
         r = self.check("--closure", closure)
         self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("runtime closure contains planted-daemon-1.0, which is AGPL-3.0-or-later", r.stdout)
+        self.assertIn("runtime: reaches planted-daemon-1.0 (runtime closure), which is AGPL-3.0-or-later", r.stdout)
         r = self.check("--closure", closure, "--non-paid", self.REASON)
         self.assertEqual(r.returncode, 0, r.stdout)
-        self.assertIn("ACCEPTED for this NON-PAID artefact only (runtime): runtime closure contains planted-daemon", r.stdout)
+        self.assertIn("ACCEPTED for this NON-PAID artefact only (runtime): reaches planted-daemon", r.stdout)
+        # Licence data from a licence map works the same way.
+        with open(closure, "w") as f:
+            f.write("/nix/store/11111111111111111111111111111111-planted-daemon-1.0\n")
+        lmap = os.path.join(self.tmp, "map.tsv")
+        with open(lmap, "w") as f:
+            f.write("planted-daemon-1.0\tAGPL-3.0-only\n")
+        self.assertFails("reaches planted-daemon-1.0 (runtime closure), which is AGPL-3.0-only",
+                         "--closure", closure, "--licence-map", lmap)
+
+    def test_unknown_closure_member_is_denied_paid_and_listed_non_paid(self):
+        closure = os.path.join(self.tmp, "closure")
+        with open(closure, "w") as f:
+            f.write("/nix/store/55555555555555555555555555555555-mystery-1.0\n")
+        self.assertFails("reaches mystery-1.0 (runtime closure): no licence data and not on the "
+                         "allowlist (deny by default)", "--closure", closure)
+        r = self.check("--closure", closure, "--non-paid", self.REASON)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("ACCEPTED for this NON-PAID artefact only (runtime): reaches mystery-1.0", r.stdout)
+        r = self.check("--closure", closure, "--exceptions",
+                       self.exc("allow\tmystery-*\tMIT\tread its LICENSE\n"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("allowlisted as mystery-*, recorded licence MIT (read its LICENSE)", r.stdout)
+
+    def test_unknown_helper_with_no_licence_data_fails_until_allowlisted(self):
+        # An unknown helper a shipped service starts, and one a wrapper puts on PATH.
+        self.write("share/systemd/user/x.service", "[Service]\nExecStart=/usr/bin/mystery-helper --serve\n")
+        self.plant_exe("bin/dj", "#! /bin/bash -e\nPATH='/nix/store/"
+                       "66666666666666666666666666666666-oddtool-2.0/bin'\nexec x\n")
+        r = self.check()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("reaches mystery-helper (started by share/systemd/user/x.service): no licence "
+                      "data and not on the allowlist (deny by default)", r.stdout)
+        self.assertIn("reaches oddtool-2.0 (wrapper bin/dj: PATH): no licence data", r.stdout)
+        exc = self.exc("allow\tmystery-helper\tApache-2.0\treviewed\nallow\toddtool-*\tGPL-3.0-only\treviewed\n")
+        r = self.check("--exceptions", exc)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("allowlisted runtime name: mystery-helper (started by share/systemd/user/x.service)", r.stdout)
+        # A service starting a shipped binary needs no entry.
+        self.write("share/systemd/user/x.service", "[Service]\nExecStart=%h/.local/bin/hypodj\n")
+        os.remove(os.path.join(self.stage, "bin/dj"))
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_plist_dbus_and_desktop_programs_are_judged(self):
+        self.write("share/hypodj/x.plist.in", "<plist><dict><key>ProgramArguments</key>\n  <array>\n"
+                   "    <string>@PREFIX@/bin/hypodj</string>\n  </array></dict></plist>\n")
+        self.write("share/dbus-1/services/x.service", "[D-BUS Service]\nExec=@bindir@/hypodj\n")
+        self.write("share/applications/x.desktop", "[Desktop Entry]\nExec=hypodj\n")
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.write("share/hypodj/x.plist.in", "<plist><dict><key>ProgramArguments</key>\n  <array>\n"
+                   "    <string>/opt/odd/bin/oddd</string>\n  </array></dict></plist>\n")
+        self.write("share/applications/x.desktop", "[Desktop Entry]\nExec=essentia_streaming_extractor_music %f\n")
+        r = self.check()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("reaches oddd (started by share/hypodj/x.plist.in): no licence data", r.stdout)
+        self.assertIn("reaches essentia_streaming_extractor_music (started by share/applications/x.desktop)",
+                      r.stdout)
+
+    def test_allow_entry_with_a_forbidden_licence_or_name_is_rejected(self):
+        for line, why in (
+                ("allow\tmystery\tAGPL-3.0-only\treviewed\n", "is AGPL, non-commercial or nonfree"),
+                ("allow\tmystery\tunfree\treviewed\n", "is AGPL, non-commercial or nonfree"),
+                ("allow\tmystery\tsee site\treviewed\n", "is not an SPDX expression"),
+                ("allow\tmystery\tMIT\tit is AGPL-3.0 really\n", "the reason names"),
+                ("allow\tessentia-extractor\tMIT\treviewed\n", "would cover a forbidden component"),
+                ("allow\tessentia-extractor-*\tMIT\treviewed\n", "would cover a forbidden component"),
+                ("allow\t*\tMIT\treviewed\n", "would cover a forbidden component"),
+                ("allow\thypodj-mir\tMIT\treviewed\n", "would cover a forbidden component"),
+                ("allow\tspirivia-*\tMIT\treviewed\n", "would cover a forbidden component"),
+                ("allow\tmystery\tMIT\n", "want crate")):
+            with self.subTest(line=line):
+                r = self.check("--exceptions", self.exc(line))
+                self.assertNotEqual(r.returncode, 0, r.stdout)
+                self.assertIn(why, r.stdout + r.stderr)
+                self.assertNotIn("passed", r.stdout)
 
     def test_planted_essentia_in_closure_by_name_fails_paid(self):
         closure = os.path.join(self.tmp, "closure")
@@ -313,7 +389,7 @@ class Check(Fixture):
             f.write("/nix/store/22222222222222222222222222222222-essentia-extractor-2.1_beta2\n")
         r = self.check("--closure", closure)
         self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("runtime closure contains essentia-extractor", r.stdout)
+        self.assertIn("runtime: reaches essentia-extractor-2.1_beta2 (runtime closure)", r.stdout)
 
     def test_planted_aur_optdepend_on_essentia_fails(self):
         self.write(".PKGINFO", "pkgname = hypodj-git\ndepend = glibc\n"
@@ -340,14 +416,21 @@ class Check(Fixture):
         self.assertIn("runtime dependency songrec: licence not readable here; recorded licence "
                       "GPL-3.0-only (reviewed: upstream LICENSE read by a reviewer)", r.stdout)
 
-    def test_optional_dependency_is_reported_not_failed(self):
+    def test_optional_dependency_without_licence_data_is_denied_unless_allowlisted(self):
         deps = os.path.join(self.tmp, "deps.tsv")
         with open(deps, "w") as f:
-            f.write("claude-code\t\t.PKGINFO optdepend\n")
+            f.write("claude-code\t\t.PKGINFO optdepend\nffmpeg\tGPL-3.0-or-later\t.PKGINFO optdepend\n")
         r = self.check("--deps", deps)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("optional dependency claude-code via .PKGINFO optdepend: no licence data", r.stdout)
+        self.assertIn("optional dependency: ffmpeg (GPL-3.0-or-later): optional, installed by the "
+                      "user, not shipped", r.stdout)
+        r = self.check("--deps", deps, "--exceptions",
+                       self.exc("allow\tclaude-code\tLicenseRef-Vendor-Terms\tseparate program\n"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("optional dependency: claude-code (licence not readable here): optional, "
-                      "installed by the user, not shipped", r.stdout)
+        self.assertIn("claude-code: optional, installed by the user, not shipped (.PKGINFO optdepend); "
+                      "no licence data here, allowlisted as claude-code: recorded licence "
+                      "LicenseRef-Vendor-Terms (separate program)", r.stdout)
 
     def test_optional_agpl_or_essentia_dependency_still_fails(self):
         deps = os.path.join(self.tmp, "deps.tsv")
@@ -355,26 +438,41 @@ class Check(Fixture):
             f.write("essentia-extractor\tAGPL-3.0-or-later\t.PKGINFO optdepend\n")
         self.assertFails("runtime: runtime dependency essentia-extractor", "--deps", deps)
 
-    def test_helper_programs_named_by_binaries_are_reported(self):
+    def test_helper_programs_named_by_binaries_are_denied_unless_allowlisted(self):
         self.write("bin/hypodj", "\x7fELF..\0ffmpeg\0-i\0songrec\0recognize\0ffmpegx\0")
         r = self.check()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("runtime: reaches ffmpeg (helper named by bin/hypodj): no licence data and "
+                      "not on the allowlist (deny by default)", r.stdout)
+        self.assertIn("runtime: reaches songrec (helper named by bin/hypodj)", r.stdout)
+        exc = self.exc("allow\tffmpeg\tLGPL-2.1-or-later AND GPL-2.0-or-later\tuser's ffmpeg\n"
+                       "allow\tsongrec\tGPL-3.0-or-later\tuser's songrec\n")
+        r = self.check("--exceptions", exc)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("helper program: ffmpeg named by bin/hypodj; not shipped: run from the "
-                      "user's PATH if installed (optional)", r.stdout)
-        self.assertIn("helper program: songrec named by bin/hypodj", r.stdout)
+        self.assertIn("allowlisted runtime name: ffmpeg (helper named by bin/hypodj): allowlisted as "
+                      "ffmpeg, recorded licence LGPL-2.1-or-later AND GPL-2.0-or-later (user's ffmpeg)",
+                      r.stdout)
         self.write("bin/ffmpeg", "\x7fELF..")
-        r = self.check()
+        r = self.check("--exceptions", exc)
         self.assertIn("helper program: ffmpeg named by bin/hypodj; ships in this artefact", r.stdout)
+        self.assertNotIn("allowlisted runtime name: ffmpeg", r.stdout)
 
-    def test_wrapper_path_entries_are_listed(self):
+    def test_wrapper_path_entries_are_listed_and_judged(self):
         self.plant_exe("bin/dj", "#! /bin/bash -e\nexport LD_LIBRARY_PATH='/nix/store/"
                        "33333333333333333333333333333333-mpv-0.41.0/lib'${LD_LIBRARY_PATH:+':'}"
                        "$LD_LIBRARY_PATH\nexec /x/.dj-wrapped\n")
         r = self.check()
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("wrapper: bin/dj: LD_LIBRARY_PATH += mpv-0.41.0", r.stdout)
+        self.assertIn("reaches mpv-0.41.0 (wrapper bin/dj: LD_LIBRARY_PATH): no licence data", r.stdout)
+        lmap = os.path.join(self.tmp, "map.tsv")
+        with open(lmap, "w") as f:
+            f.write("mpv-0.41.0\tGPL-2.0-or-later\n")
+        r = self.check("--licence-map", lmap)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("runtime names with licence data that passes: 1", r.stdout)
         self.plant_exe("bin/hypodj", self.WRAPPER)
-        r = self.check()
+        r = self.check("--licence-map", lmap)
         self.assertEqual(r.returncode, 1)
         self.assertIn("wrapper: bin/hypodj: PATH += essentia-extractor-2.1", r.stdout)
 
@@ -442,9 +540,10 @@ class Check(Fixture):
         with open(deps, "w") as f:
             f.write("planted\t\t.PKGINFO optdepend\n")
         r = self.check("--deps", deps, "--exceptions", self.exc("dep\tplanted\tMIT\treviewed\n"))
-        self.assertEqual(r.returncode, 0, r.stdout)
-        self.assertIn("optional dependency: planted (licence not readable here)", r.stdout)
-        self.assertNotIn("recorded licence", r.stdout)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("optional dependency planted via .PKGINFO optdepend: no licence data and "
+                      "not on the allowlist (deny by default)", r.stdout)
+        self.assertNotIn("recorded licence MIT (reviewed", r.stdout)
 
     def test_recorded_permissive_or_gpl_licence_passes_and_is_printed(self):
         for lic in ("MIT", "GPL-3.0-only", "Apache-2.0 OR MIT"):
@@ -459,6 +558,11 @@ class Check(Fixture):
         exc = tpl.read_exceptions(os.path.join(HERE, "..", "licence-exceptions.txt"))
         self.assertIn(("libmpv2", "LGPL-2.1"), exc.crates)
         self.assertEqual(exc.deps, {})
+        names = [g for g, _, _ in exc.allow]
+        for h in ("ffmpeg", "ffprobe", "songrec", "ssh", "claude", "claude-code"):
+            self.assertIn(h, names)
+        for g, lic, _ in exc.allow:
+            self.assertIsNone(tpl.allow_entry_refusal(g, lic, "x"), g)
         self.assertEqual([p[0] for p in exc.pending], ["macos-gpl-dylibs"])
         self.assertIn("pending Guilherme's open macOS licence decision", exc.pending[0][2])
 
@@ -503,9 +607,11 @@ class QtNotice(Fixture):
         self.assertEqual(r.returncode, 0, r.stderr)
         with open(os.path.join(self.app, "Contents/Resources/QT-NOTICE.txt")) as f:
             text = f.read()
-        self.assertIn("version 6.10.1", text)
+        self.assertIn("Qt version: 6.10.1 (read from QtCore.framework Info.plist in this bundle)", text)
+        self.assertIn("Qt source archive: https://download.qt.io/archive/qt/6.10/6.10.1/single/"
+                      "qt-everywhere-src-6.10.1.tar.xz", text)
         self.assertIn("under the terms of the LGPL-3.0", text)
-        self.assertIn("https://download.qt.io/archive/qt/6.10/6.10.1/", text)
+        self.assertIn("https://download.qt.io/archive/qt/6.10/6.10.1/submodules/", text)
         self.assertIn("  QtQuick\n", text)
         self.assertIn("platforms/libqcocoa.dylib", text)
         self.assertIn("QtQuick.Controls", text)
@@ -514,6 +620,55 @@ class QtNotice(Fixture):
         r = self.check()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("note: Qt frameworks (3) carry QT-NOTICE.txt", r.stdout)
+        self.assertIn("note: Qt 6.10.1, source archive https://download.qt.io/archive/qt/6.10/6.10.1/"
+                      "single/qt-everywhere-src-6.10.1.tar.xz", r.stdout)
+
+    def generated(self):
+        subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app], check=True, capture_output=True)
+        p = os.path.join(self.app, "Contents/Resources/QT-NOTICE.txt")
+        with open(p) as f:
+            return p, f.read()
+
+    def test_notice_without_exact_version_fails(self):
+        p, text = self.generated()
+        with open(p, "w") as f:
+            f.write(text.replace("Qt version: 6.10.1 ", "Qt version: 6.10 "))
+        self.assertFails("no exact Qt version")
+
+    def test_notice_without_archive_url_fails(self):
+        p, text = self.generated()
+        with open(p, "w") as f:
+            f.write("\n".join(l for l in text.split("\n") if not l.startswith("Qt source archive:")))
+        self.assertFails("no Qt source archive URL")
+
+    def test_notice_with_archive_of_another_version_fails(self):
+        p, text = self.generated()
+        with open(p, "w") as f:
+            f.write(text.replace("Qt source archive: https://download.qt.io/archive/qt/6.10/6.10.1/single/"
+                                 "qt-everywhere-src-6.10.1.tar.xz",
+                                 "Qt source archive: https://download.qt.io/archive/qt/6.9/6.9.0/single/"
+                                 "qt-everywhere-src-6.9.0.tar.xz"))
+        self.assertFails("is not the archive of Qt 6.10.1")
+
+    def test_generator_refuses_without_an_exact_version(self):
+        import plistlib
+        p = os.path.join(self.app, "Contents/Frameworks/QtCore.framework/Resources/Info.plist")
+        with open(p, "wb") as f:
+            plistlib.dump({"CFBundleShortVersionString": "6.10"}, f)
+        r = subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("no exact Qt version", r.stderr)
+        # The build's qmake fills in the patch level when it agrees with the bundle.
+        r = subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app, "6.10.1"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app, "6.9.2"], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_archive_url_patterns_agree(self):
+        spec = importlib.util.spec_from_file_location("qtn", QT_NOTICE_SCRIPT)
+        qtn = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(qtn)
+        self.assertEqual(qtn.ARCHIVE_URL, tpl.QT_ARCHIVE_URL)
 
     def test_notice_missing_a_framework_fails(self):
         subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app], check=True, capture_output=True)

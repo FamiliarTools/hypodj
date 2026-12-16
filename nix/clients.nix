@@ -1,5 +1,7 @@
 { lib
 , stdenv
+, callPackage
+, bash
 , rustPlatform
 , python3
 , pkg-config
@@ -129,7 +131,9 @@ rustPlatform.buildRustPackage {
       ${lib.escapeShellArg (lib.concatMapStringsSep " AND " (x: x.spdxId or x.shortName or "") (lib.toList (mpv-unwrapped.meta.license or [ ])))} \
       "wrapper LD_LIBRARY_PATH" > runtime-deps.tsv
     python3 packaging/scripts/third-party-licences.py check \
-      --exceptions packaging/licence-exceptions.txt --deps runtime-deps.tsv $out
+      --exceptions packaging/licence-exceptions.txt --deps runtime-deps.tsv \
+      --licence-map ${callPackage ./licence-map.nix { } "hypodj-clients-runtime"
+        [ mpv-unwrapped stdenv.cc.libc stdenv.cc.cc.lib bash ]} $out
   '';
 
   meta = {

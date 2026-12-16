@@ -99,8 +99,15 @@ run time, and fails on any of these:
 - **Qt in the dmg:** Qt frameworks in the bundle need
   `Contents/Resources/QT-NOTICE.txt`, which must list every Qt framework the
   bundle carries, carry the LGPL-3.0 text and say where the Qt source is. A
-  missing notice fails. `macos/qt-notice.py` writes it after `macdeployqt`
-  and before signing. The notice lists the frameworks, plugins and QML
+  missing notice fails, and so does one without the exact `Qt version:
+  x.y.z` line or without the `Qt source archive:` URL of exactly that
+  version. The URL pattern is
+  `https://download.qt.io/archive/qt/<x.y>/<x.y.z>/single/qt-everywhere-src-<x.y.z>.tar.xz`,
+  the Qt Project's single source archive for that release. The version is
+  read from QtCore.framework's Info.plist in the bundle; if that holds only
+  `x.y`, the build's `qmake` value is used when it agrees with it.
+  `macos/qt-notice.py` writes the notice after `macdeployqt` and before
+  signing. The notice lists the frameworks, plugins and QML
   modules; states that Qt is used under the LGPL-3.0 (Qt is also offered
   under the GPL and commercially), unmodified and dynamically linked, and
   replaceable inside the bundle; points to the exact version's source at
@@ -123,17 +130,27 @@ run time, and fails on any of these:
   non-commercial or nonfree fails too, and so does a required dependency
   whose licence cannot be read.
 
-The check also **reports**, without failing:
+**Deny by default.** Every name an artefact reaches at run time needs either
+licence data that passes the rule or an `allow` entry with a recorded
+licence. Anything else fails a paid artefact. Reached names are:
 
 - the helper programs the shipped binaries name (`ffmpeg`, `ffprobe`,
-  `songrec`, `ssh`, `claude`), saying whether each ships, is reached through
-  a wrapper's `PATH`, or is run from the user's `PATH` if installed;
-- every `PATH` and `LD_LIBRARY_PATH` entry of a Nix wrapper script;
-- optional dependencies (Arch optdepends) as "optional, installed by the
-  user, not shipped".
+  `songrec`, `ssh`, `claude`), unless they ship;
+- every `PATH` and `LD_LIBRARY_PATH` entry of a wrapper script;
+- the program a systemd or D-Bus service, a desktop entry or a launchd plist
+  starts, unless it ships;
+- the package's dependencies and optional dependencies;
+- every member of a Nix closure.
 
-An optional dependency still fails if it is Essentia, the GPU daemon,
-`hypodj-mir`, or AGPL or non-commercial.
+Licence data comes from pacman (AUR), `brew info` (Homebrew), the Nix
+packages' runtime inputs, and `nix/licence-map.nix`. That file walks a Nix
+package's host inputs and writes each derivation's nixpkgs `meta.license`
+per store name, and the check reads it with `--licence-map`. For
+`hypodj-clients` it explains 249 of the 260 closure members; the rest, and
+the members whose nixpkgs licence is empty, have `allow` entries. Optional
+dependencies are reported as "optional, installed by the user, not shipped",
+and are judged the same way. In the non-paid Nix `hypodj`, unknown names are
+listed as ACCEPTED with the reason.
 
 The crate rule: a crate passes if its licence expression can be met with
 permissive licences (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode and similar) or
@@ -159,7 +176,7 @@ uses it, with the reason kept in `nix/package.nix` (`nonPaidReason`):
 `hypodj-clients` has no `hypodj-mir` and is checked as PAID. No paid
 artefact (the tarballs, the dmg, Homebrew, the AUR) builds `hypodj-mir`.
 
-**`licence-exceptions.txt`** is reviewed like code. It has three kinds of
+**`licence-exceptions.txt`** is reviewed like code. It has four kinds of
 entry:
 
 - `crate`: a crate that ships although it is outside the rule, named with
@@ -191,6 +208,18 @@ entry:
   ships or runs itself (a shipped file, a helper its binaries name, a wrapper
   path entry). A readable AGPL or non-commercial licence always fails. The
   report prints the recorded licence. There are none today.
+- `allow`: `allow<TAB>name or glob<TAB>recorded SPDX licence<TAB>reason`,
+  the allowlist for deny by default. A reached name with no licence data
+  passes only through one of these. The recorded licence is judged like a
+  `dep` one, and a glob that would cover Essentia, its extractor,
+  `hypodj-mir` or the GPU daemon (even `*`) is rejected when read. Today:
+  - the helpers `ffmpeg` and `ffprobe` (LGPL-2.1-or-later AND
+    GPL-2.0-or-later, as distribution builds are), `songrec`
+    (GPL-3.0-or-later) and `ssh` (SSH-OpenSSH);
+  - `claude` and `claude-code` (`LicenseRef-Anthropic-Commercial-Terms`:
+    the optional backend, proprietary and installed by the user);
+  - 14 Nix closure members, with nixpkgs' recorded licence or, where that
+    is empty or not SPDX, the licence the project publishes.
 
 **Where it runs.** CI runs `check` in every job of `package.yml` on the
 artefact that job built. The Nix packages run it on `$out` with their direct

@@ -1,5 +1,7 @@
 { lib
 , stdenv
+, callPackage
+, bash
 , rustPlatform
 , python3
 , pkg-config
@@ -40,6 +42,11 @@ let
         ls = if builtins.isList l then l else if l == null then [ ] else [ l ];
     in lib.concatMapStringsSep " AND " (x: x.spdxId or x.shortName or "") ls;
   # What the wrappers below put on PATH or LD_LIBRARY_PATH: name, licence, via.
+  runtimeRoots = [ mpv-unwrapped songrec ffmpeg-headless openssh essentia-extractor ];
+  # nixpkgs licence data for everything those inputs bring (nix/licence-map.nix),
+  # so the check can judge each wrapper entry: deny by default.
+  licenceMap = callPackage ./licence-map.nix { } "hypodj-runtime"
+    (runtimeRoots ++ [ stdenv.cc.libc stdenv.cc.cc.lib bash ]);
   runtimeDeps = lib.concatMapStrings (p: "${lib.getName p}\t${licenceOf p}\twrapper PATH or LD_LIBRARY_PATH\n")
     [ mpv-unwrapped songrec ffmpeg-headless openssh essentia-extractor ];
 in
@@ -124,10 +131,11 @@ rustPlatform.buildRustPackage {
     printf '%s' ${lib.escapeShellArg runtimeDeps} > runtime-deps.tsv
     python3 packaging/scripts/third-party-licences.py check \
       --exceptions packaging/licence-exceptions.txt --deps runtime-deps.tsv \
+      --licence-map ${licenceMap} \
       --non-paid ${lib.escapeShellArg nonPaidReason} $out
   '';
 
-  passthru = { inherit nonPaidReason; };
+  passthru = { inherit nonPaidReason runtimeRoots; };
 
   meta = {
     description = "MPD-speaking OpenSubsonic client daemon (the DJ underneath)";

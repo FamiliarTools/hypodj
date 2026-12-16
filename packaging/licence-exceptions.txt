@@ -25,3 +25,41 @@ pending	macos-gpl-dylibs	libmpv.*.dylib libavcodec.*.dylib libavdevice.*.dylib l
 #   optional dependency or to one the artefact ships or runs itself. None
 #   today: optional ones (Arch optdepends such as songrec and claude-code)
 #   are reported, not failed.
+#
+# allow<TAB>name or glob<TAB>recorded SPDX licence<TAB>reason
+#   Deny by default: every name an artefact reaches at run time (a helper its
+#   binaries name, a wrapper PATH or library entry, a program a service
+#   starts, an optional dependency, a Nix closure member) needs licence data
+#   that passes (pacman, brew, nixpkgs metadata through nix/licence-map.nix)
+#   or an entry here. The recorded licence is judged like a readable one:
+#   AGPL, non-commercial, nonfree, unfree or unparsable licences, a reason
+#   naming one, and a glob that would cover Essentia, its extractor,
+#   hypodj-mir or the GPU daemon are rejected when this file is read.
+#
+# Helpers the shipped binaries name, run from the user's PATH (Linux and
+# macOS tarballs, dmg, Homebrew, AUR; Nix puts some on its wrapper PATH).
+allow	ffmpeg	LGPL-2.1-or-later AND GPL-2.0-or-later	Tape recording and now-playing capture run the user's ffmpeg as a separate program; never shipped. Distribution builds are usually GPL (--enable-gpl), so both are recorded.
+allow	ffprobe	LGPL-2.1-or-later AND GPL-2.0-or-later	Part of FFmpeg, as ffmpeg above.
+allow	songrec	GPL-3.0-or-later	Now-playing recognition runs the user's songrec as a separate program; never shipped. Licence as nixpkgs records it (songrec 0.7.4).
+allow	ssh	SSH-OpenSSH	The NAS trash door runs the user's OpenSSH client as a separate program; never shipped. OpenSSH's own licence (nixpkgs records BSD-2-Clause).
+allow	claude	LicenseRef-Anthropic-Commercial-Terms	The optional client-side planning backend: Claude Code, proprietary, installed separately by the user under Anthropic's terms and run as a separate program only when present; never shipped. Proprietary terms are listed as a decision for the HypoDJ Lead.
+allow	claude-code	LicenseRef-Anthropic-Commercial-Terms	AUR optdepend for the same optional backend as claude above; not in the Arch repositories, so pacman has no licence for it.
+#
+# Nix hypodj-clients runtime closure members that nix/licence-map.nix cannot
+# explain (reached through runtime paths, not host build inputs) or whose
+# nixpkgs licence field is empty. Recorded licences are nixpkgs' own where
+# it has one.
+allow	alsa-topology-conf-*	BSD-3-Clause	ALSA configuration data in libmpv's closure; nixpkgs licence.
+allow	alsa-ucm-conf-*	BSD-3-Clause	ALSA configuration data in libmpv's closure; nixpkgs licence.
+allow	coreutils-*	GPL-3.0-or-later	Standard tools referenced by store scripts in the closure; separate programs; nixpkgs licence.
+allow	dejavu-fonts-minimal-*	Bitstream-Vera	Fallback font data for libmpv's subtitle renderer. nixpkgs records only "free"; DejaVu's licence is the Bitstream Vera licence with public-domain changes.
+allow	dns-root-data-*	GPL-3.0-or-later	DNS root hints data in the closure; nixpkgs licence.
+allow	freefont-ttf-*	GPL-3.0-or-later	Font data in libmpv's closure; nixpkgs licence (with the font exception).
+allow	hwdata-*	GPL-2.0-or-later	Hardware id data in the closure; nixpkgs licence.
+allow	kbd-*	GPL-2.0-or-later	Keymap data and tools in the closure; nixpkgs licence.
+allow	lua-5.2.*	MIT	Lua runtime libmpv loads; nixpkgs licence.
+allow	lua5.2-luasocket-*	MIT	Lua socket module in libmpv's closure; nixpkgs licence.
+allow	mailcap-*	MIT	MIME type data in the closure; nixpkgs licence.
+allow	xgcc-*-libgcc	GPL-3.0-or-later WITH GCC-exception-3.1	The GCC runtime library; the GCC runtime exception applies to it.
+allow	icu4c-*	Unicode-3.0	ICU, used by libraries in libmpv's closure. nixpkgs' licence field is empty; ICU is under the Unicode licence v3 since ICU 74.
+allow	zvbi-*	LGPL-2.0-or-later AND GPL-2.0-or-later	Teletext decoding library in FFmpeg's closure. nixpkgs' licence has no SPDX id; zvbi's library is LGPL and its tools GPL.

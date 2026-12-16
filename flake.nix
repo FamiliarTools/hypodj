@@ -113,10 +113,13 @@
           pkgs.runCommand "licence-closure-hypodj" {
             nativeBuildInputs = [ pkgs.python3 ];
             closure = pkgs.closureInfo { rootPaths = [ p ]; };
+            # nixpkgs licence data for the closure: deny by default.
+            licenceMap = pkgs.callPackage ./nix/licence-map.nix { } "hypodj-closure"
+              ([ p pkgs.stdenv.cc.libc pkgs.stdenv.cc.cc.lib pkgs.bash ] ++ (p.passthru.runtimeRoots or [ ]));
           } ''
             python3 ${./packaging/scripts/third-party-licences.py} check \
               --exceptions ${./packaging/licence-exceptions.txt} \
-              --closure $closure/store-paths \
+              --closure $closure/store-paths --licence-map $licenceMap \
               --non-paid ${pkgs.lib.escapeShellArg p.passthru.nonPaidReason} ${p} > $out \
               || { cat $out; exit 1; }
             cat $out
@@ -125,10 +128,13 @@
           pkgs.runCommand "licence-closure-hypodj-clients" {
             nativeBuildInputs = [ pkgs.python3 ];
             closure = pkgs.closureInfo { rootPaths = [ p ]; };
+            # nixpkgs licence data for the closure: deny by default.
+            licenceMap = pkgs.callPackage ./nix/licence-map.nix { } "hypodj-clients-closure"
+              ([ p pkgs.stdenv.cc.libc pkgs.stdenv.cc.cc.lib pkgs.bash ] ++ (p.passthru.runtimeRoots or [ ]));
           } ''
             python3 ${./packaging/scripts/third-party-licences.py} check \
               --exceptions ${./packaging/licence-exceptions.txt} \
-              --closure $closure/store-paths ${p} > $out || { cat $out; exit 1; }
+              --closure $closure/store-paths --licence-map $licenceMap ${p} > $out || { cat $out; exit 1; }
             cat $out
           '';
 
