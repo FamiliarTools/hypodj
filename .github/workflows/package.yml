@@ -357,6 +357,9 @@ jobs:
           grep -q 'package-under-test' "$tap/Formula/hypodj.rb"
       - name: brew install --HEAD
         run: brew install --HEAD --build-from-source familiartools/local/hypodj
+      - name: Homebrew build logs (on failure)
+        if: failure()
+        run: for f in ~/Library/Logs/Homebrew/hypodj/*; do echo "== $f"; cat "$f"; done
       - name: brew test
         run: brew test familiartools/local/hypodj
       - name: Headless test of the installed formula

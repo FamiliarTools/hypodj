@@ -783,6 +783,17 @@ def scan_dylib_notice(path, rel, exceptions, rep):
                                         f"exception naming it: {row}")
 
 
+def pacman_licences(field):
+    """pacman's Licenses field: entries separated by two spaces, each one an
+    SPDX expression of its own; all of them apply."""
+    entries = [e.strip() for e in re.split(r"\s{2,}", field.strip()) if e.strip()]
+    if entries == ["None"]:
+        return ""
+    if len(entries) == 1:
+        return entries[0]
+    return " AND ".join(f"({e})" if " " in e else e for e in entries)
+
+
 def pkginfo_deps(path):
     deps = []
     with open(path, encoding="utf-8", errors="replace") as f:
@@ -798,7 +809,7 @@ def pkginfo_deps(path):
                 r = subprocess.run(["pacman", flag, name], capture_output=True, text=True)
                 m = re.search(r"^Licenses\s*:\s*(.+)$", r.stdout, re.M)
                 if r.returncode == 0 and m:
-                    lic = " AND ".join(m.group(1).split())
+                    lic = pacman_licences(m.group(1))
                     break
         out.append((name, lic, f".PKGINFO {via}"))
     return out

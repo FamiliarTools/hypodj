@@ -736,6 +736,19 @@ class ReviewFindings(Fixture):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("runtime names with licence data that passes: 1", r.stdout)
 
+    def test_pacman_licences_field_is_read_entry_by_entry(self):
+        # Real pacman -Si output from the AUR job on 393ea3b.
+        self.assertEqual(tpl.pacman_licences("GPL-2.0-or-later AND LGPL-2.1-or-later"),
+                         "GPL-2.0-or-later AND LGPL-2.1-or-later")
+        self.assertEqual(tpl.pacman_licences("GPL-3.0-or-later WITH GCC-exception-3.1  GFDL-1.3-or-later"),
+                         "(GPL-3.0-or-later WITH GCC-exception-3.1) AND GFDL-1.3-or-later")
+        self.assertEqual(tpl.pacman_licences("GPL-3.0-only"), "GPL-3.0-only")
+        self.assertEqual(tpl.pacman_licences("None"), "")
+        for field in ("GPL-2.0-or-later AND LGPL-2.1-or-later",
+                      "GPL-3.0-or-later WITH GCC-exception-3.1  GFDL-1.3-or-later"):
+            self.assertIsNone(tpl.runtime_licence_problem(tpl.pacman_licences(field)), field)
+        self.assertIsNotNone(tpl.runtime_licence_problem(tpl.pacman_licences("custom")))
+
     def test_brew_public_domain_is_judgeable(self):
         self.assertEqual(tpl.brew_spdx("Public Domain"), "publicDomain")
         self.assertIsNone(tpl.runtime_licence_problem(tpl.brew_spdx("Public Domain")))
