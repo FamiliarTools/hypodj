@@ -208,6 +208,7 @@ cmd_start() {
   local dir port url pwfile envf pid served i status count expected
   # Its own process group, so stop can signal anything it spawns. macOS has no
   # setsid(1); there stop falls back to signalling the pid alone.
+  # (empty arrays expand as ${a[@]+"${a[@]}"}: bash 3.2 calls "${a[@]}" unbound)
   local setsid=()
   if command -v setsid >/dev/null; then setsid=(setsid); fi
   dir=$(mktemp -d "$BASE/hypodj-test-navidrome.XXXXXX")
@@ -258,7 +259,7 @@ cmd_start() {
     ND_ARTISTARTPRIORITY="artist.*, album/artist.*" \
     ND_COVERARTPRIORITY="cover.*, folder.*, front.*, embedded" \
     ND_SCANNER_SCANONSTARTUP=true ND_SCANNER_SCHEDULE=0 ND_LOGLEVEL=info \
-    "${setsid[@]}" navidrome </dev/null >"$dir/navidrome.log" 2>&1 &
+    ${setsid[@]+"${setsid[@]}"} navidrome </dev/null >"$dir/navidrome.log" 2>&1 &
   pid=$!
 
   local answered=0
@@ -354,7 +355,7 @@ cmd_run() {
   [ "${1:-}" = -- ] && shift
   [ $# -gt 0 ] || die "run needs -- <command>"
   local envf rc=0
-  envf=$(cmd_start "${args[@]}")
+  envf=$(cmd_start ${args[@]+"${args[@]}"})
   # shellcheck disable=SC2064
   trap "TEST_NAVIDROME_ENV='' cmd_stop '$envf'" EXIT
   trap 'exit 130' INT TERM
