@@ -113,7 +113,15 @@ jobs:
           HOMEBREW_NO_INSTALL_UPGRADE: "1"
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: |
-          brew install tmux
+          if [ "${{ matrix.deps }}" = homebrew ]; then
+            brew install tmux
+          else
+            # No Intel bottles: conda-forge's tmux, in its own prefix so it
+            # outlives the removal of the dependency prefix.
+            "$RUNNER_TEMP/micromamba/bin/micromamba" create --yes --root-prefix "$RUNNER_TEMP/micromamba" \
+              --prefix "$RUNNER_TEMP/tools" --channel conda-forge --override-channels tmux
+            echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+          fi
           nd=$(packaging/scripts/fetch-navidrome.sh "$RUNNER_TEMP/navidrome")
           envf=$(PATH="$nd:$PATH" TEST_NAVIDROME_TMPDIR="$RUNNER_TEMP" bash scripts/test-navidrome.sh start)
           echo "TEST_NAVIDROME_ENV=$envf" >> "$GITHUB_ENV"

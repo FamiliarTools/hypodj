@@ -31,7 +31,8 @@
 # own TMPDIR is deleted when the shell exits, which would take a started server
 # with it).
 set -euo pipefail
-shopt -s inherit_errexit
+# bash 3.2 (macOS /bin/bash) lacks it; every substitution that matters checks itself.
+shopt -s inherit_errexit 2>/dev/null || true
 # A caller's LD_LIBRARY_PATH (a devshell's alsa-lib, say) breaks nix-built
 # ffmpeg and navidrome with glibc symbol errors; nothing here needs one.
 unset LD_LIBRARY_PATH
