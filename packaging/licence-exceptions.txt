@@ -38,7 +38,8 @@ pending	macos-gpl-dylibs	libmpv.*.dylib libavcodec.*.dylib libavdevice.*.dylib l
 #   naming one, and a glob that would cover Essentia, its extractor,
 #   hypodj-mir or the GPU daemon are rejected when this file is read.
 #   scope is never-shipped (the user installs it; a paid artefact that ships
-#   a file or directory of that name fails, wherever it sits) or may-ship
+#   a file or directory of that name fails, wherever it sits), os-provided
+#   (part of the operating system; also never shipped) or may-ship
 #   (needed for any executable an artefact ships that is not one of the
 #   product's own; Nix closure members, which ship in the closure).
 #
@@ -48,20 +49,21 @@ allow	ffmpeg	LGPL-2.1-or-later AND GPL-2.0-or-later	never-shipped	Tape recording
 allow	ffprobe	LGPL-2.1-or-later AND GPL-2.0-or-later	never-shipped	Part of FFmpeg, as ffmpeg above.
 allow	songrec	GPL-3.0-or-later	never-shipped	Now-playing recognition runs the user's songrec as a separate program; never shipped. Licence as nixpkgs records it (songrec 0.7.4).
 allow	ssh	SSH-OpenSSH	never-shipped	The NAS trash door runs the user's OpenSSH client as a separate program; never shipped. OpenSSH's own licence (nixpkgs records BSD-2-Clause).
-allow	xdg-open	MIT	never-shipped	djc opens a link or file with the user's xdg-open (xdg-utils) as a separate program; never shipped. nixpkgs licence.
-allow	systemctl	BSD-2-Clause AND BSD-3-Clause AND CC0-1.0 AND LGPL-2.1-or-later AND LGPL-2.0-or-later AND MIT AND MIT-0 AND OFL-1.1 AND publicDomain	never-shipped	djc service runs the system's systemctl (systemd) on Linux as a separate program; never shipped. systemd's licence as nixpkgs records it.
-allow	launchctl	Apache-2.0	never-shipped	djc service runs macOS's own launchctl as a separate program; part of the operating system, never shipped. Apple published launchd and launchctl under the Apache License 2.0.
-allow	sh	GPL-3.0-or-later OR (BSD-3-Clause AND GPL-2.0-or-later)	never-shipped	The CLI and TUI run a command line through the system shell /bin/sh as a separate program; never shipped. Usually bash (GPL-3.0-or-later) or dash (BSD-3-Clause AND GPL-2.0-or-later), as nixpkgs records them.
-allow	xdg-terminal-exec	GPL-3.0-or-later	never-shipped	dj-search-provider opens dj-gui in the user's terminal through xdg-terminal-exec when it is on PATH; never shipped. nixpkgs licence.
-allow	kgx	GPL-3.0-or-later	never-shipped	The same, through GNOME Console when it is on PATH; never shipped. nixpkgs licence (gnome-console).
-allow	gnome-terminal	GPL-3.0-or-later	never-shipped	The same, through GNOME Terminal when it is on PATH; never shipped. nixpkgs licence.
-allow	pw-record	MIT	never-shipped	Tape capture from PipeWire runs the user's pw-record as a separate program; never shipped. PipeWire's licence as nixpkgs records it.
+allow	xdg-open	MIT	os-provided	djc opens a link or file with the user's xdg-open (xdg-utils) as a separate program; never shipped. nixpkgs licence.
+allow	systemctl	BSD-2-Clause AND BSD-3-Clause AND CC0-1.0 AND LGPL-2.1-or-later AND LGPL-2.0-or-later AND MIT AND MIT-0 AND OFL-1.1 AND publicDomain	os-provided	djc service runs the system's systemctl (systemd) on Linux as a separate program; never shipped. systemd's licence as nixpkgs records it.
+allow	launchctl	Apache-2.0	os-provided	djc service runs macOS's own launchctl as a separate program; part of the operating system, never shipped. Apple published launchd and launchctl under the Apache License 2.0.
+allow	sh	GPL-3.0-or-later OR (BSD-3-Clause AND GPL-2.0-or-later)	os-provided	The CLI and TUI run a command line through the system shell /bin/sh as a separate program; never shipped. Usually bash (GPL-3.0-or-later) or dash (BSD-3-Clause AND GPL-2.0-or-later), as nixpkgs records them.
+allow	xdg-terminal-exec	GPL-3.0-or-later	os-provided	dj-search-provider opens dj-gui in the user's terminal through xdg-terminal-exec when it is on PATH; never shipped. nixpkgs licence.
+allow	kgx	GPL-3.0-or-later	os-provided	The same, through GNOME Console when it is on PATH; never shipped. nixpkgs licence (gnome-console).
+allow	gnome-terminal	GPL-3.0-or-later	os-provided	The same, through GNOME Terminal when it is on PATH; never shipped. nixpkgs licence.
+allow	pw-record	MIT	os-provided	Tape capture from PipeWire runs the user's pw-record as a separate program; never shipped. PipeWire's licence as nixpkgs records it.
 #
 # pending-runtime<TAB>id<TAB>globs<TAB>text
 #   NOT an approval: a program the user installs whose licence this rule
 #   cannot pass (proprietary terms), under an open decision. Every run prints
 #   it under the id; it is never-shipped (a paid artefact that ships it
 #   fails), and removing the entry fails every artefact that reaches it.
+pending-runtime	fdk-aac-in-nix-closure	fdk-aac-*	pending Guilherme's decision on the Fraunhofer FDK AAC library (FDK-AAC licence: redistribution allowed, no patent licence; the FSF and Debian treat it as non-free), reached by the Nix packages' closure through mpv, pipewire, fdk-aac; it is in no tarball, dmg, Homebrew or AUR package today
 pending-runtime	claude-proprietary-backend	claude claude-code	pending Guilherme's decision on the optional client-side planning backend (Claude Code), a proprietary program the user installs under Anthropic's terms; HypoDJ runs it only when present and never ships it
 #
 # Nix hypodj-clients runtime closure members that nix/licence-map.nix cannot

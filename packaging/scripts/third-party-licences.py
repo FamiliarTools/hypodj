@@ -176,7 +176,28 @@ ALLOWED = {
     "MPL-2.0", "NCSA", "Unicode-3.0", "Unicode-DFS-2016", "Unlicense",
     "Zlib", "bzip2-1.0.6", "X11",
 }
-ALLOWED_EXCEPTIONS = {"LLVM-exception"}
+ALLOWED_EXCEPTIONS = {"LLVM-exception", "GCC-exception-3.1"}
+# The positive list for RUNTIME licence data: what a paid artefact may reach
+# as a separate program or a dynamically linked system library (never what it
+# compiles in; crates keep ALLOWED). It is ALLOWED plus the copyleft licences
+# that are fine at that distance (GPL, LGPL, MPL-1.x, CECILL-C, Sleepycat,
+# GFDL for documentation) and the permissive and data licences found in the
+# real closures and notices. Reviewed like code: an id not listed here fails
+# unless an allow entry covers the name.
+RUNTIME_ACCEPTED = ALLOWED | {
+    "GPL-2.0", "GPL-2.0-only", "GPL-2.0-or-later", "GPL-3.0", "GPL-3.0-only", "GPL-3.0-or-later",
+    "LGPL-2.0", "LGPL-2.0-only", "LGPL-2.0-or-later", "LGPL-2.1", "LGPL-2.1-only",
+    "LGPL-2.1-or-later", "LGPL-3.0", "LGPL-3.0-only", "LGPL-3.0-or-later",
+    "MPL-1.0", "MPL-1.1", "CECILL-C", "Sleepycat", "GFDL-1.2-or-later", "GFDL-1.3-or-later",
+    "GFDL-1.3-only", "OFL-1.1", "CC-BY-4.0", "AFL-2.1",
+    "BSD-2-Clause-Patent", "BSD-4-Clause", "BSD-4-Clause-UC", "Cronyx", "FTL", "HPND",
+    "HPND-doc", "HPND-doc-sell", "HPND-sell-variant", "ICU", "IJG", "MIT-Modern-Variant",
+    "MIT-open-group", "Python-2.0", "SGI-B-2.0", "TekHVC", "Unicode-TOU", "WTFPL",
+    "X11-no-permit-persons", "aom", "blessing", "curl", "hyphen-bulgarian", "libpng-2.0",
+    "libtiff", "zlib-acknowledgement", "Bitstream-Vera", "SSH-OpenSSH",
+    # nixpkgs short names for licences without an SPDX id
+    "publicDomain", "hpndDifferentDisclaimer",
+}
 
 MODEL_EXTENSIONS = {
     ".pb", ".pbtxt", ".onnx", ".h5", ".hdf5", ".keras", ".tflite", ".gguf",
@@ -202,7 +223,10 @@ BINARY_RE = re.compile(rb"essentia[-_]|streaming_extractor|spirivia-gpud")
 # non-paid Nix package it is ACCEPTED with the reason.
 PRODUCT_BINARIES = {"hypodj", "djc", "dj", "dj-gui", "dj-mcp", "dj-search-provider",
                     "djg", "djq", "hypodj-install-launchd"}
-ALLOW_SCOPES = ("never-shipped", "may-ship")
+# never-shipped: the user installs it; os-provided: part of the operating
+# system (also never shipped); may-ship: may be inside the artefact.
+ALLOW_SCOPES = ("never-shipped", "os-provided", "may-ship")
+NEVER_SHIPPED_SCOPES = ("never-shipped", "os-provided")
 # Programs a shipped binary may run from the user's PATH.
 # Every program the product's code runs by name: the Command::new literals in
 # crates/ plus the names it builds from strings (systemctl and launchctl in
@@ -336,12 +360,14 @@ def allow_entry_refusal(glob, licence, reason):
 
 def runtime_licence_problem(lic):
     """Why a readable runtime licence (pacman, brew, nixpkgs, a --deps or
-    --closure list, or a recorded one in an entry) does not pass, as
-    (kind, text), or None. kind "forbidden" can never be excused; kind
-    "unjudgeable" (empty, a placeholder such as unknown, custom or free, a
-    LicenseRef, or not an SPDX expression) passes only through an allow
-    entry that records a licence which itself passes."""
-    lic = (lic or "").strip()
+    --closure list, a dylib notice row, or a recorded one in an entry) does
+    not pass, as (kind, text), or None. The rule is POSITIVE: the expression
+    must be satisfiable with RUNTIME_ACCEPTED. kind "forbidden" (AGPL,
+    non-commercial, nonfree, proprietary, SSPL, BUSL, Commons Clause,
+    Elastic) can never be excused; kind "unjudgeable" (empty, a placeholder,
+    a LicenseRef, not SPDX, or simply not on the accepted list) passes only
+    through an allow entry that records a licence which itself passes."""
+    lic = re.sub(r"\bLicenseRef-Homebrew-public-domain\b", "publicDomain", (lic or "").strip())
     if not lic:
         return ("unjudgeable", "no licence data")
     if LICENCE_FORBIDDEN.search(lic):
@@ -353,8 +379,12 @@ def runtime_licence_problem(lic):
         if low in LICENCE_PLACEHOLDERS or low.startswith("custom") or i.startswith("LicenseRef-"):
             return ("unjudgeable", f"{lic} is a placeholder or private reference, not a licence "
                                    "this check can judge")
-    if satisfiable(lic, lambda i: True) is None:
+    v = satisfiable(lic, lambda i: i.rstrip("+") in RUNTIME_ACCEPTED)
+    if v is None:
         return ("unjudgeable", f"{lic!r} is not an SPDX expression")
+    if not v:
+        return ("unjudgeable", f"{lic} cannot be met with the accepted runtime licences "
+                               "(RUNTIME_ACCEPTED)")
     return None
 
 
@@ -377,7 +407,7 @@ class Exceptions:
 
     def never_shipped(self, name):
         hit = next(((g, lic, why) for g, lic, scope, why in self.allow
-                    if scope == "never-shipped" and fnmatch.fnmatchcase(name, g)), None)
+                    if scope in NEVER_SHIPPED_SCOPES and fnmatch.fnmatchcase(name, g)), None)
         if hit:
             return hit
         # A pending-runtime entry is a program the user installs: never shipped.
@@ -771,8 +801,17 @@ def scan_dylib_notice(path, rel, exceptions, rep):
             cols = re.split(r"\s{2,}", row.strip())
             lib, licence = cols[0], cols[-1] if len(cols) >= 3 else ""
             rep.noticed_libs.add(lib)
+            parts = [re.sub(r"\((declared|from its build flags)\)", "", x).strip()
+                     for x in licence.split(";")]
+            unaccepted = [runtime_licence_problem(x) for x in parts if x]
+            unaccepted = [x for x in unaccepted if x]
             if DYLIB_FORBIDDEN.search(row) or not licence:
                 rep.problems.append(f"{rel}: bundled library not allowed: {row}")
+            elif not gpl_forced(licence) and unaccepted:
+                if exceptions.allowed_runtime(lib, shipped=True):
+                    rep.notes.append(f"{rel}: {lib}: {unaccepted[0][1]}; covered by a may-ship entry")
+                else:
+                    rep.problems.append(f"{rel}: bundled library {lib}: {unaccepted[0][1]}")
             elif gpl_forced(licence):
                 hit = next(((pid, text) for pid, globs, text in exceptions.pending
                             if any(fnmatch.fnmatchcase(lib, g) for g in globs)), None)
@@ -1264,7 +1303,10 @@ def check(a):
                     if parts[0]:
                         rep.licence_map[parts[0]] = parts[1].strip() if len(parts) > 1 else ""
         if a.closure:
+            own = re.sub(r"^[0-9a-z]{32}-", "", os.path.basename(os.path.normpath(target)))
             for name, lic in read_closure(a.closure):
+                if name == own:
+                    continue  # the artefact itself: its own licence, LICENSE.md
                 rep.reached.append((name, lic or rep.licence_map.get(name, ""),
                                     "runtime closure"))
         collect_reached(rep)

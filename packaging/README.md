@@ -136,12 +136,26 @@ run time, and fails on any of these:
 runtime name gets the same rule: pacman, `brew info`, nixpkgs metadata, a
 `--deps` or `--closure` list, and the licence recorded in an entry.
 
+The rule is **positive**: the expression must be satisfiable with
+`RUNTIME_ACCEPTED`. That is the crate list plus two groups:
+
+- the copyleft licences that are fine at runtime distance, as a separate
+  program or a dynamically linked system library, but never compiled in:
+  GPL, LGPL, MPL-1.x, CECILL-C, Sleepycat, and GFDL for documentation;
+- the permissive and data licences found in the real closures and notices.
+
+Anything else fails:
+
 - **Forbidden, never excused:** AGPL, non-commercial, nonfree or unfree,
   proprietary, SSPL, BUSL, Commons Clause and Elastic.
-- **Unjudgeable:** empty data, a placeholder (`unknown`, `custom`, `free`,
-  `Cannot Represent`, any `LicenseRef-`), or anything that is not an SPDX
-  expression. Such a value fails unless an `allow` entry records a licence
-  that itself passes. Homebrew's `Public Domain` is read as `publicDomain`.
+- **Unjudgeable, excused only by an `allow` entry recording an accepted
+  licence:** empty data, a placeholder (`unknown`, `custom`, `free`,
+  `Cannot Represent`), any `LicenseRef-`, anything that is not SPDX, and
+  any id not on the list.
+
+Homebrew's `Public Domain` and `LicenseRef-Homebrew-public-domain` are read
+as `publicDomain`. Dylib notice rows get the same rule, and GPL rows go
+through the pending entry.
 
 **Deny by default.** Every name an artefact reaches at run time needs either
 licence data that passes the rule or an `allow` entry with a recorded
@@ -232,6 +246,8 @@ entry:
   passes only through one of these.
 
   The scope is structural:
+  - `os-provided`: part of the operating system; treated exactly like
+    `never-shipped`.
   - `never-shipped`: the user installs the program. A paid artefact that
     ships a file or directory of that name, anywhere in its tree (`bin/`,
     `libexec/`, `share/` and so on), fails.
@@ -250,10 +266,11 @@ entry:
   - `never-shipped`: the helpers `ffmpeg` and `ffprobe` (LGPL-2.1-or-later
     AND GPL-2.0-or-later, as distribution builds are), `songrec`
     (GPL-3.0-or-later) and `ssh` (SSH-OpenSSH);
-  - `never-shipped`: `xdg-open` (MIT), `systemctl` (systemd's licence),
-    `launchctl` (Apache-2.0, as Apple published launchd), `sh`
-    (bash or dash), `xdg-terminal-exec`, `kgx` and `gnome-terminal`
-    (GPL-3.0-or-later), and `pw-record` (MIT);
+  - `os-provided` (part of the operating system, so never shipped either):
+    `xdg-open` (MIT), `systemctl` (systemd's licence), `launchctl`
+    (Apache-2.0, as Apple published launchd), `sh` (bash or dash),
+    `xdg-terminal-exec`, `kgx` and `gnome-terminal` (GPL-3.0-or-later), and
+    `pw-record` (MIT);
   - `may-ship`: 14 Nix closure members, with nixpkgs' recorded licence or,
     where that is empty or not SPDX, the licence the project publishes.
 
@@ -277,7 +294,11 @@ Anything else fails, and a row is judged by the dylib rule.
   decision on the optional client-side planning backend (Claude Code), a
   proprietary program the user installs under Anthropic's terms; HypoDJ runs
   it only when present and never ships it". Removing the entry fails every
-  artefact that reaches it.
+  artefact that reaches it. Also `fdk-aac-in-nix-closure` for `fdk-aac-*`:
+  the Fraunhofer FDK AAC library, under its own FDK-AAC licence, which
+  allows redistribution but grants no patent licence and which the FSF and
+  Debian treat as non-free. It reaches the Nix packages' closures through
+  mpv, then pipewire, then fdk-aac, and no other artefact.
 
 **Where it runs.** CI runs `check` in every job of `package.yml` on the
 artefact that job built. The Nix packages run it on `$out` with their direct

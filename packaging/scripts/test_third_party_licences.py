@@ -450,7 +450,7 @@ class Check(Fixture):
     def test_allow_entry_needs_a_valid_scope(self):
         r = self.check("--exceptions", self.exc("allow\tmystery\tMIT\tsometimes\treviewed\n"))
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("scope 'sometimes' is not one of never-shipped, may-ship", r.stderr)
+        self.assertIn("scope 'sometimes' is not one of never-shipped, os-provided, may-ship", r.stderr)
 
     def test_allow_entry_with_a_forbidden_licence_or_name_is_rejected(self):
         for line, why in (
@@ -652,9 +652,13 @@ class Check(Fixture):
         for h in tpl.HELPER_NAMES:
             if h == "claude":
                 continue
-            self.assertEqual(scopes.get(h), "never-shipped", h)
-        self.assertEqual([(p, g) for p, g, _ in exc.pending_runtime_entries],
-                         [("claude-proprietary-backend", ["claude", "claude-code"])])
+            self.assertIn(scopes.get(h), tpl.NEVER_SHIPPED_SCOPES, h)
+        for h in ("sh", "xdg-open", "systemctl", "launchctl", "pw-record", "xdg-terminal-exec",
+                  "kgx", "gnome-terminal"):
+            self.assertEqual(scopes.get(h), "os-provided", h)
+        self.assertEqual(sorted((p, tuple(g)) for p, g, _ in exc.pending_runtime_entries),
+                         [("claude-proprietary-backend", ("claude", "claude-code")),
+                          ("fdk-aac-in-nix-closure", ("fdk-aac-*",))])
         self.assertIsNotNone(exc.never_shipped("claude"))
         for g, lic, scope, _ in exc.allow:
             self.assertIsNone(tpl.allow_entry_refusal(g, lic, "x"), g)
@@ -748,6 +752,73 @@ class ReviewFindings(Fixture):
                       "GPL-3.0-or-later WITH GCC-exception-3.1  GFDL-1.3-or-later"):
             self.assertIsNone(tpl.runtime_licence_problem(tpl.pacman_licences(field)), field)
         self.assertIsNotNone(tpl.runtime_licence_problem(tpl.pacman_licences("custom")))
+
+    def test_runtime_rule_is_positive(self):
+        # Not forbidden, but not on the accepted list: fails, and an allow
+        # entry recording an accepted licence covers the name.
+        for lic in ("Unlisted-1.0", "FDK-AAC", "GPL-2.0-or-later AND Unlisted-1.0"):
+            with self.subTest(lic=lic):
+                self.assertFails("cannot be met with the accepted runtime licences",
+                                 "--deps", self.deps(("planted", lic, "depend")))
+                self.assertFails("reaches planted-1.0 (runtime closure):",
+                                 "--closure", self.closure(("planted-1.0", lic)))
+                r = self.check("--closure", self.closure(("planted-1.0", lic)), "--exceptions",
+                               self.exc("allow\tplanted-*\tMIT\tmay-ship\treviewed\n"))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # GPL is accepted at runtime distance (a separate program or a system
+        # library) but never compiled in: the crate rule still refuses it.
+        self.assertIsNone(tpl.runtime_licence_problem("GPL-2.0-or-later"))
+        self.assertFalse(tpl.allowed("GPL-2.0-or-later"))
+        for lic in ("MIT OR Apache-2.0", "LGPL-2.1-or-later AND BSD-3-Clause", "publicDomain"):
+            self.assertIsNone(tpl.runtime_licence_problem(lic), lic)
+
+    def test_the_artefact_itself_is_not_judged_in_its_own_closure(self):
+        own = os.path.join(self.tmp, "0" * 32 + "-hypodj-clients-0.3.2")
+        shutil.copytree(self.stage, own)
+        closure = os.path.join(self.tmp, "closure")
+        with open(closure, "w") as f:
+            f.write(f"/nix/store/{'0' * 32}-hypodj-clients-0.3.2\tFSL-1.1-MIT\n"
+                    f"/nix/store/{'1' * 32}-other-1.0\tFSL-1.1-MIT\n")
+        r = run("check", "--closure", closure, own)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("reaches other-1.0 (runtime closure)", r.stdout)
+        self.assertNotIn("reaches hypodj-clients-0.3.2", r.stdout)
+
+    def test_fdk_aac_is_an_open_decision(self):
+        closure = self.closure(("fdk-aac-2.0.3", "FDK-AAC"))
+        r = self.check("--closure", closure, "--exceptions", self.REPO_EXC)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("OPEN DECISION [fdk-aac-in-nix-closure]: 1 programs this artefact reaches", r.stdout)
+        with open(self.REPO_EXC) as f:
+            text = "".join(l for l in f if not l.startswith("pending-runtime\tfdk-aac"))
+        self.assertFails("reaches fdk-aac-2.0.3 (runtime closure): FDK-AAC cannot be met",
+                         "--closure", closure, "--exceptions", self.exc(text))
+
+    def test_os_provided_helpers(self):
+        self.plant_exe("bin/djc", "\x7fELF..xdg-open..")
+        r = self.check("--exceptions", self.REPO_EXC)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("allowlisted runtime name: xdg-open (helper named by bin/djc)", r.stdout)
+        self.assertIn("allowlisted as xdg-open, recorded licence MIT", r.stdout)
+        self.assertFails("reaches xdg-open (helper named by bin/djc): no licence data and not on the "
+                         "allowlist", "--exceptions", self.exc(""))
+        for rel in ("bin/xdg-open", "bin/sh", "libexec/systemctl"):
+            with self.subTest(rel=rel):
+                self.plant_exe(rel, "\x7fELF")
+                self.assertFails(f"ships {rel}, which allow entry {os.path.basename(rel)} marks "
+                                 "never-shipped", "--exceptions", self.REPO_EXC)
+                os.remove(os.path.join(self.stage, rel))
+
+    def test_dylib_rows_follow_the_positive_rule(self):
+        self.write_bin("lib/libok.dylib", "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00")
+        for row, ok in (("libok.dylib         ok 1          MIT OR Apache-2.0", True),
+                        ("libok.dylib         ok 1          HPND-sell-variant AND MIT AND LicenseRef-Homebrew-public-domain", True),
+                        ("libok.dylib         ok 1          FDK-AAC", False),
+                        ("libok.dylib         ok 1          AGPL-3.0-only", False)):
+            with self.subTest(row=row):
+                self.write("THIRD-PARTY-NOTICES.txt", row + "\n")
+                r = self.check()
+                self.assertEqual(r.returncode, 0 if ok else 1, r.stdout)
 
     def test_brew_public_domain_is_judgeable(self):
         self.assertEqual(tpl.brew_spdx("Public Domain"), "publicDomain")
