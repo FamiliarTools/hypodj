@@ -117,6 +117,12 @@ class Fixture(unittest.TestCase):
             f.write(text)
         return path
 
+    def write_bin(self, rel, text):
+        p = os.path.join(self.stage, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(text.encode("latin-1"))
+
     def plant_exe(self, rel, text):
         self.write(rel, text)
         os.chmod(os.path.join(self.stage, rel), 0o755)
@@ -263,7 +269,7 @@ class Check(Fixture):
     def test_english_essential_is_not_essentia(self):
         # libbrotlicommon carries Brotli's dictionary, which has "essential".
         self.write("lib/libbrotlicommon.1.dylib", "\xcf\xfa\xed\xfe..essentially essential\0")
-        self.plant_exe("bin/helper", "#!/bin/sh\n# essential setup\nexec true\n")
+        self.plant_exe("bin/dj", "#!/bin/sh\n# essential setup\nexec true\n")
         r = self.check()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
@@ -325,7 +331,7 @@ class Check(Fixture):
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("ACCEPTED for this NON-PAID artefact only (runtime): reaches mystery-1.0", r.stdout)
         r = self.check("--closure", closure, "--exceptions",
-                       self.exc("allow\tmystery-*\tMIT\tread its LICENSE\n"))
+                       self.exc("allow\tmystery-*\tMIT\tmay-ship\tread its LICENSE\n"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("allowlisted as mystery-*, recorded licence MIT (read its LICENSE)", r.stdout)
 
@@ -339,7 +345,7 @@ class Check(Fixture):
         self.assertIn("reaches mystery-helper (started by share/systemd/user/x.service): no licence "
                       "data and not on the allowlist (deny by default)", r.stdout)
         self.assertIn("reaches oddtool-2.0 (wrapper bin/dj: PATH): no licence data", r.stdout)
-        exc = self.exc("allow\tmystery-helper\tApache-2.0\treviewed\nallow\toddtool-*\tGPL-3.0-only\treviewed\n")
+        exc = self.exc("allow\tmystery-helper\tApache-2.0\tmay-ship\treviewed\nallow\toddtool-*\tGPL-3.0-only\tmay-ship\treviewed\n")
         r = self.check("--exceptions", exc)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("allowlisted runtime name: mystery-helper (started by share/systemd/user/x.service)", r.stdout)
@@ -368,17 +374,91 @@ class Check(Fixture):
         self.assertIn("reaches essentia_streaming_extractor_music (started by share/applications/x.desktop)",
                       r.stdout)
 
+    REPO_EXC = os.path.join(HERE, "..", "licence-exceptions.txt")
+
+    def test_lead_probe_shipped_never_shipped_helpers_fail_paid(self):
+        # The lead's probe on 2ed1731: a binary naming the helper, and the helper shipped.
+        for rel, name in (("bin/songrec", "songrec"), ("bin/claude", "claude"),
+                          ("libexec/claude-code", "claude-code"),
+                          ("share/hypodj/tools/songrec", "songrec"),
+                          ("lib/node_modules/claude-code/cli.js", "claude-code"),
+                          ("bin/ffmpeg", "ffmpeg"), ("bin/ssh", "ssh")):
+            with self.subTest(rel=rel):
+                self.write("bin/hypodj", "\x7fELF..\0songrec\0claude\0")
+                self.plant_exe(rel, "\x7fELF fake helper")
+                r = self.check("--exceptions", self.REPO_EXC)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(f"allow entry {name} marks never-shipped", r.stdout)
+                top = rel.split("/")[0]
+                if top == "bin":
+                    os.remove(os.path.join(self.stage, rel))
+                else:
+                    shutil.rmtree(os.path.join(self.stage, top))
+        # Without them the same tree passes: the helpers are only named.
+        r = self.check("--exceptions", self.REPO_EXC)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("helper program: songrec named by bin/hypodj; not shipped", r.stdout)
+
+    def test_never_shipped_under_non_paid_is_listed_not_hidden(self):
+        self.plant_exe("bin/songrec", "\x7fELF fake helper")
+        r = self.check("--exceptions", self.REPO_EXC, "--non-paid", self.REASON)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("ACCEPTED for this NON-PAID artefact only (runtime): ships bin/songrec, which "
+                      "allow entry songrec marks never-shipped", r.stdout)
+
+    def test_shipped_unknown_helper_is_judged_and_denied(self):
+        self.plant_exe("libexec/hypodj/mystery-helper", "\x7fELF fake")
+        self.plant_exe("share/hypodj/run-me.sh", "#!/bin/sh\nexit 0\n")
+        r = self.check()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("reaches mystery-helper (shipped executable libexec/hypodj/mystery-helper): no "
+                      "licence data and not on the allowlist as may-ship (deny by default)", r.stdout)
+        self.assertIn("reaches run-me.sh (shipped executable share/hypodj/run-me.sh)", r.stdout)
+        # A never-shipped entry can never cover a shipped executable.
+        r = self.check("--exceptions", self.exc("allow\tmystery-helper\tMIT\tnever-shipped\tx\n"
+                                                 "allow\trun-me.sh\tMIT\tmay-ship\tours\n"))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("ships libexec/hypodj/mystery-helper, which allow entry mystery-helper marks "
+                      "never-shipped", r.stdout)
+        r = self.check("--exceptions", self.exc("allow\tmystery-helper\tMIT\tmay-ship\treviewed\n"
+                                                 "allow\trun-me.sh\tMIT\tmay-ship\tours\n"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("mystery-helper (shipped executable libexec/hypodj/mystery-helper): allowlisted "
+                      "as mystery-helper, recorded licence MIT (reviewed)", r.stdout)
+
+    def test_product_binaries_libraries_and_data_are_not_helpers(self):
+        for b in ("hypodj", "djc", "dj", "dj-gui", "dj-mcp", "dj-search-provider", "djq",
+                  "hypodj-install-launchd", ".dj-wrapped", ".hypodj-wrapped"):
+            self.plant_exe(f"bin/{b}", "\x7fELF product")
+        self.plant_exe("lib/libmpv.so.2", "\x7fELF library")
+        dylib = "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00"
+        self.write_bin("lib/libmpv.2.dylib", dylib)
+        self.write_bin("Contents/Frameworks/Sparkle.framework/Versions/A/Sparkle", dylib)
+        self.write("share/doc/hypodj/notes.txt", "text, not executable\n")
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("shipped executable", r.stdout)
+        # A Mach-O executable that is not the product's is a helper.
+        self.write_bin("Contents/MacOS/other",
+                       "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x02\x00\x00\x00")
+        self.assertFails("reaches other (shipped executable Contents/MacOS/other)")
+
+    def test_allow_entry_needs_a_valid_scope(self):
+        r = self.check("--exceptions", self.exc("allow\tmystery\tMIT\tsometimes\treviewed\n"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("scope 'sometimes' is not one of never-shipped, may-ship", r.stderr)
+
     def test_allow_entry_with_a_forbidden_licence_or_name_is_rejected(self):
         for line, why in (
-                ("allow\tmystery\tAGPL-3.0-only\treviewed\n", "is AGPL, non-commercial or nonfree"),
-                ("allow\tmystery\tunfree\treviewed\n", "is AGPL, non-commercial or nonfree"),
-                ("allow\tmystery\tsee site\treviewed\n", "is not an SPDX expression"),
-                ("allow\tmystery\tMIT\tit is AGPL-3.0 really\n", "the reason names"),
-                ("allow\tessentia-extractor\tMIT\treviewed\n", "would cover a forbidden component"),
-                ("allow\tessentia-extractor-*\tMIT\treviewed\n", "would cover a forbidden component"),
-                ("allow\t*\tMIT\treviewed\n", "would cover a forbidden component"),
-                ("allow\thypodj-mir\tMIT\treviewed\n", "would cover a forbidden component"),
-                ("allow\tspirivia-*\tMIT\treviewed\n", "would cover a forbidden component"),
+                ("allow\tmystery\tAGPL-3.0-only\tmay-ship\treviewed\n", "is AGPL, non-commercial or nonfree"),
+                ("allow\tmystery\tunfree\tmay-ship\treviewed\n", "is AGPL, non-commercial or nonfree"),
+                ("allow\tmystery\tsee site\tmay-ship\treviewed\n", "is not an SPDX expression"),
+                ("allow\tmystery\tMIT\tmay-ship\tit is AGPL-3.0 really\n", "the reason names"),
+                ("allow\tessentia-extractor\tMIT\tmay-ship\treviewed\n", "would cover a forbidden component"),
+                ("allow\tessentia-extractor-*\tMIT\tmay-ship\treviewed\n", "would cover a forbidden component"),
+                ("allow\t*\tMIT\tmay-ship\treviewed\n", "would cover a forbidden component"),
+                ("allow\thypodj-mir\tMIT\tmay-ship\treviewed\n", "would cover a forbidden component"),
+                ("allow\tspirivia-*\tMIT\tmay-ship\treviewed\n", "would cover a forbidden component"),
                 ("allow\tmystery\tMIT\n", "want crate")):
             with self.subTest(line=line):
                 r = self.check("--exceptions", self.exc(line))
@@ -429,7 +509,7 @@ class Check(Fixture):
         self.assertIn("optional dependency: ffmpeg (GPL-3.0-or-later): optional, installed by the "
                       "user, not shipped", r.stdout)
         r = self.check("--deps", deps, "--exceptions",
-                       self.exc("allow\tclaude-code\tLicenseRef-Vendor-Terms\tseparate program\n"))
+                       self.exc("allow\tclaude-code\tLicenseRef-Vendor-Terms\tmay-ship\tseparate program\n"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("claude-code: optional, installed by the user, not shipped (.PKGINFO optdepend); "
                       "no licence data here, allowlisted as claude-code: recorded licence "
@@ -448,8 +528,8 @@ class Check(Fixture):
         self.assertIn("runtime: reaches ffmpeg (helper named by bin/hypodj): no licence data and "
                       "not on the allowlist (deny by default)", r.stdout)
         self.assertIn("runtime: reaches songrec (helper named by bin/hypodj)", r.stdout)
-        exc = self.exc("allow\tffmpeg\tLGPL-2.1-or-later AND GPL-2.0-or-later\tuser's ffmpeg\n"
-                       "allow\tsongrec\tGPL-3.0-or-later\tuser's songrec\n")
+        exc = self.exc("allow\tffmpeg\tLGPL-2.1-or-later AND GPL-2.0-or-later\tnever-shipped\tuser's ffmpeg\n"
+                       "allow\tsongrec\tGPL-3.0-or-later\tnever-shipped\tuser's songrec\n")
         r = self.check("--exceptions", exc)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("allowlisted runtime name: ffmpeg (helper named by bin/hypodj): allowlisted as "
@@ -457,8 +537,9 @@ class Check(Fixture):
                       r.stdout)
         self.write("bin/ffmpeg", "\x7fELF..")
         r = self.check("--exceptions", exc)
+        self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("helper program: ffmpeg named by bin/hypodj; ships in this artefact", r.stdout)
-        self.assertNotIn("allowlisted runtime name: ffmpeg", r.stdout)
+        self.assertIn("runtime: ships bin/ffmpeg, which allow entry ffmpeg marks never-shipped", r.stdout)
 
     def test_wrapper_path_entries_are_listed_and_judged(self):
         self.plant_exe("bin/dj", "#! /bin/bash -e\nexport LD_LIBRARY_PATH='/nix/store/"
@@ -561,11 +642,12 @@ class Check(Fixture):
         exc = tpl.read_exceptions(os.path.join(HERE, "..", "licence-exceptions.txt"))
         self.assertIn(("libmpv2", "LGPL-2.1"), exc.crates)
         self.assertEqual(exc.deps, {})
-        names = [g for g, _, _ in exc.allow]
+        scopes = {g: scope for g, _, scope, _ in exc.allow}
         for h in ("ffmpeg", "ffprobe", "songrec", "ssh", "claude", "claude-code"):
-            self.assertIn(h, names)
-        for g, lic, _ in exc.allow:
+            self.assertEqual(scopes.get(h), "never-shipped", h)
+        for g, lic, scope, _ in exc.allow:
             self.assertIsNone(tpl.allow_entry_refusal(g, lic, "x"), g)
+            self.assertIn(scope, tpl.ALLOW_SCOPES)
         self.assertEqual([p[0] for p in exc.pending], ["macos-gpl-dylibs"])
         self.assertIn("pending Guilherme's open macOS licence decision", exc.pending[0][2])
 

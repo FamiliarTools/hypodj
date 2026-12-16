@@ -108,10 +108,15 @@ The exceptions file is reviewed like code. Tab-separated, # comments:
       or runs itself (a shipped file, a helper its binaries name, a wrapper
       path entry), and a readable AGPL or non-commercial licence always
       fails.
-  allow<TAB>name or glob<TAB>recorded SPDX licence<TAB>reason
+  allow<TAB>name or glob<TAB>recorded SPDX licence<TAB>scope<TAB>reason
       a reached name with no licence data (deny by default). The recorded
       licence is judged like dep's; a glob that would cover Essentia, its
-      extractor, hypodj-mir or the GPU daemon is rejected when read.
+      extractor, hypodj-mir or the GPU daemon is rejected when read. The
+      scope is structural: `never-shipped` (the user installs it; a file or
+      directory of that name anywhere in the artefact is a runtime finding)
+      or `may-ship`. Every executable the artefact ships that is not one of
+      PRODUCT_BINARIES (ELF with the exec bit, Mach-O MH_EXECUTE, executable
+      script) is judged on its own and passes only through a may-ship entry.
 
 Product-agnostic apart from FORBIDDEN_NAMES, RUNTIME_RE and BINARY_RE. Python 3.8+,
 standard library.
@@ -169,7 +174,13 @@ RUNTIME_EXACT = {"gpud"}
 # "hypodj-mir": the product's binaries carry it as the feature-file schema
 # tag, not an exec.
 BINARY_RE = re.compile(rb"essentia[-_]|streaming_extractor|spirivia-gpud")
-# Programs a shipped binary may run from the user's PATH: reported, not failed.
+# The product's own executables: not helpers. Nix wraps them as .<name>-wrapped.
+# hypodj-mir is not here: in a paid artefact it is a runtime finding, in the
+# non-paid Nix package it is ACCEPTED with the reason.
+PRODUCT_BINARIES = {"hypodj", "djc", "dj", "dj-gui", "dj-mcp", "dj-search-provider",
+                    "djg", "djq", "hypodj-install-launchd"}
+ALLOW_SCOPES = ("never-shipped", "may-ship")
+# Programs a shipped binary may run from the user's PATH.
 HELPER_RE = re.compile(rb"(?<![A-Za-z0-9_./-])(ffmpeg|ffprobe|songrec|ssh|claude)(?![A-Za-z0-9_-])")
 SUSPICIOUS_BYTES = 16 << 20
 KNOWN_BINARY_MAGIC = (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe",
@@ -295,9 +306,16 @@ class Exceptions:
     def __init__(self):
         self.crates, self.pending, self.deps, self.allow = {}, [], {}, []
 
-    def allowed_runtime(self, name):
-        return next(((g, lic, why) for g, lic, why in self.allow
-                     if fnmatch.fnmatchcase(name, g)), None)
+    def allowed_runtime(self, name, shipped=False):
+        """The allow entry covering `name`; for a file the artefact ships,
+        only a may-ship entry counts."""
+        return next(((g, lic, why) for g, lic, scope, why in self.allow
+                     if fnmatch.fnmatchcase(name, g) and (not shipped or scope == "may-ship")),
+                    None)
+
+    def never_shipped(self, name):
+        return next(((g, lic, why) for g, lic, scope, why in self.allow
+                     if scope == "never-shipped" and fnmatch.fnmatchcase(name, g)), None)
 
 
 def read_exceptions(path):
@@ -315,11 +333,13 @@ def read_exceptions(path):
                 exc.crates[(parts[1], parts[2])] = parts[3]
             elif kind == "pending" and len(parts) == 4 and all(parts):
                 exc.pending.append((parts[1], parts[2].split(), parts[3]))
-            elif kind == "allow" and len(parts) == 4 and all(parts):
-                why = allow_entry_refusal(parts[1], parts[2], parts[3])
+            elif kind == "allow" and len(parts) == 5 and all(parts):
+                why = allow_entry_refusal(parts[1], parts[2], parts[4])
+                if not why and parts[3] not in ALLOW_SCOPES:
+                    why = f"scope {parts[3]!r} is not one of {', '.join(ALLOW_SCOPES)}"
                 if why:
                     sys.exit(f"{path}:{n}: allow entry rejected: {why}")
-                exc.allow.append((parts[1], parts[2], parts[3]))
+                exc.allow.append((parts[1], parts[2], parts[3], parts[4]))
             elif kind == "dep" and len(parts) == 4 and all(parts):
                 why = dep_entry_refusal(parts[1], parts[2], parts[3])
                 if why:
@@ -329,7 +349,8 @@ def read_exceptions(path):
                 sys.exit(f"{path}:{n}: want crate<TAB>name<TAB>licence<TAB>reason, "
                          "pending<TAB>id<TAB>globs<TAB>text, "
                          "dep<TAB>name<TAB>recorded licence<TAB>reason or "
-                         "allow<TAB>name or glob<TAB>recorded licence<TAB>reason")
+                         "allow<TAB>name or glob<TAB>recorded licence<TAB>"
+                         "never-shipped|may-ship<TAB>reason")
     return exc
 
 
@@ -615,6 +636,32 @@ class Report:
         self.licence_map = {}
         self.services = []         # (file, program)
         self.reached_ok = 0
+        self.shipped_exes = []     # (product-normalised name, rel)
+
+
+def normalised(name):
+    """`.hypodj-wrapped` (a Nix wrapper's target) is `hypodj`."""
+    if name.startswith(".") and name.endswith("-wrapped"):
+        return name[1:-len("-wrapped")]
+    return name
+
+
+def is_executable_program(path, head):
+    """A program the artefact can run: an ELF file with the exec bit (Rust
+    builds are PIE, so the ELF type cannot tell), a Mach-O of type
+    MH_EXECUTE (dylibs and bundles are judged by the dylib notice), or an
+    executable script. Shared libraries by name are not programs."""
+    name = os.path.basename(path)
+    if re.search(r"\.(so(\.\d+)*|dylib)$", name):
+        return False
+    x = os.access(path, os.X_OK)
+    if head[:4] == b"\x7fELF":
+        return x
+    if head[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe") and len(head) >= 16:
+        return int.from_bytes(head[12:16], "little") == 2
+    if head[:4] == b"\xca\xfe\xba\xbe":
+        return x
+    return x and head[:2] == b"#!"
 
 
 def is_binary_exe(head):
@@ -721,11 +768,11 @@ def collect_reached(rep):
         wrapped.add(entry)
         rep.reached.append((entry, rep.licence_map.get(entry, ""), f"wrapper {rel_var}"))
     for h, where in sorted(rep.helpers.items()):
-        if h in rep.shipped_names:
-            continue
         if any(e.startswith(h + "-") or e.startswith("open" + h + "-") for e in wrapped):
             continue  # judged through its wrapper entry, with that entry's licence
         rep.reached.append((h, "", "helper named by " + ", ".join(sorted(set(where)))))
+    for name, rel in rep.shipped_exes:
+        rep.reached.append((name, "", f"shipped executable {rel}"))
     for rel, prog in rep.services:
         if prog not in rep.shipped_names:
             rep.reached.append((prog, "", f"started by {rel}"))
@@ -747,13 +794,14 @@ def judge_reached(exceptions, rep):
             else:
                 rep.reached_ok += 1
         else:
-            hit = exceptions.allowed_runtime(name)
+            hit = exceptions.allowed_runtime(name, shipped=how.startswith("shipped executable"))
             if hit:
                 rep.allowed_seen.append(f"{name} ({how}): allowlisted as {hit[0]}, recorded "
                                         f"licence {hit[1]} ({hit[2]})")
             else:
                 rep.runtime.append(f"reaches {name} ({how}): no licence data and not on the "
-                                   "allowlist (deny by default)")
+                                   "allowlist" + (" as may-ship" if how.startswith("shipped") else "")
+                                   + " (deny by default)")
 
 
 def judge_deps(exceptions, rep):
@@ -830,6 +878,9 @@ def check_tree(root, exceptions, rep):
                 rep.problems.append(f"model files: {rel}")
             if runtime_hit(d):
                 rep.runtime.append(f"ships {rel}")
+            hit = exceptions.never_shipped(d)
+            if hit:
+                rep.runtime.append(f"ships {rel}, which allow entry {hit[0]} marks never-shipped")
         for n in sorted(filenames):
             p = os.path.join(dirpath, n)
             rel = os.path.normpath(os.path.join(rel_dir, n))
@@ -841,6 +892,11 @@ def check_tree(root, exceptions, rep):
             if runtime_hit(n):
                 rep.runtime.append(f"ships {rel}")
             rep.shipped_names.add(n)
+            for cand in dict.fromkeys((n, normalised(n), os.path.splitext(n)[0])):
+                hit = exceptions.never_shipped(cand)
+                if hit:
+                    rep.runtime.append(f"ships {rel}, which allow entry {hit[0]} marks never-shipped")
+                    break
             if os.path.islink(p) or not os.path.isfile(p):
                 continue
             size = os.path.getsize(p)
@@ -863,6 +919,9 @@ def check_tree(root, exceptions, rep):
                 check_deps(receipt_deps(p), exceptions, rep)
             with open(p, "rb") as f:
                 head = f.read(8192)
+            if (is_executable_program(p, head) and normalised(n) not in PRODUCT_BINARIES
+                    and not runtime_hit(n)):
+                rep.shipped_exes.append((normalised(n), rel))
             if LICENCE_FILE.match(n):
                 with open(p, "rb") as f:
                     text = f.read(4 << 20).decode("utf-8", "replace").lower()

@@ -208,18 +208,34 @@ entry:
   ships or runs itself (a shipped file, a helper its binaries name, a wrapper
   path entry). A readable AGPL or non-commercial licence always fails. The
   report prints the recorded licence. There are none today.
-- `allow`: `allow<TAB>name or glob<TAB>recorded SPDX licence<TAB>reason`,
+- `allow`: `allow<TAB>name or glob<TAB>recorded SPDX licence<TAB>scope<TAB>reason`,
   the allowlist for deny by default. A reached name with no licence data
-  passes only through one of these. The recorded licence is judged like a
+  passes only through one of these.
+
+  The scope is structural:
+  - `never-shipped`: the user installs the program. A paid artefact that
+    ships a file or directory of that name, anywhere in its tree (`bin/`,
+    `libexec/`, `share/` and so on), fails.
+  - `may-ship`: required for any executable the artefact ships that is not
+    one of the product's own.
+
+  The product's own executables are `hypodj`, `djc`, `dj`, `dj-gui`,
+  `dj-mcp`, `dj-search-provider`, `djg`, `djq` and `hypodj-install-launchd`,
+  plus their Nix `.<name>-wrapped` targets. Executables are ELF files with
+  the exec bit, Mach-O files of type `MH_EXECUTE`, or executable scripts.
+  Every other shipped executable is judged on its own and denied unless a
+  `may-ship` entry covers it. Bundled dylibs and frameworks are judged by
+  their notices. The recorded licence is judged like a
   `dep` one, and a glob that would cover Essentia, its extractor,
   `hypodj-mir` or the GPU daemon (even `*`) is rejected when read. Today:
-  - the helpers `ffmpeg` and `ffprobe` (LGPL-2.1-or-later AND
-    GPL-2.0-or-later, as distribution builds are), `songrec`
+  - `never-shipped`: the helpers `ffmpeg` and `ffprobe` (LGPL-2.1-or-later
+    AND GPL-2.0-or-later, as distribution builds are), `songrec`
     (GPL-3.0-or-later) and `ssh` (SSH-OpenSSH);
-  - `claude` and `claude-code` (`LicenseRef-Anthropic-Commercial-Terms`:
-    the optional backend, proprietary and installed by the user);
-  - 14 Nix closure members, with nixpkgs' recorded licence or, where that
-    is empty or not SPDX, the licence the project publishes.
+  - `never-shipped`: `claude` and `claude-code`
+    (`LicenseRef-Anthropic-Commercial-Terms`: the optional backend,
+    proprietary and installed by the user);
+  - `may-ship`: 14 Nix closure members, with nixpkgs' recorded licence or,
+    where that is empty or not SPDX, the licence the project publishes.
 
 **Where it runs.** CI runs `check` in every job of `package.yml` on the
 artefact that job built. The Nix packages run it on `$out` with their direct
