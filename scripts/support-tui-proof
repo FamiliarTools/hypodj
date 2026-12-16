@@ -158,6 +158,9 @@ cap | grep -q "│every word of it" || { cap; echo "FAIL: no draft panel"; exit 
 for _ in $(seq 30); do tm send-keys -t proof PageDown; done
 sleep 1
 cap | grep -F "c copy the full text" || { cap; echo "FAIL: no copy offer"; exit 1; }
+# Nothing is on the clipboard until the key: tmux holds no buffer yet.
+echo "tmux buffers before c: $(tm list-buffers 2>/dev/null | wc -l)"
+if [ "$(tm list-buffers 2>/dev/null | wc -l)" != 0 ]; then echo "FAIL: copied before c"; exit 1; fi
 tm send-keys -t proof c
 sleep 1
 echo "tmux buffer after c: $(tm show-buffer 2>/dev/null | wc -c) bytes, starts: $(tm show-buffer | head -c 60)"
@@ -174,6 +177,8 @@ djc "$DJC" support undo
 echo "on disk after undo: supporter lines = $(grep -c supporter "$STATE" || true)"
 printf 'g\n' | djc EDITOR="$TMP/bin/fake-editor" "$DJC" feedback | tail -2
 echo "xdg-open got: $(tail -1 "$TMP/xdg-open.log" | cut -c1-110)..."
+printf 'g\n' | djc EDITOR="$TMP/bin/fake-editor" LONG_BODY=1 "$DJC" feedback | tail -1
+echo "tmux buffers after djc (it touches no clipboard): $(tm list-buffers 2>/dev/null | wc -l)"
 echo "drafts left: $(find "$TMP/run" /tmp -maxdepth 1 -name 'hypodj-feedback-*' 2>/dev/null | wc -l)"
 echo
 echo "PROOF OK"

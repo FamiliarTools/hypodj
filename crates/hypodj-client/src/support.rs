@@ -64,6 +64,8 @@ You support HypoDJ. Thank you.
     /// Offered only when a hand-off URL had to cut the text: the full text goes
     /// to the clipboard on this key, never silently.
     pub const COPY_CHOOSER: &str = "c copy the full text (the link is cut)";
+    /// djc: the link had to cut the text; the full draft is printed above it.
+    pub const CUT_IN_TERMINAL: &str = "The link is cut; the full text is printed above, paste the rest from there.";
     pub const COPIED: &str = "Full text copied; paste the rest after the cut.";
     /// dj-gui with no `$EDITOR`: the draft is typed on the input line instead.
     pub const LINE_PROMPT: &str = "feedback> ";
