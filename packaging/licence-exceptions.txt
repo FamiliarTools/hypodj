@@ -1,6 +1,23 @@
-# Crates that ship in a paid HypoDJ bundle although their licence is outside
-# the rule in packaging/scripts/third-party-licences.py. One per line:
-# name<TAB>exact licence string from Cargo.toml<TAB>reason. Reviewed like code.
-# The licence string must match exactly, so a relicensed release fails again.
-libmpv2	LGPL-2.1	Rust bindings to libmpv, compiled in. LGPL-2.1 section 6 is met because the complete source of HypoDJ and of this crate is public, so a user can change the crate and rebuild and relink the binaries.
-libmpv2-sys	LGPL-2.1	Raw FFI declarations for libmpv, compiled in. Same terms as libmpv2: the complete source of HypoDJ and of this crate is public, so a user can change it and rebuild and relink.
+# Exceptions to the paid-bundle check (packaging/scripts/third-party-licences.py).
+# Reviewed like code. Tab-separated; the exact formats are in the script's
+# docstring and in packaging/README.md.
+#
+# crate<TAB>name<TAB>exact licence from Cargo.toml<TAB>reason
+#   The licence string must match exactly, so a relicensed release fails again.
+crate	libmpv2	LGPL-2.1	Rust bindings to libmpv, compiled in. LGPL-2.1 section 6 is met because the complete source of HypoDJ and of this crate is public, so a user can change the crate and rebuild and relink the binaries. Accepted by the HypoDJ Lead, 15 Dec 2026.
+crate	libmpv2-sys	LGPL-2.1	Raw FFI declarations for libmpv, compiled in. Same terms as libmpv2: the complete source of HypoDJ and of this crate is public, so a user can change it and rebuild and relink. Accepted by the HypoDJ Lead, 15 Dec 2026.
+#
+# pending<TAB>id<TAB>globs<TAB>text
+#   NOT an approval. GPL libraries bundled in the macOS tarballs (Homebrew on
+#   arm64, conda-forge on x86_64): mpv and FFmpeg (GPL builds), x264, x265,
+#   rubberband and lzo, and fribidi, gettext's libintl and xz's liblzma, whose
+#   package metadata declares GPL in an AND. Every run prints them under this
+#   id; a GPL library not named here fails, and removing this line fails them all.
+pending	macos-gpl-dylibs	libmpv.*.dylib libavcodec.*.dylib libavdevice.*.dylib libavfilter.*.dylib libavformat.*.dylib libavutil.*.dylib libswresample.*.dylib libswscale.*.dylib libpostproc.*.dylib libx264.*.dylib libx265.*.dylib librubberband.*.dylib liblzo2.*.dylib libfribidi.*.dylib libintl.*.dylib liblzma.*.dylib	pending Guilherme's open macOS licence choice
+#
+# dep<TAB>name<TAB>reason
+#   A runtime dependency whose licence the check cannot read (it is not in
+#   the distribution's repositories). Never excuses an AGPL, non-commercial
+#   or forbidden dependency.
+dep	songrec	AUR optdepend for now-playing recognition, run as a separate program; not in the Arch repositories, so pacman cannot report its licence. Upstream (marin-m/SongRec) is GPL-3.0, not AGPL or non-commercial.
+dep	claude-code	AUR optdepend, the optional client-side planning backend, run as a separate program; not in the Arch repositories. Anthropic's own commercial terms, not AGPL or non-commercial.

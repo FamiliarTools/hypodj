@@ -72,27 +72,81 @@ with no timestamps or local paths, so the same lock gives the same file.
 
 `scripts/third-party-licences.py check <artefact>` is the paid-bundle check.
 It reads what ships (a staged directory, a tarball, an unpacked package, the
-mounted dmg) and fails if it finds model weights (`.pb`, `.onnx`, `.h5`,
-`.tflite`, `.gguf`, `.safetensors` and similar, or the MTG model names, which
-are CC BY-NC-SA 4.0), Essentia or the local GPU inference daemon (both
-AGPL-3.0, ADR 0003) by name, a licence file holding a non-commercial or AGPL
-text, no `THIRD-PARTY-CRATES.txt`, a crate outside the licence rule, or (in
-the macOS tarball's dylib notice) a bundled library that is AGPL,
-non-commercial, nonfree or of unknown licence. A GPL library there is printed
-as a warning, not a failure. The crate rule: a crate passes if its licence expression can be met with permissive
-licences (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode and similar) or MPL-2.0.
-Everything else fails, including GPL, LGPL, AGPL, non-commercial and unknown
-or missing licences, unless it is listed with its exact licence and a reason
-in `licence-exceptions.txt`. Today that file names `libmpv2` and
-`libmpv2-sys` (LGPL-2.1, compiled in): HypoDJ's whole source is public, so a
-user can change those crates and relink.
+mounted dmg, a Homebrew keg, a Nix output) and what that artefact reaches at
+run time, and fails on any of these:
 
-CI runs `check` in every job of `package.yml` on the artefact it built, and
-the Nix packages run it on `$out` at the end of `postInstall`. The tests
-(`scripts/test_third_party_licences.py`, run in the Linux job) plant each kind
-of forbidden file or crate in a throwaway directory and expect the check to
-fail. The `mir-models` output, `hypodj-mir`'s Essentia extractor and the TF
-helper's models are Nix only and never in a paid artefact.
+- **Shipped files:** model weights (`.pb`, `.onnx`, `.h5`, `.tflite`,
+  `.gguf`, `.safetensors` and similar, or the MTG model names, which are
+  CC BY-NC-SA 4.0); a licence file holding a non-commercial or AGPL text;
+  no `THIRD-PARTY-CRATES.txt`; a crate outside the crate rule.
+- **Bundled dylibs** (the macOS tarball's `THIRD-PARTY-NOTICES.txt`): a
+  library that is AGPL, non-commercial, nonfree or of unknown licence, or
+  whose declared licence cannot be met without GPL and that no pending
+  exception names.
+- **Runtime reach:** Essentia, its extractor, the local GPU inference daemon
+  (both AGPL-3.0, ADR 0003) or `hypodj-mir` (which runs the extractor), found
+  as a shipped file, named in a script, wrapper, service, plist, desktop
+  entry or package metadata (a `PATH` entry, an `Exec` line, a dependency),
+  carried as an executable name inside a binary, or present among the runtime
+  dependencies: the Arch package's `depends`/`optdepends` (`.PKGINFO`, with
+  licences from pacman), the Homebrew keg's runtime dependencies
+  (`INSTALL_RECEIPT.json`, with licences from `brew info`), a `--deps` list
+  or a `--closure` list (a Nix closure). A dependency that is AGPL,
+  non-commercial or nonfree, or whose licence cannot be read, fails too.
+
+The crate rule: a crate passes if its licence expression can be met with
+permissive licences (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode and similar) or
+MPL-2.0. Everything else fails, including GPL, LGPL, AGPL, non-commercial and
+unknown or missing licences, unless `licence-exceptions.txt` lists it.
+
+**Paid and non-paid.** Every artefact is PAID by default, and in a paid
+artefact every runtime finding fails. Whether a paid product may ever run an
+AGPL tool as a separate program is a licence question for a person, and the
+tool does not answer it. The only relaxation is `--non-paid <reason>`, for an
+artefact that is never sold. Its runtime findings are printed as `ACCEPTED`
+with the reason, and nothing else is relaxed. Only the Nix `hypodj` package
+uses it, with the reason kept in `nix/package.nix` (`nonPaidReason`):
+
+> The Nix flake is not sold: it is the source build for people who run Nix,
+> and no paid channel distributes it. Its hypodj package installs
+> hypodj-mir, which reaches the AGPL-3.0 Essentia extractor
+> (essentia-extractor) as a child process through its wrapper's PATH (never
+> linked). That is accepted only because this artefact is never sold; it has
+> to change (hypodj-mir out, or Essentia replaced) before any paid Nix
+> distribution.
+
+`hypodj-clients` has no `hypodj-mir` and is checked as PAID. No paid
+artefact (the tarballs, the dmg, Homebrew, the AUR) builds `hypodj-mir`.
+
+**`licence-exceptions.txt`** is reviewed like code. It has three kinds of
+entry:
+
+- `crate`: a crate that ships although it is outside the rule, named with
+  its exact licence string, so a relicensed release fails again. Today that
+  is `libmpv2` and `libmpv2-sys` (LGPL-2.1). HypoDJ's whole source is public,
+  so a user can change those crates and relink.
+- `pending`: an open decision, not an approval. `macos-gpl-dylibs` names the
+  GPL libraries the macOS tarballs bundle today: mpv and FFmpeg (GPL builds),
+  x264, x265, rubberband and lzo, plus fribidi, gettext's libintl and xz's
+  liblzma, whose package metadata declares GPL in an AND. Its text is
+  "pending Guilherme's open macOS licence choice". CI stays green on it, but
+  every run prints an `OPEN DECISION [macos-gpl-dylibs]` block listing each
+  GPL library that ships, plus a GitHub warning annotation. A GPL library
+  that its globs do not name still fails, and deleting the entry fails all
+  of them.
+- `dep`: a runtime dependency whose licence the check cannot read because it
+  is not in the distribution's repositories (the AUR optdepends `songrec`
+  and `claude-code`), with the reviewed licence in words. A `dep` entry never
+  excuses an AGPL, non-commercial or forbidden dependency.
+
+**Where it runs.** CI runs `check` in every job of `package.yml` on the
+artefact that job built. The Nix packages run it on `$out` with their direct
+runtime inputs and nixpkgs licences (`postInstall`), and
+`checks.licence-closure-hypodj{,-clients}` in `flake.nix` run it over each
+package's whole closure. The tests (`scripts/test_third_party_licences.py`,
+run in the Linux job) plant each forbidden file, exec, wrapper, dependency,
+closure entry, crate and dylib in a throwaway directory and expect the check
+to fail. They also cover the non-paid marking and the pending exception.
 
 ## Conventions for Familiar Tools products
 

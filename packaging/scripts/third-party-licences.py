@@ -5,7 +5,8 @@
         [--target <triple>] [--manifest-path Cargo.toml]
         [--exceptions <file>] [--cargo-arg <arg> ...] <out-file>
 
-    third-party-licences.py check [--exceptions <file>] <dir | .tar.gz | .tar>
+    third-party-licences.py check [--exceptions <file>] [--deps <file> ...]
+        [--closure <file>] [--non-paid <reason>] <dir | .tar.gz | .tar>
 
 `generate` writes the licence notice for every third-party crate compiled into
 the named binaries: name, version, licence (SPDX, as the crate declares it),
@@ -18,41 +19,74 @@ shipped binary links is in. The product's own workspace crates are left out
 runs offline (the Nix sandbox, a `cargo fetch`ed AUR build) once the sources
 are there. The output is sorted and carries no timestamp or local path, so two
 runs on the same lock give the same file. It exits 1, after writing the file,
-if any crate's licence is missing or not allowed by the rule below.
+if any crate's licence is missing or not allowed by the crate rule below.
 
-`check` inspects what actually ships (a staged directory, a tarball, an
-unpacked package or a mounted disk image) and exits 1 if it contains:
+`check` is the paid-bundle check. It inspects what an artefact ships AND what
+it reaches at run time, and exits 1 on any of these.
 
+What ships:
   - model weights by file type (.pb .onnx .h5 .tflite .gguf .safetensors
-    and the like), or any file named after the MTG Essentia models;
-  - Essentia or the AGPL local GPU inference daemon, by file name;
+    and the like), or any file named after the MTG Essentia models
+    (CC BY-NC-SA 4.0);
   - a licence file (LICENSE*, COPYING*, NOTICE*) whose text is a
     non-commercial (CC BY-NC*) or AGPL licence;
-  - no THIRD-PARTY-CRATES.txt, or one listing a crate whose licence is
-    missing or not allowed by the rule below;
+  - no THIRD-PARTY-CRATES.txt, or one listing a crate outside the crate rule;
   - a bundled library in THIRD-PARTY-NOTICES.txt (the macOS dylib notice)
-    whose licence is AGPL, non-commercial, nonfree or unknown. A GPL library
-    there is printed as a warning: it is allowed to ship, but it is a
-    decision a person makes, not one this check makes.
+    that is AGPL, non-commercial, nonfree or of unknown licence, or whose
+    declared licence cannot be met without GPL and that is not named by a
+    PENDING exception (below).
 
-The licence rule (the same for both commands): a crate passes if its SPDX
-expression can be satisfied with permissive licences (MIT, Apache-2.0, BSD,
-ISC, Zlib and the others in ALLOWED) or MPL-2.0, whose copyleft is per file
-and is met by naming the unmodified crate source, which the notice does.
-OR takes any allowed branch, AND needs every branch, and `/` is read as OR
-(old Cargo syntax). Everything else fails: GPL, LGPL, AGPL, SSPL, BUSL, any
-non-commercial licence, an empty or unparsable licence. A crate outside the
-rule ships only if it is named, with its exact licence string and a reason,
-in the exceptions file (`name<TAB>licence<TAB>reason`, # comments), which is
-reviewed like code.
+What it reaches at run time (the runtime findings):
+  - Essentia, its extractor, the AGPL local GPU inference daemon (ADR 0003)
+    or hypodj-mir (which runs the Essentia extractor) by file name;
+  - a script, wrapper, service, plist, desktop or package-metadata file that
+    names one of them (a PATH entry, an Exec line, a dependency);
+  - a binary that carries one of their executable names;
+  - a runtime dependency that is one of them, or is AGPL, non-commercial or
+    nonfree, or whose licence is unknown: the package's own dependency
+    records (.PKGINFO of an Arch package, INSTALL_RECEIPT.json of a
+    Homebrew keg, with licences read from pacman or brew when present),
+    `--deps` files (name<TAB>licence<TAB>via) and a `--closure` file (one
+    store path per line, optionally <TAB>licence, e.g. a Nix closure).
 
-Product-agnostic apart from FORBIDDEN_NAMES. Python 3.8+, standard library.
+A runtime finding fails a paid artefact, always. `--non-paid <reason>` marks
+an artefact that is never sold (the Nix flake): its runtime findings are then
+printed as ACCEPTED with the reason, never silently. It relaxes nothing else:
+weights, licence texts, crates and dylibs stay strict. Whether a paid product
+may ever exec an AGPL tool is a licence question for a person, so this tool
+never answers it: paid means strict.
+
+The crate rule (generate and check): a crate passes if its SPDX expression
+can be satisfied with permissive licences (MIT, Apache-2.0, BSD, ISC, Zlib and
+the others in ALLOWED) or MPL-2.0, whose copyleft is per file and is met by
+naming the unmodified crate source, which the notice does. OR takes any
+allowed branch, AND needs every branch, and `/` is read as OR (old Cargo
+syntax). Everything else fails: GPL, LGPL, AGPL, SSPL, BUSL, any
+non-commercial licence, an empty or unparsable licence.
+
+The exceptions file is reviewed like code. Tab-separated, # comments:
+  crate<TAB>name<TAB>exact licence<TAB>reason
+      the crate ships although outside the crate rule.
+  pending<TAB>id<TAB>glob glob ...<TAB>text
+      GPL bundled libraries matching a glob ship while a person's decision
+      is open. Every run prints each one with the id and the text. It is not
+      an allow entry: a GPL library no glob names still fails, and without
+      the entry they all fail.
+  dep<TAB>name<TAB>reason
+      a runtime dependency whose licence this tool cannot read (not in the
+      distribution's repositories) was reviewed by a person. It never
+      excuses a forbidden name or an AGPL or non-commercial licence.
+
+Product-agnostic apart from FORBIDDEN_NAMES and RUNTIME_NAMES. Python 3.8+,
+standard library.
 """
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -60,8 +94,8 @@ import tempfile
 
 NOTICE_NAME = "THIRD-PARTY-CRATES.txt"
 DYLIB_NOTICE_NAME = "THIRD-PARTY-NOTICES.txt"
-DYLIB_FORBIDDEN = re.compile(r"AGPL|NC-|NonCommercial|nonfree|unknown", re.I)
-DYLIB_GPL = re.compile(r"(?<![AL])GPL")
+LICENCE_FORBIDDEN = re.compile(r"AGPL|CC[- ]BY-NC|NonCommercial|nonfree|non-free", re.I)
+DYLIB_FORBIDDEN = re.compile(LICENCE_FORBIDDEN.pattern + r"|\bunknown\b", re.I)
 
 ALLOWED = {
     "0BSD", "Apache-2.0", "BSD-1-Clause", "BSD-2-Clause", "BSD-3-Clause",
@@ -76,14 +110,20 @@ MODEL_EXTENSIONS = {
     ".ggml", ".safetensors", ".pt", ".pth", ".ckpt", ".mlmodel", ".mlmodelc",
     ".mlpackage", ".npz",
 }
-# Lower-case substrings of a path component that must never ship: the MTG
-# Essentia models (CC BY-NC-SA 4.0) and their families, Essentia itself
-# (AGPL-3.0) and the local GPU inference daemon (AGPL-3.0, ADR 0003).
-FORBIDDEN_NAMES = (
-    "essentia", "discogs-effnet", "msd-musicnn", "musicnn", "mir-models",
-    "spirivia-gpud",
-)
-FORBIDDEN_EXACT = {"gpud"}
+# Lower-case substrings of a file name that must never ship: the MTG Essentia
+# models (CC BY-NC-SA 4.0) and their families.
+FORBIDDEN_NAMES = ("discogs-effnet", "msd-musicnn", "musicnn", "mir-models")
+# Lower-case substrings naming what a paid artefact must not ship, exec or
+# depend on: Essentia and its extractor (AGPL-3.0), the local GPU inference
+# daemon (AGPL-3.0, ADR 0003), and hypodj-mir, which runs the extractor.
+RUNTIME_NAMES = ("essentia", "streaming_extractor", "spirivia-gpud", "hypodj-mir")
+RUNTIME_EXACT = {"gpud"}
+# Executable names searched for inside binaries. Not "hypodj-mir": the
+# product's binaries carry it as the feature-file schema tag, not an exec.
+BINARY_NAMES = (b"essentia", b"streaming_extractor", b"spirivia-gpud")
+TEXT_SUFFIXES = (".sh", ".service", ".plist", ".plist.in", ".desktop", ".rb",
+                 ".py", ".fish", ".json")
+META_NAMES = {".PKGINFO", ".INSTALL", "INSTALL_RECEIPT.json"}
 LICENCE_FILE = re.compile(r"^(LICEN[CS]E|COPYING|NOTICE|UNLICENSE|COPYRIGHT)([-_. ].*)?$", re.I)
 FORBIDDEN_TEXT = (
     ("GNU AFFERO GENERAL PUBLIC LICENSE", "AGPL licence text"),
@@ -96,14 +136,12 @@ FORBIDDEN_TEXT = (
 # ---------------------------------------------------------------- licence rule
 
 def tokens(expr):
-    out = []
-    for t in re.findall(r"\(|\)|[^\s()]+", expr.replace("/", " OR ")):
-        out.append(t)
-    return out
+    return re.findall(r"\(|\)|[^\s()]+", expr.replace("/", " OR "))
 
 
-def allowed(expr):
-    """True, False, or None when the expression is empty or unparsable."""
+def satisfiable(expr, ok_id):
+    """Can the SPDX expression be met using only ids ok_id accepts? True,
+    False, or None when the expression is empty or unparsable."""
     toks = tokens(expr or "")
     if not toks:
         return None
@@ -126,8 +164,7 @@ def allowed(expr):
             if take() != ")":
                 raise ValueError
             return v
-        lic = t.rstrip("+")
-        ok = lic in ALLOWED
+        ok = ok_id(t.rstrip("+"))
         if peek() == "WITH":
             take()
             exc = take() if peek() is not None else None
@@ -152,15 +189,34 @@ def allowed(expr):
 
     try:
         v = disj()
-        if pos != len(toks):
-            return None
-        return v
+        return v if pos == len(toks) else None
     except (ValueError, IndexError):
         return None
 
 
+def allowed(expr):
+    """The crate rule."""
+    return satisfiable(expr, lambda i: i in ALLOWED)
+
+
+def gpl_forced(expr):
+    """True if the expression cannot be met without a GPL licence (LGPL and
+    AGPL are not GPL here). FFmpeg rows carry two licences separated by `;`
+    (declared, and the one its build flags select); either forcing GPL counts."""
+    for part in expr.split(";"):
+        part = re.sub(r"\((declared|from its build flags)\)", "", part).strip()
+        if part and satisfiable(part, lambda i: not i.upper().startswith("GPL")) is False:
+            return True
+    return False
+
+
+class Exceptions:
+    def __init__(self):
+        self.crates, self.pending, self.deps = {}, [], {}
+
+
 def read_exceptions(path):
-    exc = {}
+    exc = Exceptions()
     if not path:
         return exc
     with open(path, encoding="utf-8") as f:
@@ -168,19 +224,26 @@ def read_exceptions(path):
             line = line.rstrip("\n")
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
-            parts = line.split("\t")
-            if len(parts) != 3 or not all(p.strip() for p in parts):
-                sys.exit(f"{path}:{n}: want name<TAB>licence<TAB>reason")
-            exc[(parts[0].strip(), parts[1].strip())] = parts[2].strip()
+            parts = [x.strip() for x in line.split("\t")]
+            kind = parts[0]
+            if kind == "crate" and len(parts) == 4 and all(parts):
+                exc.crates[(parts[1], parts[2])] = parts[3]
+            elif kind == "pending" and len(parts) == 4 and all(parts):
+                exc.pending.append((parts[1], parts[2].split(), parts[3]))
+            elif kind == "dep" and len(parts) == 3 and all(parts):
+                exc.deps[parts[1]] = parts[2]
+            else:
+                sys.exit(f"{path}:{n}: want crate<TAB>name<TAB>licence<TAB>reason, "
+                         "pending<TAB>id<TAB>globs<TAB>text or dep<TAB>name<TAB>reason")
     return exc
 
 
 def verdict(name, licence, exceptions):
-    """(ok, why) for one crate under the rule and the exception list."""
+    """(ok, why) for one crate under the crate rule and the exception list."""
     if not (licence or "").strip():
         return False, "no licence declared"
-    if (name, licence) in exceptions:
-        return True, "exception: " + exceptions[(name, licence)]
+    if (name, licence) in exceptions.crates:
+        return True, "exception: " + exceptions.crates[(name, licence)]
     v = allowed(licence)
     if v is None:
         return False, f"licence not understood: {licence}"
@@ -363,62 +426,258 @@ def parse_notice(text):
     return [(n, v, "" if l in (None, "unknown") else l) for n, v, l in crates]
 
 
-def check_tree(root, exceptions):
-    problems, notices, warnings = [], [], []
+def runtime_hit(name):
+    low = name.lower()
+    return any(x in low for x in RUNTIME_NAMES) or low in RUNTIME_EXACT
+
+
+class Report:
+    def __init__(self):
+        self.problems, self.runtime, self.pending, self.notes = [], [], [], []
+
+
+def is_binary_exe(head):
+    return head[:4] in (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
+
+
+def scan_dylib_notice(path, rel, exceptions, rep):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if not re.match(r"^\S+\.dylib\s", line):
+                continue
+            row = line.rstrip()
+            cols = re.split(r"\s{2,}", row.strip())
+            lib, licence = cols[0], cols[-1] if len(cols) >= 3 else ""
+            if DYLIB_FORBIDDEN.search(row) or not licence:
+                rep.problems.append(f"{rel}: bundled library not allowed: {row}")
+            elif gpl_forced(licence):
+                hit = next(((pid, text) for pid, globs, text in exceptions.pending
+                            if any(fnmatch.fnmatchcase(lib, g) for g in globs)), None)
+                if hit:
+                    rep.pending.append((hit[0], hit[1], f"{lib} ({licence})"))
+                else:
+                    rep.problems.append(f"{rel}: GPL bundled library with no pending "
+                                        f"exception naming it: {row}")
+
+
+def pkginfo_deps(path):
+    deps = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            m = re.match(r"^(depend|optdepend) = ([^:<>=\s]+)", line)
+            if m:
+                deps.append((m.group(2), m.group(1)))
+    out = []
+    for name, via in deps:
+        lic = ""
+        if shutil.which("pacman"):
+            for flag in ("-Si", "-Qi"):
+                r = subprocess.run(["pacman", flag, name], capture_output=True, text=True)
+                m = re.search(r"^Licenses\s*:\s*(.+)$", r.stdout, re.M)
+                if r.returncode == 0 and m:
+                    lic = " AND ".join(m.group(1).split())
+                    break
+        out.append((name, lic, f".PKGINFO {via}"))
+    return out
+
+
+def brew_spdx(lic):
+    if lic is None:
+        return ""
+    if isinstance(lic, str):
+        return lic
+    if isinstance(lic, list):
+        return " AND ".join(brew_spdx(x) for x in lic)
+    if isinstance(lic, dict):
+        for key, op in (("any_of", " OR "), ("all_of", " AND ")):
+            if key in lic:
+                return "(" + op.join(p for p in (brew_spdx(x) for x in lic[key]) if p) + ")"
+        return " AND ".join(k if not isinstance(v, dict) or "with" not in v
+                            else f"{k} WITH {v['with']}" for k, v in lic.items())
+    return str(lic)
+
+
+def receipt_deps(path):
+    with open(path, encoding="utf-8") as f:
+        rec = json.load(f)
+    names = sorted({d.get("full_name") or d.get("name") for d in rec.get("runtime_dependencies") or []
+                    if d.get("full_name") or d.get("name")})
+    lic = {}
+    if names and shutil.which("brew"):
+        r = subprocess.run(["brew", "info", "--json=v2"] + names, capture_output=True, text=True)
+        if r.returncode == 0:
+            for fm in json.loads(r.stdout).get("formulae", []):
+                lic[fm["full_name"]] = brew_spdx(fm.get("license"))
+                lic[fm["name"]] = lic[fm["full_name"]]
+    return [(n, lic.get(n, ""), "INSTALL_RECEIPT.json runtime dependency") for n in names]
+
+
+def check_deps(deps, exceptions, rep):
+    for name, lic, via in deps:
+        if runtime_hit(name):
+            rep.runtime.append(f"runtime dependency {name} ({lic or 'licence unknown'}) via {via}")
+        elif lic and LICENCE_FORBIDDEN.search(lic):
+            rep.runtime.append(f"runtime dependency {name} is {lic} via {via}")
+        elif not lic.strip():
+            if name in exceptions.deps:
+                rep.notes.append(f"runtime dependency {name}: licence not readable here; "
+                                 f"reviewed: {exceptions.deps[name]}")
+            else:
+                rep.problems.append(f"runtime dependency {name} via {via}: licence unknown")
+
+
+def read_tsv_deps(path):
+    out = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if not line.strip() or line.startswith("#"):
+                continue
+            parts = line.rstrip("\n").split("\t")
+            out.append((parts[0].strip(), parts[1].strip() if len(parts) > 1 else "",
+                        parts[2].strip() if len(parts) > 2 else os.path.basename(path)))
+    return out
+
+
+def read_closure(path):
+    out = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            parts = line.rstrip("\n").split("\t")
+            base = os.path.basename(parts[0].strip())
+            name = re.sub(r"^[0-9a-z]{32}-", "", base)
+            lic = parts[1].strip() if len(parts) > 1 else None
+            out.append((name, lic))
+    return out
+
+
+def check_tree(root, exceptions, rep):
+    notices = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames.sort()
         rel_dir = os.path.relpath(dirpath, root)
         for d in list(dirnames):
-            low = d.lower()
+            low, rel = d.lower(), os.path.normpath(os.path.join(rel_dir, d))
             if os.path.splitext(low)[1] in MODEL_EXTENSIONS:
-                problems.append(f"model bundle: {os.path.join(rel_dir, d)}")
-            if any(x in low for x in FORBIDDEN_NAMES) or low in FORBIDDEN_EXACT:
-                problems.append(f"forbidden component: {os.path.join(rel_dir, d)}")
+                rep.problems.append(f"model bundle: {rel}")
+            if any(x in low for x in FORBIDDEN_NAMES):
+                rep.problems.append(f"model files: {rel}")
+            if runtime_hit(d):
+                rep.runtime.append(f"ships {rel}")
         for n in sorted(filenames):
             p = os.path.join(dirpath, n)
             rel = os.path.normpath(os.path.join(rel_dir, n))
             low = n.lower()
             if os.path.splitext(low)[1] in MODEL_EXTENSIONS:
-                problems.append(f"model weights: {rel}")
-            if any(x in low for x in FORBIDDEN_NAMES) or low in FORBIDDEN_EXACT:
-                problems.append(f"forbidden component: {rel}")
+                rep.problems.append(f"model weights: {rel}")
+            if any(x in low for x in FORBIDDEN_NAMES):
+                rep.problems.append(f"model files: {rel}")
+            if runtime_hit(n):
+                rep.runtime.append(f"ships {rel}")
+            if os.path.islink(p) or not os.path.isfile(p):
+                continue
             if n == NOTICE_NAME:
                 notices.append(p)
-            elif n == DYLIB_NOTICE_NAME:
-                with open(p, encoding="utf-8", errors="replace") as f:
-                    for line in f:
-                        if not re.match(r"^\S+\.dylib\s", line):
-                            continue
-                        row = line.rstrip()
-                        if DYLIB_FORBIDDEN.search(row):
-                            problems.append(f"{rel}: bundled library not allowed: {row}")
-                        elif DYLIB_GPL.search(row):
-                            warnings.append(f"{rel}: GPL library ships: {row}")
-            elif LICENCE_FILE.match(n) and os.path.isfile(p) and not os.path.islink(p):
+                continue
+            if n == DYLIB_NOTICE_NAME:
+                scan_dylib_notice(p, rel, exceptions, rep)
+                continue
+            if n == ".PKGINFO":
+                check_deps(pkginfo_deps(p), exceptions, rep)
+            if n == "INSTALL_RECEIPT.json":
+                check_deps(receipt_deps(p), exceptions, rep)
+            with open(p, "rb") as f:
+                head = f.read(8192)
+            if LICENCE_FILE.match(n):
                 with open(p, "rb") as f:
-                    text = f.read(4 << 20).decode("utf-8", "replace")
+                    text = f.read(4 << 20).decode("utf-8", "replace").lower()
                 for needle, what in FORBIDDEN_TEXT:
-                    if needle.lower() in text.lower():
-                        problems.append(f"{what}: {rel}")
+                    if needle.lower() in text:
+                        rep.problems.append(f"{what}: {rel}")
+                        break
+                continue
+            executable = os.access(p, os.X_OK)
+            if is_binary_exe(head):
+                with open(p, "rb") as f:
+                    data = f.read()
+                for b in BINARY_NAMES:
+                    if b in data:
+                        rep.runtime.append(f"binary {rel} carries the executable name {b.decode()}")
+                        break
+            elif (b"\0" not in head and (head.startswith(b"#!") or executable
+                                         or n in META_NAMES or low.endswith(TEXT_SUFFIXES))):
+                with open(p, "rb") as f:
+                    text = f.read(4 << 20).decode("utf-8", "replace").lower()
+                for x in RUNTIME_NAMES:
+                    if x in text:
+                        rep.runtime.append(f"{rel} names {x} (a helper it runs, a PATH entry "
+                                           "or a dependency)")
                         break
     if not notices:
-        problems.append(f"no {NOTICE_NAME} in the bundle")
+        rep.problems.append(f"no {NOTICE_NAME} in the bundle")
     for p in notices:
         rel = os.path.relpath(p, root)
         with open(p, encoding="utf-8", errors="replace") as f:
             crates = parse_notice(f.read())
         if not crates:
-            problems.append(f"{rel}: lists no crates")
+            rep.problems.append(f"{rel}: lists no crates")
         for name, version, lic in crates:
             ok, why = verdict(name, lic, exceptions)
             if not ok:
-                problems.append(f"{rel}: {name} {version}: {why}")
-    return problems, notices, warnings
+                rep.problems.append(f"{rel}: {name} {version}: {why}")
+    return notices
+
+
+def report(a, rep, notices, root):
+    gh = os.environ.get("GITHUB_ACTIONS") == "true"
+    paid = a.non_paid is None
+    print(f"artefact: {a.artefact}")
+    if paid:
+        print("artefact class: PAID (strict: every runtime finding fails)")
+    else:
+        print("artefact class: NON-PAID (never sold). Reason: " + a.non_paid)
+    for p in notices:
+        print(f"crate notice: {os.path.relpath(p, root)}")
+    for n in rep.notes:
+        print(f"note: {n}")
+    for f in rep.runtime:
+        if paid:
+            rep.problems.append(f"runtime: {f}")
+        else:
+            print(f"ACCEPTED for this NON-PAID artefact only (runtime): {f}")
+            if gh:
+                print(f"::warning title=Non-paid artefact reaches a forbidden component::{f}. "
+                      f"Accepted only because: {a.non_paid}")
+    if rep.pending:
+        by_id = {}
+        for pid, text, lib in rep.pending:
+            by_id.setdefault((pid, text), []).append(lib)
+        for (pid, text), libs in sorted(by_id.items()):
+            print("")
+            print(f"OPEN DECISION [{pid}]: {len(libs)} GPL libraries ship in this artefact, "
+                  f"{text}. The decision is open; this is not an approval:")
+            for lib in libs:
+                print(f"  GPL: {lib}")
+            if gh:
+                print(f"::warning title=GPL libraries ship, decision open [{pid}]::"
+                      f"{len(libs)} GPL libraries ship ({', '.join(l.split(' ')[0] for l in libs)}): {text}")
+        print("")
+    if rep.problems:
+        print(f"paid-bundle check FAILED for {a.artefact}:")
+        for p in rep.problems:
+            print(f"  {p}")
+        sys.exit(1)
+    print(f"paid-bundle check passed for {a.artefact}"
+          + ("" if paid else " (as a NON-PAID artefact)"))
 
 
 def check(a):
+    if a.non_paid is not None and not a.non_paid.strip():
+        sys.exit("--non-paid needs the reason, in words")
     exceptions = read_exceptions(a.exceptions)
     target = a.artefact
+    rep = Report()
     with tempfile.TemporaryDirectory() as tmp:
         if os.path.isdir(target):
             root = target
@@ -440,17 +699,17 @@ def check(a):
             root = tmp
         else:
             sys.exit(f"not a directory or tar archive: {target}")
-        problems, notices, warnings = check_tree(root, exceptions)
-        for p in notices:
-            print(f"crate notice: {os.path.relpath(p, root)}")
-        for w in warnings:
-            print(f"warning: {w}")
-    if problems:
-        print(f"paid-bundle check FAILED for {target}:")
-        for p in problems:
-            print(f"  {p}")
-        sys.exit(1)
-    print(f"paid-bundle check passed for {target}")
+        notices = check_tree(root, exceptions, rep)
+        for d in a.deps or []:
+            check_deps(read_tsv_deps(d), exceptions, rep)
+        if a.closure:
+            for name, lic in read_closure(a.closure):
+                if runtime_hit(name):
+                    rep.runtime.append(f"runtime closure contains {name}"
+                                       + (f" ({lic})" if lic else ""))
+                elif lic and LICENCE_FORBIDDEN.search(lic):
+                    rep.runtime.append(f"runtime closure contains {name}, which is {lic}")
+        report(a, rep, notices, root)
 
 
 def main():
@@ -465,6 +724,11 @@ def main():
     g.add_argument("out")
     c = sub.add_parser("check")
     c.add_argument("--exceptions")
+    c.add_argument("--deps", action="append", help="name<TAB>licence<TAB>via per line")
+    c.add_argument("--closure", help="one store path per line, optionally <TAB>licence")
+    c.add_argument("--non-paid", metavar="REASON",
+                   help="mark an artefact that is never sold; runtime findings are then "
+                        "reported as accepted with this reason")
     c.add_argument("artefact")
     a = ap.parse_args()
     generate(a) if a.cmd == "generate" else check(a)

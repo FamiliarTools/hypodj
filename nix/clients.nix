@@ -116,16 +116,20 @@ rustPlatform.buildRustPackage {
       --replace-fail "@bindir@" "$out/bin"
 
     # The Rust crates compiled into these binaries, with their licence texts
-    # (offline, from the vendored sources), then the paid-bundle check on what
-    # this package installs: no model weights, no AGPL or non-commercial part.
+    # (offline, from the vendored sources), then the paid-bundle check, strict
+    # (PAID class), on what this package installs and the libmpv its wrappers
+    # load. flake.nix checks its whole closure.
     python3 packaging/scripts/third-party-licences.py generate \
       --target ${stdenv.hostPlatform.rust.rustcTarget} \
       --exceptions packaging/licence-exceptions.txt \
       --bin djc --bin dj --bin dj-gui --bin dj-mcp --bin dj-search-provider \
       $out/share/doc/hypodj-clients/THIRD-PARTY-CRATES.txt
     install -Dm444 LICENSE.md $out/share/doc/hypodj-clients/LICENSE.md
+    printf '%s\t%s\t%s\n' ${lib.getName mpv-unwrapped} \
+      ${lib.escapeShellArg (lib.concatMapStringsSep " AND " (x: x.spdxId or x.shortName or "") (lib.toList (mpv-unwrapped.meta.license or [ ])))} \
+      "wrapper LD_LIBRARY_PATH" > runtime-deps.tsv
     python3 packaging/scripts/third-party-licences.py check \
-      --exceptions packaging/licence-exceptions.txt $out
+      --exceptions packaging/licence-exceptions.txt --deps runtime-deps.tsv $out
   '';
 
   meta = {

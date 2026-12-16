@@ -65,8 +65,23 @@ class Rule(unittest.TestCase):
         for expr, want in cases.items():
             self.assertEqual(tpl.allowed(expr), want, expr)
 
+    def test_gpl_forced(self):
+        cases = {
+            "GPL-2.0-or-later": True,
+            "GPL-2.0-or-later AND LGPL-2.1-or-later": True,
+            "0BSD AND GPL-2.0-or-later": True,
+            "MIT OR MPL-2.0 OR LGPL-2.1-or-later OR GPL-2.0-or-later": False,
+            "(BSD-3-Clause OR GPL-2.0-only) AND BSD-2-Clause AND MIT": False,
+            "GPL-2.0-only OR FTL": False,
+            "LGPL-2.1-or-later": False,
+            "LGPL-2.1-or-later (declared); GPL-3.0-or-later (from its build flags)": True,
+        }
+        for expr, want in cases.items():
+            self.assertEqual(tpl.gpl_forced(expr), want, expr)
+
     def test_exception_needs_exact_licence(self):
-        exc = {("libmpv2", "LGPL-2.1"): "relinkable"}
+        exc = tpl.Exceptions()
+        exc.crates[("libmpv2", "LGPL-2.1")] = "relinkable"
         self.assertTrue(tpl.verdict("libmpv2", "LGPL-2.1", exc)[0])
         self.assertFalse(tpl.verdict("libmpv2", "LGPL-3.0", exc)[0])
         self.assertFalse(tpl.verdict("other", "LGPL-2.1", exc)[0])
@@ -93,6 +108,16 @@ class Check(unittest.TestCase):
 
     def check(self, *extra):
         return run("check", *extra, self.stage)
+
+    def exc(self, text):
+        path = os.path.join(self.tmp, "exc.txt")
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+
+    def plant_exe(self, rel, text):
+        self.write(rel, text)
+        os.chmod(os.path.join(self.stage, rel), 0o755)
 
     def assertFails(self, needle, *extra):
         r = self.check(*extra)
@@ -129,11 +154,11 @@ class Check(unittest.TestCase):
 
     def test_planted_essentia_fails(self):
         self.write("bin/essentia_streaming_extractor_music", "binary")
-        self.assertFails("forbidden component")
+        self.assertFails("runtime: ships bin/essentia_streaming_extractor_music")
 
     def test_planted_gpu_daemon_fails(self):
         self.write("libexec/gpud", "binary")
-        self.assertFails("forbidden component")
+        self.assertFails("runtime: ships libexec/gpud")
 
     def test_planted_nc_licence_text_fails(self):
         self.write("share/doc/models/LICENSE",
@@ -158,26 +183,155 @@ class Check(unittest.TestCase):
         self.write(tpl.NOTICE_NAME, GOOD_NOTICE +
                    "\nCrate: libmpv2 4.1.0\nLicence: LGPL-2.1\nSource: x\n")
         self.assertFails("libmpv2 4.1.0: licence not allowed")
-        exc = os.path.join(self.tmp, "exc.txt")
-        with open(exc, "w") as f:
-            f.write("# reviewed\nlibmpv2\tLGPL-2.1\tsource is public, relinkable\n")
+        exc = self.exc("# reviewed\ncrate\tlibmpv2\tLGPL-2.1\tsource is public, relinkable\n")
         r = self.check("--exceptions", exc)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
-    def test_planted_agpl_dylib_fails_and_gpl_warns(self):
-        table = ("Library             Package       Licence (as declared)\n"
-                 "------------------  ------------  ---------------------\n"
-                 "libmpv.2.dylib      mpv 0.42.0    GPL-2.0-or-later\n"
-                 "libplacebo.dylib    libplacebo 7  LGPL-2.1-or-later\n")
-        self.write("THIRD-PARTY-NOTICES.txt", table)
-        r = self.check()
+    DYLIBS = ("Library             Package       Licence (as declared)\n"
+              "------------------  ------------  ---------------------\n"
+              "libmpv.2.dylib      mpv 0.42.0    GPL-2.0-or-later AND LGPL-2.1-or-later\n"
+              "libavcodec.63.dylib  ffmpeg 9.1   GPL-3.0-or-later\n"
+              "libplacebo.dylib    libplacebo 7  LGPL-2.1-or-later\n")
+    PENDING = ("pending\tmacos-gpl-dylibs\tlibmpv.*.dylib libavcodec.*.dylib\t"
+               "pending Guilherme's open macOS licence choice\n")
+
+    def test_gpl_dylibs_under_pending_exception_pass_loudly(self):
+        self.write("THIRD-PARTY-NOTICES.txt", self.DYLIBS)
+        r = self.check("--exceptions", self.exc(self.PENDING))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("warning: THIRD-PARTY-NOTICES.txt: GPL library ships: libmpv.2.dylib", r.stdout)
+        self.assertIn("OPEN DECISION [macos-gpl-dylibs]: 2 GPL libraries ship", r.stdout)
+        self.assertIn("pending Guilherme's open macOS licence choice", r.stdout)
+        self.assertIn("GPL: libmpv.2.dylib", r.stdout)
+        self.assertIn("GPL: libavcodec.63.dylib", r.stdout)
         self.assertNotIn("libplacebo", r.stdout)
-        self.write("THIRD-PARTY-NOTICES.txt", table + "libplanted.dylib    planted 1     AGPL-3.0-only\n")
-        self.assertFails("bundled library not allowed: libplanted.dylib")
-        self.write("THIRD-PARTY-NOTICES.txt", table + "libmystery.dylib    unknown       unknown\n")
-        self.assertFails("bundled library not allowed: libmystery.dylib")
+
+    def test_removing_the_pending_entry_fails(self):
+        self.write("THIRD-PARTY-NOTICES.txt", self.DYLIBS)
+        r = self.check()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("GPL bundled library with no pending exception naming it: libmpv.2.dylib", r.stdout)
+        self.assertIn("libavcodec.63.dylib", r.stdout)
+
+    def test_planted_gpl_dylib_outside_the_pending_globs_fails(self):
+        self.write("THIRD-PARTY-NOTICES.txt", self.DYLIBS +
+                   "libplanted.1.dylib  planted 1     GPL-3.0-only\n")
+        r = self.check("--exceptions", self.exc(self.PENDING))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("no pending exception naming it: libplanted.1.dylib", r.stdout)
+
+    def test_crate_exception_does_not_cover_a_dylib(self):
+        self.write("THIRD-PARTY-NOTICES.txt", self.DYLIBS)
+        r = self.check("--exceptions", self.exc("crate\tlibmpv\tGPL-2.0-or-later\tno\n"))
+        self.assertEqual(r.returncode, 1, r.stdout)
+
+    def test_planted_agpl_or_unknown_dylib_fails(self):
+        for row in ("libplanted.dylib    planted 1     AGPL-3.0-only\n",
+                    "libmystery.dylib    unknown       unknown\n"):
+            with self.subTest(row=row):
+                self.write("THIRD-PARTY-NOTICES.txt", self.DYLIBS + row)
+                r = self.check("--exceptions", self.exc(self.PENDING))
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("bundled library not allowed: " + row.split()[0], r.stdout)
+
+    # Runtime reach: what the artefact execs or depends on.
+
+    WRAPPER = ("#! /bin/bash -e\n"
+               "PATH=/nix/store/aaaa-essentia-extractor-2.1/bin${PATH:+':'}$PATH\n"
+               "exec -a \"$0\" \"/x/bin/.hypodj-wrapped\" \"$@\"\n")
+    REASON = "the Nix flake is never sold; test reason"
+
+    def test_planted_path_wrapped_essentia_fails_paid(self):
+        self.plant_exe("bin/hypodj", self.WRAPPER)
+        r = self.check()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("artefact class: PAID", r.stdout)
+        self.assertIn("runtime: bin/hypodj names essentia", r.stdout)
+
+    def test_planted_exec_of_essentia_in_a_script_fails_paid(self):
+        self.plant_exe("bin/analyse", "#!/bin/sh\nexec essentia_streaming_extractor_music \"$1\" out.json\n")
+        self.assertFails("runtime: bin/analyse names essentia")
+
+    def test_planted_essentia_name_in_a_binary_fails_paid(self):
+        self.write("bin/hypodj", "\x7fELF......\0run essentia_streaming_extractor_music\0")
+        self.assertFails("binary bin/hypodj carries the executable name essentia")
+
+    def test_planted_hypodj_mir_fails_paid(self):
+        self.plant_exe("bin/hypodj-mir", "\x7fELF fake")
+        self.assertFails("runtime: ships bin/hypodj-mir")
+
+    def test_planted_service_exec_of_gpu_daemon_fails_paid(self):
+        self.write("share/systemd/user/x.service", "[Service]\nExecStart=/usr/bin/spirivia-gpud\n")
+        self.assertFails("runtime: share/systemd/user/x.service names spirivia-gpud")
+
+    def test_planted_essentia_under_non_paid_marking_passes_with_reason(self):
+        self.plant_exe("bin/hypodj", self.WRAPPER)
+        self.plant_exe("bin/hypodj-mir", "\x7fELF fake")
+        r = self.check("--non-paid", self.REASON)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("artefact class: NON-PAID (never sold). Reason: " + self.REASON, r.stdout)
+        self.assertIn("ACCEPTED for this NON-PAID artefact only (runtime): bin/hypodj names essentia", r.stdout)
+        self.assertIn("ACCEPTED for this NON-PAID artefact only (runtime): ships bin/hypodj-mir", r.stdout)
+        self.assertIn("(as a NON-PAID artefact)", r.stdout)
+
+    def test_non_paid_needs_a_reason(self):
+        r = self.check("--non-paid", " ")
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_non_paid_does_not_relax_weights_or_crates(self):
+        self.write("share/m.onnx", "weights")
+        r = self.check("--non-paid", self.REASON)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("model weights", r.stdout)
+
+    def test_planted_agpl_package_in_closure_fails_paid(self):
+        closure = os.path.join(self.tmp, "closure")
+        with open(closure, "w") as f:
+            f.write("/nix/store/00000000000000000000000000000000-glibc-2.42\n"
+                    "/nix/store/11111111111111111111111111111111-planted-daemon-1.0\tAGPL-3.0-or-later\n")
+        r = self.check("--closure", closure)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("runtime closure contains planted-daemon-1.0, which is AGPL-3.0-or-later", r.stdout)
+        r = self.check("--closure", closure, "--non-paid", self.REASON)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("ACCEPTED for this NON-PAID artefact only (runtime): runtime closure contains planted-daemon", r.stdout)
+
+    def test_planted_essentia_in_closure_by_name_fails_paid(self):
+        closure = os.path.join(self.tmp, "closure")
+        with open(closure, "w") as f:
+            f.write("/nix/store/22222222222222222222222222222222-essentia-extractor-2.1_beta2\n")
+        r = self.check("--closure", closure)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("runtime closure contains essentia-extractor", r.stdout)
+
+    def test_planted_aur_optdepend_on_essentia_fails(self):
+        self.write(".PKGINFO", "pkgname = hypodj-git\ndepend = glibc\n"
+                   "optdepend = essentia-extractor: feature analysis\n")
+        self.write("LICENSE.md", "FSL")
+        r = self.check()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("runtime dependency essentia-extractor", r.stdout)
+
+    def test_planted_agpl_and_unknown_deps_fail(self):
+        deps = os.path.join(self.tmp, "deps.tsv")
+        with open(deps, "w") as f:
+            f.write("mpv\tGPL-2.0-or-later\twrapper\nplanted\tAGPL-3.0-only\twrapper\n")
+        r = self.check("--deps", deps)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("runtime dependency planted is AGPL-3.0-only", r.stdout)
+        self.assertNotIn("dependency mpv", r.stdout)
+        with open(deps, "w") as f:
+            f.write("songrec\t\toptdepend\n")
+        self.assertFails("runtime dependency songrec via optdepend: licence unknown", "--deps", deps)
+        r = self.check("--deps", deps, "--exceptions", self.exc("dep\tsongrec\treviewed: GPL-3.0\n"))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("reviewed: GPL-3.0", r.stdout)
+
+    def test_dep_exception_never_excuses_agpl(self):
+        deps = os.path.join(self.tmp, "deps.tsv")
+        with open(deps, "w") as f:
+            f.write("planted\tAGPL-3.0-only\tx\n")
+        r = self.check("--deps", deps, "--exceptions", self.exc("dep\tplanted\tno\n"))
+        self.assertEqual(r.returncode, 1, r.stdout)
 
     def test_missing_notice_fails(self):
         os.remove(os.path.join(self.stage, tpl.NOTICE_NAME))
@@ -185,7 +339,22 @@ class Check(unittest.TestCase):
 
     def test_repo_exceptions_file_parses(self):
         exc = tpl.read_exceptions(os.path.join(HERE, "..", "licence-exceptions.txt"))
-        self.assertIn(("libmpv2", "LGPL-2.1"), exc)
+        self.assertIn(("libmpv2", "LGPL-2.1"), exc.crates)
+        self.assertEqual([p[0] for p in exc.pending], ["macos-gpl-dylibs"])
+        self.assertIn("pending Guilherme's open macOS licence choice", exc.pending[0][2])
+
+    def test_repo_pending_entry_covers_every_gpl_dylib_shipped_today(self):
+        # The GPL-only dylibs the macOS jobs bundled on master (run 49653604642).
+        exc = tpl.read_exceptions(os.path.join(HERE, "..", "licence-exceptions.txt"))
+        globs = exc.pending[0][1]
+        import fnmatch
+        for lib in ("libmpv.2.dylib", "libavcodec.63.24.100.dylib", "libavdevice.63.5.100.dylib",
+                    "libavfilter.12.8.100.dylib", "libavformat.63.16.100.dylib",
+                    "libavutil.61.19.100.dylib", "libswresample.7.6.100.dylib",
+                    "libswscale.10.5.100.dylib", "libx264.165.dylib", "libx265.217.dylib",
+                    "librubberband.3.dylib", "liblzo2.2.0.0.dylib", "libfribidi.0.dylib",
+                    "libintl.8.dylib", "liblzma.5.dylib"):
+            self.assertTrue(any(fnmatch.fnmatchcase(lib, g) for g in globs), lib)
 
 
 @unittest.skipUnless(shutil.which("cargo"), "needs cargo")
