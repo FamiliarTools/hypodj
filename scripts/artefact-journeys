@@ -465,9 +465,14 @@ def main(argv):
         albums = sorted(a for a in w.mpd.values("list album", "Album") if a)
         check("library", "the daemon lists the test server's albums", len(albums) >= 1, f"albums={albums}")
         songs = {a: w.mpd.songs(f"find album {quote(a)}") for a in albums}
-        library_titles = {s.get("Title") for ss in songs.values() for s in ss}
-        # The album with the most tracks (next needs two), ties broken by name.
-        album = max(albums, key=lambda a: (len(songs[a]), a))
+        library_titles = {s["Title"] for ss in songs.values() for s in ss if s.get("Title")}
+        # The album with the most tracks (next needs two), ties broken by name,
+        # preferring one whose name is not also an artist's: an album check that
+        # the artist line alone could satisfy proves nothing.
+        artists = {s.get(k) for ss in songs.values() for s in ss for k in ("Artist", "AlbumArtist")}
+        album = max(albums, key=lambda a: (a not in artists, len(songs[a]) >= 2, len(songs[a]), a))
+        check("library", "the journey album's name differs from every artist", album not in artists,
+              f"album={album!r}")
         tracks = sorted(songs[album], key=lambda s: int((s.get("Track") or "0").split("/")[0] or 0))
         check("library", "the journey album has at least two tracks", len(tracks) >= 2,
               f"{album!r}: {len(tracks)} tracks")
