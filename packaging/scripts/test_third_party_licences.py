@@ -214,6 +214,41 @@ class Check(Fixture):
                    "\nCrate: planted 0.1.0\nLicence: unknown\nSource: x\n")
         self.assertFails("planted 0.1.0: no licence declared")
 
+    def test_a_crate_entry_can_never_excuse_agpl_or_non_commercial(self):
+        # Review of b816f0d: crate entries were never validated.
+        for lic in ("AGPL-3.0-only", "CC-BY-NC-SA-4.0", "SSPL-1.0", "LicenseRef-Proprietary",
+                    "unknown", "EPL-2.0"):
+            with self.subTest(lic=lic):
+                self.write(tpl.NOTICE_NAME, GOOD_NOTICE + f"\nCrate: evil 1.0.0\nLicence: {lic}\nSource: x\n")
+                self.assertFails("evil 1.0.0")
+                r = self.check("--exceptions", self.exc(f"crate\tevil\t{lic}\tfine\n"))
+                self.assertNotEqual(r.returncode, 0, r.stdout)
+                self.assertIn("crate entry rejected", r.stderr)
+                self.assertNotIn("passed", r.stdout)
+                # generate refuses the same file before running anything.
+                out = os.path.join(self.tmp, "out.txt")
+                g = run("generate", "--bin", "x", "--exceptions", self.exc(f"crate\tevil\t{lic}\tfine\n"), out)
+                self.assertNotEqual(g.returncode, 0)
+                self.assertIn("crate entry rejected", g.stderr)
+                self.assertFalse(os.path.exists(out))
+        for line in ("crate\tessentia\tMIT\tfine\n", "crate\tgpud-1.0\tMIT\tfine\n",
+                     "crate\tevil\tLGPL-2.1\tit is AGPL-3.0 really\n", "crate\tev*l\tLGPL-2.1\tx\n"):
+            with self.subTest(line=line):
+                r = self.check("--exceptions", self.exc(line))
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("crate entry rejected", r.stderr)
+        # The real libmpv2 and libmpv2-sys entries still load and pass.
+        exc = tpl.read_exceptions(os.path.join(HERE, "..", "licence-exceptions.txt"))
+        self.assertEqual(sorted(exc.crates), [("libmpv2", "LGPL-2.1"), ("libmpv2-sys", "LGPL-2.1")])
+        self.write(tpl.NOTICE_NAME, GOOD_NOTICE + "\nCrate: libmpv2 4.1.0\nLicence: LGPL-2.1\nSource: x\n"
+                   "\nCrate: libmpv2-sys 4.0.1\nLicence: LGPL-2.1\nSource: x\n")
+        r = self.check("--exceptions", os.path.join(HERE, "..", "licence-exceptions.txt"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # Even an entry built in code cannot excuse a forbidden licence.
+        e = tpl.Exceptions()
+        e.crates[("evil", "AGPL-3.0-only")] = "fine"
+        self.assertFalse(tpl.verdict("evil", "AGPL-3.0-only", e)[0])
+
     def test_lgpl_crate_needs_exception(self):
         self.write(tpl.NOTICE_NAME, GOOD_NOTICE +
                    "\nCrate: libmpv2 4.1.0\nLicence: LGPL-2.1\nSource: x\n")

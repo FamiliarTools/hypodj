@@ -229,9 +229,14 @@ and are judged the same way. In the non-paid Nix `hypodj`, unknown names are
 listed as ACCEPTED with the reason.
 
 The crate rule: a crate passes if its licence expression can be met with
-permissive licences (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode and similar) or
-MPL-2.0. Everything else fails, including GPL, LGPL, AGPL, non-commercial and
-unknown or missing licences, unless `licence-exceptions.txt` lists it.
+permissive licences (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode and similar),
+MPL-2.0 or a public-domain dedication. Everything else fails, including GPL,
+LGPL, unknown or missing licences. A `crate` entry in
+`licence-exceptions.txt` can excuse a crate only under a licence on
+`RUNTIME_ACCEPTED` (the LGPL-2.1 of `libmpv2` and `libmpv2-sys`, for
+example). No entry can excuse AGPL, non-commercial, nonfree, SSPL, BUSL, a
+placeholder or `LicenseRef-`, or a forbidden component: such an entry is
+refused when the file is read, by `check` and `generate` alike.
 
 **Paid and non-paid.** Every artefact is PAID by default, and in a paid
 artefact every runtime finding fails. Whether a paid product may ever run an
@@ -328,10 +333,15 @@ read. It has five kinds of entry:
     `sleep`);
   - `os-provided` with the recorded licence `OS-provided`: `launchctl` and
     `plutil`, Apple's own tools, part of macOS and not redistributed, whose
-    source Apple does not publish. The `OS-provided` marker is allowed only
-    with scope `os-provided`. It only ever covers a program the artefact
-    runs (a helper its binaries name, or a program a shipped script runs),
-    never a shipped file, a dependency or a closure member;
+    source Apple does not publish. The rules for this marker:
+    - it is accepted only in an entry with scope `os-provided`; with any
+      other scope the entry is refused when the file is read;
+    - it covers only a program the artefact runs, namely a program a shipped
+      script runs (`plutil` and `launchctl` in `bin/hypodj-install-launchd`)
+      or a helper the shipped binaries name (`launchctl`, which `djc
+      service` runs);
+    - it never covers a shipped file, a dependency or a closure member, and
+      a shipped file named `plutil` or `launchctl` fails as never-shipped.
   - `may-ship`: 14 Nix closure members, with nixpkgs' recorded licence or,
     where that is empty or not SPDX, the licence the project publishes.
 

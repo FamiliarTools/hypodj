@@ -423,6 +423,29 @@ def dep_entry_refusal(name, licence, reason):
     return None
 
 
+def crate_entry_refusal(name, licence, reason):
+    """Why a crate entry can never be accepted, or None. A crate entry
+    excuses a compiled-in crate the crate rule refuses, so it may record
+    only a licence on RUNTIME_ACCEPTED (LGPL-2.1 for libmpv2, for example):
+    never AGPL, non-commercial, nonfree, SSPL, BUSL, a placeholder, a
+    LicenseRef or anything off the list; never a forbidden component; and
+    the reason follows the same forbidden-wording rule as other entries."""
+    if GLOB_CHARS.search(name):
+        return f"{name}: a crate entry names one crate exactly"
+    if runtime_hit(name):
+        return f"{name} is a forbidden component; no entry can excuse it"
+    problem = runtime_licence_problem(licence)
+    if problem and problem[0] == "forbidden":
+        return f"recorded licence {licence} is AGPL, non-commercial, nonfree or proprietary " \
+               f"({problem[1]}); no entry can excuse it"
+    if problem:
+        return f"recorded licence {licence!r} is not on the accepted list (RUNTIME_ACCEPTED): " \
+               f"{problem[1]}"
+    if LICENCE_FORBIDDEN.search(reason):
+        return "the reason names an AGPL, non-commercial, nonfree or proprietary licence"
+    return None
+
+
 def allow_entry_refusal(glob, licence, reason):
     """Why an allow entry can never be accepted, or None. Same rule as dep,
     and the glob may not cover any forbidden component."""
@@ -526,6 +549,9 @@ def read_exceptions(path):
             parts = [x.strip() for x in line.split("\t")]
             kind = parts[0]
             if kind == "crate" and len(parts) == 4 and all(parts):
+                why = crate_entry_refusal(parts[1], parts[2], parts[3])
+                if why:
+                    sys.exit(f"{path}:{n}: crate entry rejected: {why}")
                 exc.crates[(parts[1], parts[2])] = parts[3]
             elif kind == "pending" and len(parts) == 4 and all(parts):
                 bad = [g for g in parts[2].split() if name_glob_refusal(g)]
@@ -597,6 +623,9 @@ def verdict(name, licence, exceptions):
     """(ok, why) for one crate under the crate rule and the exception list."""
     if not (licence or "").strip():
         return False, "no licence declared"
+    if LICENCE_FORBIDDEN.search(licence) or runtime_hit(name):
+        # Never excused, entry or not (read_exceptions refuses such entries too).
+        return False, f"licence not allowed in a paid bundle, and no entry can excuse it: {licence}"
     if (name, licence) in exceptions.crates:
         return True, "exception: " + exceptions.crates[(name, licence)]
     v = allowed(licence)
@@ -674,6 +703,9 @@ def source_of(pkg):
 
 
 def generate(a):
+    # First, so an exceptions file with a refused entry stops generation
+    # before anything runs or is written.
+    exceptions = read_exceptions(a.exceptions)
     manifest = os.path.abspath(a.manifest_path)
     target = a.target or host_target()
     meta = json.loads(cargo(["metadata", "--locked", "--format-version", "1",
@@ -714,7 +746,6 @@ def generate(a):
             sys.exit(f"cargo tree lists {key[0]} {key[1]} but cargo metadata has no such package")
         crates.append(pkg)
 
-    exceptions = read_exceptions(a.exceptions)
     texts, text_ids, rows, bad = [], {}, [], []
     entries = []
     for pkg in crates:
