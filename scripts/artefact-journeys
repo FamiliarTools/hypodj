@@ -252,7 +252,11 @@ state_dir = "{self.dir / 'state'}"
                               capture_output=True, text=True, check=check, timeout=30)
 
     def gui_start(self):
-        envs = [f"{k}={v}" for k, v in self.env(TERM="xterm-256color").items()]
+        # Covers pinned to text cells: a tmux that answers the sixel probe (the
+        # conda-forge build on Intel macOS) hands sixel bytes back through
+        # capture-pane as text, which buried "paused" and a queue title.
+        envs = [f"{k}={v}" for k, v in
+                self.env(TERM="xterm-256color", HYPODJ_ART_CELLS="half").items()]
         self.tmux("new-session", "-d", "-s", "gui", "-x", str(COLS), "-y", str(ROWS),
                   "env", "-i", *envs, str(self.bins / "dj-gui"))
         self.tmux("set-option", "-t", "gui", "remain-on-exit", "on")
