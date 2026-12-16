@@ -15,8 +15,13 @@ crate	libmpv2-sys	LGPL-2.1	Raw FFI declarations for libmpv; its build script lin
 #   id; a GPL library not named here fails, and removing this line fails them all.
 pending	macos-gpl-dylibs	libmpv.*.dylib libavcodec.*.dylib libavdevice.*.dylib libavfilter.*.dylib libavformat.*.dylib libavutil.*.dylib libswresample.*.dylib libswscale.*.dylib libpostproc.*.dylib libx264.*.dylib libx265.*.dylib librubberband.*.dylib liblzo2.*.dylib libfribidi.*.dylib libintl.*.dylib liblzma.*.dylib	pending Guilherme's open macOS licence decision
 #
-# dep<TAB>name<TAB>reason
+# dep<TAB>name<TAB>recorded SPDX licence<TAB>reason
 #   A REQUIRED runtime dependency whose licence the check cannot read (it is
-#   not in the distribution's repositories). Never excuses an AGPL,
-#   non-commercial or forbidden dependency. None today: optional ones (Arch
-#   optdepends such as songrec and claude-code) are reported, not failed.
+#   not in the distribution's repositories), with the licence a reviewer
+#   found. The recorded licence is judged like a readable one: AGPL,
+#   non-commercial, nonfree or unparsable licences, a reason naming one, and
+#   the forbidden names (Essentia, its extractor, hypodj-mir, the GPU daemon)
+#   are rejected when this file is read. An entry never applies to an
+#   optional dependency or to one the artefact ships or runs itself. None
+#   today: optional ones (Arch optdepends such as songrec and claude-code)
+#   are reported, not failed.

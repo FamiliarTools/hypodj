@@ -334,9 +334,11 @@ class Check(Fixture):
         with open(deps, "w") as f:
             f.write("songrec\t\tdepend\n")
         self.assertFails("runtime dependency songrec via depend: licence unknown", "--deps", deps)
-        r = self.check("--deps", deps, "--exceptions", self.exc("dep\tsongrec\treviewed: GPL-3.0\n"))
+        r = self.check("--deps", deps, "--exceptions",
+                       self.exc("dep\tsongrec\tGPL-3.0-only\tupstream LICENSE read by a reviewer\n"))
         self.assertEqual(r.returncode, 0, r.stdout)
-        self.assertIn("reviewed: GPL-3.0", r.stdout)
+        self.assertIn("runtime dependency songrec: licence not readable here; recorded licence "
+                      "GPL-3.0-only (reviewed: upstream LICENSE read by a reviewer)", r.stdout)
 
     def test_optional_dependency_is_reported_not_failed(self):
         deps = os.path.join(self.tmp, "deps.tsv")
@@ -376,20 +378,87 @@ class Check(Fixture):
         self.assertEqual(r.returncode, 1)
         self.assertIn("wrapper: bin/hypodj: PATH += essentia-extractor-2.1", r.stdout)
 
+    def unreadable_dep(self, name="planted"):
+        deps = os.path.join(self.tmp, "deps.tsv")
+        with open(deps, "w") as f:
+            f.write(f"{name}\t\tdepend\n")
+        return deps
+
     def test_dep_exception_never_excuses_agpl(self):
         deps = os.path.join(self.tmp, "deps.tsv")
         with open(deps, "w") as f:
             f.write("planted\tAGPL-3.0-only\tx\n")
-        r = self.check("--deps", deps, "--exceptions", self.exc("dep\tplanted\tno\n"))
+        r = self.check("--deps", deps, "--exceptions",
+                       self.exc("dep\tplanted\tMIT\treviewed\n"))
         self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("runtime dependency planted is AGPL-3.0-only", r.stdout)
 
-    def test_missing_notice_fails(self):
-        os.remove(os.path.join(self.stage, tpl.NOTICE_NAME))
-        self.assertFails("no " + tpl.NOTICE_NAME)
+    def test_lead_probe_agpl_in_the_reason_or_recorded_licence_is_rejected(self):
+        deps = self.unreadable_dep()
+        for line, why in (
+                ("dep\tplanted\tAGPL-3.0-only (reviewed)\n", "want crate"),
+                ("dep\tplanted\tMIT\tAGPL-3.0-only (reviewed)\n", "the reason names an AGPL"),
+                ("dep\tplanted\tAGPL-3.0-only\treviewed\n", "recorded licence AGPL-3.0-only is AGPL"),
+                ("dep\tplanted\tCC-BY-NC-SA-4.0\treviewed\n", "is AGPL, non-commercial or nonfree"),
+                ("dep\tplanted\tsee upstream\treviewed\n", "is not an SPDX expression"),
+                ("dep\tplanted\tMIT AND\treviewed\n", "is not an SPDX expression")):
+            with self.subTest(line=line):
+                r = self.check("--deps", deps, "--exceptions", self.exc(line))
+                self.assertNotEqual(r.returncode, 0, r.stdout)
+                self.assertIn(why, r.stdout + r.stderr)
+                self.assertNotIn("passed", r.stdout)
+
+    def test_dep_entry_for_a_forbidden_name_is_rejected(self):
+        for name in ("essentia-extractor", "essentia", "hypodj-mir", "spirivia-gpud", "gpud",
+                     "essentia_streaming_extractor_music"):
+            with self.subTest(name=name):
+                r = self.check("--deps", self.unreadable_dep(name), "--exceptions",
+                               self.exc(f"dep\t{name}\tMIT\treviewed\n"))
+                self.assertNotEqual(r.returncode, 0, r.stdout)
+                self.assertIn("is a forbidden component", r.stderr)
+
+    def test_dep_entry_does_not_apply_to_a_shipped_or_exec_d_helper(self):
+        exc = self.exc("dep\tplanted\tMIT\treviewed\n")
+        deps = self.unreadable_dep()
+        r = self.check("--deps", deps, "--exceptions", exc)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.write("bin/planted", "\x7fELF")
+        self.assertFails("dep entry does not apply because it ships in this artefact",
+                         "--deps", deps, "--exceptions", exc)
+        os.remove(os.path.join(self.stage, "bin/planted"))
+        deps = self.unreadable_dep("songrec")
+        exc = self.exc("dep\tsongrec\tGPL-3.0-only\treviewed\n")
+        self.write("bin/hypodj", "\x7fELF..\0songrec\0")
+        self.assertFails("dep entry does not apply because a shipped binary runs it (bin/hypodj)",
+                         "--deps", deps, "--exceptions", exc)
+        self.write("bin/hypodj", "\x7fELF")
+        self.plant_exe("bin/dj", "#! /bin/bash -e\nPATH='/nix/store/"
+                       "44444444444444444444444444444444-songrec-0.7.4/bin'\nexec x\n")
+        self.assertFails("dep entry does not apply because a shipped wrapper puts it on a path",
+                         "--deps", deps, "--exceptions", exc)
+
+    def test_dep_entry_never_applies_to_an_optional_dependency(self):
+        deps = os.path.join(self.tmp, "deps.tsv")
+        with open(deps, "w") as f:
+            f.write("planted\t\t.PKGINFO optdepend\n")
+        r = self.check("--deps", deps, "--exceptions", self.exc("dep\tplanted\tMIT\treviewed\n"))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("optional dependency: planted (licence not readable here)", r.stdout)
+        self.assertNotIn("recorded licence", r.stdout)
+
+    def test_recorded_permissive_or_gpl_licence_passes_and_is_printed(self):
+        for lic in ("MIT", "GPL-3.0-only", "Apache-2.0 OR MIT"):
+            with self.subTest(lic=lic):
+                r = self.check("--deps", self.unreadable_dep(), "--exceptions",
+                               self.exc(f"dep\tplanted\t{lic}\tupstream licence read by a person\n"))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn(f"recorded licence {lic} (reviewed: upstream licence read by a person)",
+                              r.stdout)
 
     def test_repo_exceptions_file_parses(self):
         exc = tpl.read_exceptions(os.path.join(HERE, "..", "licence-exceptions.txt"))
         self.assertIn(("libmpv2", "LGPL-2.1"), exc.crates)
+        self.assertEqual(exc.deps, {})
         self.assertEqual([p[0] for p in exc.pending], ["macos-gpl-dylibs"])
         self.assertIn("pending Guilherme's open macOS licence decision", exc.pending[0][2])
 

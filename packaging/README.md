@@ -178,10 +178,19 @@ entry:
   GPL library that ships, plus a GitHub warning annotation. A GPL library
   that its globs do not name still fails, and deleting the entry fails all
   of them.
-- `dep`: a required runtime dependency whose licence the check cannot read
-  because it is not in the distribution's repositories, with the reviewed
-  licence in words. A `dep` entry never excuses an AGPL, non-commercial or
-  forbidden dependency. There are none today.
+- `dep`: `dep<TAB>name<TAB>recorded SPDX licence<TAB>reason`, for a
+  required runtime dependency whose licence the check cannot read because it
+  is not in the distribution's repositories. The licence a reviewer found is
+  recorded as SPDX and judged by the same rule as a readable one. When the
+  file is read, it is rejected for:
+  - a recorded licence that is AGPL, non-commercial, nonfree or not SPDX;
+  - a reason naming such a licence;
+  - an entry for Essentia, its extractor, `hypodj-mir` or the GPU daemon.
+
+  An entry never applies to an optional dependency, or to one the artefact
+  ships or runs itself (a shipped file, a helper its binaries name, a wrapper
+  path entry). A readable AGPL or non-commercial licence always fails. The
+  report prints the recorded licence. There are none today.
 
 **Where it runs.** CI runs `check` in every job of `package.yml` on the
 artefact that job built. The Nix packages run it on `$out` with their direct

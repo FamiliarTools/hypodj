@@ -92,10 +92,17 @@ The exceptions file is reviewed like code. Tab-separated, # comments:
       is open. Every run prints each one with the id and the text. It is not
       an allow entry: a GPL library no glob names still fails, and without
       the entry they all fail.
-  dep<TAB>name<TAB>reason
-      a runtime dependency whose licence this tool cannot read (not in the
-      distribution's repositories) was reviewed by a person. It never
-      excuses a forbidden name or an AGPL or non-commercial licence.
+  dep<TAB>name<TAB>recorded SPDX licence<TAB>reason
+      a REQUIRED runtime dependency whose licence this tool cannot read (not
+      in the distribution's repositories) was reviewed by a person, who
+      records the licence found. The recorded licence is judged by the same
+      rule as a readable one: the file is rejected on read if it is AGPL,
+      non-commercial, nonfree or not an SPDX expression, if the reason names
+      such a licence, or if the name is a forbidden component. The entry
+      never applies to an optional dependency, nor to one the artefact ships
+      or runs itself (a shipped file, a helper its binaries name, a wrapper
+      path entry), and a readable AGPL or non-commercial licence always
+      fails.
 
 Product-agnostic apart from FORBIDDEN_NAMES, RUNTIME_RE and BINARY_RE. Python 3.8+,
 standard library.
@@ -241,6 +248,22 @@ def gpl_forced(expr):
     return False
 
 
+def dep_entry_refusal(name, licence, reason):
+    """Why a dep entry can never be accepted, or None. The recorded licence is
+    judged by the same rule as a readable one, and the reason text too, so a
+    reviewer cannot record AGPL or non-commercial anywhere in the entry."""
+    if runtime_hit(name):
+        return f"{name} is a forbidden component (Essentia, its extractor, " \
+               "hypodj-mir or the GPU daemon); no entry can excuse it"
+    if LICENCE_FORBIDDEN.search(licence):
+        return f"recorded licence {licence} is AGPL, non-commercial or nonfree"
+    if satisfiable(licence, lambda i: True) is None:
+        return f"recorded licence {licence!r} is not an SPDX expression"
+    if LICENCE_FORBIDDEN.search(reason):
+        return "the reason names an AGPL, non-commercial or nonfree licence"
+    return None
+
+
 class Exceptions:
     def __init__(self):
         self.crates, self.pending, self.deps = {}, [], {}
@@ -261,11 +284,15 @@ def read_exceptions(path):
                 exc.crates[(parts[1], parts[2])] = parts[3]
             elif kind == "pending" and len(parts) == 4 and all(parts):
                 exc.pending.append((parts[1], parts[2].split(), parts[3]))
-            elif kind == "dep" and len(parts) == 3 and all(parts):
-                exc.deps[parts[1]] = parts[2]
+            elif kind == "dep" and len(parts) == 4 and all(parts):
+                why = dep_entry_refusal(parts[1], parts[2], parts[3])
+                if why:
+                    sys.exit(f"{path}:{n}: dep entry rejected: {why}")
+                exc.deps[parts[1]] = (parts[2], parts[3])
             else:
                 sys.exit(f"{path}:{n}: want crate<TAB>name<TAB>licence<TAB>reason, "
-                         "pending<TAB>id<TAB>globs<TAB>text or dep<TAB>name<TAB>reason")
+                         "pending<TAB>id<TAB>globs<TAB>text or "
+                         "dep<TAB>name<TAB>recorded licence<TAB>reason")
     return exc
 
 
@@ -545,6 +572,7 @@ class Report:
         self.problems, self.runtime, self.pending, self.notes = [], [], [], []
         self.helpers, self.optional, self.wrappers = {}, [], []
         self.shipped_names = set()
+        self.deps = []
 
 
 def is_binary_exe(head):
@@ -624,7 +652,26 @@ def receipt_deps(path):
 
 
 def check_deps(deps, exceptions, rep):
-    for name, lic, via in deps:
+    """Collected during the walk; judged by judge_deps once the whole artefact
+    (what ships, what its binaries and wrappers run) is known."""
+    rep.deps.extend(deps)
+
+
+def reached_by_artefact(name, rep):
+    """How the artefact itself ships or runs `name`, or None."""
+    if name in rep.shipped_names:
+        return "it ships in this artefact"
+    if name in rep.helpers:
+        return "a shipped binary runs it (" + ", ".join(sorted(set(rep.helpers[name]))) + ")"
+    for w in rep.wrappers:
+        entry = w.rsplit(" += ", 1)[1]
+        if entry.startswith(name + "-"):
+            return f"a shipped wrapper puts it on a path ({w})"
+    return None
+
+
+def judge_deps(exceptions, rep):
+    for name, lic, via in rep.deps:
         if runtime_hit(name):
             rep.runtime.append(f"runtime dependency {name} ({lic or 'licence unknown'}) via {via}")
         elif lic and LICENCE_FORBIDDEN.search(lic):
@@ -634,8 +681,14 @@ def check_deps(deps, exceptions, rep):
                                 f"installed by the user, not shipped ({via})")
         elif not lic.strip():
             if name in exceptions.deps:
-                rep.notes.append(f"runtime dependency {name}: licence not readable here; "
-                                 f"reviewed: {exceptions.deps[name]}")
+                recorded, reason = exceptions.deps[name]
+                reached = reached_by_artefact(name, rep)
+                if reached:
+                    rep.problems.append(f"runtime dependency {name} via {via}: licence unknown, "
+                                        f"and its dep entry does not apply because {reached}")
+                else:
+                    rep.notes.append(f"runtime dependency {name}: licence not readable here; "
+                                     f"recorded licence {recorded} (reviewed: {reason})")
             else:
                 rep.problems.append(f"runtime dependency {name} via {via}: licence unknown")
 
@@ -865,6 +918,7 @@ def check(a):
         notices = check_tree(root, exceptions, rep)
         for d in a.deps or []:
             check_deps(read_tsv_deps(d), exceptions, rep)
+        judge_deps(exceptions, rep)
         if a.closure:
             for name, lic in read_closure(a.closure):
                 if runtime_hit(name):
