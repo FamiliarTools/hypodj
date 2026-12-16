@@ -175,8 +175,34 @@ ALLOWED = {
     "BSL-1.0", "CC0-1.0", "CDLA-Permissive-2.0", "ISC", "MIT", "MIT-0",
     "MPL-2.0", "NCSA", "Unicode-3.0", "Unicode-DFS-2016", "Unlicense",
     "Zlib", "bzip2-1.0.6", "X11",
+    # A public-domain dedication (nixpkgs' publicDomain; Homebrew's "Public
+    # Domain" and LicenseRef-Homebrew-public-domain are read as this).
+    "publicDomain",
 }
 ALLOWED_EXCEPTIONS = {"LLVM-exception", "GCC-exception-3.1"}
+# The positive list for NOT-SHIPPED runtime licence data (lead decision,
+# 05:43): what a paid artefact may reach but does not carry, as a separate
+# program, a system library or a Nix closure member outside the download.
+# Anything SHIPPED (a bundled .so, .dylib, framework or helper) is judged by
+# the crate rule, allowed(), plus the named exceptions, never by this list. It is ALLOWED plus the copyleft licences
+# that are fine at that distance (GPL, LGPL, MPL-1.x, CECILL-C, Sleepycat,
+# GFDL for documentation) and the permissive and data licences found in the
+# real closures and notices. Reviewed like code: an id not listed here fails
+# unless an allow entry covers the name.
+RUNTIME_ACCEPTED = ALLOWED | {
+    "GPL-2.0", "GPL-2.0-only", "GPL-2.0-or-later", "GPL-3.0", "GPL-3.0-only", "GPL-3.0-or-later",
+    "LGPL-2.0", "LGPL-2.0-only", "LGPL-2.0-or-later", "LGPL-2.1", "LGPL-2.1-only",
+    "LGPL-2.1-or-later", "LGPL-3.0", "LGPL-3.0-only", "LGPL-3.0-or-later",
+    "MPL-1.0", "MPL-1.1", "CECILL-C", "Sleepycat", "GFDL-1.2-or-later", "GFDL-1.3-or-later",
+    "GFDL-1.3-only", "OFL-1.1", "CC-BY-4.0", "AFL-2.1",
+    "BSD-2-Clause-Patent", "BSD-4-Clause", "BSD-4-Clause-UC", "Cronyx", "FTL", "HPND",
+    "HPND-doc", "HPND-doc-sell", "HPND-sell-variant", "ICU", "IJG", "MIT-Modern-Variant",
+    "MIT-open-group", "Python-2.0", "SGI-B-2.0", "TekHVC", "Unicode-TOU", "WTFPL",
+    "X11-no-permit-persons", "aom", "blessing", "curl", "hyphen-bulgarian", "libpng-2.0",
+    "libtiff", "zlib-acknowledgement", "Bitstream-Vera", "SSH-OpenSSH",
+    # nixpkgs short names for licences without an SPDX id
+    "publicDomain", "hpndDifferentDisclaimer",
+}
 
 MODEL_EXTENSIONS = {
     ".pb", ".pbtxt", ".onnx", ".h5", ".hdf5", ".keras", ".tflite", ".gguf",
@@ -339,12 +365,12 @@ def allow_entry_refusal(glob, licence, reason):
     return dep_entry_refusal("allow-entry", licence, reason)
 
 
-def runtime_licence_problem(lic):
+def runtime_licence_problem(lic, shipped=False):
     """Why a readable runtime licence (pacman, brew, nixpkgs, a --deps or
     --closure list, a dylib notice row, or a recorded one in an entry) does
-    not pass, as (kind, text), or None. The rule is the crate rule,
-    allowed(): the expression must be satisfiable with ALLOWED (permissive
-    licences and MPL-2.0; LGPL and GPL are not on it). kind "forbidden"
+    not pass, as (kind, text), or None. For something SHIPPED in the
+    artefact the rule is the crate rule, allowed(); for something only
+    REACHED (not shipped) it is RUNTIME_ACCEPTED. kind "forbidden"
     (AGPL, non-commercial, nonfree, proprietary, SSPL, BUSL, Commons
     Clause, Elastic) can never be excused. kind "unjudgeable" (empty, a
     placeholder, a LicenseRef, not SPDX) and kind "needs-allow" (judgeable
@@ -366,9 +392,16 @@ def runtime_licence_problem(lic):
                                    "this check can judge")
     if satisfiable(lic, lambda i: True) is None:
         return ("unjudgeable", f"{lic!r} is not an SPDX expression")
-    # The SAME positive rule as the crates: allowed() (ALLOWED, the crate list).
-    if not allowed(lic):
-        return ("needs-allow", f"{lic} is not accepted by the crate rule on its own")
+    if shipped:
+        # Shipped inside the artefact: the crate rule, allowed() (ALLOWED).
+        if not allowed(lic):
+            return ("needs-allow", f"{lic} is not accepted by the crate rule (it ships in the "
+                                   "artefact)")
+        return None
+    # Reached but not shipped: the wider runtime list.
+    if not satisfiable(lic, lambda i: i.rstrip("+") in RUNTIME_ACCEPTED):
+        return ("needs-allow", f"{lic} cannot be met with the accepted runtime licences "
+                               "(RUNTIME_ACCEPTED)")
     return None
 
 
@@ -376,6 +409,14 @@ class Exceptions:
     def __init__(self):
         self.crates, self.pending, self.deps, self.allow = {}, [], {}, []
         self.pending_runtime_entries = []
+        self.bundled = []          # (glob, exact licence, reason)
+
+    def bundled_exception(self, lib, licence):
+        """A named, accepted exception for a SHIPPED library outside the crate
+        rule: the glob and the exact licence string must both match."""
+        norm = " ".join(licence.split())
+        return next(((g, lic, why) for g, lic, why in self.bundled
+                     if fnmatch.fnmatchcase(lib, g) and " ".join(lic.split()) == norm), None)
 
     def pending_runtime(self, name):
         """An open decision covering a reached program the user installs."""
@@ -386,7 +427,8 @@ class Exceptions:
         """The allow entry covering `name`, as (glob, licence, "scope; reason");
         for a file the artefact ships, only a may-ship entry counts."""
         return next(((g, lic, f"{SCOPE_LABEL[scope]}; {why}") for g, lic, scope, why in self.allow
-                     if fnmatch.fnmatchcase(name, g) and (not shipped or scope == "may-ship")),
+                     if fnmatch.fnmatchcase(name, g)
+                     and (not shipped or (scope == "may-ship" and allowed(lic)))),
                     None)
 
     def never_shipped(self, name):
@@ -422,6 +464,11 @@ def read_exceptions(path):
                     sys.exit(f"{path}:{n}: pending-runtime entry rejected: {', '.join(bad)} "
                              "would cover a forbidden component")
                 exc.pending_runtime_entries.append((parts[1], globs, parts[3]))
+            elif kind == "bundled" and len(parts) == 4 and all(parts):
+                problem = runtime_licence_problem(parts[2])
+                if problem and problem[0] != "needs-allow" or LICENCE_FORBIDDEN.search(parts[3]):
+                    sys.exit(f"{path}:{n}: bundled entry rejected: {problem[1] if problem else parts[3]}")
+                exc.bundled.append((parts[1], parts[2], parts[3]))
             elif kind == "allow" and len(parts) == 5 and all(parts):
                 why = allow_entry_refusal(parts[1], parts[2], parts[4])
                 if not why and parts[3] not in ALLOW_SCOPES:
@@ -438,6 +485,7 @@ def read_exceptions(path):
                 sys.exit(f"{path}:{n}: want crate<TAB>name<TAB>licence<TAB>reason, "
                          "pending<TAB>id<TAB>globs<TAB>text, "
                          "pending-runtime<TAB>id<TAB>globs<TAB>text, "
+                         "bundled<TAB>glob<TAB>exact licence<TAB>reason, "
                          "dep<TAB>name<TAB>recorded licence<TAB>reason or "
                          "allow<TAB>name or glob<TAB>recorded licence<TAB>"
                          "never-shipped|may-ship<TAB>reason")
@@ -787,23 +835,30 @@ def scan_dylib_notice(path, rel, exceptions, rep):
             rep.noticed_libs.add(lib)
             parts = [re.sub(r"\((declared|from its build flags)\)", "", x).strip()
                      for x in licence.split(";")]
-            unaccepted = [runtime_licence_problem(x) for x in parts if x]
+            # Shipped: the crate rule, then the named exceptions, nothing wider.
+            unaccepted = [runtime_licence_problem(x, shipped=True) for x in parts if x]
             unaccepted = [x for x in unaccepted if x]
             if DYLIB_FORBIDDEN.search(row) or not licence:
                 rep.problems.append(f"{rel}: bundled library not allowed: {row}")
-            elif not gpl_forced(licence) and unaccepted:
-                if exceptions.allowed_runtime(lib, shipped=True):
-                    rep.notes.append(f"{rel}: {lib}: {unaccepted[0][1]}; covered by a may-ship entry")
-                else:
-                    rep.problems.append(f"{rel}: bundled library {lib}: {unaccepted[0][1]}")
+                continue
+            if not unaccepted:
+                continue
+            bundled = exceptions.bundled_exception(lib, licence)
+            if bundled and not gpl_forced(licence):
+                rep.notes.append(f"{rel}: {lib} ({licence}): named exception bundled "
+                                 f"{bundled[0]}: {bundled[2]}")
+                continue
+            hit = next(((pid, text) for pid, globs, text in exceptions.pending
+                        if any(fnmatch.fnmatchcase(lib, g) for g in globs)), None)
+            if hit:
+                rep.pending.append((hit[0], hit[1], f"{lib} ({licence})"))
             elif gpl_forced(licence):
-                hit = next(((pid, text) for pid, globs, text in exceptions.pending
-                            if any(fnmatch.fnmatchcase(lib, g) for g in globs)), None)
-                if hit:
-                    rep.pending.append((hit[0], hit[1], f"{lib} ({licence})"))
-                else:
-                    rep.problems.append(f"{rel}: GPL bundled library with no pending "
-                                        f"exception naming it: {row}")
+                rep.problems.append(f"{rel}: GPL bundled library with no pending "
+                                    f"exception naming it: {row}")
+            else:
+                rep.problems.append(f"{rel}: bundled library {lib}: {licence} is not accepted "
+                                    "by the crate rule, and no named exception (bundled or "
+                                    "pending) covers it")
 
 
 def pacman_licences(field):
@@ -1231,10 +1286,13 @@ def report(a, rep, notices, root):
                     print(f"::warning title=Program reached, decision open [{pid}]::"
                           f"{', '.join(l.split(' ')[0] for l in libs)}: {text}")
                 continue
-            print(f"OPEN DECISION [{pid}]: {len(libs)} GPL libraries ship in this artefact, "
+            gpl = [lib for lib in libs if gpl_forced(lib[lib.find("(") + 1:lib.rfind(")")])]
+            what = f"{len(libs)} GPL libraries" if len(gpl) == len(libs) else \
+                f"{len(libs)} libraries outside the crate rule ({len(gpl)} GPL)"
+            print(f"OPEN DECISION [{pid}]: {what} ship in this artefact, "
                   f"{text}. The decision is open; this is not an approval:")
             for lib in libs:
-                print(f"  GPL: {lib}")
+                print(f"  {'GPL' if lib in gpl else 'non-crate'}: {lib}")
             if gh:
                 print(f"::warning title=GPL libraries ship, decision open [{pid}]::"
                       f"{len(libs)} GPL libraries ship ({', '.join(l.split(' ')[0] for l in libs)}): {text}")

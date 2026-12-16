@@ -14,6 +14,24 @@ crate	libmpv2-sys	LGPL-2.1	Raw FFI declarations for libmpv; its build script lin
 #   package metadata declares GPL in an AND. Every run prints them under this
 #   id; a GPL library not named here fails, and removing this line fails them all.
 pending	macos-gpl-dylibs	libmpv.*.dylib libavcodec.*.dylib libavdevice.*.dylib libavfilter.*.dylib libavformat.*.dylib libavutil.*.dylib libswresample.*.dylib libswscale.*.dylib libpostproc.*.dylib libx264.*.dylib libx265.*.dylib librubberband.*.dylib liblzo2.*.dylib libfribidi.*.dylib libintl.*.dylib liblzma.*.dylib	pending Guilherme's open macOS licence decision
+pending	macos-lgpl-dylibs	libbluray.*.dylib libcairo.*.dylib libgdk_pixbuf-2.0.*.dylib libgio-2.0.*.dylib libglib-2.0.*.dylib libgmodule-2.0.*.dylib libgobject-2.0.*.dylib libgthread-2.0.*.dylib libgraphite2.*.dylib libiconv.*.dylib libmp3lame.*.dylib libmpg123.*.dylib libpango-1.0.*.dylib libpangocairo-1.0.*.dylib libpangoft2-1.0.*.dylib libplacebo.*.dylib librsvg-2.*.dylib libuchardet.*.dylib libudfread.*.dylib	pending Guilherme's open macOS licence decision: LGPL libraries (and MPL-1.1-or-LGPL ones) bundled unmodified and dynamically linked in the macOS tarballs and the dmg, whose licences ask for a source offer and allow relinking
+#
+# bundled<TAB>library glob<TAB>exact licence<TAB>reason
+#   A named, accepted exception for a library that SHIPS inside a paid
+#   artefact under a licence the crate rule does not list. The licence must
+#   match the dylib notice row exactly, so a relicensed library fails again.
+#   Only permissive licences are here; copyleft ones are pending above.
+#   Rows as printed by the macOS jobs of CI runs 49726445699 and 49730217796.
+bundled	libfontconfig.*.dylib	HPND-sell-variant AND Unicode-3.0 AND MIT-Modern-Variant AND MIT AND LicenseRef-Homebrew-public-domain	Fontconfig (macOS arm64 tarball, from Homebrew): permissive HPND and MIT variants, Unicode data and public-domain parts; the notice names them.
+bundled	libfreetype.*.dylib	FTL	FreeType (macOS arm64 tarball and dmg, from Homebrew) under the FreeType Licence, a BSD-style licence asking for credit, which the notice gives.
+bundled	libfreetype.*.dylib	GPL-2.0-only OR FTL	FreeType (macOS x86_64 tarball, from conda-forge), offered under GPL-2.0-only or the FreeType Licence; it ships under FTL, as above.
+bundled	libjpeg.*.dylib	IJG AND Zlib AND BSD-3-Clause	libjpeg-turbo (macOS arm64 tarball and dmg, from Homebrew): the IJG licence (permissive, asks for credit) with Zlib and BSD-3-Clause parts.
+bundled	libjpeg.*.dylib	IJG AND BSD-3-Clause AND Zlib	libjpeg-turbo (macOS x86_64 tarball, from conda-forge): the same three licences in another order.
+bundled	libpng16.*.dylib	libpng-2.0	libpng (macOS arm64 tarball and dmg, from Homebrew) under the PNG Reference Library licence, version 2, which is permissive.
+bundled	libpng16.*.dylib	zlib-acknowledgement	libpng (macOS x86_64 tarball, from conda-forge) as conda-forge records it, the zlib/libpng licence with acknowledgement; permissive.
+bundled	libvmaf.*.dylib	BSD-2-Clause-Patent	libvmaf (macOS arm64 tarball, from Homebrew): BSD-2-Clause with an explicit patent grant.
+bundled	libzimg.*.dylib	WTFPL	zimg (macOS arm64 tarball, from Homebrew) under the WTFPL, which places no conditions.
+bundled	libdbus-1.*.dylib	AFL-2.1 OR GPL-2.0-or-later	D-Bus (dmg, from Homebrew, pulled in by Qt), offered under the Academic Free License 2.1 or GPL-2.0-or-later; it ships under AFL-2.1, a permissive licence.
 #
 # dep<TAB>name<TAB>recorded SPDX licence<TAB>reason
 #   A REQUIRED runtime dependency whose licence the check cannot read (it is
@@ -84,258 +102,3 @@ allow	mailcap-*	MIT	may-ship	MIME type data in the closure; nixpkgs licence.
 allow	xgcc-*-libgcc	GPL-3.0-or-later WITH GCC-exception-3.1	may-ship	The GCC runtime library; the GCC runtime exception applies to it.
 allow	icu4c-*	Unicode-3.0	may-ship	ICU, used by libraries in libmpv's closure. nixpkgs' licence field is empty; ICU is under the Unicode licence v3 since ICU 74.
 allow	zvbi-*	LGPL-2.0-or-later AND GPL-2.0-or-later	may-ship	Teletext decoding library in FFmpeg's closure. nixpkgs' licence has no SPDX id; zvbi's library is LGPL and its tools GPL.
-#
-# Runtime names whose licence the crate rule does not accept on its own
-# (GPL, LGPL, Python-2.0, publicDomain, ...), recorded with the licence the
-# source itself states. Generated on 16 Dec 2026 from the real artefacts of
-# CI run 49726445699 (ec3addb): the Homebrew keg's runtime dependencies
-# (brew info), the AUR package's depends (pacman), the dylib rows of the
-# macOS tarballs and the dmg (their notices), and the Nix closures of
-# hypodj-clients and hypodj (nixpkgs meta.license through
-# nix/licence-map.nix). The recorded licence is the observed one, never
-# a substitute. Open decisions are never recorded here (fdk-aac stays a
-# pending-runtime entry above, which takes precedence). A Nix glob is name-[0-9]*, so it covers that package's
-# versions and outputs and no other package. A name whose data changes, or
-# a new name, fails again until someone reviews it.
-allow	cairo	LGPL-2.1-only OR MPL-1.1	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	curl-impersonate	MIT AND Apache-2.0 AND BSD-3-Clause AND curl AND Zlib AND (GPL-2.0-or-later OR LGPL-3.0-or-later) AND (Unicode-TOU AND Unicode-DFS-2016)	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	flac	BSD-3-Clause AND GPL-2.0-or-later AND ISC AND LGPL-2.0-or-later AND LGPL-2.1-or-later AND publicDomain AND (GPL-2.0-or-later OR LGPL-2.1-or-later)	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	fontconfig	HPND-sell-variant AND Unicode-3.0 AND MIT-Modern-Variant AND MIT AND publicDomain	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	freetype	FTL	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	fribidi	GPL-2.0-or-later AND LGPL-2.1-or-later	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	gettext	GPL-3.0-or-later AND LGPL-2.1-or-later	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	glib	LGPL-2.1-or-later	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	jpeg-turbo	IJG AND Zlib AND BSD-3-Clause	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	lame	LGPL-2.0-or-later	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	libbluray	LGPL-2.1-or-later	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	libplacebo	LGPL-2.1-or-later	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	libpng	libpng-2.0	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	libsndfile	LGPL-2.1-or-later	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	libtiff	libtiff	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	libudfread	LGPL-2.1-or-later	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	libunistring	GPL-2.0-or-later OR LGPL-3.0-or-later	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	libvmaf	BSD-2-Clause-Patent	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	lzo	GPL-2.0-or-later	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	mpg123	LGPL-2.1-only	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	mpv	GPL-2.0-or-later AND LGPL-2.1-or-later	never-shipped	libmpv, which HypoDJ links dynamically: a runtime dependency of the Homebrew formula, the AUR package and the Nix packages' wrappers, never shipped in them; licence as brew, pacman and nixpkgs record it
-allow	python@3.15	Python-2.0	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	readline	GPL-3.0-or-later	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	rubberband	GPL-2.0-or-later	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	sqlite	blessing	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	uchardet	MPL-1.1 OR GPL-2.0-or-later OR LGPL-2.1-or-later	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	vapoursynth	LGPL-2.1-or-later	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	x264	GPL-2.0-or-later	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	x265	GPL-2.0-or-later	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	xz	0BSD AND GPL-2.0-or-later	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	zimg	WTFPL	never-shipped	Homebrew runtime dependency of the hypodj formula (mpv's tree), installed by Homebrew, never in the keg; licence as brew info records it
-allow	libgcc	(GPL-3.0-or-later WITH GCC-exception-3.1) AND GFDL-1.3-or-later	never-shipped	Arch package the AUR package depends on, installed by pacman, never in the package; licence as pacman records it
-allow	glibc	GPL-2.0-or-later AND LGPL-2.1-or-later	never-shipped	Arch package the AUR package depends on, installed by pacman, never in the package; licence as pacman records it
-allow	hicolor-icon-theme	GPL-2.0-or-later	never-shipped	Arch package the AUR package depends on, installed by pacman, never in the package; licence as pacman records it
-allow	libdbus-1.*.dylib	AFL-2.1 OR GPL-2.0-or-later	may-ship	bundled in the dmg (Contents/Frameworks), copied from the package the dylib notice names; licence as that notice records it
-allow	libfreetype.*.dylib	FTL AND GPL-2.0-only OR FTL	may-ship	bundled in the dmg (Contents/Frameworks), copied from the package the dylib notice names; licence as that notice records it
-allow	libgio-2.*.dylib	LGPL-2.1-or-later	may-ship	bundled in the dmg (Contents/Frameworks), copied from the package the dylib notice names; licence as that notice records it
-allow	libglib-2.*.dylib	LGPL-2.1-or-later	may-ship	bundled in the dmg (Contents/Frameworks), copied from the package the dylib notice names; licence as that notice records it
-allow	libgmodule-2.*.dylib	LGPL-2.1-or-later	may-ship	bundled in the dmg (Contents/Frameworks), copied from the package the dylib notice names; licence as that notice records it
-allow	libgobject-2.*.dylib	LGPL-2.1-or-later	may-ship	bundled in the dmg (Contents/Frameworks), copied from the package the dylib notice names; licence as that notice records it
-allow	libgthread-2.*.dylib	LGPL-2.1-or-later	may-ship	bundled in the dmg (Contents/Frameworks), copied from the package the dylib notice names; licence as that notice records it
-allow	libjpeg.*.dylib	IJG AND Zlib AND BSD-3-Clause AND IJG AND BSD-3-Clause AND Zlib	may-ship	bundled in the dmg (Contents/Frameworks), copied from the package the dylib notice names; licence as that notice records it
-allow	libpng16.*.dylib	libpng-2.0 AND zlib-acknowledgement	may-ship	bundled in the dmg (Contents/Frameworks), copied from the package the dylib notice names; licence as that notice records it
-allow	libbluray.*.dylib	LGPL-2.1-or-later	may-ship	bundled in the macOS tarball (lib/), copied from the package the dylib notice names; licence as that notice records it
-allow	libfontconfig.*.dylib	HPND-sell-variant AND Unicode-3.0 AND MIT-Modern-Variant AND MIT AND LicenseRef-Homebrew-public-domain	may-ship	bundled in the macOS tarball (lib/), copied from the package the dylib notice names; licence as that notice records it
-allow	libmp3lame.*.dylib	LGPL-2.0-or-later AND LGPL-2.0-only	may-ship	bundled in the macOS tarball (lib/), copied from the package the dylib notice names; licence as that notice records it
-allow	libmpg123.*.dylib	LGPL-2.1-only	may-ship	bundled in the macOS tarball (lib/), copied from the package the dylib notice names; licence as that notice records it
-allow	libplacebo.*.dylib	LGPL-2.1-or-later	may-ship	bundled in the macOS tarball (lib/), copied from the package the dylib notice names; licence as that notice records it
-allow	libuchardet.*.dylib	MPL-1.1 OR GPL-2.0-or-later OR LGPL-2.1-or-later	may-ship	bundled in the macOS tarball (lib/), copied from the package the dylib notice names; licence as that notice records it
-allow	libudfread.*.dylib	LGPL-2.1-or-later	may-ship	bundled in the macOS tarball (lib/), copied from the package the dylib notice names; licence as that notice records it
-allow	libvmaf.*.dylib	BSD-2-Clause-Patent	may-ship	bundled in the macOS tarball (lib/), copied from the package the dylib notice names; licence as that notice records it
-allow	libzimg.*.dylib	WTFPL	may-ship	bundled in the macOS tarball (lib/), copied from the package the dylib notice names; licence as that notice records it
-allow	libcairo.*.dylib	LGPL-2.1-only OR MPL-1.1	may-ship	bundled in the macOS tarball (lib/), copied from the package the dylib notice names; licence as that notice records it
-allow	libfribidi.*.dylib	LGPL-2.1-or-later	may-ship	bundled in the macOS tarball (lib/), copied from the package the dylib notice names; licence as that notice records it
-allow	libgdk_pixbuf-2.*.dylib	LGPL-2.1-or-later	may-ship	bundled in the macOS tarball (lib/), copied from the package the dylib notice names; licence as that notice records it
-allow	libgraphite2.*.dylib	LGPL-2.0-or-later	may-ship	bundled in the macOS tarball (lib/), copied from the package the dylib notice names; licence as that notice records it
-allow	libiconv.*.dylib	LGPL-2.1-only	may-ship	bundled in the macOS tarball (lib/), copied from the package the dylib notice names; licence as that notice records it
-allow	libintl.*.dylib	LGPL-2.1-or-later	may-ship	bundled in the macOS tarball (lib/), copied from the package the dylib notice names; licence as that notice records it
-allow	libpango-1.*.dylib	LGPL-2.1-or-later	may-ship	bundled in the macOS tarball (lib/), copied from the package the dylib notice names; licence as that notice records it
-allow	libpangocairo-1.*.dylib	LGPL-2.1-or-later	may-ship	bundled in the macOS tarball (lib/), copied from the package the dylib notice names; licence as that notice records it
-allow	libpangoft2-1.*.dylib	LGPL-2.1-or-later	may-ship	bundled in the macOS tarball (lib/), copied from the package the dylib notice names; licence as that notice records it
-allow	librsvg-2.*.dylib	LGPL-2.1-or-later	may-ship	bundled in the macOS tarball (lib/), copied from the package the dylib notice names; licence as that notice records it
-allow	libunistring-[0-9]*	LGPL-3.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libidn2-[0-9]*	LGPL-3.0-or-later AND GPL-2.0-or-later AND GPL-3.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	glibc-[0-9]*	LGPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	readline-[0-9]*	GPL-3.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	bash-interactive-[0-9]*	GPL-3.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	attr-[0-9]*	GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libxcrypt-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	util-linux-minimal-[0-9]*	GPL-2.0-only AND GPL-2.0-or-later AND GPL-3.0-or-later AND LGPL-2.1-or-later AND BSD-3-Clause AND BSD-4-Clause-UC AND publicDomain	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	gcc-[0-9]*	GPL-3.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libvmaf-[0-9]*	BSD-2-Clause-Patent	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	gmp-with-cxx-[0-9]*	LGPL-3.0-only AND GPL-2.0-only	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libselinux-[0-9]*	GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	sqlite-[0-9]*	publicDomain	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	iso-codes-[0-9]*	LGPL-2.1	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	glib-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libxau-[0-9]*	MIT-open-group	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libxdmcp-[0-9]*	MIT-open-group	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libx11-[0-9]*	MIT AND MIT-open-group AND X11 AND HPND-doc AND HPND-sell-variant AND TekHVC AND HPND-doc-sell AND HPND AND BSD-1-Clause AND ISC	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libxext-[0-9]*	MIT-open-group AND X11 AND HPND AND HPND-sell-variant AND HPND-doc-sell AND HPND-doc AND MIT AND ISC	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	lzo-[0-9]*	GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libpng-apng-[0-9]*	libpng-2.0	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	freetype-[0-9]*	GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libxrender-[0-9]*	HPND-sell-variant	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	cairo-[0-9]*	LGPL-2.0-or-later AND MPL-1.0	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libxv-[0-9]*	HPND AND HPND-sell-variant	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libglvnd-[0-9]*	MIT AND BSD-1-Clause AND BSD-3-Clause AND GPL-3.0-only AND Apache-2.0	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	graphite2-[0-9]*	LGPL-2.1	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	fribidi-[0-9]*	LGPL-2.1	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libxft-[0-9]*	HPND-sell-variant	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libdatrie-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libthai-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	pango-[0-9]*	LGPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	xz-[0-9]*	GPL-2.0-or-later AND LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	kmod-[0-9]*	LGPL-2.1-or-later AND GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	acl-[0-9]*	GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	alsa-lib-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	cdparanoia-iii-[0-9]*	GPL-2.0-or-later AND LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libjpeg-turbo-[0-9]*	IJG	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libxi-[0-9]*	MIT-open-group AND HPND AND MIT	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	keyutils-[0-9]*	GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	curl-[0-9]*	curl	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	elfutils-[0-9]*	GPL-2.0-only AND LGPL-3.0-or-later AND GPL-3.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	gdbm-[0-9]*	GPL-3.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	tzdata-[0-9]*	BSD-3-Clause AND publicDomain	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	bash-[0-9]*	GPL-3.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	python3-[0-9]*	Python-2.0	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	gstreamer-[0-9]*	LGPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	gst-plugins-base-[0-9]*	LGPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libplacebo-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libxfixes-[0-9]*	HPND-sell-variant AND MIT	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	svt-av1-[0-9]*	aom AND BSD-3-Clause	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libssh-[0-9]*	LGPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libcap-ng-[0-9]*	LGPL-2.1	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	db-[0-9]*	Sleepycat	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libxrandr-[0-9]*	HPND-sell-variant	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libxpresent-[0-9]*	HPND-sell-variant AND MIT	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	gnum4-[0-9]*	GPL-3.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libsigc++-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	glibmm-[0-9]*	LGPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libxml++-[0-9]*	LGPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libtiff-[0-9]*	libtiff	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	flac-[0-9]*	BSD-3-Clause AND GFDL-1.3-or-later AND GPL-2.0-or-later AND LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	lame-[0-9]*	LGPL-2.0	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libmpg123-[0-9]*	LGPL-2.1-only	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libsndfile-[0-9]*	LGPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	fftw-double-[0-9]*	GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	spandsp-[0-9]*	GPL-2.0	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	xkeyboard-config-[0-9]*	HPND-sell-variant AND X11 AND MIT-open-group AND MIT AND HPND AND Cronyx AND hyphen-bulgarian	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	systemd-minimal-libs-[0-9]*	BSD-2-Clause AND BSD-3-Clause AND CC0-1.0 AND LGPL-2.1-or-later AND LGPL-2.0-or-later AND MIT AND MIT-0 AND OFL-1.1 AND publicDomain	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	v4l-utils-[0-9]*	LGPL-2.1-or-later AND GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	ffmpeg-[0-9]*	LGPL-2.1-or-later AND GPL-2.0-or-later AND LGPL-3.0-or-later AND GPL-3.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libfreeaptx-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	cracklib-[0-9]*	LGPL-2.1	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	audit-[0-9]*	GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libpwquality-[0-9]*	BSD-3-Clause AND GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	rubberband-[0-9]*	GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	xorgproto-[0-9]*	MIT AND MIT-open-group AND HPND-sell-variant AND ICU AND BSD-2-Clause AND SGI-B-2.0 AND HPND AND X11 AND hpndDifferentDisclaimer	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	mbedtls-[0-9]*	Apache-2.0 AND GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	zimg-[0-9]*	WTFPL	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	openfec-[0-9]*	CECILL-C	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libtool-[0-9]*	GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	systemd-minimal-[0-9]*	BSD-2-Clause AND BSD-3-Clause AND CC0-1.0 AND LGPL-2.1-or-later AND LGPL-2.0-or-later AND MIT AND MIT-0 AND OFL-1.1 AND publicDomain	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	dbus-[0-9]*	GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	soxr-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	fftw-single-[0-9]*	GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	dconf-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libpulseaudio-[0-9]*	LGPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	lz4-[0-9]*	BSD-2-Clause AND GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libbpf-[0-9]*	LGPL-2.1 AND BSD-2-Clause	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libtasn1-[0-9]*	LGPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	lvm2-[0-9]*	GPL-2.0-only AND BSD-2-Clause AND LGPL-2.1	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	cryptsetup-[0-9]*	GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libseccomp-[0-9]*	LGPL-2.1-only	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libgpg-error-[0-9]*	LGPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libgcrypt-[0-9]*	LGPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	qrencode-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libapparmor-[0-9]*	GPL-2.0-only AND LGPL-2.1-only	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	kexec-tools-[0-9]*	GPL-2.0-only	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	nettle-[0-9]*	GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	gnutls-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libmicrohttpd-[0-9]*	LGPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	systemd-[0-9]*	BSD-2-Clause AND BSD-3-Clause AND CC0-1.0 AND LGPL-2.1-or-later AND LGPL-2.0-or-later AND MIT AND MIT-0 AND OFL-1.1 AND publicDomain	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libcanberra-[0-9]*	LGPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	x264-[0-9]*	GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	numactl-[0-9]*	GPL-2.0-only AND LGPL-2.1	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	x265-[0-9]*	GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	vid.stab-[0-9]*	GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	xvidcore-[0-9]*	GPL-2.0	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	ffmpeg-headless-[0-9]*	LGPL-2.1-or-later AND GPL-2.0-or-later AND LGPL-3.0-or-later AND GPL-3.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libbluray-[0-9]*	LGPL-2.1	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libjack2-[0-9]*	GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	mpg123-[0-9]*	LGPL-2.1-only	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libdaemon-[0-9]*	LGPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	avahi-[0-9]*	LGPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	sbc-[0-9]*	GPL-2.0	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	ell-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	bluez-[0-9]*	BSD-2-Clause AND GPL-2.0-or-later AND LGPL-2.1-or-later AND MIT	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	lttng-ust-[0-9]*	LGPL-2.1-only AND GPL-2.0-only AND MIT	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libcamera-[0-9]*	LGPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libuv-[0-9]*	MIT AND ISC AND BSD-2-Clause AND BSD-3-Clause AND CC-BY-4.0	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libmad-[0-9]*	GPL-2.0	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libao-[0-9]*	GPL-2.0	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	sox-unstable-[0-9]*	GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libraw1394-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libiec61883-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libconfig-[0-9]*	LGPL-3.0	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libavc1394-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	ffado-[0-9]*	GPL-3.0	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libusb-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libdvdcss-[0-9]*	GPL-2.0	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libdvdread-[0-9]*	GPL-2.0	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	openal-soft-[0-9]*	LGPL-2.0	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	uchardet-[0-9]*	MPL-1.1	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libcaca-[0-9]*	WTFPL	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libdvdnav-[0-9]*	GPL-2.0	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	mpv-[0-9]*	GPL-2.0-or-later AND LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libxtst-[0-9]*	MIT-open-group AND HPND-sell-variant AND HPND-doc AND X11 AND HPND-doc-sell	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libxcursor-[0-9]*	HPND-sell-variant	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	gobject-introspection-[0-9]*	GPL-2.0 AND LGPL-2.0	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	json-glib-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libsoup-[0-9]*	LGPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	tinysparql-[0-9]*	GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libxinerama-[0-9]*	MIT AND MIT-open-group AND X11-no-permit-persons	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libxdamage-[0-9]*	HPND-sell-variant	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libxcomposite-[0-9]*	HPND-sell-variant AND MIT	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	gdk-pixbuf-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	gsettings-desktop-schemas-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	at-spi2-core-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	gtk+3-[0-9]*	LGPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	rtmpdump-[0-9]*	GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	flite-[0-9]*	BSD-4-Clause	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	game-music-emu-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	chromaprint-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	faad2-[0-9]*	GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	neon-[0-9]*	LGPL-2.0	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	soundtouch-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	fluidsynth-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	raptor2-[0-9]*	LGPL-2.1 AND Apache-2.0	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	lrdf-[0-9]*	GPL-2.0	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libde265-[0-9]*	LGPL-3.0	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	librsvg-[0-9]*	LGPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	gssdp-[0-9]*	LGPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	gupnp-[0-9]*	LGPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	gupnp-igd-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libnice-[0-9]*	LGPL-2.1 AND MPL-1.1	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libmodplug-[0-9]*	publicDomain	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libgudev-[0-9]*	LGPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	wildmidi-[0-9]*	LGPL-3.0	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libdc1394-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libdv-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	mjpegtools-[0-9]*	GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	gst-plugins-bad-[0-9]*	GPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	gtk4-[0-9]*	LGPL-2.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libxmlb-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	appstream-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libadwaita-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	libproxy-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	glib-networking-[0-9]*	LGPL-2.1-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	songrec-[0-9]*	GPL-3.0-or-later	may-ship	Nix runtime closure member (hypodj-clients and hypodj); licence as nixpkgs meta.license records it
-allow	ffmpeg-headless	LGPL-2.1-or-later AND GPL-2.0-or-later	never-shipped	The Nix hypodj package puts nixpkgs' ffmpeg-headless on its wrapper PATH (tape, recognition); licence as nixpkgs records it

@@ -136,32 +136,34 @@ run time, and fails on any of these:
 runtime name gets the same rule: pacman, `brew info`, nixpkgs metadata, a
 `--deps` or `--closure` list, and the licence recorded in an entry.
 
-The rule is **the crate rule itself**: `allowed()`, satisfiable with the
-crate list `ALLOWED` (permissive licences and MPL-2.0; LGPL and GPL are not
-on it). It is applied to runtime licence data in `runtime_licence_problem`.
+**Which rule applies where** (lead decision, 16 Dec 2026):
 
-- **Forbidden, never excused:** AGPL, non-commercial, nonfree or unfree,
-  proprietary, SSPL, BUSL, Commons Clause and Elastic.
-- **Unjudgeable:** empty data, a placeholder (`unknown`, `custom`, `free`,
-  `Cannot Represent`), any `LicenseRef-`, or anything that is not SPDX.
-- **Judgeable but not crate-accepted:** GPL, LGPL, EPL, CC-BY, EUPL,
-  Artistic, publicDomain and so on.
+| What | Rule |
+| --- | --- |
+| Crates compiled into the binaries | the crate rule, `allowed()`: `ALLOWED` (permissive licences, MPL-2.0, `publicDomain`), plus the `crate` exceptions |
+| Anything SHIPPED inside a paid tarball, dmg or Homebrew/AUR payload: every bundled `.so`, `.dylib`, framework or helper executable | the crate rule, plus the named exceptions only: `bundled` (exact licence), `pending` (printed as an open decision every run) and the Qt notice; never `RUNTIME_ACCEPTED`. A shipped GPL, LGPL, CC-BY or other non-crate licence with no named exception fails |
+| Reached but NOT shipped: system libraries, user-installed programs, package dependencies, Nix closure members outside the download | `RUNTIME_ACCEPTED`: the crate list plus the copyleft licences fine at that distance (GPL, LGPL, MPL-1.x, CECILL-C, Sleepycat, GFDL for documentation) and the permissive and data licences found in the real closures, reviewed id by id; anything else needs an `allow` entry recording its licence |
 
-The last two pass only through an `allow` entry for that name, which
-records the licence the source states, and the report prints the entry and
-its scope. Homebrew's `Public Domain`, and exactly
-`LicenseRef-Homebrew-public-domain` (no other `LicenseRef-`), are read as
-`publicDomain`. That is judgeable, but the crate rule does not accept it on
-its own, so flac and fontconfig have recorded entries. Dylib notice rows
-get the same rule, and GPL rows go through the pending entry.
+In every case these always fail: AGPL, non-commercial, nonfree or unfree,
+proprietary, SSPL, BUSL, Commons Clause and Elastic. So do empty data,
+placeholders (`unknown`, `custom`, `free`, `Cannot Represent`), any other
+`LicenseRef-` and anything that is not SPDX, unless an entry covers the
+name. Homebrew's `Public Domain`, and exactly
+`LicenseRef-Homebrew-public-domain`, are read as `publicDomain`. `fdk-aac`
+is never on an accepted list; it is an open decision.
 
-Every runtime licence that real artefacts carry and the crate rule does not
-accept is recorded in `licence-exceptions.txt`, with the licence the source
-states. That covers the Homebrew keg's dependencies, the AUR depends, the
-macOS dylib rows and the Nix closures. The entries were generated from CI
-run 49726445699 and reviewed; Nix globs are `name-[0-9]*`. An open
-decision is never recorded there, and a `pending-runtime` entry takes
-precedence over any allow entry.
+The shipped libraries in the macOS tarballs and the dmg today:
+
+- 83 rows pass the crate rule on their own.
+- 26 GPL rows are under `pending macos-gpl-dylibs`.
+- The LGPL and MPL-1.1-or-LGPL rows (GLib, Pango, Cairo, libplacebo,
+  mpg123, LAME, libbluray, libudfread, uchardet, librsvg, gdk-pixbuf,
+  libiconv, graphite2) are under the new `pending macos-lgpl-dylibs`: an
+  open decision, because shipping them asks for a source offer.
+- Seven permissive libraries outside the crate list are named `bundled`
+  exceptions with their exact licence: Fontconfig, FreeType (FTL),
+  libjpeg-turbo (IJG), libpng, libvmaf (BSD-2-Clause-Patent), zimg (WTFPL)
+  and D-Bus (AFL-2.1).
 
 **Deny by default.** Every name an artefact reaches at run time needs either
 licence data that passes the rule or an `allow` entry with a recorded
@@ -215,7 +217,7 @@ uses it, with the reason kept in `nix/package.nix` (`nonPaidReason`):
 `hypodj-clients` has no `hypodj-mir` and is checked as PAID. No paid
 artefact (the tarballs, the dmg, Homebrew, the AUR) builds `hypodj-mir`.
 
-**`licence-exceptions.txt`** is reviewed like code. It has five kinds of
+**`licence-exceptions.txt`** is reviewed like code. It has six kinds of
 entry:
 
 - `crate`: a crate that ships although it is outside the rule, named with
@@ -234,6 +236,11 @@ entry:
   GPL library that ships, plus a GitHub warning annotation. A GPL library
   that its globs do not name still fails, and deleting the entry fails all
   of them.
+- `bundled`: `bundled<TAB>library glob<TAB>exact licence<TAB>reason`, a
+  named, accepted exception for a library that ships under a licence the
+  crate rule does not list. The licence must equal the dylib notice row, so
+  a relicensed library fails again. Only permissive licences are recorded
+  this way; copyleft ones are `pending`.
 - `dep`: `dep<TAB>name<TAB>recorded SPDX licence<TAB>reason`, for a
   required runtime dependency whose licence the check cannot read because it
   is not in the distribution's repositories. The licence a reviewer found is
@@ -258,7 +265,8 @@ entry:
     ships a file or directory of that name, anywhere in its tree (`bin/`,
     `libexec/`, `share/` and so on), fails.
   - `may-ship`: required for any executable the artefact ships that is not
-    one of the product's own.
+    one of the product's own; for a shipped file it counts only if its
+    recorded licence passes the crate rule.
 
   The product's own executables are `hypodj`, `djc`, `dj`, `dj-gui`,
   `dj-mcp`, `dj-search-provider`, `djg`, `djq` and `hypodj-install-launchd`,
