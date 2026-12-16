@@ -158,6 +158,8 @@ import tempfile
 
 NOTICE_NAME = "THIRD-PARTY-CRATES.txt"
 QT_NOTICE_NAME = "QT-NOTICE.txt"
+# Must equal the section header written by packaging/macos/qt-notice.py.
+QT_FILES_HEADER = "Qt library files in this bundle (paths under Contents/):"
 # Must equal ARCHIVE_URL in packaging/macos/qt-notice.py (a test checks it).
 QT_ARCHIVE_URL = "https://download.qt.io/archive/qt/{series}/{version}/single/qt-everywhere-src-{version}.tar.xz"
 DYLIB_NOTICE_NAME = "THIRD-PARTY-NOTICES.txt"
@@ -264,6 +266,17 @@ def name_glob_refusal(g):
     return None
 
 
+# The only pending-runtime open decisions, each with the names it was written
+# for. Adding an id or a name is a reviewed code change, never a line in the
+# exceptions file: a pending-runtime entry is not an approval, and must not
+# become a way to let any unlicensed name through.
+KNOWN_PENDING_RUNTIME = {
+    "claude-proprietary-backend": {"claude", "claude-code"},
+    "fdk-aac-in-nix-closure": {"fdk-aac-*"},
+}
+# The recorded-licence marker an os-provided entry may use for a program that
+# is part of the operating system and never redistributed (plutil, launchctl).
+OS_PROVIDED_MARKER = "OS-provided"
 SCOPE_LABEL = {"never-shipped": "never-shipped", "os-provided": "os-provided, never-shipped",
                "may-ship": "may-ship"}
 # Programs a shipped binary may run from the user's PATH.
@@ -516,6 +529,15 @@ def read_exceptions(path):
                 exc.pending.append((parts[1], parts[2].split(), parts[3]))
             elif kind == "pending-runtime" and len(parts) == 4 and all(parts):
                 globs = parts[2].split()
+                known = KNOWN_PENDING_RUNTIME.get(parts[1])
+                if known is None:
+                    sys.exit(f"{path}:{n}: pending-runtime entry rejected: {parts[1]!r} is not a "
+                             f"known open decision ({', '.join(sorted(KNOWN_PENDING_RUNTIME))}); a new "
+                             "one is a reviewed change to KNOWN_PENDING_RUNTIME in the check")
+                extra = [g for g in globs if g not in known]
+                if extra:
+                    sys.exit(f"{path}:{n}: pending-runtime entry rejected: {parts[1]} covers only "
+                             f"{', '.join(sorted(known))}, not {', '.join(extra)}")
                 broad = [g for g in globs if name_glob_refusal(g)]
                 if broad:
                     sys.exit(f"{path}:{n}: pending-runtime entry rejected: {name_glob_refusal(broad[0])}")
@@ -525,6 +547,19 @@ def read_exceptions(path):
                     sys.exit(f"{path}:{n}: pending-runtime entry rejected: {', '.join(bad)} "
                              "would cover a forbidden component")
                 exc.pending_runtime_entries.append((parts[1], globs, parts[3]))
+            elif kind == "allow" and len(parts) == 5 and all(parts) and parts[2] == OS_PROVIDED_MARKER:
+                # Part of the operating system, never redistributed: only for
+                # scope os-provided, and only ever counts for a program the
+                # artefact runs, never for a shipped file (see judge_reached).
+                why = None if parts[3] == "os-provided" else \
+                    f"the {OS_PROVIDED_MARKER} marker is only for scope os-provided"
+                why = why or name_glob_refusal(parts[1]) or (
+                    f"{parts[1]} is a forbidden component" if runtime_hit(parts[1]) else None) or (
+                    "the reason names an AGPL, non-commercial, nonfree or proprietary licence"
+                    if LICENCE_FORBIDDEN.search(parts[4]) else None)
+                if why:
+                    sys.exit(f"{path}:{n}: allow entry rejected: {why}")
+                exc.allow.append((parts[1], parts[2], parts[3], parts[4]))
             elif kind == "allow" and len(parts) == 5 and all(parts):
                 why = allow_entry_refusal(parts[1], parts[2], parts[4])
                 why = why or name_glob_refusal(parts[1])
@@ -599,6 +634,24 @@ def licence_files(pkg):
     return out
 
 
+STANDARD_TEXTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "licences")
+
+
+def standard_texts(lic, directory=STANDARD_TEXTS_DIR):
+    """The standard texts (from the SPDX licence list, kept in
+    packaging/licences/<id>.txt) for the licences an expression names, as
+    (id, text) pairs, for a crate that publishes no licence file."""
+    out = []
+    for t in tokens(lic or ""):
+        if t in ("(", ")", "AND", "OR", "WITH"):
+            continue
+        p = os.path.join(directory, f"{t.rstrip('+')}.txt")
+        if os.path.isfile(p) and t not in [i for i, _ in out]:
+            with open(p, encoding="utf-8") as f:
+                out.append((t, f.read().strip()))
+    return out
+
+
 def source_of(pkg):
     src = pkg.get("source") or ""
     if src.startswith("registry+") or src.startswith("sparse+"):
@@ -662,7 +715,15 @@ def generate(a):
         if not ok:
             bad.append(f"{pkg['name']} {pkg['version']}: {why}")
         files = licence_files(pkg)
-        refs = []
+        refs, standard = [], []
+        if not files:
+            # No licence file in the published crate: the standard text of
+            # each licence it declares, from packaging/licences/; none, fail.
+            standard = standard_texts(lic)
+            if not standard:
+                bad.append(f"{pkg['name']} {pkg['version']}: publishes no licence file, and "
+                           f"packaging/licences/ has no standard text for {lic or 'its licence'}")
+            files = [(f"standard {i} text", t) for i, t in standard]
         for fname, text in files:
             h = hashlib.sha256(text.strip().encode()).hexdigest()
             if h not in text_ids:
@@ -670,7 +731,7 @@ def generate(a):
                 texts.append(text.strip())
             refs.append((fname, text_ids[h]))
         rows.append((pkg["name"], pkg["version"], lic or "unknown"))
-        entries.append((pkg, lic, why, refs))
+        entries.append((pkg, lic, why, refs, bool(standard)))
 
     w1 = max([len(r[0]) for r in rows] + [5])
     w2 = max([len(r[1]) for r in rows] + [7])
@@ -693,7 +754,7 @@ def generate(a):
     ]
     out += [f"{n:<{w1}}  {v:<{w2}}  {l}" for n, v, l in rows]
     out += ["", ""]
-    for pkg, lic, why, refs in entries:
+    for pkg, lic, why, refs, from_standard in entries:
         out += [
             "=" * 72,
             f"Crate: {pkg['name']} {pkg['version']}",
@@ -704,12 +765,15 @@ def generate(a):
             out.append(f"Repository: {pkg['repository']}")
         if why.startswith("exception: "):
             out.append("Note: " + why[len("exception: "):])
-        if refs:
+        if from_standard:
+            out.append("Licence file: none in the published crate. The licence above is the "
+                       "one its Cargo.toml declares; the standard text of each is reproduced "
+                       "from the SPDX licence list. MIT and BSD texts carry each crate's own "
+                       "copyright line; this crate publishes none, so the copyright line in "
+                       "the standard text is the SPDX placeholder, not this crate's.")
+            out += [f"Licence {f}: text {i}" for f, i in refs]
+        elif refs:
             out += [f"Licence file {f}: text {i}" for f, i in refs]
-        else:
-            out.append("Licence file: none in the published crate; the licence above is "
-                       "the one its Cargo.toml declares, and its standard text is "
-                       "reproduced under that name in another crate's entry.")
         out.append("")
     out += ["=" * 72, "Licence texts", ""]
     for i, t in enumerate(texts, 1):
@@ -1163,6 +1227,11 @@ def judge_reached(exceptions, rep):
                 # Readable, judgeable and not accepted: no entry overrides it.
                 rep.runtime.append(f"reaches {name} ({how}): {problem[1]}; an allow entry "
                                    "excuses only missing or unreadable licence data")
+            elif hit and hit[1] == OS_PROVIDED_MARKER and not how.startswith(("run by script",
+                                                                                "helper named by")):
+                rep.runtime.append(f"reaches {name} ({how}): {problem[1]}; the {OS_PROVIDED_MARKER} "
+                                   "marker covers only a program the artefact runs, never a "
+                                   "shipped file, dependency or closure member")
             elif hit:
                 rep.allowed_seen.append(f"{name} ({how}): {problem[1]}; allowlisted as {hit[0]}, "
                                         f"recorded licence {hit[1]} ({hit[2]})")
@@ -1193,7 +1262,7 @@ def judge_deps(exceptions, rep):
                 elif problem[0] != "unjudgeable":
                     rep.runtime.append(f"optional dependency {name} via {via}: {problem[1]}; an "
                                        "allow entry excuses only missing or unreadable licence data")
-                elif hit:
+                elif hit and hit[1] != OS_PROVIDED_MARKER:
                     rep.optional.append(f"{name}: optional, installed by the user, not shipped "
                                         f"({via}); {problem[1]}; allowlisted as "
                                         f"{hit[0]}: recorded licence {hit[1]} ({hit[2]})")
@@ -1211,6 +1280,8 @@ def judge_deps(exceptions, rep):
                                     "licence data")
                 continue
             hit = exceptions.allowed_runtime(name)
+            if hit and hit[1] == OS_PROVIDED_MARKER:
+                hit = None
             if name not in exceptions.deps and hit:
                 rep.notes.append(f"dependency {name} via {via}: {problem[1]}; allowlisted as "
                                  f"{hit[0]}, recorded licence {hit[1]} ({hit[2]})")
@@ -1399,8 +1470,18 @@ def check_tree(root, exceptions, rep):
                                         f"the archive of Qt {v} ({want})")
                 else:
                     rep.notes.append(f"Qt {v}, source archive {want}")
+            # Only the "Qt library files" section names libraries; any other
+            # indented line (licence text, links, module names) covers nothing.
+            in_files = False
             for line in text.splitlines():
-                if line.startswith("  ") and not line.startswith("   "):
+                if line.startswith(QT_FILES_HEADER):
+                    in_files = True
+                    continue
+                if in_files:
+                    if not line.startswith("  ") or line.strip() == "(none)":
+                        if not line.strip():
+                            break
+                        continue
                     rep.noticed_libs.add(line.strip())
             missing = [n for n in names if f"  {n}\n" not in text]
             if missing:

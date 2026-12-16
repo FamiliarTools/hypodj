@@ -53,7 +53,7 @@ allow	songrec	GPL-3.0-or-later	never-shipped	Now-playing recognition runs the us
 allow	ssh	SSH-OpenSSH	os-provided	The NAS trash door runs the OpenSSH client as a separate program. Part of the operating system: macOS ships it, and mainstream Linux installs carry the distribution's OpenSSH client; never shipped. OpenSSH's own licence (nixpkgs records BSD-2-Clause).
 allow	xdg-open	MIT	os-provided	djc opens a link or file with the user's xdg-open (xdg-utils) as a separate program; never shipped. nixpkgs licence.
 allow	systemctl	BSD-2-Clause AND BSD-3-Clause AND CC0-1.0 AND LGPL-2.1-or-later AND LGPL-2.0-or-later AND MIT AND MIT-0 AND OFL-1.1 AND publicDomain	os-provided	djc service runs the system's systemctl (systemd) on Linux as a separate program; never shipped. systemd's licence as nixpkgs records it.
-allow	launchctl	Apache-2.0	os-provided	djc service runs macOS's own launchctl as a separate program; part of the operating system, never shipped. Apple published launchd and launchctl under the Apache License 2.0.
+allow	launchctl	OS-provided	os-provided	djc service and bin/hypodj-install-launchd run macOS's launchctl as a separate program; part of macOS, not redistributed. Current launchctl is not published source, so no licence is recorded beyond OS-provided.
 allow	sh	GPL-3.0-or-later OR (BSD-3-Clause AND GPL-2.0-or-later)	os-provided	The CLI and TUI run a command line through the system shell /bin/sh as a separate program; never shipped. Usually bash (GPL-3.0-or-later) or dash (BSD-3-Clause AND GPL-2.0-or-later), as nixpkgs records them.
 allow	xdg-terminal-exec	GPL-3.0-or-later	os-provided	dj-search-provider opens dj-gui in the user's terminal through xdg-terminal-exec when it is on PATH; never shipped. nixpkgs licence.
 allow	kgx	GPL-3.0-or-later	os-provided	The same, through GNOME Console when it is on PATH; never shipped. nixpkgs licence (gnome-console).
@@ -62,7 +62,10 @@ allow	pw-record	MIT	os-provided	Tape capture from PipeWire runs the user's pw-re
 # Programs the shipped macOS script bin/hypodj-install-launchd runs (found by
 # the check's script scan). Part of macOS, never shipped; macOS's userland
 # commands are Apple's open-source file_cmds, shell_cmds and text_cmds,
-# derived from FreeBSD under the BSD-3-Clause licence.
+# derived from FreeBSD under the BSD-3-Clause licence. plutil and launchctl
+# are Apple's own, unpublished: their recorded licence is the OS-provided
+# marker, allowed only with scope os-provided and only for a program the
+# artefact runs, never for a shipped file.
 allow	chmod	BSD-3-Clause	os-provided	Run by bin/hypodj-install-launchd; macOS's chmod (file_cmds, derived from FreeBSD), part of the operating system, never shipped.
 allow	cp	BSD-3-Clause	os-provided	Run by bin/hypodj-install-launchd; macOS's cp (file_cmds, derived from FreeBSD), part of the operating system, never shipped.
 allow	mkdir	BSD-3-Clause	os-provided	Run by bin/hypodj-install-launchd; macOS's mkdir (file_cmds, derived from FreeBSD), part of the operating system, never shipped.
@@ -71,7 +74,7 @@ allow	dirname	BSD-3-Clause	os-provided	Run by bin/hypodj-install-launchd; macOS'
 allow	id	BSD-3-Clause	os-provided	Run by bin/hypodj-install-launchd; macOS's id (shell_cmds, derived from FreeBSD), part of the operating system, never shipped.
 allow	sleep	BSD-3-Clause	os-provided	Run by bin/hypodj-install-launchd; macOS's sleep (shell_cmds, derived from FreeBSD), part of the operating system, never shipped.
 allow	sed	BSD-3-Clause	os-provided	Run by bin/hypodj-install-launchd; macOS's sed (text_cmds, derived from FreeBSD), part of the operating system, never shipped.
-allow	xmllint	MIT	os-provided	Run by bin/hypodj-install-launchd to check the generated plist is well-formed XML; part of macOS (libxml2, MIT), never shipped.
+allow	plutil	OS-provided	os-provided	Run by bin/hypodj-install-launchd to check the generated plist; part of macOS, not redistributed. Apple does not publish its source, so no licence is recorded beyond OS-provided.
 #
 # pending-runtime<TAB>id<TAB>globs<TAB>text
 #   NOT an approval: a program the user installs whose licence this rule

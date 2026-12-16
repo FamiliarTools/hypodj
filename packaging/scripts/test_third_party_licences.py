@@ -686,8 +686,13 @@ class Check(Fixture):
                           ("fdk-aac-in-nix-closure", ("fdk-aac-*",))])
         self.assertIsNotNone(exc.never_shipped("claude"))
         for g, lic, scope, _ in exc.allow:
-            self.assertIsNone(tpl.allow_entry_refusal(g, lic, "x"), g)
             self.assertIn(scope, tpl.ALLOW_SCOPES)
+            if lic == tpl.OS_PROVIDED_MARKER:
+                self.assertEqual(scope, "os-provided", g)
+                continue
+            self.assertIsNone(tpl.allow_entry_refusal(g, lic, "x"), g)
+        self.assertEqual(sorted(g for g, lic, _, _ in exc.allow if lic == tpl.OS_PROVIDED_MARKER),
+                         ["launchctl", "plutil"])
         self.assertEqual([p[0] for p in exc.pending], ["macos-gpl-dylibs"])
         # Shipped non-GPL libraries outside the crate rule: one exact name each.
         shipped = [(g, lic) for g, lic, scope, _ in exc.allow if scope == "may-ship" and ".dylib" in g]
@@ -867,6 +872,33 @@ class ReviewFindings(Fixture):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("OPEN DECISION [fdk-aac-in-nix-closure]", r.stdout)
 
+    def test_pending_runtime_takes_only_the_known_ids_and_names(self):
+        # Review of a2b2874: any pending-runtime line let an unlicensed name pass.
+        closure = self.closure(("foobar-agpl-tool-1.0", None))
+        self.assertFails("reaches foobar-agpl-tool-1.0 (runtime closure): no licence data", "--closure", closure)
+        for line, why in (
+                ("pending-runtime\tplanted-id\tfoobar-agpl-tool-*\tanything at all\n",
+                 "'planted-id' is not a known open decision"),
+                ("pending-runtime\tclaude-proprietary-backend\tclaude foobar-agpl-tool-*\topen\n",
+                 "claude-proprietary-backend covers only claude, claude-code, not foobar-agpl-tool-*"),
+                ("pending-runtime\tfdk-aac-in-nix-closure\tfoobar-agpl-tool-*\topen\n",
+                 "fdk-aac-in-nix-closure covers only fdk-aac-*, not foobar-agpl-tool-*")):
+            with self.subTest(line=line):
+                r = self.check("--closure", closure, "--exceptions", self.exc(line))
+                self.assertNotEqual(r.returncode, 0, r.stdout)
+                self.assertIn(why, r.stderr)
+                self.assertNotIn("OPEN DECISION", r.stdout)
+        # The two real entries still load and still print their open decisions.
+        exc = tpl.read_exceptions(self.REPO_EXC)
+        self.assertEqual(sorted((p, tuple(g)) for p, g, _ in exc.pending_runtime_entries),
+                         [("claude-proprietary-backend", ("claude", "claude-code")),
+                          ("fdk-aac-in-nix-closure", ("fdk-aac-*",))])
+        self.plant_exe("bin/djc", "\x7fELF..claude..")
+        r = self.check("--closure", self.closure(("fdk-aac-2.0.3", "FDK-AAC")), "--exceptions", self.REPO_EXC)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("OPEN DECISION [claude-proprietary-backend]", r.stdout)
+        self.assertIn("OPEN DECISION [fdk-aac-in-nix-closure]", r.stdout)
+
     def test_content_detection_runs_on_notice_files_too(self):
         import json
         import struct
@@ -901,7 +933,7 @@ class ReviewFindings(Fixture):
         with open(src) as f:
             text = f.read()
         self.assertEqual(tpl.script_commands(text),
-                         ["chmod", "cp", "dirname", "id", "launchctl", "mkdir", "rm", "sed", "sleep", "xmllint"])
+                         ["chmod", "cp", "dirname", "id", "launchctl", "mkdir", "plutil", "rm", "sed", "sleep"])
         self.plant_exe("bin/hypodj-install-launchd", text)
         r = self.check("--exceptions", self.REPO_EXC)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -911,6 +943,49 @@ class ReviewFindings(Fixture):
             without = "".join(l for l in f if not l.startswith("allow\tsed\t"))
         self.assertFails("reaches sed (run by script bin/hypodj-install-launchd): no licence data",
                          "--exceptions", self.exc(without))
+
+    def test_os_provided_marker_covers_only_programs_the_artefact_runs(self):
+        # Lead decision on a2b2874: plutil stays; OS tools Apple does not publish
+        # are recorded with the OS-provided marker.
+        self.plant_exe("bin/hypodj-install-launchd", "#!/bin/sh\nplutil -lint \"$1\" >/dev/null\n")
+        r = self.check("--exceptions", self.REPO_EXC)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("allowlisted runtime name: plutil (run by script bin/hypodj-install-launchd): "
+                      "no licence data; allowlisted as plutil, recorded licence OS-provided "
+                      "(os-provided, never-shipped;", r.stdout)
+        exc = self.exc("allow\tplutil\tOS-provided\tos-provided\tpart of macOS\n"
+                       "allow\tmystery-*\tOS-provided\tos-provided\tnot really\n")
+        r = self.check("--exceptions", exc)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # The marker never excuses a shipped file: a shipped plutil fails (never-shipped),
+        # and so does a shipped executable or a closure member the marker would match.
+        self.plant_exe("bin/plutil", "\x7fELF")
+        self.assertFails("ships bin/plutil, which allow entry plutil marks never-shipped", "--exceptions", exc)
+        os.remove(os.path.join(self.stage, "bin/plutil"))
+        self.assertFails("the OS-provided marker covers only a program the artefact runs",
+                         "--closure", self.closure(("mystery-1.0", None)), "--exceptions", exc)
+        self.assertFails("runtime dependency mystery-x via depend", "--deps",
+                         self.deps(("mystery-x", "", "depend")), "--exceptions", exc)
+        # Only with scope os-provided.
+        for scope in ("may-ship", "never-shipped"):
+            with self.subTest(scope=scope):
+                r = self.check("--exceptions", self.exc(f"allow\tplutil\tOS-provided\t{scope}\tx\n"))
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("the OS-provided marker is only for scope os-provided", r.stderr)
+        # An os-provided entry cannot excuse a shipped never-shipped helper.
+        self.plant_exe("libexec/sed", "\x7fELF")
+        self.assertFails("ships libexec/sed, which allow entry sed marks never-shipped", "--exceptions", self.REPO_EXC)
+
+    def test_standard_texts_for_a_crate_without_a_licence_file(self):
+        d = os.path.join(self.tmp, "licences")
+        os.makedirs(d)
+        with open(os.path.join(d, "MIT.txt"), "w") as f:
+            f.write("MIT License\n\nCopyright (c) <year> <copyright holders>\n")
+        got = tpl.standard_texts("MIT OR Zlib", directory=d)
+        self.assertEqual([i for i, _ in got], ["MIT"])
+        self.assertEqual(tpl.standard_texts("Zlib", directory=d), [])
+        # The repo carries the texts trait-variant needs.
+        self.assertEqual([i for i, _ in tpl.standard_texts("MIT OR Apache-2.0")], ["MIT", "Apache-2.0"])
 
     def test_elf_and_macho_without_exec_bit_are_judged(self):
         self.write_bin("libexec/mystery", "\x7fELF\x02\x01\x01")
@@ -1039,9 +1114,10 @@ class ReviewFindings(Fixture):
                 with self.subTest(line=line, g=g):
                     r = self.check("--exceptions", self.exc(line.replace("{g}", g)))
                     self.assertNotEqual(r.returncode, 0, r.stdout)
-                    # A bare * is caught first as covering a forbidden component.
-                    self.assertTrue("version part" in r.stderr or "forbidden component" in r.stderr,
-                                    r.stderr)
+                    # A bare * is caught first as covering a forbidden component; an
+                    # unknown pending-runtime id is refused before its globs are read.
+                    self.assertTrue(any(m in r.stderr for m in ("version part", "forbidden component",
+                                                                "not a known open decision")), r.stderr)
                     self.assertNotIn("passed", r.stdout)
         for g in ("coreutils-*", "alsa-topology-conf-*", "lua-5.2.*", "xgcc-*-libgcc",
                   "libfreetype.*.dylib", "libglib-2.0.*.dylib", "libfoo.so.*", "libfreetype.6.dylib"):
@@ -1286,12 +1362,19 @@ class QtNotice(Fixture):
             plistlib.dump({"CFBundleShortVersionString": "6.10.1"}, f)
         self.write_bin("HypoDJ.app/Contents/PlugIns/platforms/libqcocoa.dylib", "\xcf\xfa\xed\xfe")
         self.write("HypoDJ.app/Contents/Resources/qml/QtQuick/Controls/qmldir", "module QtQuick.Controls\n")
+        # A fake Homebrew Qt keg holding exactly these frameworks and plugin.
+        self.keg = os.path.join(self.tmp, "qtbase-keg")
+        for fw in ("QtCore", "QtQml", "QtQuick"):
+            os.makedirs(os.path.join(self.keg, f"lib/{fw}.framework/Versions/A"))
+            open(os.path.join(self.keg, f"lib/{fw}.framework/Versions/A/{fw}"), "w").close()
+        os.makedirs(os.path.join(self.keg, "share/qt/plugins/platforms"))
+        open(os.path.join(self.keg, "share/qt/plugins/platforms/libqcocoa.dylib"), "w").close()
 
     def test_qt_without_notice_fails(self):
         self.assertFails("Qt frameworks ship (QtCore, QtQml, QtQuick) but no QT-NOTICE.txt does")
 
     def test_generated_notice_passes_and_says_what_it_must(self):
-        r = subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app], capture_output=True, text=True)
+        r = subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app, "--qt-prefix", self.keg], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         with open(os.path.join(self.app, "Contents/Resources/QT-NOTICE.txt")) as f:
             text = f.read()
@@ -1312,7 +1395,7 @@ class QtNotice(Fixture):
                       "single/qt-everywhere-src-6.10.1.tar.xz", r.stdout)
 
     def generated(self):
-        subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app], check=True, capture_output=True)
+        subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app, "--qt-prefix", self.keg], check=True, capture_output=True)
         p = os.path.join(self.app, "Contents/Resources/QT-NOTICE.txt")
         with open(p) as f:
             return p, f.read()
@@ -1343,13 +1426,13 @@ class QtNotice(Fixture):
         p = os.path.join(self.app, "Contents/Frameworks/QtCore.framework/Resources/Info.plist")
         with open(p, "wb") as f:
             plistlib.dump({"CFBundleShortVersionString": "6.10"}, f)
-        r = subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app], capture_output=True, text=True)
+        r = subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app, "--qt-prefix", self.keg], capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("no exact Qt version", r.stderr)
         # The build's qmake fills in the patch level when it agrees with the bundle.
-        r = subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app, "6.10.1"], capture_output=True, text=True)
+        r = subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app, "--qt-prefix", self.keg, "6.10.1"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
-        r = subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app, "6.9.2"], capture_output=True, text=True)
+        r = subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app, "--qt-prefix", self.keg, "6.9.2"], capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0)
 
     def test_archive_url_patterns_agree(self):
@@ -1359,7 +1442,7 @@ class QtNotice(Fixture):
         self.assertEqual(qtn.ARCHIVE_URL, tpl.QT_ARCHIVE_URL)
 
     def test_notice_lists_qt_library_files_and_an_unlisted_one_fails(self):
-        subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app], check=True, capture_output=True)
+        subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app, "--qt-prefix", self.keg], check=True, capture_output=True)
         with open(os.path.join(self.app, "Contents/Resources/QT-NOTICE.txt")) as f:
             text = f.read()
         self.assertIn("Qt library files in this bundle (paths under Contents/):", text)
@@ -1376,7 +1459,7 @@ class QtNotice(Fixture):
     def test_notice_names_its_source_factually(self):
         # Lead 2026-12-16: no "unmodified" claim; the exact version, Homebrew's
         # formulae (where its patches are visible) and the upstream archive.
-        r = subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app, "--homebrew"],
+        r = subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app, "--qt-prefix", self.keg, "--homebrew"],
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         with open(os.path.join(self.app, "Contents/Resources/QT-NOTICE.txt")) as f:
@@ -1397,14 +1480,57 @@ class QtNotice(Fixture):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("note: Qt 6.10.1, source archive https://download.qt.io/archive/qt/6.10/6.10.1/", r.stdout)
         # Without --homebrew the notice claims no supplier.
-        subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app], check=True, capture_output=True)
+        subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app, "--qt-prefix", self.keg], check=True, capture_output=True)
         with open(os.path.join(self.app, "Contents/Resources/QT-NOTICE.txt")) as f:
             text = f.read()
         self.assertNotIn("Homebrew", text)
         self.assertIn("did not\nrecord which package supplied Qt", text)
 
-    def test_notice_missing_a_framework_fails(self):
+    def test_a_non_qt_plugin_is_not_covered_by_the_qt_notice(self):
+        # Review of a2b2874: any dylib under PlugIns counted as Qt.
+        macho = "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00"
+        self.write_bin("HypoDJ.app/Contents/PlugIns/extra/libgplthing.dylib", macho)
+        out = os.path.join(self.tmp, "non-qt.txt")
+        r = subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app, "--qt-prefix", self.keg,
+                            "--non-qt-out", out], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(out) as f:
+            self.assertEqual(f.read(), "PlugIns/extra/libgplthing.dylib\n")
+        with open(os.path.join(self.app, "Contents/Resources/QT-NOTICE.txt")) as f:
+            text = f.read()
+        self.assertNotIn("libgplthing", text)
+        self.assertIn("  PlugIns/platforms/libqcocoa.dylib\n", text)
+        self.assertFails("shared library HypoDJ.app/Contents/PlugIns/extra/libgplthing.dylib ships without a row")
+        # With its own judged row it is judged like any bundled library.
+        self.write("HypoDJ.app/Contents/Resources/THIRD-PARTY-NOTICES.txt",
+                   "libgplthing.dylib  gplthing 1  GPL-3.0-only\n")
+        self.assertFails("GPL bundled library with no pending exception naming it: libgplthing.dylib")
+        self.write("HypoDJ.app/Contents/Resources/THIRD-PARTY-NOTICES.txt",
+                   "libgplthing.dylib  gplthing 1  MIT\n")
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_only_the_qt_library_files_section_covers_libraries(self):
+        subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app, "--qt-prefix", self.keg],
+                       check=True, capture_output=True)
+        p = os.path.join(self.app, "Contents/Resources/QT-NOTICE.txt")
+        with open(p) as f:
+            text = f.read()
+        macho = "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00"
+        self.write_bin("HypoDJ.app/Contents/PlugIns/extra/libsneaky.dylib", macho)
+        # An indented line elsewhere (here above the section, like the formula
+        # links and the licence text) names the library: it covers nothing.
+        with open(p, "w") as f:
+            f.write(text.replace("Qt frameworks in this bundle:",
+                                 "  PlugIns/extra/libsneaky.dylib\n  libsneaky.dylib\n\nQt frameworks in this bundle:"))
+        self.assertFails("shared library HypoDJ.app/Contents/PlugIns/extra/libsneaky.dylib ships without a row")
+        # Without a keg, a plugin is not identifiable as Qt and is not listed.
         subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app], check=True, capture_output=True)
+        with open(p) as f:
+            self.assertNotIn("PlugIns/platforms/libqcocoa.dylib", f.read())
+
+    def test_notice_missing_a_framework_fails(self):
+        subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app, "--qt-prefix", self.keg], check=True, capture_output=True)
         self.write_bin("HypoDJ.app/Contents/Frameworks/QtNetwork.framework/Versions/A/QtNetwork", "\xcf\xfa\xed\xfe")
         self.assertFails("does not list QtNetwork")
 
@@ -1492,6 +1618,7 @@ class Generate(unittest.TestCase):
         crate("app", '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n'
               'license = "FSL-1.1-MIT"\n[workspace]\n[dependencies]\n'
               'goodlib = { path = "../goodlib" }\nplanted = { path = "../planted" }\n'
+              'nofile = { path = "../nofile" }\n'
               '[build-dependencies]\nbuildonly = { path = "../buildonly" }\n',
               {"src/main.rs": "fn main() {}\n"})
         crate("goodlib", '[package]\nname = "goodlib"\nversion = "1.2.3"\nedition = "2021"\n'
@@ -1500,6 +1627,8 @@ class Generate(unittest.TestCase):
               'license = "AGPL-3.0-only"\n', {"src/lib.rs": ""})
         crate("buildonly", '[package]\nname = "buildonly"\nversion = "0.0.1"\nedition = "2021"\n'
               'license = "GPL-3.0-only"\n', {"src/lib.rs": ""})
+        crate("nofile", '[package]\nname = "nofile"\nversion = "0.3.0"\nedition = "2021"\n'
+              'license = "MIT"\n', {"src/lib.rs": ""})
         env = dict(os.environ, CARGO_NET_OFFLINE="true",
                    CARGO_TARGET_DIR=os.path.join(self.tmp, "target"))
         subprocess.run(["cargo", "generate-lockfile", "--offline", "--manifest-path",
@@ -1530,6 +1659,15 @@ class Generate(unittest.TestCase):
         self.assertNotIn("buildonly", text)
         self.assertNotIn("Crate: app ", text)
         self.assertNotIn(self.tmp, text)
+        # A crate with no licence file gets its standard text, said honestly.
+        self.assertIn("Crate: nofile 0.3.0", text)
+        self.assertIn("Licence file: none in the published crate.", text)
+        self.assertIn("the copyright line in the standard text is the SPDX placeholder", text)
+        self.assertIn("Licence standard MIT text: text", text)
+        self.assertNotIn("reproduced under that name in another crate", text)
+        # One with no standard text available fails generation.
+        self.assertIn("planted 0.0.1: publishes no licence file, and packaging/licences/ has no "
+                      "standard text for AGPL-3.0-only", ra.stderr)
         # And the paid-bundle check catches the same crate in what ships.
         stage = os.path.join(self.tmp, "stage")
         os.makedirs(stage)

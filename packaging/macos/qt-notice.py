@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Write the Qt licence notice into a macdeployqt'd app bundle.
 
-    qt-notice.py <App.app> [<qt-version>] [--homebrew]
+    qt-notice.py <App.app> [<qt-version>] [--homebrew] [--qt-prefix <keg> ...]
+        [--non-qt-out <file>]
 
 Lists the Qt frameworks, plugins and QML modules macdeployqt copied into the
 bundle, states the terms they are used under (LGPL-3.0, linked dynamically,
@@ -42,11 +43,29 @@ def archive_url(version):
 LGPL = os.path.join(HERE, "..", "licences", "LGPL-3.0-only.txt")
 
 
-def qt_library_files(contents):
-    """Every Qt shared library file in the bundle, relative to Contents/: the
-    binary of each Qt*.framework, and the .dylib files under PlugIns and
-    Resources/qml (plugins and QML module plugins)."""
-    out = []
+def keg_index(prefixes):
+    """Relative paths and base names of every file in the Qt kegs."""
+    tails, names = set(), set()
+    for root in prefixes:
+        for dirpath, _, files in os.walk(root):
+            for n in files:
+                rel = os.path.relpath(os.path.join(dirpath, n), root).replace(os.sep, "/")
+                tails.add(rel)
+                names.add(n)
+    return tails, names
+
+
+def qt_library_files(contents, prefixes):
+    """The Qt shared library files in the bundle, relative to Contents/, and
+    the other libraries under PlugIns and Resources/qml. A Qt*.framework
+    binary is Qt by name (and, with kegs given, only if a framework of that
+    name is in one); a plugin or QML library is Qt only if the Qt kegs
+    (--qt-prefix, Homebrew's qtbase and qtdeclarative) hold a file with the
+    same path tail or the same name. Anything else is not Qt: it is
+    returned in the second list, for the bundle's dylib notice, where it is
+    judged like any other bundled library."""
+    tails, names = keg_index(prefixes)
+    qt, other = [], []
     for dirpath, _, files in os.walk(contents):
         rel_dir = os.path.relpath(dirpath, contents).replace(os.sep, "/")
         for n in files:
@@ -55,12 +74,19 @@ def qt_library_files(contents):
                 continue
             rel = f"{rel_dir}/{n}" if rel_dir != "." else n
             parts = rel.split("/")
-            in_qt_fw = any(x == n + ".framework" and x.startswith("Qt") for x in parts)
-            plugin = (rel.startswith("PlugIns/") or rel.startswith("Resources/qml/")) \
-                and n.endswith(".dylib")
-            if in_qt_fw or plugin:
-                out.append(rel)
-    return sorted(out)
+            if any(x == n + ".framework" and x.startswith("Qt") for x in parts):
+                if not prefixes or any(t.startswith(f"lib/{n}.framework/") for t in tails):
+                    qt.append(rel)
+                else:
+                    other.append(rel)
+                continue
+            if (rel.startswith("PlugIns/") or rel.startswith("Resources/qml/")) and n.endswith(".dylib"):
+                inner = rel.split("/", 2)[2] if rel.startswith("Resources/qml/") else rel.split("/", 1)[1]
+                if any(t.endswith("/" + inner) for t in tails) or n in names:
+                    qt.append(rel)
+                else:
+                    other.append(rel)
+    return sorted(qt), sorted(other)
 
 
 def qt_version(frameworks):
@@ -78,10 +104,20 @@ def qt_version(frameworks):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if a != "--homebrew"]
-    homebrew = "--homebrew" in sys.argv[1:]
+    argv, args, prefixes, non_qt_out, homebrew = sys.argv[1:], [], [], None, False
+    while argv:
+        a = argv.pop(0)
+        if a == "--homebrew":
+            homebrew = True
+        elif a == "--qt-prefix" and argv:
+            prefixes.append(argv.pop(0))
+        elif a == "--non-qt-out" and argv:
+            non_qt_out = argv.pop(0)
+        else:
+            args.append(a)
     if len(args) not in (1, 2):
-        sys.exit("usage: qt-notice.py <App.app> [<qt-version>] [--homebrew]")
+        sys.exit("usage: qt-notice.py <App.app> [<qt-version>] [--homebrew] "
+                 "[--qt-prefix <keg> ...] [--non-qt-out <file>]")
     app = args[0]
     contents = os.path.join(app, "Contents")
     frameworks_dir = os.path.join(contents, "Frameworks")
@@ -99,12 +135,9 @@ def main():
                                                          if bundled else "")
     else:
         sys.exit(f"no exact Qt version: bundle says {bundled!r}, qmake says {built!r}")
-    plugins = []
-    pdir = os.path.join(contents, "PlugIns")
-    for dirpath, _, files in os.walk(pdir):
-        for n in files:
-            if n.endswith(".dylib"):
-                plugins.append(os.path.relpath(os.path.join(dirpath, n), pdir))
+    qt_files, non_qt = qt_library_files(contents, prefixes)
+    # Only plugins identified as Qt (qt_library_files) are listed as Qt plugins.
+    plugins = [f[len("PlugIns/"):] for f in qt_files if f.startswith("PlugIns/")]
     qml = []
     for base in (os.path.join(contents, "Resources", "qml"), os.path.join(contents, "PlugIns", "quick")):
         for dirpath, _, files in os.walk(base):
@@ -162,7 +195,10 @@ def main():
     out += ["", "QML modules in this bundle:"]
     out += [f"  {n}" for n in sorted(set(qml))] or ["  (none)"]
     out += ["", "Qt library files in this bundle (paths under Contents/):"]
-    out += [f"  {n}" for n in qt_library_files(contents)] or ["  (none)"]
+    out += [f"  {n}" for n in qt_files] or ["  (none)"]
+    if non_qt_out:
+        with open(non_qt_out, "w", encoding="utf-8") as f:
+            f.write("".join(n + "\n" for n in non_qt))
     out += ["", "=" * 72, "", lgpl, ""]
     path = os.path.join(contents, "Resources", "QT-NOTICE.txt")
     os.makedirs(os.path.dirname(path), exist_ok=True)

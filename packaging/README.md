@@ -108,7 +108,13 @@ run time, and fails on any of these:
   `x.y`, the build's `qmake` value is used when it agrees with it.
   `macos/qt-notice.py` writes the notice after `macdeployqt` and before
   signing. The notice:
-  - lists the frameworks, plugins, QML modules and library files;
+  - lists the frameworks, plugins, QML modules and library files. A plugin
+    or QML library counts as Qt only when one of Homebrew's Qt kegs
+    (`--qt-prefix`, every installed `qt*` formula) holds a file with the same
+    path or name. Any other library under `PlugIns` or `Resources/qml` goes
+    into the app's dylib notice and is judged like any bundled library. The
+    check reads covered libraries only from the notice's "Qt library files"
+    section, never from other indented lines;
   - states that Qt is used under the LGPL-3.0 (Qt is also offered under the
     GPL and commercially), dynamically linked and replaceable inside the
     bundle;
@@ -192,7 +198,7 @@ licence. Anything else fails a paid artefact. Reached names are:
   command, after assignments, keywords, builtins and the script's own
   functions; heredocs, comments and quoted text are skipped. For example,
   `bin/hypodj-install-launchd` runs `chmod`, `cp`, `dirname`, `id`,
-  `launchctl`, `mkdir`, `rm`, `sed`, `sleep` and `xmllint`, each an
+  `launchctl`, `mkdir`, `plutil`, `rm`, `sed` and `sleep`, each an
   `os-provided` entry;
 - every `PATH` and `LD_LIBRARY_PATH` entry of a wrapper script;
 - the program a systemd or D-Bus service, a desktop entry or a launchd plist
@@ -303,10 +309,17 @@ read. It has five kinds of entry:
     (GPL-3.0-or-later), which the user installs;
   - `os-provided` (part of the operating system, so never shipped either):
     `ssh` (SSH-OpenSSH: macOS ships it, and mainstream Linux installs carry
-    the distribution's OpenSSH client), `xdg-open` (MIT), `systemctl` (systemd's licence), `launchctl`
-    (Apache-2.0, as Apple published launchd), `sh` (bash or dash),
+    the distribution's OpenSSH client), `xdg-open` (MIT), `systemctl` (systemd's licence), `sh` (bash or dash),
     `xdg-terminal-exec`, `kgx` and `gnome-terminal` (GPL-3.0-or-later), and
-    `pw-record` (MIT);
+    `pw-record` (MIT), and the BSD-3-Clause macOS userland the install
+    script runs (`chmod`, `cp`, `dirname`, `id`, `mkdir`, `rm`, `sed`,
+    `sleep`);
+  - `os-provided` with the recorded licence `OS-provided`: `launchctl` and
+    `plutil`, Apple's own tools, part of macOS and not redistributed, whose
+    source Apple does not publish. The `OS-provided` marker is allowed only
+    with scope `os-provided`. It only ever covers a program the artefact
+    runs (a helper its binaries name, or a program a shipped script runs),
+    never a shipped file, a dependency or a closure member;
   - `may-ship`: 14 Nix closure members, with nixpkgs' recorded licence or,
     where that is empty or not SPDX, the licence the project publishes.
 
@@ -323,7 +336,11 @@ Anything else fails, and a row is judged by the dylib rule.
 
 - `pending-runtime`: `pending-runtime<TAB>id<TAB>globs<TAB>text`, an open
   decision about a program the user installs whose licence the rule cannot
-  pass. It is not an approval. Every run prints an `OPEN DECISION [id]`
+  pass. It is not an approval. Only the ids and names listed in
+  `KNOWN_PENDING_RUNTIME` in the check are accepted: `claude-proprietary-backend`
+  for `claude` and `claude-code`, and `fdk-aac-in-nix-closure` for
+  `fdk-aac-*`. Any other id or name is refused when the file is read, so a
+  new open decision is a reviewed code change, never a line in this file. Every run prints an `OPEN DECISION [id]`
   block, and the program is never-shipped. Today: `claude-proprietary-backend`
   for `claude` and `claude-code`, the optional planning backend, which is
   proprietary under Anthropic's terms, with the text "pending Guilherme's

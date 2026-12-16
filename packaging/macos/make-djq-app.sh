@@ -53,15 +53,31 @@ done < <(find "$app" -type f)
 qtver=""
 command -v "${QMAKE:-qmake}" >/dev/null && qtver=$("${QMAKE:-qmake}" -query QT_VERSION 2>/dev/null || true)
 qtfrom=()
-command -v brew >/dev/null && brew list --versions qtbase >/dev/null 2>&1 && qtfrom=(--homebrew)
-python3 "$root/packaging/macos/qt-notice.py" "$app" "$qtver" ${qtfrom[@]+"${qtfrom[@]}"} >&2
+if command -v brew >/dev/null && brew list --versions qtbase >/dev/null 2>&1; then
+  qtfrom=(--homebrew)
+  # A plugin or QML library counts as Qt only if one of Homebrew's Qt kegs
+  # (every installed qt* formula: qtbase, qtdeclarative, qtsvg, ...) holds it.
+  for keg in $(brew list --formula | grep -E '^qt'); do
+    p=$(brew --prefix "$keg" 2>/dev/null) && [ -d "$p" ] && qtfrom+=(--qt-prefix "$(cd "$p" && pwd -P)")
+  done
+fi
+non_qt=$(mktemp)
+python3 "$root/packaging/macos/qt-notice.py" "$app" "$qtver" ${qtfrom[@]+"${qtfrom[@]}"} \
+  --non-qt-out "$non_qt" >&2
 # The non-Qt dylibs macdeployqt copied (ICU, PCRE2, GLib and the like), traced
 # to the Homebrew packages that shipped them, the same way as the tarball's
 # lib/: the paid-bundle check fails on any shipped library no notice names.
-if ls "$app/Contents/Frameworks/"*.dylib >/dev/null 2>&1; then
+# The non-Qt libraries under PlugIns and Resources/qml go into the same notice.
+if ls "$app/Contents/Frameworks/"*.dylib >/dev/null 2>&1 || [ -s "$non_qt" ]; then
   command -v brew >/dev/null || { echo "non-Qt dylibs in the bundle but no Homebrew to trace them" >&2; exit 1; }
   notice_stage=$(mktemp -d)
-  ln -s "$(cd "$app/Contents/Frameworks" && pwd)" "$notice_stage/lib"
+  mkdir "$notice_stage/lib"
+  for f in "$app/Contents/Frameworks/"*.dylib; do
+    [ -e "$f" ] && ln -s "$(cd "$(dirname "$f")" && pwd)/$(basename "$f")" "$notice_stage/lib/"
+  done
+  while IFS= read -r rel; do
+    ln -s "$(cd "$app/Contents" && pwd)/$rel" "$notice_stage/lib/$(basename "$rel")"
+  done < "$non_qt"
   python3 "$root/packaging/scripts/macos-third-party-notices.py" "$notice_stage" "$(brew --prefix)" >&2
   python3 - "$notice_stage/THIRD-PARTY-NOTICES.txt" "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt" <<'PY'
 import sys
@@ -72,6 +88,7 @@ open(dst, "w").write(text)
 PY
   rm -rf "$notice_stage"
 fi
+rm -f "$non_qt"
 python3 "$root/packaging/scripts/third-party-licences.py" generate \
   --manifest-path "$root/Cargo.toml" \
   --exceptions "$root/packaging/licence-exceptions.txt" \
