@@ -235,11 +235,10 @@ pub struct BackendRust {
     fb_ctx: Option<Context>,
     fb_journal: Vec<String>,
     fb_layout: String,
-    /// First-run setup: where the config goes, the echoed plan, and the password
-    /// it was tested with (held only between Test and Write).
+    /// First-run setup: where the config goes, and the echoed plan (which holds
+    /// the password it was tested with, only between Test and Write).
     setup_cfg: Option<std::path::PathBuf>,
     setup_plan: Option<hypodj_setup::Plan>,
-    setup_pw: Option<hypodj_setup::Password>,
 }
 
 /// The announcement row as QML reads it.
@@ -254,13 +253,9 @@ pub fn announcements_json(strip: &hypodj_app::announce::Strip, now: std::time::I
 }
 
 /// The setup pane's JSON from a spoken reply.
-/// The plan and password for one apply, taking the plan so it cannot run twice.
-fn take_for_write(
-    plan: &mut Option<hypodj_setup::Plan>,
-    pw: &Option<hypodj_setup::Password>,
-) -> Option<(hypodj_setup::Plan, hypodj_setup::Password)> {
-    let pw = pw.clone()?;
-    Some((plan.take()?, pw))
+/// The plan for one apply, taken so it cannot run twice.
+fn take_for_write(plan: &mut Option<hypodj_setup::Plan>) -> Option<hypodj_setup::Plan> {
+    plan.take()
 }
 
 fn setup_json(cfg: &std::path::Path, s: &hypodj_style::Spoken, armable: bool, busy: bool, done: bool) -> Value {
@@ -445,24 +440,20 @@ impl qobject::Backend {
 
     fn setup_test(mut self: Pin<&mut Self>, url: &QString, user: &QString, password: &QString, store: i32) {
         let Some(cfg) = self.setup_cfg.clone() else { return };
-        let pw = hypodj_setup::Password::new(password.to_string());
         let env = Env { get: &|k| std::env::var(k).ok() };
         let (host, port) = config::resolve(None, None, &env);
         let req = hypodj_setup::SetupRequest {
             url: url.to_string(),
             username: user.to_string(),
-            password: pw.clone(),
+            password: hypodj_setup::Password::new(password.to_string()),
             store: [hypodj_setup::StoreChoice::Auto, hypodj_setup::StoreChoice::Keyring, hypodj_setup::StoreChoice::File]
                 [store.clamp(0, 2) as usize],
             config_path: cfg.clone(),
             mpd_bind: hypodj_setup::mpd_bind_for_front(&host, port),
             replace: false,
+            offline: false,
         };
-        {
-            let mut me = self.as_mut().rust_mut();
-            me.setup_plan = None;
-            me.setup_pw = Some(pw);
-        }
+        self.as_mut().rust_mut().setup_plan = None;
         let testing = hypodj_style::Spoken::new(hypodj_style::State::Note, vec!["Testing the connection to the server...".into()]);
         self.as_mut().set_setup(q(&setup_json(&cfg, &testing, false, true, false).to_string()));
         let qt = self.qt_thread();
@@ -483,15 +474,14 @@ impl qobject::Backend {
         let Some(cfg) = self.setup_cfg.clone() else { return };
         // The plan is taken, not copied: a second Write (a double click) finds none
         // and does nothing, so one yes is one apply and one daemon wait.
-        let pw = self.setup_pw.clone();
-        let Some((plan, pw)) = take_for_write(&mut self.as_mut().rust_mut().setup_plan, &pw) else { return };
+        let Some(plan) = take_for_write(&mut self.as_mut().rust_mut().setup_plan) else { return };
         let writing = hypodj_style::Spoken::new(hypodj_style::State::Note, vec!["Storing the password and writing the config...".into()]);
         self.as_mut().set_setup(q(&setup_json(&cfg, &writing, false, true, false).to_string()));
         let env = Env { get: &|k| std::env::var(k).ok() };
         let (host, port) = config::resolve(None, None, &env);
         let qt = self.qt_thread();
         std::thread::spawn(move || {
-            let res = hypodj_setup::plan::apply(&plan, &pw, &hypodj_setup::OsKeyring);
+            let res = hypodj_setup::plan::apply(&plan, &hypodj_setup::OsKeyring);
             let ok = res.is_ok();
             let cfg2 = cfg.clone();
             let (h2, p2) = (host.clone(), port);
@@ -502,12 +492,9 @@ impl qobject::Backend {
                         s.lines.push(format!("Waiting for hypodj on {h2}:{p2}; HypoDJ opens when it answers."));
                         s
                     }
-                    Err(e) => e.spoken(),
+                    Err(e) => hypodj_setup::plan::apply_failed_spoken(e),
                 };
                 b.as_mut().set_setup(q(&setup_json(&cfg2, &s, false, false, ok).to_string()));
-                if ok {
-                    b.as_mut().rust_mut().setup_pw = None;
-                }
             });
             if !ok {
                 return;
@@ -870,12 +857,12 @@ mod tests {
             config_path: std::env::temp_dir().join(format!("djq-twice-{}/config.toml", std::process::id())),
             mpd_bind: None,
             replace: false,
+            offline: false,
         };
         let mut plan = Some(hypodj_setup::plan::prepare(&req, &hypodj_setup::secret::MemKeyring::default()).unwrap());
-        let pw = Some(req.password.clone());
-        assert!(take_for_write(&mut plan, &pw).is_some());
-        assert!(take_for_write(&mut plan, &pw).is_none(), "the double click does nothing");
-        assert!(take_for_write(&mut None, &pw).is_none());
+        assert!(take_for_write(&mut plan).is_some());
+        assert!(take_for_write(&mut plan).is_none(), "the double click does nothing");
+        assert!(take_for_write(&mut None).is_none());
     }
 
     fn p(items: &[(&str, &str)]) -> Vec<(String, String)> {

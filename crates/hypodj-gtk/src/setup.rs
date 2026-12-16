@@ -28,11 +28,9 @@ struct Setup {
     said: gtk::Label,
     test: gtk::Button,
     write: gtk::Button,
+    // The echoed plan. It carries the password Test used, and apply stores that
+    // one, never whatever the field holds now.
     plan: RefCell<Option<Plan>>,
-    // The password Test used, kept with the plan: Write must apply that password,
-    // not whatever the field holds now (an edit while Test is running would
-    // otherwise arm a password that was never tested).
-    tested_password: RefCell<Option<Password>>,
     // Bumped on every field change. A Test result is dropped when this has
     // moved on since the test was started, so a stale plan cannot come back.
     edit_gen: Cell<u64>,
@@ -60,11 +58,6 @@ fn keep_test_result(started_gen: u64, current_gen: u64) -> bool {
     started_gen == current_gen
 }
 
-/// Write uses the password that was tested, never the field as it is now.
-fn password_to_apply(tested: &Option<Password>) -> Option<&Password> {
-    tested.as_ref()
-}
-
 impl Setup {
     fn request(&self) -> SetupRequest {
         SetupRequest {
@@ -75,6 +68,7 @@ impl Setup {
             config_path: self.cfg.clone(),
             mpd_bind: hypodj_setup::mpd_bind_for_front(&self.host, self.port),
             replace: false,
+            offline: false,
         }
     }
 
@@ -91,7 +85,6 @@ impl Setup {
     fn test(self: &Rc<Self>) {
         let req = self.request();
         let started = self.edit_gen.get();
-        let tested = req.password.clone();
         let kr = self.keyring.clone();
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
@@ -116,23 +109,18 @@ impl Setup {
                     paint(&me.said, &p.spoken());
                     me.write.set_sensitive(p.armable());
                     *me.plan.borrow_mut() = Some(p);
-                    *me.tested_password.borrow_mut() = Some(tested);
                 }
-                Err(e) => {
-                    paint(&me.said, &e.spoken());
-                    me.tested_password.borrow_mut().take();
-                }
+                Err(e) => paint(&me.said, &e.spoken()),
             }
         });
     }
 
     fn write(self: &Rc<Self>, host: String, port: u16, then: Rc<dyn Fn()>) {
         let Some(p) = self.plan.borrow().clone() else { return };
-        let Some(pw) = password_to_apply(&self.tested_password.borrow()).cloned() else { return };
         let kr = self.keyring.clone();
         let (tx, rx) = async_channel::bounded::<Result<Applied, SetupError>>(1);
         std::thread::spawn(move || {
-            let _ = tx.send_blocking(plan::apply(&p, &pw, kr.as_ref()));
+            let _ = tx.send_blocking(plan::apply(&p, kr.as_ref()));
         });
         self.write.set_sensitive(false);
         self.test.set_sensitive(false);
@@ -161,7 +149,7 @@ impl Setup {
                     });
                 }
                 Ok(Err(e)) => {
-                    paint(&me.said, &e.spoken());
+                    paint(&me.said, &plan::apply_failed_spoken(&e));
                     me.test.set_sensitive(true);
                 }
                 Err(_) => me.test.set_sensitive(true),
@@ -242,7 +230,6 @@ pub fn present(app: &adw::Application, cfg: PathBuf, host: String, port: u16, th
         test: test.clone(),
         write: write.clone(),
         plan: RefCell::new(None),
-        tested_password: RefCell::new(None),
         edit_gen: Cell::new(0),
         cfg,
         host: host.clone(),
@@ -255,7 +242,6 @@ pub fn present(app: &adw::Application, cfg: PathBuf, host: String, port: u16, th
         e.connect_changed(move |_| {
             s2.edit_gen.set(s2.edit_gen.get().saturating_add(1));
             s2.plan.borrow_mut().take();
-            s2.tested_password.borrow_mut().take();
             s2.write.set_sensitive(false);
         });
     }
@@ -264,7 +250,6 @@ pub fn present(app: &adw::Application, cfg: PathBuf, host: String, port: u16, th
         s.store.connect_selected_notify(move |_| {
             s2.edit_gen.set(s2.edit_gen.get().saturating_add(1));
             s2.plan.borrow_mut().take();
-            s2.tested_password.borrow_mut().take();
             s2.write.set_sensitive(false);
         });
     }
@@ -340,17 +325,5 @@ mod tests {
         assert!(keep_test_result(3, 3));
         assert!(!keep_test_result(3, 4), "an edit while Test is running must drop the old result");
         assert!(!keep_test_result(0, 1));
-    }
-
-    #[test]
-    fn write_uses_the_tested_password_not_the_field() {
-        let tested = Password::new("the-tested-one");
-        let held = Some(tested.clone());
-        assert_eq!(password_to_apply(&held).map(Password::expose), Some("the-tested-one"));
-        assert!(password_to_apply(&None).is_none(), "Write does nothing without a tested password");
-        // A later field value is simply not consulted: there is no path from a
-        // fresh string into password_to_apply.
-        let _field = Password::new("typed-after-the-test");
-        assert_eq!(password_to_apply(&held).unwrap().expose(), "the-tested-one");
     }
 }

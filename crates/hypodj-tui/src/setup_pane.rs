@@ -103,6 +103,7 @@ impl SetupPane {
             config_path: self.config_path.clone(),
             mpd_bind: hypodj_setup::mpd_bind_for_front(&self.host, self.port),
             replace: false,
+            offline: false,
         }
     }
 
@@ -134,7 +135,7 @@ impl SetupPane {
             },
             Phase::Applying { rx } => match rx.try_recv() {
                 Ok(Ok(done)) => self.phase = Phase::Applied { done: Box::new(done), last_poll: None },
-                Ok(Err(e)) => self.phase = Phase::Editing { said: Some(e.spoken()) },
+                Ok(Err(e)) => self.phase = Phase::Editing { said: Some(plan::apply_failed_spoken(&e)) },
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.phase = Phase::Editing {
@@ -181,12 +182,12 @@ impl SetupPane {
                 let armable = p.armable();
                 match key.code {
                     KeyCode::Char('y') | KeyCode::Char('Y') if armable => {
+                        // The plan carries the password it tested; apply stores that one.
                         let p = (**p).clone();
-                        let pw = Password::new(self.fields[PASS].clone());
                         let kr = self.keyring.clone();
                         let (tx, rx) = mpsc::channel();
                         std::thread::spawn(move || {
-                            let _ = tx.send(plan::apply(&p, &pw, kr.as_ref()));
+                            let _ = tx.send(plan::apply(&p, kr.as_ref()));
                         });
                         self.phase = Phase::Applying { rx };
                         Outcome::Stay
@@ -446,12 +447,23 @@ mod tests {
             let (code, out) = via_djc(&srv.url(), &under(&a), store, &kr_a);
             assert_eq!(code, 0, "{out}");
 
+            // dj-gui through the very path `dj-gui --pump` runs: a key script,
+            // parsed by the pump's parser and driven by its setup driver.
             let mut p = SetupPane::new(under(&b), kr_b.clone(), "127.0.0.1", 1);
             p.store = choice;
-            fill(&mut p, &srv.url(), "alice", "right");
-            p.handle_key(key(KeyCode::Char('y')));
+            let script = format!("type {}\nkey Tab\ntype alice\nkey Tab\ntype right\nkey Enter\nkey y\n", srv.url());
+            let steps = crate::pump::parse_script(&script).unwrap();
+            let frames = tmp(&format!("par-pump-{store}"));
+            std::fs::create_dir_all(&frames).unwrap();
+            let mut log = std::fs::File::create(frames.join("steps.jsonl")).unwrap();
+            let (used, quit) = crate::pump::pump_setup(&mut p, &steps, &frames, &mut log, Instant::now()).unwrap();
+            assert_eq!((used, quit), (steps.len(), false), "{store}");
             settle(&mut p);
             assert!(matches!(p.phase, Phase::Applied { .. }), "{store}");
+            let log = std::fs::read_to_string(frames.join("steps.jsonl")).unwrap();
+            assert!(!log.contains("right"), "{store}: the typed password is never in the step log");
+            assert!(log.contains("the password, not recorded"), "{store}: {log}");
+            let _ = std::fs::remove_dir_all(&frames);
 
             let norm = |d: &Path| std::fs::read_to_string(under(d)).unwrap().replace(d.to_str().unwrap(), "<DIR>");
             assert_eq!(norm(&a), norm(&b), "{store}: the same config");
@@ -575,6 +587,9 @@ mod tests {
         fn set(&self, a: &str, p: &Password) -> Result<(), String> {
             let _ = self.gate.lock().unwrap().recv();
             self.inner.set(a, p)
+        }
+        fn delete(&self, a: &str) -> Result<(), String> {
+            self.inner.delete(a)
         }
     }
 
