@@ -107,15 +107,25 @@ run time, and fails on any of these:
   read from QtCore.framework's Info.plist in the bundle; if that holds only
   `x.y`, the build's `qmake` value is used when it agrees with it.
   `macos/qt-notice.py` writes the notice after `macdeployqt` and before
-  signing. It says the Qt source is unmodified, and that `macdeployqt`
-  rewrote only the libraries' install names and search paths
-  (`install_name_tool`) before the bundle was signed. The notice lists the frameworks, plugins and QML
-  modules; states that Qt is used under the LGPL-3.0 (Qt is also offered
-  under the GPL and commercially), unmodified and dynamically linked, and
-  replaceable inside the bundle; points to the exact version's source at
-  download.qt.io and code.qt.io; and appends the LGPL-3.0 text, which
-  includes the GPL-3.0 text it supplements (`licences/LGPL-3.0-only.txt`,
-  from the SPDX licence list).
+  signing. The notice:
+  - lists the frameworks, plugins, QML modules and library files;
+  - states that Qt is used under the LGPL-3.0 (Qt is also offered under the
+    GPL and commercially), dynamically linked and replaceable inside the
+    bundle;
+  - says the libraries were built by Homebrew from Qt at the exact version,
+    with links to Homebrew's `qtbase` and `qtdeclarative` formulae, where
+    the upstream archive and any patches Homebrew applies are visible.
+    `make-djq-app.sh` passes `--homebrew` only when Homebrew's `qtbase` is
+    installed; otherwise the notice says the build did not record which
+    package supplied Qt;
+  - says that `macdeployqt` rewrote only the libraries' install names and
+    search paths (`install_name_tool`) before the bundle was signed;
+  - points to the exact version's upstream source at download.qt.io and
+    code.qt.io;
+  - appends the LGPL-3.0 text, which includes the GPL-3.0 text it
+    supplements (`licences/LGPL-3.0-only.txt`, from the SPDX licence list).
+
+  It makes no claim that the Qt source is unmodified.
 - **Bundled dylibs** (the macOS tarball's `THIRD-PARTY-NOTICES.txt`): a
   library that is AGPL, non-commercial, nonfree or of unknown licence, or
   whose declared licence cannot be met without GPL and that no pending

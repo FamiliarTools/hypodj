@@ -52,7 +52,9 @@ done < <(find "$app" -type f)
 # signing seals Resources.
 qtver=""
 command -v "${QMAKE:-qmake}" >/dev/null && qtver=$("${QMAKE:-qmake}" -query QT_VERSION 2>/dev/null || true)
-python3 "$root/packaging/macos/qt-notice.py" "$app" "$qtver" >&2
+qtfrom=()
+command -v brew >/dev/null && brew list --versions qtbase >/dev/null 2>&1 && qtfrom=(--homebrew)
+python3 "$root/packaging/macos/qt-notice.py" "$app" "$qtver" ${qtfrom[@]+"${qtfrom[@]}"} >&2
 # The non-Qt dylibs macdeployqt copied (ICU, PCRE2, GLib and the like), traced
 # to the Homebrew packages that shipped them, the same way as the tarball's
 # lib/: the paid-bundle check fails on any shipped library no notice names.

@@ -43,8 +43,11 @@ What ships:
     and text, and where the Qt source is), or a notice that misses a
     framework the bundle carries, an exact `Qt version: x.y.z` line, or the
     `Qt source archive:` URL of exactly that version (QT_ARCHIVE_URL);
-  - a licence file (LICENSE*, COPYING*, NOTICE*) whose text is a
-    non-commercial (CC BY-NC*) or AGPL licence;
+  - AGPL or Creative Commons NonCommercial licence text in ANY shipped
+    text file (LICENCE_TEXT_MARKERS: the AGPL title in capitals, the
+    "Attribution-NonCommercial" legal-code title), and in licence-named
+    files (LICENSE*, COPYING*, NOTICE*) also the short forms such as
+    "CC BY-NC";
   - no THIRD-PARTY-CRATES.txt, or one listing a crate outside the crate rule;
   - a bundled library in THIRD-PARTY-NOTICES.txt (the macOS dylib notice)
     that is AGPL, non-commercial, nonfree or of unknown licence, or whose
@@ -281,6 +284,16 @@ TEXT_SUFFIXES = (".sh", ".service", ".plist", ".plist.in", ".desktop", ".rb",
                  ".py", ".fish", ".json")
 META_NAMES = {".PKGINFO", ".INSTALL", "INSTALL_RECEIPT.json"}
 LICENCE_FILE = re.compile(r"^(LICEN[CS]E|COPYING|NOTICE|UNLICENSE|COPYRIGHT)([-_. ].*)?$", re.I)
+# Licence-text markers looked for in EVERY shipped text file (notices
+# included): the AGPL's own title, matched in capitals (the GPL-3.0 text we
+# ship names the Affero licence only in title case, in its section 13), and
+# the title of the Creative Commons NonCommercial legal code. A short mention
+# such as "CC BY-NC" in a comment is not licence text; licence-named files
+# are also checked against FORBIDDEN_TEXT, which includes the short forms.
+LICENCE_TEXT_MARKERS = (
+    (re.compile(r"GNU AFFERO GENERAL PUBLIC LICENSE"), "AGPL licence text"),
+    (re.compile(r"Attribution-NonCommercial", re.I), "non-commercial (CC BY-NC) licence text"),
+)
 FORBIDDEN_TEXT = (
     ("GNU AFFERO GENERAL PUBLIC LICENSE", "AGPL licence text"),
     ("Attribution-NonCommercial", "non-commercial (CC BY-NC) licence text"),
@@ -1282,6 +1295,15 @@ def check_tree(root, exceptions, rep):
             kind = sniff_model(p, size)
             if kind:
                 rep.problems.append(f"model weights by content ({kind}): {rel}")
+            # Licence text in any shipped text file, notices included.
+            with open(p, "rb") as f:
+                sample = f.read(4 << 20)
+            if not sample.startswith(KNOWN_BINARY_MAGIC) and b"\0" not in sample[:8192]:
+                text = sample.decode("utf-8", "replace")
+                for marker, what in LICENCE_TEXT_MARKERS:
+                    if marker.search(text):
+                        rep.problems.append(f"{what}: {rel}")
+                        break
             if n == QT_NOTICE_NAME:
                 qt_notices.append(p)
                 continue

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Write the Qt licence notice into a macdeployqt'd app bundle.
 
-    qt-notice.py <App.app> [<qt-version>]
+    qt-notice.py <App.app> [<qt-version>] [--homebrew]
 
 Lists the Qt frameworks, plugins and QML modules macdeployqt copied into the
-bundle, states the terms they are used under (LGPL-3.0, unmodified, linked
-dynamically, replaceable inside the bundle), says where the corresponding Qt
-source is, and appends the LGPL-3.0 text (which includes the GPL-3.0 text it
+bundle, states the terms they are used under (LGPL-3.0, linked dynamically,
+replaceable inside the bundle), says which package built them (with
+--homebrew: Homebrew, with links to its qtbase and qtdeclarative formulae,
+where the upstream archive and any patches Homebrew applies are visible),
+says where the upstream Qt source is, and appends the LGPL-3.0 text (which includes the GPL-3.0 text it
 supplements) from packaging/licences/. Writes
 <App.app>/Contents/Resources/QT-NOTICE.txt. The exact Qt version (x.y.z) is
 read from QtCore.framework's Info.plist in the bundle; if that holds only
@@ -22,6 +24,14 @@ import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# Homebrew's formulae for the Qt modules djq bundles (qtbase: the frameworks
+# and plugins; qtdeclarative: QML). Each names the upstream source archive it
+# builds and the patches Homebrew applies; its git history has the revision
+# for any one version.
+HOMEBREW_FORMULAE = (
+    "https://github.com/Homebrew/homebrew-core/blob/main/Formula/q/qtbase.rb",
+    "https://github.com/Homebrew/homebrew-core/blob/main/Formula/q/qtdeclarative.rb",
+)
 # The Qt Project's single source archive for one exact release.
 ARCHIVE_URL = "https://download.qt.io/archive/qt/{series}/{version}/single/qt-everywhere-src-{version}.tar.xz"
 EXACT = re.compile(r"^\d+\.\d+\.\d+$")
@@ -68,9 +78,11 @@ def qt_version(frameworks):
 
 
 def main():
-    if len(sys.argv) not in (2, 3):
-        sys.exit("usage: qt-notice.py <App.app> [<qt-version>]")
-    app = sys.argv[1]
+    args = [a for a in sys.argv[1:] if a != "--homebrew"]
+    homebrew = "--homebrew" in sys.argv[1:]
+    if len(args) not in (1, 2):
+        sys.exit("usage: qt-notice.py <App.app> [<qt-version>] [--homebrew]")
+    app = args[0]
     contents = os.path.join(app, "Contents")
     frameworks_dir = os.path.join(contents, "Frameworks")
     frameworks = sorted(n[:-len(".framework")] for n in os.listdir(frameworks_dir)
@@ -79,7 +91,7 @@ def main():
     if not frameworks:
         sys.exit(f"no Qt frameworks in {frameworks_dir}")
     bundled = qt_version(frameworks_dir)
-    built = sys.argv[2].strip() if len(sys.argv) == 3 else ""
+    built = args[1].strip() if len(args) == 2 else ""
     if EXACT.match(bundled):
         version, source = bundled, "QtCore.framework Info.plist in this bundle"
     elif EXACT.match(built) and (not bundled or built.startswith(bundled + ".")):
@@ -113,17 +125,30 @@ def main():
         "commercial licence. HypoDJ uses Qt under the terms of the LGPL-3.0, whose",
         "full text (with the GPL-3.0 text it supplements) follows below.",
         "",
-        "The Qt source is unmodified: these are the Qt Project's libraries as",
-        "built by the package that supplied them. macdeployqt copied them into",
-        "this bundle and rewrote only their install names and library search paths",
-        "(install_name_tool); the bundle is then signed, which replaces their code",
-        "signatures. They are dynamically linked shared libraries (frameworks and",
+    ]
+    if homebrew:
+        out += [
+            f"Where these libraries come from: they were built by Homebrew from Qt {version}.",
+            "Homebrew's formulae for the modules in this bundle name the upstream source",
+            "archive they build and any patches Homebrew applies (their history in that",
+            "repository has the revision for each version):",
+        ]
+        out += [f"  {u}" for u in HOMEBREW_FORMULAE]
+    else:
+        out += ["Where these libraries come from: the build that made this bundle did not",
+                "record which package supplied Qt."]
+    out += [
+        "",
+        "macdeployqt copied them into this bundle and rewrote only their install",
+        "names and library search paths (install_name_tool); the bundle is then",
+        "signed, which replaces their code signatures. They are dynamically linked",
+        "shared libraries (frameworks and",
         "plugins) under Contents/Frameworks, Contents/PlugIns and Contents/Resources/qml,",
         "so you may replace them with your own build of the same Qt version or a",
         "compatible one.",
         "",
-        "Corresponding source: the complete Qt source code for exactly this version",
-        "is the Qt Project's source archive",
+        "Corresponding source: the Qt Project's upstream source archive for exactly",
+        "this version is",
         f"  {archive_url(version)}",
         f"(the per-module archives are in https://download.qt.io/archive/qt/{series}/{version}/submodules/),",
         f"and the same source is at https://code.qt.io/ under the tag v{version}.",

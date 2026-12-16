@@ -176,6 +176,30 @@ class Check(Fixture):
                    "Attribution-NonCommercial-ShareAlike 4.0 International\n")
         self.assertFails("non-commercial")
 
+    def test_licence_text_in_any_shipped_text_file_fails(self):
+        # Review of 4fa3910: the scan read only licence-named files.
+        self.write("share/doc/agpl-3.0.txt", "                    GNU AFFERO GENERAL PUBLIC LICENSE\n"
+                   "                       Version 3, 19 November 2007\n")
+        self.assertFails("AGPL licence text: share/doc/agpl-3.0.txt")
+        os.remove(os.path.join(self.stage, "share/doc/agpl-3.0.txt"))
+        self.write("share/doc/models.md", "Attribution-NonCommercial-ShareAlike 4.0 International\n\n"
+                   "Creative Commons Corporation is not a law firm.\n")
+        self.assertFails("non-commercial (CC BY-NC) licence text: share/doc/models.md")
+        os.remove(os.path.join(self.stage, "share/doc/models.md"))
+        # In a notice file too.
+        self.write("THIRD-PARTY-NOTICES.txt", "GNU AFFERO GENERAL PUBLIC LICENSE\nVersion 3\n")
+        self.assertFails("AGPL licence text: THIRD-PARTY-NOTICES.txt")
+        os.remove(os.path.join(self.stage, "THIRD-PARTY-NOTICES.txt"))
+        # What we legitimately ship does not trip it: the GPL-3.0 text (inside the
+        # LGPL-3.0 text, which names the Affero licence in its section 13), and a
+        # short mention of the model licence in a comment.
+        with open(os.path.join(HERE, "..", "licences", "LGPL-3.0-only.txt")) as f:
+            self.write("share/doc/lgpl.txt", f.read())
+        self.write("share/hypodj/mir_tf.py", "# The models are CC BY-NC-SA 4.0, fetched by the user, never shipped.\n")
+        self.write_bin("bin/blob", "\x7fELF..GNU AFFERO GENERAL PUBLIC LICENSE..")
+        r = self.check()
+        self.assertNotIn("licence text", r.stdout)
+
     def test_planted_agpl_licence_text_fails(self):
         self.write("share/doc/x/COPYING", "GNU AFFERO GENERAL PUBLIC LICENSE\nVersion 3\n")
         self.assertFails("AGPL")
@@ -1341,12 +1365,43 @@ class QtNotice(Fixture):
         self.assertIn("Qt library files in this bundle (paths under Contents/):", text)
         self.assertIn("  PlugIns/platforms/libqcocoa.dylib\n", text)
         self.assertIn("  Frameworks/QtCore.framework/Versions/A/QtCore\n", text)
-        self.assertIn("The Qt source is unmodified", text)
-        self.assertIn("install_name_tool", text)
+        own = text.split("=" * 72)[0]  # our wording, before the appended licence text
+        self.assertNotIn("unmodified", own)
+        self.assertIn("install_name_tool", own)
         self.assertEqual(self.check().returncode, 0)
         self.write_bin("HypoDJ.app/Contents/PlugIns/imageformats/libqjpeg.dylib", "\xcf\xfa\xed\xfe")
         self.assertFails("shared library HypoDJ.app/Contents/PlugIns/imageformats/libqjpeg.dylib ships "
                          "without a row")
+
+    def test_notice_names_its_source_factually(self):
+        # Lead 2026-12-16: no "unmodified" claim; the exact version, Homebrew's
+        # formulae (where its patches are visible) and the upstream archive.
+        r = subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app, "--homebrew"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(os.path.join(self.app, "Contents/Resources/QT-NOTICE.txt")) as f:
+            text = f.read()
+        own = text.split("=" * 72)[0]  # our wording; the GPL-3.0 text says "unmodified Program"
+        self.assertNotIn("unmodified", own.lower())
+        self.assertIn("Qt version: 6.10.1 ", text)
+        self.assertIn("they were built by Homebrew from Qt 6.10.1.", text)
+        self.assertIn("  https://github.com/Homebrew/homebrew-core/blob/main/Formula/q/qtbase.rb\n", text)
+        self.assertIn("  https://github.com/Homebrew/homebrew-core/blob/main/Formula/q/qtdeclarative.rb\n", text)
+        self.assertIn("any patches Homebrew applies", text)
+        self.assertIn("Qt source archive: https://download.qt.io/archive/qt/6.10/6.10.1/single/"
+                      "qt-everywhere-src-6.10.1.tar.xz", text)
+        self.assertIn("install_name_tool", text)
+        self.assertNotIn("enough", own.lower())
+        # The check's own requirements still pass (exact version, archive URL, LGPL text).
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("note: Qt 6.10.1, source archive https://download.qt.io/archive/qt/6.10/6.10.1/", r.stdout)
+        # Without --homebrew the notice claims no supplier.
+        subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app], check=True, capture_output=True)
+        with open(os.path.join(self.app, "Contents/Resources/QT-NOTICE.txt")) as f:
+            text = f.read()
+        self.assertNotIn("Homebrew", text)
+        self.assertIn("did not\nrecord which package supplied Qt", text)
 
     def test_notice_missing_a_framework_fails(self):
         subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app], check=True, capture_output=True)
