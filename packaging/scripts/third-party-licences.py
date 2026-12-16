@@ -122,6 +122,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -887,8 +888,13 @@ def check_tree(root, exceptions, rep):
                     text = f.read(4 << 20).decode("utf-8", "replace")
                 m = RUNTIME_RE.search(text)
                 if low.endswith((".service", ".desktop")):
-                    for prog in re.findall(r"^\s*Exec(?:Start(?:Pre|Post)?)?=[-@:+!]*(\S+)", text, re.M):
-                        rep.services.append((rel, os.path.basename(prog)))
+                    for cmd in re.findall(r"^\s*Exec(?:Start(?:Pre|Post)?)?=[-@:+!]*(.+)$", text, re.M):
+                        try:
+                            argv = shlex.split(cmd)
+                        except ValueError:
+                            argv = cmd.split()
+                        if argv:
+                            rep.services.append((rel, os.path.basename(argv[0])))
                 if ".plist" in low:
                     for prog in re.findall(r"<key>(?:Program|ProgramArguments)</key>\s*(?:<array>\s*)?"
                                            r"<string>([^<]+)</string>", text):

@@ -354,6 +354,9 @@ class Check(Fixture):
                    "    <string>@PREFIX@/bin/hypodj</string>\n  </array></dict></plist>\n")
         self.write("share/dbus-1/services/x.service", "[D-BUS Service]\nExec=@bindir@/hypodj\n")
         self.write("share/applications/x.desktop", "[Desktop Entry]\nExec=hypodj\n")
+        # Homebrew's generated unit quotes the program and its arguments.
+        self.write("sh.brew.hypodj.service", "[Service]\nExecStart=\"/opt/homebrew/opt/hypodj/bin/hypodj\" "
+                   "\"/Users/runner/.config/hypodj/config.toml\"\n")
         r = self.check()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.write("share/hypodj/x.plist.in", "<plist><dict><key>ProgramArguments</key>\n  <array>\n"
