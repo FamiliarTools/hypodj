@@ -67,6 +67,10 @@ You support HypoDJ. Thank you.
     /// djc: the link had to cut the text; the full draft is printed above it.
     pub const CUT_IN_TERMINAL: &str = "The link is cut; the full text is printed above, paste the rest from there.";
     pub const COPIED: &str = "Full text copied; paste the rest after the cut.";
+    /// The terminal's word for the same moment: OSC 52 is write-and-forget, so the
+    /// copy is offered to the terminal, never known to have landed.
+    pub const SENT_TO_TERMINAL: &str =
+        "Full text sent to your terminal's clipboard (if it allows OSC 52); paste the rest after the cut.";
     /// dj-gui with no `$EDITOR`: the draft is typed on the input line instead.
     pub const LINE_PROMPT: &str = "feedback> ";
     pub const MAIL_TO: &str = "hello@familiartools.tech";

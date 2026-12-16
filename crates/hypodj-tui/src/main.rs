@@ -1389,7 +1389,7 @@ fn run_local(
             let seq = osc52(&text);
             let _ = io::Write::write_all(terminal.backend_mut(), seq.as_bytes());
             let _ = io::Write::flush(terminal.backend_mut());
-            state.set_status(copy::COPIED);
+            state.set_status(copy::SENT_TO_TERMINAL);
         }
         _ => {}
     }

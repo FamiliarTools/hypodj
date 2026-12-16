@@ -1504,6 +1504,9 @@ impl TuiState {
         self.connected = false;
         self.board.clear();
         self.mode = Mode::Normal;
+        // A draft line open on the dead socket ends with it, or the next `:` would
+        // still read as `feedback> ` and turn a command into a draft.
+        self.feedback_line = false;
         // A refresh outstanding on the dead socket will never land a Snapshot (a
         // Disconnected arrives instead); clear the gate so a post-reconnect wake can
         // drive a fresh refresh.
@@ -2066,6 +2069,7 @@ impl TuiState {
             }
             Act::CommandLine => {
                 self.mode = Mode::Command;
+                self.feedback_line = false;
                 self.input.clear();
                 None
             }
@@ -6212,6 +6216,19 @@ mod tests {
         s.mark_connected();
         assert!(s.connected);
         assert!(s.status_msg.as_ref().unwrap().contains("reconnected"));
+    }
+
+    #[test]
+    fn a_draft_line_ends_with_its_socket() {
+        let mut s = TuiState::new();
+        s.open_feedback_line();
+        assert!(s.feedback_line);
+        s.mark_disconnected();
+        assert!(!s.feedback_line, "the next `:` is a command, not the dead draft");
+        s.open_feedback_line();
+        s.mode = Mode::Normal;
+        s.apply_act(keymap::Act::CommandLine);
+        assert!(!s.feedback_line, "`:` always opens the command line");
     }
     // The row context menu.
 
