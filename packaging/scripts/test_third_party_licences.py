@@ -664,8 +664,14 @@ class Check(Fixture):
         for g, lic, scope, _ in exc.allow:
             self.assertIsNone(tpl.allow_entry_refusal(g, lic, "x"), g)
             self.assertIn(scope, tpl.ALLOW_SCOPES)
-        self.assertEqual([p[0] for p in exc.pending], ["macos-gpl-dylibs", "macos-lgpl-dylibs"])
-        self.assertEqual(len(exc.bundled), 10)
+        self.assertEqual([p[0] for p in exc.pending], ["macos-gpl-dylibs"])
+        # Shipped non-GPL libraries outside the crate rule: one exact name each.
+        shipped = [(g, lic) for g, lic, scope, _ in exc.allow if scope == "may-ship" and ".dylib" in g]
+        self.assertTrue(shipped)
+        for g, lic in shipped:
+            self.assertIsNone(tpl.GLOB_CHARS.search(g), g)
+            self.assertFalse(tpl.gpl_forced(lic), g)
+        self.assertIn(("libglib-2.0.0.dylib", "LGPL-2.1-or-later"), shipped)
         self.assertIn("pending Guilherme's open macOS licence decision", exc.pending[0][2])
 
     def test_repo_pending_entry_covers_every_gpl_dylib_shipped_today(self):
@@ -790,18 +796,17 @@ class ReviewFindings(Fixture):
                 r = self.check("--deps", self.deps(("planted", lic, "depend")))
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.write_bin("lib/libplanted.so", so)
-        # A may-ship allow entry whose recorded licence is not crate-accepted
-        # never covers a shipped file.
+        # A wildcard may-ship entry never covers a shipped file.
         self.write("THIRD-PARTY-NOTICES.txt", "libplanted.so       planted 1     LGPL-2.1-or-later\n")
         self.assertFails("libplanted.so: LGPL-2.1-or-later is not accepted by the crate rule, and no "
-                         "named exception", "--exceptions",
-                         self.exc("allow\tlibplanted.so\tLGPL-2.1-or-later\tmay-ship\tno\n"))
+                         "may-ship entry names this file", "--exceptions",
+                         self.exc("allow\tlibplanted.*\tLGPL-2.1-or-later\tmay-ship\tno\n"))
         # A named bundled exception with the exact licence covers it; another licence does not.
-        r = self.check("--exceptions", self.exc("bundled\tlibplanted.so\tLGPL-2.1-or-later\treviewed\n"))
+        r = self.check("--exceptions", self.exc("allow\tlibplanted.so\tLGPL-2.1-or-later\tmay-ship\treviewed\n"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("named exception bundled libplanted.so: reviewed", r.stdout)
+        self.assertIn("named exception, may-ship entry libplanted.so (may-ship; reviewed)", r.stdout)
         self.assertFails("libplanted.so", "--exceptions",
-                         self.exc("bundled\tlibplanted.so\tLGPL-2.1-only\treviewed\n"))
+                         self.exc("allow\tlibplanted.so\tLGPL-2.1-only\tmay-ship\treviewed\n"))
         for lic in ("MIT", "MPL-2.0", "MIT OR Apache-2.0", "publicDomain", "MIT AND publicDomain"):
             self.assertIsNone(tpl.runtime_licence_problem(lic, shipped=True), lic)
 
@@ -814,22 +819,60 @@ class ReviewFindings(Fixture):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("OPEN DECISION [macos-gpl-dylibs]: 1 GPL libraries ship in this artefact", r.stdout)
         self.assertIn("  GPL: libmpv.2.dylib (GPL-2.0-or-later AND LGPL-2.1-or-later)", r.stdout)
-        self.assertIn("OPEN DECISION [macos-lgpl-dylibs]: 1 libraries outside the crate rule (0 GPL)", r.stdout)
-        self.assertIn("  non-crate: libglib-2.0.0.dylib (LGPL-2.1-or-later)", r.stdout)
+        self.assertIn("libglib-2.0.0.dylib (LGPL-2.1-or-later): named exception, may-ship entry "
+                      "libglib-2.0.0.dylib", r.stdout)
         self.assertFails("GPL bundled library with no pending exception naming it: libmpv.2.dylib")
 
-    def test_real_bundled_rows_pass_only_through_their_named_exceptions(self):
+    def test_real_shipped_rows_pass_only_through_their_own_exact_entries(self):
         for lib, lic in (("libfreetype.6.dylib", "FTL"), ("libpng16.16.dylib", "libpng-2.0"),
                          ("libjpeg.8.dylib", "IJG AND Zlib AND BSD-3-Clause"),
-                         ("libdbus-1.3.dylib", "AFL-2.1 OR GPL-2.0-or-later")):
+                         ("libdbus-1.3.dylib", "AFL-2.1 OR GPL-2.0-or-later"),
+                         ("libglib-2.0.0.dylib", "LGPL-2.1-or-later"),
+                         ("libplacebo.387.dylib", "LGPL-2.1-or-later")):
             with self.subTest(lib=lib):
-                self.write_bin(f"lib/{lib}", "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00")
+                self.write_bin(f"lib/{lib}", "\\xcf\\xfa\\xed\\xfe\\x0c\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x06\\x00\\x00\\x00")
                 self.write("THIRD-PARTY-NOTICES.txt", f"{lib}  x 1  {lic}\n")
                 self.assertFails(f"bundled library {lib}: {lic} is not accepted by the crate rule")
                 r = self.check("--exceptions", self.REPO_EXC)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                self.assertIn(f"{lib} ({lic}): named exception bundled", r.stdout)
+                self.assertIn(f"{lib} ({lic}): named exception, may-ship entry {lib}", r.stdout)
+                # Relicensed: the recorded licence no longer matches, so it fails again.
+                self.write("THIRD-PARTY-NOTICES.txt", f"{lib}  x 1  {lic} AND MPL-1.1\n")
+                self.assertFails(f"bundled library {lib}:", "--exceptions", self.REPO_EXC)
                 os.remove(os.path.join(self.stage, f"lib/{lib}"))
+
+    def test_shipped_lgpl_dylib_needs_its_own_named_entry_and_wildcards_never_count(self):
+        self.write_bin("lib/libplanted.2.dylib", "\\xcf\\xfa\\xed\\xfe\\x0c\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x06\\x00\\x00\\x00")
+        self.write("THIRD-PARTY-NOTICES.txt", "libplanted.2.dylib  planted 2     LGPL-2.1-or-later\n")
+        self.assertFails("libplanted.2.dylib: LGPL-2.1-or-later is not accepted by the crate rule")
+        for glob in ("libplanted.*.dylib", "libplanted*", "*.dylib", "libplanted.[0-9].dylib"):
+            with self.subTest(glob=glob):
+                self.assertFails("wildcards never count for shipped files", "--exceptions",
+                                 self.exc(f"allow\t{glob}\tLGPL-2.1-or-later\tmay-ship\tx\n"))
+        self.assertFails("libplanted.2.dylib", "--exceptions",
+                         self.exc("allow\tlibplanted.2.dylib\tLGPL-2.1-or-later\tnever-shipped\tx\n"))
+        self.assertFails("libplanted.2.dylib", "--exceptions",
+                         self.exc("allow\tlibplanted.2.dylib\tLGPL-2.1-only\tmay-ship\tx\n"))
+        r = self.check("--exceptions", self.exc("allow\tlibplanted.2.dylib\tLGPL-2.1-or-later\tmay-ship\treviewed\n"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("libplanted.2.dylib (LGPL-2.1-or-later): named exception, may-ship entry "
+                      "libplanted.2.dylib (may-ship; reviewed)", r.stdout)
+
+    def test_shipped_gpl_only_passes_only_through_pending(self):
+        self.write_bin("lib/libplanted.so", "\x7fELF\x02\x01\x01")
+        self.write("THIRD-PARTY-NOTICES.txt", "libplanted.so       planted 1     GPL-2.0-only\n")
+        self.assertFails("GPL bundled library with no pending exception naming it: libplanted.so")
+        self.assertFails("GPL bundled library with no pending exception naming it", "--exceptions",
+                         self.exc("allow\tlibplanted.so\tGPL-2.0-only\tmay-ship\treviewed\n"))
+        r = self.check("--exceptions", self.exc("pending\tmacos-gpl-dylibs\tlibplanted.so\tpending Guilherme's open macOS licence decision\n"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("OPEN DECISION [macos-gpl-dylibs]: 1 GPL libraries ship in this artefact", r.stdout)
+        self.assertIn("  GPL: libplanted.so (GPL-2.0-only)", r.stdout)
+        # The same licence, not shipped, passes on the runtime list.
+        os.remove(os.path.join(self.stage, "lib/libplanted.so"))
+        os.remove(os.path.join(self.stage, "THIRD-PARTY-NOTICES.txt"))
+        r = self.check("--deps", self.deps(("planted", "GPL-2.0-only", "depend")))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
     def test_the_artefact_itself_is_not_judged_in_its_own_closure(self):
         own = os.path.join(self.tmp, "0" * 32 + "-hypodj-clients-0.3.2")
         shutil.copytree(self.stage, own)
@@ -878,13 +921,13 @@ class ReviewFindings(Fixture):
                 self.write("THIRD-PARTY-NOTICES.txt", row + "\n")
                 r = self.check()
                 self.assertEqual(r.returncode, 0 if ok else 1, r.stdout)
-        # A shipped row is never covered by a may-ship allow entry whose recorded
-        # licence the crate rule refuses; only a named bundled (or pending) one.
+        # A shipped LGPL row passes through a may-ship entry naming exactly that
+        # file with exactly that licence; a wildcard entry never counts.
         self.write("THIRD-PARTY-NOTICES.txt", "libok.dylib         ok 1          LGPL-2.1-or-later\n")
         r = self.check("--exceptions", self.exc("allow\tlibok.dylib\tLGPL-2.1-or-later\tmay-ship\tx\n"))
-        self.assertEqual(r.returncode, 1, r.stdout)
-        r = self.check("--exceptions", self.exc("bundled\tlibok.dylib\tLGPL-2.1-or-later\tx\n"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self.check("--exceptions", self.exc("allow\tlibok.*\tLGPL-2.1-or-later\tmay-ship\tx\n"))
+        self.assertEqual(r.returncode, 1, r.stdout)
 
     def test_brew_public_domain_is_judgeable(self):
         self.assertEqual(tpl.brew_spdx("Public Domain"), "publicDomain")
@@ -1007,7 +1050,9 @@ class ReviewFindings(Fixture):
         self.assertNotIn("shared library lib/libmystery.dylib", r.stdout)
         # A may-ship entry with a recorded licence also accounts for one.
         self.write("THIRD-PARTY-NOTICES.txt", "libmystery.dylib    mystery 1     MIT\n")
-        r = self.check("--exceptions", self.exc("allow\tlibagplthing.so.*\tMIT\tmay-ship\treviewed\n"))
+        self.assertFails("shared library lib/libagplthing.so.1 ships without", "--exceptions",
+                         self.exc("allow\tlibagplthing.so.*\tMIT\tmay-ship\treviewed\n"))
+        r = self.check("--exceptions", self.exc("allow\tlibagplthing.so.1\tMIT\tmay-ship\treviewed\n"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 

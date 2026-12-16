@@ -130,7 +130,11 @@ The exceptions file is reviewed like code. Tab-separated, # comments:
       directory of that name anywhere in the artefact is a runtime finding)
       or `may-ship`. Every executable the artefact ships that is not one of
       PRODUCT_BINARIES (ELF with the exec bit, Mach-O MH_EXECUTE, executable
-      script) is judged on its own and passes only through a may-ship entry.
+      script), and every shipped library outside the crate rule, passes only
+      through a may-ship entry that names that one file exactly (no
+      wildcard counts for a shipped file) and, for a library with a notice
+      row, records exactly the row's licence. Shipped GPL-only files pass
+      only through pending macos-gpl-dylibs.
 
 Product-agnostic apart from FORBIDDEN_NAMES, RUNTIME_RE, BINARY_RE, HELPER_NAMES
 and PRODUCT_BINARIES. Python 3.8+,
@@ -232,6 +236,7 @@ PRODUCT_BINARIES = {"hypodj", "djc", "dj", "dj-gui", "dj-mcp", "dj-search-provid
 # system (also never shipped); may-ship: may be inside the artefact.
 ALLOW_SCOPES = ("never-shipped", "os-provided", "may-ship")
 NEVER_SHIPPED_SCOPES = ("never-shipped", "os-provided")
+GLOB_CHARS = re.compile(r"[*?\[]")
 SCOPE_LABEL = {"never-shipped": "never-shipped", "os-provided": "os-provided, never-shipped",
                "may-ship": "may-ship"}
 # Programs a shipped binary may run from the user's PATH.
@@ -409,14 +414,7 @@ class Exceptions:
     def __init__(self):
         self.crates, self.pending, self.deps, self.allow = {}, [], {}, []
         self.pending_runtime_entries = []
-        self.bundled = []          # (glob, exact licence, reason)
 
-    def bundled_exception(self, lib, licence):
-        """A named, accepted exception for a SHIPPED library outside the crate
-        rule: the glob and the exact licence string must both match."""
-        norm = " ".join(licence.split())
-        return next(((g, lic, why) for g, lic, why in self.bundled
-                     if fnmatch.fnmatchcase(lib, g) and " ".join(lic.split()) == norm), None)
 
     def pending_runtime(self, name):
         """An open decision covering a reached program the user installs."""
@@ -426,10 +424,22 @@ class Exceptions:
     def allowed_runtime(self, name, shipped=False):
         """The allow entry covering `name`, as (glob, licence, "scope; reason");
         for a file the artefact ships, only a may-ship entry counts."""
+        if shipped:
+            return self.shipped_allow(name)
         return next(((g, lic, f"{SCOPE_LABEL[scope]}; {why}") for g, lic, scope, why in self.allow
-                     if fnmatch.fnmatchcase(name, g)
-                     and (not shipped or (scope == "may-ship" and allowed(lic)))),
-                    None)
+                     if fnmatch.fnmatchcase(name, g)), None)
+
+    def shipped_allow(self, name, licence=None):
+        """The named exception for ONE file the artefact SHIPS: a may-ship
+        entry that names exactly that file (no wildcard ever counts for a
+        shipped file), records a licence that is not GPL-only (shipped GPL
+        passes only through pending macos-gpl-dylibs) and, when the file has
+        a notice row, records exactly the row's licence."""
+        norm = " ".join((licence or "").split())
+        return next(((g, lic, f"{SCOPE_LABEL[scope]}; {why}") for g, lic, scope, why in self.allow
+                     if scope == "may-ship" and not GLOB_CHARS.search(g) and g == name
+                     and not gpl_forced(lic)
+                     and (licence is None or " ".join(lic.split()) == norm)), None)
 
     def never_shipped(self, name):
         hit = next(((g, lic, why) for g, lic, scope, why in self.allow
@@ -464,11 +474,6 @@ def read_exceptions(path):
                     sys.exit(f"{path}:{n}: pending-runtime entry rejected: {', '.join(bad)} "
                              "would cover a forbidden component")
                 exc.pending_runtime_entries.append((parts[1], globs, parts[3]))
-            elif kind == "bundled" and len(parts) == 4 and all(parts):
-                problem = runtime_licence_problem(parts[2])
-                if problem and problem[0] != "needs-allow" or LICENCE_FORBIDDEN.search(parts[3]):
-                    sys.exit(f"{path}:{n}: bundled entry rejected: {problem[1] if problem else parts[3]}")
-                exc.bundled.append((parts[1], parts[2], parts[3]))
             elif kind == "allow" and len(parts) == 5 and all(parts):
                 why = allow_entry_refusal(parts[1], parts[2], parts[4])
                 if not why and parts[3] not in ALLOW_SCOPES:
@@ -485,7 +490,6 @@ def read_exceptions(path):
                 sys.exit(f"{path}:{n}: want crate<TAB>name<TAB>licence<TAB>reason, "
                          "pending<TAB>id<TAB>globs<TAB>text, "
                          "pending-runtime<TAB>id<TAB>globs<TAB>text, "
-                         "bundled<TAB>glob<TAB>exact licence<TAB>reason, "
                          "dep<TAB>name<TAB>recorded licence<TAB>reason or "
                          "allow<TAB>name or glob<TAB>recorded licence<TAB>"
                          "never-shipped|may-ship<TAB>reason")
@@ -843,10 +847,10 @@ def scan_dylib_notice(path, rel, exceptions, rep):
                 continue
             if not unaccepted:
                 continue
-            bundled = exceptions.bundled_exception(lib, licence)
-            if bundled and not gpl_forced(licence):
-                rep.notes.append(f"{rel}: {lib} ({licence}): named exception bundled "
-                                 f"{bundled[0]}: {bundled[2]}")
+            named = None if gpl_forced(licence) else exceptions.shipped_allow(lib, licence)
+            if named:
+                rep.notes.append(f"{rel}: {lib} ({licence}): named exception, may-ship entry "
+                                 f"{named[0]} ({named[2]})")
                 continue
             hit = next(((pid, text) for pid, globs, text in exceptions.pending
                         if any(fnmatch.fnmatchcase(lib, g) for g in globs)), None)
@@ -857,8 +861,8 @@ def scan_dylib_notice(path, rel, exceptions, rep):
                                     f"exception naming it: {row}")
             else:
                 rep.problems.append(f"{rel}: bundled library {lib}: {licence} is not accepted "
-                                    "by the crate rule, and no named exception (bundled or "
-                                    "pending) covers it")
+                                    "by the crate rule, and no may-ship entry names this file "
+                                    "with this licence (wildcards never count for shipped files)")
 
 
 def pacman_licences(field):

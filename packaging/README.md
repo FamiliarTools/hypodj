@@ -141,7 +141,7 @@ runtime name gets the same rule: pacman, `brew info`, nixpkgs metadata, a
 | What | Rule |
 | --- | --- |
 | Crates compiled into the binaries | the crate rule, `allowed()`: `ALLOWED` (permissive licences, MPL-2.0, `publicDomain`), plus the `crate` exceptions |
-| Anything SHIPPED inside a paid tarball, dmg or Homebrew/AUR payload: every bundled `.so`, `.dylib`, framework or helper executable | the crate rule, plus the named exceptions only: `bundled` (exact licence), `pending` (printed as an open decision every run) and the Qt notice; never `RUNTIME_ACCEPTED`. A shipped GPL, LGPL, CC-BY or other non-crate licence with no named exception fails |
+| Anything SHIPPED inside a paid tarball, dmg or Homebrew/AUR payload: every bundled `.so`, `.dylib`, framework or helper executable | the crate rule, plus named exceptions only: a `may-ship` allow entry that names that ONE file exactly (no wildcard ever counts for a shipped file) and, for a library with a notice row, records exactly the row's licence; `pending macos-gpl-dylibs` for GPL-only files (the only way they pass, printed as an open decision every run); the Qt notice. Never `RUNTIME_ACCEPTED`. A shipped non-crate licence with none of these fails |
 | Reached but NOT shipped: system libraries, user-installed programs, package dependencies, Nix closure members outside the download | `RUNTIME_ACCEPTED`: the crate list plus the copyleft licences fine at that distance (GPL, LGPL, MPL-1.x, CECILL-C, Sleepycat, GFDL for documentation) and the permissive and data licences found in the real closures, reviewed id by id; anything else needs an `allow` entry recording its licence |
 
 In every case these always fail: AGPL, non-commercial, nonfree or unfree,
@@ -155,15 +155,16 @@ is never on an accepted list; it is an open decision.
 The shipped libraries in the macOS tarballs and the dmg today:
 
 - 83 rows pass the crate rule on their own.
-- 26 GPL rows are under `pending macos-gpl-dylibs`.
-- The LGPL and MPL-1.1-or-LGPL rows (GLib, Pango, Cairo, libplacebo,
-  mpg123, LAME, libbluray, libudfread, uchardet, librsvg, gdk-pixbuf,
-  libiconv, graphite2) are under the new `pending macos-lgpl-dylibs`: an
-  open decision, because shipping them asks for a source offer.
-- Seven permissive libraries outside the crate list are named `bundled`
-  exceptions with their exact licence: Fontconfig, FreeType (FTL),
-  libjpeg-turbo (IJG), libpng, libvmaf (BSD-2-Clause-Patent), zimg (WTFPL)
-  and D-Bus (AFL-2.1).
+- The GPL-only rows (14 arm64, 11 x86_64, 1 in the dmg) are under
+  `pending macos-gpl-dylibs`, the only way a shipped GPL-only file passes.
+- The other non-crate rows (LGPL ones such as GLib, Pango, Cairo,
+  libplacebo, mpg123, LAME, libbluray, libudfread, uchardet, librsvg,
+  gdk-pixbuf, libiconv, graphite2, and the x86_64 fribidi and libintl, plus
+  the permissive Fontconfig, FreeType, libjpeg-turbo, libpng, libvmaf, zimg
+  and D-Bus) each have one `may-ship` entry naming the exact shipped file
+  and the licence its row states: 33 entries, because a file name shipped
+  under two licences, for example Homebrew's and conda-forge's FreeType,
+  gets two. A renamed or relicensed library fails again.
 
 **Deny by default.** Every name an artefact reaches at run time needs either
 licence data that passes the rule or an `allow` entry with a recorded
@@ -217,7 +218,7 @@ uses it, with the reason kept in `nix/package.nix` (`nonPaidReason`):
 `hypodj-clients` has no `hypodj-mir` and is checked as PAID. No paid
 artefact (the tarballs, the dmg, Homebrew, the AUR) builds `hypodj-mir`.
 
-**`licence-exceptions.txt`** is reviewed like code. It has six kinds of
+**`licence-exceptions.txt`** is reviewed like code. It has five kinds of
 entry:
 
 - `crate`: a crate that ships although it is outside the rule, named with
@@ -236,11 +237,6 @@ entry:
   GPL library that ships, plus a GitHub warning annotation. A GPL library
   that its globs do not name still fails, and deleting the entry fails all
   of them.
-- `bundled`: `bundled<TAB>library glob<TAB>exact licence<TAB>reason`, a
-  named, accepted exception for a library that ships under a licence the
-  crate rule does not list. The licence must equal the dylib notice row, so
-  a relicensed library fails again. Only permissive licences are recorded
-  this way; copyleft ones are `pending`.
 - `dep`: `dep<TAB>name<TAB>recorded SPDX licence<TAB>reason`, for a
   required runtime dependency whose licence the check cannot read because it
   is not in the distribution's repositories. The licence a reviewer found is
@@ -264,9 +260,12 @@ entry:
   - `never-shipped`: the user installs the program. A paid artefact that
     ships a file or directory of that name, anywhere in its tree (`bin/`,
     `libexec/`, `share/` and so on), fails.
-  - `may-ship`: required for any executable the artefact ships that is not
-    one of the product's own; for a shipped file it counts only if its
-    recorded licence passes the crate rule.
+  - `may-ship`: for something the artefact may carry. For a SHIPPED file
+    (an executable that is not one of the product's own, or a library
+    outside the crate rule) it counts only if it names that one file exactly
+    (no wildcard), its recorded licence is not GPL-only, and, for a library
+    with a notice row, the recorded licence equals the row's. Wildcard
+    `may-ship` entries serve Nix closure members, which are not shipped.
 
   The product's own executables are `hypodj`, `djc`, `dj`, `dj-gui`,
   `dj-mcp`, `dj-search-provider`, `djg`, `djq` and `hypodj-install-launchd`,

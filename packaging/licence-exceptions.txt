@@ -14,24 +14,6 @@ crate	libmpv2-sys	LGPL-2.1	Raw FFI declarations for libmpv; its build script lin
 #   package metadata declares GPL in an AND. Every run prints them under this
 #   id; a GPL library not named here fails, and removing this line fails them all.
 pending	macos-gpl-dylibs	libmpv.*.dylib libavcodec.*.dylib libavdevice.*.dylib libavfilter.*.dylib libavformat.*.dylib libavutil.*.dylib libswresample.*.dylib libswscale.*.dylib libpostproc.*.dylib libx264.*.dylib libx265.*.dylib librubberband.*.dylib liblzo2.*.dylib libfribidi.*.dylib libintl.*.dylib liblzma.*.dylib	pending Guilherme's open macOS licence decision
-pending	macos-lgpl-dylibs	libbluray.*.dylib libcairo.*.dylib libgdk_pixbuf-2.0.*.dylib libgio-2.0.*.dylib libglib-2.0.*.dylib libgmodule-2.0.*.dylib libgobject-2.0.*.dylib libgthread-2.0.*.dylib libgraphite2.*.dylib libiconv.*.dylib libmp3lame.*.dylib libmpg123.*.dylib libpango-1.0.*.dylib libpangocairo-1.0.*.dylib libpangoft2-1.0.*.dylib libplacebo.*.dylib librsvg-2.*.dylib libuchardet.*.dylib libudfread.*.dylib	pending Guilherme's open macOS licence decision: LGPL libraries (and MPL-1.1-or-LGPL ones) bundled unmodified and dynamically linked in the macOS tarballs and the dmg, whose licences ask for a source offer and allow relinking
-#
-# bundled<TAB>library glob<TAB>exact licence<TAB>reason
-#   A named, accepted exception for a library that SHIPS inside a paid
-#   artefact under a licence the crate rule does not list. The licence must
-#   match the dylib notice row exactly, so a relicensed library fails again.
-#   Only permissive licences are here; copyleft ones are pending above.
-#   Rows as printed by the macOS jobs of CI runs 49726445699 and 49730217796.
-bundled	libfontconfig.*.dylib	HPND-sell-variant AND Unicode-3.0 AND MIT-Modern-Variant AND MIT AND LicenseRef-Homebrew-public-domain	Fontconfig (macOS arm64 tarball, from Homebrew): permissive HPND and MIT variants, Unicode data and public-domain parts; the notice names them.
-bundled	libfreetype.*.dylib	FTL	FreeType (macOS arm64 tarball and dmg, from Homebrew) under the FreeType Licence, a BSD-style licence asking for credit, which the notice gives.
-bundled	libfreetype.*.dylib	GPL-2.0-only OR FTL	FreeType (macOS x86_64 tarball, from conda-forge), offered under GPL-2.0-only or the FreeType Licence; it ships under FTL, as above.
-bundled	libjpeg.*.dylib	IJG AND Zlib AND BSD-3-Clause	libjpeg-turbo (macOS arm64 tarball and dmg, from Homebrew): the IJG licence (permissive, asks for credit) with Zlib and BSD-3-Clause parts.
-bundled	libjpeg.*.dylib	IJG AND BSD-3-Clause AND Zlib	libjpeg-turbo (macOS x86_64 tarball, from conda-forge): the same three licences in another order.
-bundled	libpng16.*.dylib	libpng-2.0	libpng (macOS arm64 tarball and dmg, from Homebrew) under the PNG Reference Library licence, version 2, which is permissive.
-bundled	libpng16.*.dylib	zlib-acknowledgement	libpng (macOS x86_64 tarball, from conda-forge) as conda-forge records it, the zlib/libpng licence with acknowledgement; permissive.
-bundled	libvmaf.*.dylib	BSD-2-Clause-Patent	libvmaf (macOS arm64 tarball, from Homebrew): BSD-2-Clause with an explicit patent grant.
-bundled	libzimg.*.dylib	WTFPL	zimg (macOS arm64 tarball, from Homebrew) under the WTFPL, which places no conditions.
-bundled	libdbus-1.*.dylib	AFL-2.1 OR GPL-2.0-or-later	D-Bus (dmg, from Homebrew, pulled in by Qt), offered under the Academic Free License 2.1 or GPL-2.0-or-later; it ships under AFL-2.1, a permissive licence.
 #
 # dep<TAB>name<TAB>recorded SPDX licence<TAB>reason
 #   A REQUIRED runtime dependency whose licence the check cannot read (it is
@@ -102,3 +84,46 @@ allow	mailcap-*	MIT	may-ship	MIME type data in the closure; nixpkgs licence.
 allow	xgcc-*-libgcc	GPL-3.0-or-later WITH GCC-exception-3.1	may-ship	The GCC runtime library; the GCC runtime exception applies to it.
 allow	icu4c-*	Unicode-3.0	may-ship	ICU, used by libraries in libmpv's closure. nixpkgs' licence field is empty; ICU is under the Unicode licence v3 since ICU 74.
 allow	zvbi-*	LGPL-2.0-or-later AND GPL-2.0-or-later	may-ship	Teletext decoding library in FFmpeg's closure. nixpkgs' licence has no SPDX id; zvbi's library is LGPL and its tools GPL.
+#
+# Libraries that SHIP inside a paid artefact under a licence the crate rule
+# does not list and that are not GPL-only: one may-ship entry per shipped
+# file, named exactly (a wildcard never counts for a shipped file), with the
+# licence the dylib notice row states; the check matches both, so a renamed
+# or relicensed library fails again. Shipped GPL-only libraries pass only
+# through pending macos-gpl-dylibs. Rows as printed by the macOS jobs of CI
+# run 49734017406 (a1d81db). The LGPL ones are dynamically linked and
+# replaceable in the bundle; LGPL's source-offer terms are listed for the
+# HypoDJ Lead in the PR.
+allow	libdbus-1.3.dylib	AFL-2.1 OR GPL-2.0-or-later	may-ship	dbus 1.16.4, shipped unmodified and dynamically linked in the dmg (Homebrew, via Qt); a permissive licence outside the crate list; licence as the dylib notice records it.
+allow	libfreetype.6.dylib	FTL	may-ship	freetype 2.15.0, shipped unmodified and dynamically linked in the dmg (Homebrew, via Qt), macOS arm64 tarball (Homebrew); a permissive licence outside the crate list; licence as the dylib notice records it.
+allow	libgio-2.0.0.dylib	LGPL-2.1-or-later	may-ship	glib 2.90.2, shipped unmodified and dynamically linked in the dmg (Homebrew, via Qt), macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libglib-2.0.0.dylib	LGPL-2.1-or-later	may-ship	glib 2.90.2, shipped unmodified and dynamically linked in the dmg (Homebrew, via Qt), macOS arm64 tarball (Homebrew), macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libgmodule-2.0.0.dylib	LGPL-2.1-or-later	may-ship	glib 2.90.2, shipped unmodified and dynamically linked in the dmg (Homebrew, via Qt), macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libgobject-2.0.0.dylib	LGPL-2.1-or-later	may-ship	glib 2.90.2, shipped unmodified and dynamically linked in the dmg (Homebrew, via Qt), macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libgthread-2.0.0.dylib	LGPL-2.1-or-later	may-ship	glib 2.90.2, shipped unmodified and dynamically linked in the dmg (Homebrew, via Qt); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libjpeg.8.dylib	IJG AND Zlib AND BSD-3-Clause	may-ship	jpeg-turbo 3.2.1, shipped unmodified and dynamically linked in the dmg (Homebrew, via Qt); a permissive licence outside the crate list; licence as the dylib notice records it.
+allow	libpng16.16.dylib	libpng-2.0	may-ship	libpng 1.6.59, shipped unmodified and dynamically linked in the dmg (Homebrew, via Qt), macOS arm64 tarball (Homebrew); a permissive licence outside the crate list; licence as the dylib notice records it.
+allow	libbluray.4.dylib	LGPL-2.1-or-later	may-ship	libbluray 1.5.0, shipped unmodified and dynamically linked in the macOS arm64 tarball (Homebrew); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libfontconfig.1.dylib	HPND-sell-variant AND Unicode-3.0 AND MIT-Modern-Variant AND MIT AND LicenseRef-Homebrew-public-domain	may-ship	fontconfig 2.18.4, shipped unmodified and dynamically linked in the macOS arm64 tarball (Homebrew); a permissive licence outside the crate list; licence as the dylib notice records it.
+allow	libjpeg.8.3.2.dylib	IJG AND Zlib AND BSD-3-Clause	may-ship	jpeg-turbo 3.2.1, shipped unmodified and dynamically linked in the macOS arm64 tarball (Homebrew); a permissive licence outside the crate list; licence as the dylib notice records it.
+allow	libmp3lame.0.dylib	LGPL-2.0-or-later	may-ship	lame 4.0, shipped unmodified and dynamically linked in the macOS arm64 tarball (Homebrew); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libmpg123.0.dylib	LGPL-2.1-only	may-ship	mpg123 1.34.1, shipped unmodified and dynamically linked in the macOS arm64 tarball (Homebrew), macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libplacebo.387.dylib	LGPL-2.1-or-later	may-ship	libplacebo 7.387.0, shipped unmodified and dynamically linked in the macOS arm64 tarball (Homebrew), macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libuchardet.0.0.8.dylib	MPL-1.1 OR GPL-2.0-or-later OR LGPL-2.1-or-later	may-ship	uchardet 0.0.8, shipped unmodified and dynamically linked in the macOS arm64 tarball (Homebrew); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libudfread.3.dylib	LGPL-2.1-or-later	may-ship	libudfread 1.2.0, shipped unmodified and dynamically linked in the macOS arm64 tarball (Homebrew); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libvmaf.3.dylib	BSD-2-Clause-Patent	may-ship	libvmaf 3.2.1, shipped unmodified and dynamically linked in the macOS arm64 tarball (Homebrew); a permissive licence outside the crate list; licence as the dylib notice records it.
+allow	libzimg.2.dylib	WTFPL	may-ship	zimg 3.0.6, shipped unmodified and dynamically linked in the macOS arm64 tarball (Homebrew); a permissive licence outside the crate list; licence as the dylib notice records it.
+allow	libcairo.2.dylib	LGPL-2.1-only OR MPL-1.1	may-ship	cairo 1.18.6, shipped unmodified and dynamically linked in the macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libfreetype.6.dylib	GPL-2.0-only OR FTL	may-ship	libfreetype6 2.15.0, shipped unmodified and dynamically linked in the macOS x86_64 tarball (conda-forge); a permissive licence outside the crate list; licence as the dylib notice records it.
+allow	libfribidi.0.dylib	LGPL-2.1-or-later	may-ship	fribidi 1.0.18, shipped unmodified and dynamically linked in the macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libgdk_pixbuf-2.0.0.dylib	LGPL-2.1-or-later	may-ship	gdk-pixbuf 2.44.8, shipped unmodified and dynamically linked in the macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libgraphite2.3.3.1.dylib	LGPL-2.0-or-later	may-ship	graphite2 1.3.15, shipped unmodified and dynamically linked in the macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libiconv.2.dylib	LGPL-2.1-only	may-ship	libiconv 1.18, shipped unmodified and dynamically linked in the macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libintl.8.dylib	LGPL-2.1-or-later	may-ship	libintl 1.0, shipped unmodified and dynamically linked in the macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libjpeg.8.3.2.dylib	IJG AND BSD-3-Clause AND Zlib	may-ship	libjpeg-turbo 3.2.1, shipped unmodified and dynamically linked in the macOS x86_64 tarball (conda-forge); a permissive licence outside the crate list; licence as the dylib notice records it.
+allow	libmp3lame.0.dylib	LGPL-2.0-only	may-ship	lame 4.0, shipped unmodified and dynamically linked in the macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libpango-1.0.0.dylib	LGPL-2.1-or-later	may-ship	libpango 1.58.3, shipped unmodified and dynamically linked in the macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libpangocairo-1.0.0.dylib	LGPL-2.1-or-later	may-ship	libpango 1.58.3, shipped unmodified and dynamically linked in the macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libpangoft2-1.0.0.dylib	LGPL-2.1-or-later	may-ship	libpango 1.58.3, shipped unmodified and dynamically linked in the macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
+allow	libpng16.16.dylib	zlib-acknowledgement	may-ship	libpng 1.6.59, shipped unmodified and dynamically linked in the macOS x86_64 tarball (conda-forge); a permissive licence outside the crate list; licence as the dylib notice records it.
+allow	librsvg-2.2.dylib	LGPL-2.1-or-later	may-ship	librsvg 2.62.4, shipped unmodified and dynamically linked in the macOS x86_64 tarball (conda-forge); an LGPL library, replaceable in the bundle; licence as the dylib notice records it.
