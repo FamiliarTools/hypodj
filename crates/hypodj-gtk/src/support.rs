@@ -338,7 +338,8 @@ pub fn open_feedback(ui: &Rc<App>, daemon: Option<String>, journal: Vec<String>)
                 return;
             };
             let url = if is_mail { feedback::mailto_url(&draft) } else { feedback::issue_url(&draft) };
-            confirm_handoff(&ui, &d, is_mail, url);
+            let cut = feedback::is_cut(&url, &draft).then_some(draft);
+            confirm_handoff(&ui, &d, is_mail, url, cut);
         });
     }
     // Headless proof only: prefill the draft and tick the box.
@@ -352,15 +353,36 @@ pub fn open_feedback(ui: &Rc<App>, daemon: Option<String>, journal: Vec<String>)
         included.set_expanded(true);
     }
     d.present(Some(&ui.window));
+    // Headless proof only: press a send button (the confirm opens; nothing is
+    // handed over until Open).
+    if std::env::var("DJG_SCREENSHOT").is_ok() {
+        match std::env::var("DJG_FEEDBACK_SEND").as_deref() {
+            Ok("mail") => mail.emit_clicked(),
+            Ok("issue") => issue.emit_clicked(),
+            _ => {}
+        }
+    }
 }
 
-/// The explicit confirm, then the hand-off. On no handler, the URL itself.
-fn confirm_handoff(ui: &Rc<App>, draft: &adw::Dialog, is_mail: bool, url: String) {
-    let a = adw::AlertDialog::new(
-        Some(if is_mail { gui::CONFIRM_MAIL } else { gui::CONFIRM_ISSUE }),
-        Some(gui::CONFIRM_BODY),
-    );
-    a.add_responses(&[("cancel", gui::CANCEL), ("open", gui::OPEN)]);
+/// The explicit confirm, then the hand-off. On no handler, the URL itself. `cut`
+/// is the full text when the link had to cut it: only then is "Copy Full Text"
+/// offered, and the clipboard is written only on that click.
+fn confirm_handoff(ui: &Rc<App>, draft: &adw::Dialog, is_mail: bool, url: String, cut: Option<String>) {
+    let body = match &cut {
+        Some(_) => format!("{}\n\n{}", gui::CONFIRM_BODY, gui::CUT_NOTE),
+        None => gui::CONFIRM_BODY.to_string(),
+    };
+    let a = adw::AlertDialog::new(Some(if is_mail { gui::CONFIRM_MAIL } else { gui::CONFIRM_ISSUE }), Some(&body));
+    a.add_responses(&[("cancel", gui::CANCEL)]);
+    if let Some(full) = cut {
+        a.add_response("copy", gui::COPY_FULL);
+        let ui = ui.clone();
+        a.connect_response(Some("copy"), move |_, _| {
+            ui.window.clipboard().set_text(&full);
+            ui.say(copy::COPIED);
+        });
+    }
+    a.add_responses(&[("open", gui::OPEN)]);
     a.set_response_appearance("open", adw::ResponseAppearance::Suggested);
     a.set_default_response(Some("open"));
     a.set_close_response("cancel");

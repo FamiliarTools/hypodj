@@ -140,6 +140,11 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "feedbackUrl"]
         fn feedback_url(self: &Backend, mail: bool, body: &QString, attach: bool) -> QString;
+        /// The full draft text, only for the person's "Copy Full Text" when the
+        /// hand-off link had to cut it (empty when it did not).
+        #[qinvokable]
+        #[cxx_name = "feedbackCutText"]
+        fn feedback_cut_text(self: &Backend, mail: bool, body: &QString, attach: bool) -> QString;
         /// Hand a URL to the person's own browser or mail app. False: no handler.
         #[qinvokable]
         #[cxx_name = "openUrl"]
@@ -361,6 +366,7 @@ pub fn words_json() -> Value {
         "sendMail": gui::SEND_MAIL, "sendIssue": gui::SEND_ISSUE,
         "confirmMail": gui::CONFIRM_MAIL, "confirmIssue": gui::CONFIRM_ISSUE, "confirmBody": gui::CONFIRM_BODY,
         "handed": gui::HANDED, "noHandler": gui::NO_HANDLER,
+        "copyFull": gui::COPY_FULL, "cutNote": gui::CUT_NOTE, "copied": copy::COPIED,
         "open": gui::OPEN, "cancel": gui::CANCEL, "close": gui::CLOSE,
         "version": env!("CARGO_PKG_VERSION"),
     })
@@ -601,6 +607,17 @@ impl qobject::Backend {
         }
     }
 
+    fn feedback_cut_text(&self, mail: bool, body: &QString, attach: bool) -> QString {
+        let Some(ctx) = &self.fb_ctx else { return QString::default() };
+        match app_support::draft_text(ctx, &body.to_string(), attach, &self.fb_journal) {
+            Some(t) => {
+                let url = if mail { feedback::mailto_url(&t) } else { feedback::issue_url(&t) };
+                if feedback::is_cut(&url, &t) { q(&t) } else { QString::default() }
+            }
+            None => QString::default(),
+        }
+    }
+
     fn open_url(&self, url: &QString) -> bool {
         app_support::open_uri(&url.to_string())
     }
@@ -722,6 +739,11 @@ impl qobject::Backend {
             }
             Msg::Down(why) => {
                 eprintln!("djq: down - {why}");
+                // What the daemon says when it is back is likely a resume, not rest.
+                if let Some(a) = self.as_mut().rust_mut().asker.as_mut() {
+                    a.lost();
+                }
+                self.as_mut().set_mention(false);
                 // The row's Cancel and Go now cannot reach a daemon that is gone:
                 // clear it (the worker refills it from `nl status` on reconnect).
                 self.as_mut().rust_mut().strip.fold(&Msg::Down(why.clone()), std::time::Instant::now());

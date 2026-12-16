@@ -45,8 +45,10 @@ impl SupportUi {
     /// something plays.
     pub fn fold(&mut self, state: &mut TuiState, today: Day, open_secs: u64) {
         if !state.connected {
-            // A snapshot from a dead socket is not a resting moment.
+            // A snapshot from a dead socket is not a resting moment, and what the
+            // daemon says when it is back is likely a resume: start the window over.
             state.mention = false;
+            self.asker.lost();
             return;
         }
         self.asker.snapshot(&state.now, state.queue.len(), today);
@@ -163,6 +165,7 @@ mod tests {
         let (path, today) = due("once");
         let mut ui = SupportUi::open(Some(path.clone()), today);
         let mut s = deck("stop", 0);
+        ui.fold(&mut s, today, 1); // the rest begins (it must hold RESUME_SETTLE_SECS)
         ui.fold(&mut s, today, 61);
         assert!(s.mention, "a due person at a resting moment sees it");
         assert_eq!(support::load(&path).unwrap().mention, Mention::Retired, "retired the moment it shows");
@@ -183,6 +186,7 @@ mod tests {
         let (path, today) = due("keys");
         let mut ui = SupportUi::open(Some(path.clone()), today);
         let mut s = deck("stop", 0);
+        ui.fold(&mut s, today, 1); // the rest begins (it must hold RESUME_SETTLE_SECS)
         ui.fold(&mut s, today, 61);
         assert_eq!(s.handle_key(key('f')), Some(Intent::Feedback));
         assert!(!s.mention);
@@ -202,6 +206,7 @@ mod tests {
         let (path, today) = due("withdraw");
         let mut ui = SupportUi::open(Some(path.clone()), today);
         let mut s = deck("stop", 0);
+        ui.fold(&mut s, today, 1); // the rest begins (it must hold RESUME_SETTLE_SECS)
         ui.fold(&mut s, today, 61);
         assert!(s.mention);
         s.apply_snapshot(now_playing(&kv(&[("state", "play")]), &[]), Vec::new());
@@ -217,6 +222,7 @@ mod tests {
         let (path, today) = due("retired");
         let mut ui = SupportUi::open(Some(path.clone()), today);
         let mut s = deck("stop", 0);
+        ui.fold(&mut s, today, 1); // the rest begins (it must hold RESUME_SETTLE_SECS)
         ui.fold(&mut s, today, 61);
         assert!(s.mention);
         for day in [today.0 + 1, today.0 + 400, today.0 - 30, 0] {
@@ -288,6 +294,46 @@ mod tests {
         s.open_draft("x".into());
         assert_eq!(s.handle_key(key('z')), None);
         assert!(!s.heard_open && s.draft.is_none(), "anything else discards");
+    }
+
+    #[test]
+    fn with_no_editor_the_input_line_is_the_draft() {
+        let mut s = TuiState::new();
+        s.open_feedback_line();
+        assert!(s.input_focused(), "typing a draft is a focused text input");
+        for c in "the fade was abrupt".chars() {
+            assert_eq!(s.handle_key(key(c)), None, "a draft key is text, never a binding");
+        }
+        assert_eq!(
+            s.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(Intent::FeedbackLine("the fade was abrupt".into()))
+        );
+        assert!(!s.feedback_line && s.mode == crate::state::Mode::Normal && s.input.is_empty());
+        // Esc discards, and the next `:` line is a command line again.
+        s.open_feedback_line();
+        s.handle_key(key('x'));
+        s.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!s.feedback_line && s.input.is_empty());
+        s.handle_key(key(':'));
+        for c in "feedback".chars() {
+            s.handle_key(key(c));
+        }
+        assert_eq!(s.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)), Some(Intent::Feedback));
+    }
+
+    #[test]
+    fn c_copies_the_full_draft_only_when_the_link_is_cut() {
+        use hypodj_client::support::copy;
+        let mut s = TuiState::new();
+        s.open_draft("short".into());
+        assert!(!s.heard_lines.iter().any(|l| l == copy::COPY_CHOOSER));
+        assert_eq!(s.handle_key(key('c')), None, "nothing to copy: the link carries it all");
+        let long = "every word of it ".repeat(800);
+        s.open_draft(long.clone());
+        assert!(s.heard_lines.iter().any(|l| l == copy::COPY_CHOOSER));
+        assert_eq!(s.handle_key(key('c')), Some(Intent::CopyDraft(long.clone())));
+        assert!(s.heard_open && s.draft.as_deref() == Some(long.as_str()), "copy keeps the draft open");
+        assert!(matches!(s.handle_key(key('g')), Some(Intent::OpenUrl(_))));
     }
 
     #[test]

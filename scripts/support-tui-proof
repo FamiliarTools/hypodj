@@ -1,0 +1,179 @@
+#!/usr/bin/env nix-shell
+#! nix-shell -i bash -p bash tmux coreutils gnugrep gawk
+# Live, SILENT proof of the support loop in dj-gui and djc
+# (docs/design/support-and-feedback.md): the one mention (60 s open, a rest that
+# held, shown once, retired on disk, never again in a fresh run), the feedback
+# draft in $EDITOR (temp file gone after), the no-$EDITOR line fallback, the `c`
+# copy of a cut draft (OSC 52 into tmux's own buffer), and `djc support` /
+# `djc feedback`.
+#
+# Everything this starts is private and torn down on exit:
+# - a probe daemon with audio = null, MPRIS off, the offline store OFF and a
+#   private state dir, on port 6740 (never 6600), pointed at a closed loopback
+#   port as its server (no real config is copied): a stopped, empty deck is all
+#   the mention needs;
+# - a tmux server on its own socket (-L), never the person's;
+# - every client under `env -i` with a private HOME, XDG_RUNTIME_DIR and
+#   XDG_STATE_HOME, and `xdg-open` stubbed on PATH, so no browser or mail app can
+#   open (the stub logs the URL it was handed).
+#
+# Usage: scripts/support-tui-proof <dj-gui> <djc> <hypodj-daemon>
+set -euo pipefail
+DJGUI=$(realpath "${1:?dj-gui binary}")
+DJC=$(realpath "${2:?djc binary}")
+DAEMON=$(realpath "${3:?hypodj daemon binary}")
+PORT=6740
+TMP=$(mktemp -d /tmp/support-tui-proof.XXXXXX)
+chmod 700 "$TMP"
+SOCK="support-proof-$$"
+PIDS=()
+cleanup() {
+  tmux -L "$SOCK" kill-server 2>/dev/null || true
+  for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
+  wait 2>/dev/null || true
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+trap "exit 1" INT TERM
+
+cat >"$TMP/config.toml" <<EOC
+[server]
+url = "http://127.0.0.1:9"
+username = "proof"
+password = "proof"
+
+[mpd]
+bind = "127.0.0.1:$PORT"
+
+[mpris]
+enable = false
+
+[store]
+enable = false
+EOC
+mkdir -p "$TMP/state" "$TMP/bin" "$TMP/run" "$TMP/xdg-state"
+chmod 700 "$TMP/run"
+env -i PATH="$PATH" HOME="$TMP" HYPODJ_AUDIO=null STATE_DIRECTORY="$TMP/state" \
+  RUST_LOG=warn "$DAEMON" "$TMP/config.toml" >"$TMP/daemon.log" 2>&1 &
+PIDS+=($!)
+for _ in $(seq 50); do
+  (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && break
+  sleep 0.2
+done
+exec 3<>/dev/tcp/127.0.0.1/$PORT && { read -r -t 5 _ <&3; printf 'clear\nclose\n' >&3; exec 3<&-; }
+
+cat >"$TMP/bin/xdg-open" <<'EOS'
+#!/bin/sh
+printf '%s\n' "$1" >>"$XDGOPEN_LOG"
+exit 0
+EOS
+# The "editor": appends a line and ticks nothing, as a person would.
+cat >"$TMP/bin/fake-editor" <<'EOS'
+#!/bin/sh
+printf '%s\n' "$1" >>"$EDITOR_LOG"
+if [ -n "${LONG_BODY:-}" ]; then
+  i=0; while [ $i -lt 400 ]; do printf 'every word of it ' >>"$1"; i=$((i + 1)); done
+else
+  printf 'The fade into the next album was abrupt.\n' >>"$1"
+fi
+EOS
+chmod 755 "$TMP/bin/xdg-open" "$TMP/bin/fake-editor"
+
+STATE="$TMP/xdg-state/hypodj/support.toml"
+mkdir -p "$(dirname "$STATE")"
+# A person past the threshold: 20 listening days over a month.
+printf 'first_seen = "2026-01-01"\nlistened_days = 20\nlast_listened = "2026-02-01"\nmention = "due"\n' >"$STATE"
+
+ENVV=(PATH="$TMP/bin:$PATH" HOME="$TMP" XDG_RUNTIME_DIR="$TMP/run" XDG_STATE_HOME="$TMP/xdg-state"
+  HYPODJ_PORT=$PORT TERM=xterm-256color XDGOPEN_LOG="$TMP/xdg-open.log" EDITOR_LOG="$TMP/editor.log"
+  HYPODJ_ART_CELLS=half)
+
+tm() { tmux -L "$SOCK" "$@"; }
+cap() { tm capture-pane -p -t proof; }
+start_gui() { # extra env...
+  tm kill-session -t proof 2>/dev/null || true
+  tm new-session -d -s proof -x 100 -y 30 env -i "${ENVV[@]}" "$@" "$DJGUI"
+  tm set -s set-clipboard on
+}
+say() { printf '\n== %s\n' "$*"; }
+has() { cap | grep -qF -e "$1"; }
+MENTION="Liking it?  f tell me   s support it   any key: never ask again"
+
+say "dj-gui, due person, stopped empty deck: no mention before 60 s"
+start_gui EDITOR="$TMP/bin/fake-editor"
+sleep 45
+if has "$MENTION"; then echo "FAIL: mention at 45 s"; exit 1; fi
+echo "at 45 s: no mention; support.toml mention = $(grep mention "$STATE")"
+for _ in $(seq 40); do has "$MENTION" && break; sleep 1; done
+has "$MENTION" || { cap; echo "FAIL: no mention by 85 s"; exit 1; }
+echo "mention on screen:"; cap | grep -F -e "Liking it?"
+echo "on disk the moment it shows: $(grep mention "$STATE")"
+
+say "any key does its job and retires the line"
+tm send-keys -t proof '?'
+sleep 1
+if has "$MENTION"; then echo "FAIL: mention survived a key"; exit 1; fi
+echo "after '?': mention gone; help open: $(cap | grep -c 'About' || true) About line(s)"
+tm send-keys -t proof Escape
+
+say "f: \$EDITOR draft, then the chooser, then g hands a GitHub URL to the stub"
+tm send-keys -t proof ':' 'feedback' Enter
+for _ in $(seq 20); do has "GitHub issue" && break; sleep 0.5; done
+cap | grep -E "abrupt|hypodj .* dj-gui|GitHub issue"
+echo "drafts left in XDG_RUNTIME_DIR after the editor: $(find "$TMP/run" -name 'hypodj-feedback-*' | wc -l)"
+echo "editor was handed: $(cat "$TMP/editor.log")"
+tm send-keys -t proof g
+sleep 1
+echo "xdg-open got: $(tail -1 "$TMP/xdg-open.log" | cut -c1-110)..."
+
+say "fresh dj-gui run, 85 s stopped: the retired mention never returns"
+start_gui EDITOR="$TMP/bin/fake-editor"
+sleep 85
+if has "$MENTION"; then echo "FAIL: mention came back"; exit 1; fi
+echo "after 85 s in a fresh run: no mention; $(grep mention "$STATE")"
+
+say "no \$EDITOR: the input line is the draft"
+start_gui
+sleep 2
+tm send-keys -t proof ':' 'feedback' Enter
+sleep 1
+cap | tail -2
+tm send-keys -t proof -l 'Typed on the line, no editor.'
+sleep 0.5
+cap | tail -1
+tm send-keys -t proof Enter
+for _ in $(seq 20); do has "GitHub issue" && break; sleep 0.5; done
+cap | grep -E "Typed on the line|GitHub issue"
+tm send-keys -t proof m
+sleep 1
+echo "xdg-open got: $(tail -1 "$TMP/xdg-open.log" | cut -c1-110)..."
+
+say "a draft over the cap: c copies the full text (OSC 52 into tmux's buffer)"
+start_gui EDITOR="$TMP/bin/fake-editor" LONG_BODY=1
+sleep 2
+tm send-keys -t proof ':' 'feedback' Enter
+for _ in $(seq 40); do cap | grep -q "│every word of it" && break; sleep 0.5; done
+cap | grep -q "│every word of it" || { cap; echo "FAIL: no draft panel"; exit 1; }
+# The offer sits under the long text: scroll to it.
+for _ in $(seq 30); do tm send-keys -t proof PageDown; done
+sleep 1
+cap | grep -F "c copy the full text" || { cap; echo "FAIL: no copy offer"; exit 1; }
+tm send-keys -t proof c
+sleep 1
+echo "tmux buffer after c: $(tm show-buffer 2>/dev/null | wc -c) bytes, starts: $(tm show-buffer | head -c 60)"
+cap | grep -F "Full text copied" || true
+tm send-keys -t proof Escape
+
+say "djc support / support done / support undo / feedback"
+djc() { env -i "${ENVV[@]}" "$@"; }
+djc "$DJC" support | head -3
+djc "$DJC" support done
+echo "on disk: $(grep supporter "$STATE")"
+djc "$DJC" support | head -1
+djc "$DJC" support undo
+echo "on disk after undo: supporter lines = $(grep -c supporter "$STATE" || true)"
+printf 'g\n' | djc EDITOR="$TMP/bin/fake-editor" "$DJC" feedback | tail -2
+echo "xdg-open got: $(tail -1 "$TMP/xdg-open.log" | cut -c1-110)..."
+echo "drafts left: $(find "$TMP/run" /tmp -maxdepth 1 -name 'hypodj-feedback-*' 2>/dev/null | wc -l)"
+echo
+echo "PROOF OK"

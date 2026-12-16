@@ -2594,6 +2594,21 @@ mod tests {
         assert!(out.contains("t closes"), "{out}");
     }
 
+    /// A long feedback typed on the line (no `$EDITOR`) renders, and a long draft
+    /// panel renders with the copy offer reachable.
+    #[test]
+    fn a_long_feedback_line_and_draft_render() {
+        let mut s = TuiState::new();
+        s.open_feedback_line();
+        s.input = "every word of it ".repeat(400);
+        let lines = render_to_lines(&s);
+        assert!(lines.iter().any(|l| l.starts_with("feedback> every")), "{lines:?}");
+        s.mode = Mode::Normal;
+        s.feedback_line = false;
+        s.open_draft("every word of it ".repeat(400));
+        let _ = render_to_lines(&s);
+    }
+
     fn render_to_lines(state: &TuiState) -> Vec<String> {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
@@ -4612,6 +4627,9 @@ fn render_command(f: &mut Frame, area: ratatui::layout::Rect, state: &TuiState) 
     // math drops the old +1 border offsets: prompt_len = 2 for "> ", 1 for "/";
     // Display cells (not len() or chars) so multibyte and wide input is not mis-placed.
     let caret: Option<(u16, usize)> = match state.mode {
+        Mode::Command if state.feedback_line => {
+            Some((text_cells(hypodj_client::support::copy::LINE_PROMPT) as u16, text_cells(&state.input)))
+        }
         Mode::Command => Some((2, text_cells(&state.input))),
         Mode::Search => Some((1, text_cells(&state.input))),
         _ => None,
@@ -4622,6 +4640,9 @@ fn render_command(f: &mut Frame, area: ratatui::layout::Rect, state: &TuiState) 
         f.set_cursor_position(at);
     }
     let line: Line = match state.mode {
+        Mode::Command if state.feedback_line => {
+            Line::from(format!("{}{}", hypodj_client::support::copy::LINE_PROMPT, state.input))
+        }
         Mode::Command => Line::from(format!("> {}", state.input)),
         Mode::Search => {
             let head = format!("/{}", state.input);
