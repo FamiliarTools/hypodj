@@ -819,8 +819,12 @@ def brew_spdx(lic):
     if lic is None:
         return ""
     if isinstance(lic, str):
-        # Homebrew's :public_domain is "Public Domain"; nixpkgs spells it publicDomain.
-        return "publicDomain" if lic.strip().lower() == "public domain" else lic
+        # Homebrew writes :public_domain as "Public Domain" on its own and as
+        # LicenseRef-Homebrew-public-domain inside a list; nixpkgs spells it
+        # publicDomain. Any other LicenseRef (cannot-represent) stays unjudgeable.
+        if lic.strip().lower() == "public domain":
+            return "publicDomain"
+        return re.sub(r"\bLicenseRef-Homebrew-public-domain\b", "publicDomain", lic)
     if isinstance(lic, list):
         return " AND ".join(brew_spdx(x) for x in lic)
     if isinstance(lic, dict):

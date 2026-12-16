@@ -753,6 +753,12 @@ class ReviewFindings(Fixture):
         self.assertEqual(tpl.brew_spdx("Public Domain"), "publicDomain")
         self.assertIsNone(tpl.runtime_licence_problem(tpl.brew_spdx("Public Domain")))
         self.assertIsNotNone(tpl.runtime_licence_problem(tpl.brew_spdx("Cannot Represent")))
+        # Real brew info output from the Homebrew job on fe40dab (fontconfig).
+        lic = tpl.brew_spdx(["HPND-sell-variant", "Unicode-3.0", "MIT-Modern-Variant", "MIT",
+                             "LicenseRef-Homebrew-public-domain"])
+        self.assertEqual(lic, "HPND-sell-variant AND Unicode-3.0 AND MIT-Modern-Variant AND MIT AND publicDomain")
+        self.assertIsNone(tpl.runtime_licence_problem(lic))
+        self.assertIsNotNone(tpl.runtime_licence_problem(tpl.brew_spdx("LicenseRef-Homebrew-cannot-represent")))
 
     def test_recorded_licences_follow_the_same_rule(self):
         for lic in ("LicenseRef-Anthropic-Commercial-Terms", "SSPL-1.0", "BUSL-1.1", "custom", "free"):
