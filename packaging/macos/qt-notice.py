@@ -32,6 +32,27 @@ def archive_url(version):
 LGPL = os.path.join(HERE, "..", "licences", "LGPL-3.0-only.txt")
 
 
+def qt_library_files(contents):
+    """Every Qt shared library file in the bundle, relative to Contents/: the
+    binary of each Qt*.framework, and the .dylib files under PlugIns and
+    Resources/qml (plugins and QML module plugins)."""
+    out = []
+    for dirpath, _, files in os.walk(contents):
+        rel_dir = os.path.relpath(dirpath, contents).replace(os.sep, "/")
+        for n in files:
+            p = os.path.join(dirpath, n)
+            if os.path.islink(p):
+                continue
+            rel = f"{rel_dir}/{n}" if rel_dir != "." else n
+            parts = rel.split("/")
+            in_qt_fw = any(x == n + ".framework" and x.startswith("Qt") for x in parts)
+            plugin = (rel.startswith("PlugIns/") or rel.startswith("Resources/qml/")) \
+                and n.endswith(".dylib")
+            if in_qt_fw or plugin:
+                out.append(rel)
+    return sorted(out)
+
+
 def qt_version(frameworks):
     for name in ("QtCore.framework",):
         for rel in ("Resources/Info.plist", "Versions/A/Resources/Info.plist",
@@ -92,10 +113,14 @@ def main():
         "commercial licence. HypoDJ uses Qt under the terms of the LGPL-3.0, whose",
         "full text (with the GPL-3.0 text it supplements) follows below.",
         "",
-        "The Qt libraries are unmodified. They are dynamically linked shared",
-        "libraries (frameworks and plugins) inside this bundle, under",
-        "Contents/Frameworks and Contents/PlugIns, so you may replace them with your",
-        "own build of the same Qt version or a compatible one.",
+        "The Qt source is unmodified: these are the Qt Project's libraries as",
+        "built by the package that supplied them. macdeployqt copied them into",
+        "this bundle and rewrote only their install names and library search paths",
+        "(install_name_tool); the bundle is then signed, which replaces their code",
+        "signatures. They are dynamically linked shared libraries (frameworks and",
+        "plugins) under Contents/Frameworks, Contents/PlugIns and Contents/Resources/qml,",
+        "so you may replace them with your own build of the same Qt version or a",
+        "compatible one.",
         "",
         "Corresponding source: the complete Qt source code for exactly this version",
         "is the Qt Project's source archive",
@@ -111,6 +136,8 @@ def main():
     out += [f"  {n}" for n in sorted(plugins)] or ["  (none)"]
     out += ["", "QML modules in this bundle:"]
     out += [f"  {n}" for n in sorted(set(qml))] or ["  (none)"]
+    out += ["", "Qt library files in this bundle (paths under Contents/):"]
+    out += [f"  {n}" for n in qt_library_files(contents)] or ["  (none)"]
     out += ["", "=" * 72, "", lgpl, ""]
     path = os.path.join(contents, "Resources", "QT-NOTICE.txt")
     os.makedirs(os.path.dirname(path), exist_ok=True)

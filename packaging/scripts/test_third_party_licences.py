@@ -384,7 +384,7 @@ class Check(Fixture):
                           ("lib/node_modules/claude-code/cli.js", "claude-code"),
                           ("bin/ffmpeg", "ffmpeg"), ("bin/ssh", "ssh")):
             with self.subTest(rel=rel):
-                self.write("bin/hypodj", "\x7fELF..\0songrec\0claude\0")
+                self.plant_exe("bin/hypodj", "\x7fELF..\0songrec\0claude\0")
                 self.plant_exe(rel, "\x7fELF fake helper")
                 r = self.check("--exceptions", self.REPO_EXC)
                 self.assertEqual(r.returncode, 1, r.stdout)
@@ -423,8 +423,8 @@ class Check(Fixture):
         r = self.check("--exceptions", self.exc("allow\tmystery-helper\tMIT\tmay-ship\treviewed\n"
                                                  "allow\trun-me.sh\tMIT\tmay-ship\tours\n"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("mystery-helper (shipped executable libexec/hypodj/mystery-helper): allowlisted "
-                      "as mystery-helper, recorded licence MIT (reviewed)", r.stdout)
+        self.assertIn("mystery-helper (shipped executable libexec/hypodj/mystery-helper): no licence "
+                      "data; allowlisted as mystery-helper, recorded licence MIT (reviewed)", r.stdout)
 
     def test_product_binaries_libraries_and_data_are_not_helpers(self):
         for b in ("hypodj", "djc", "dj", "dj-gui", "dj-mcp", "dj-search-provider", "djq",
@@ -435,7 +435,11 @@ class Check(Fixture):
         self.write_bin("lib/libmpv.2.dylib", dylib)
         self.write_bin("Contents/Frameworks/Sparkle.framework/Versions/A/Sparkle", dylib)
         self.write("share/doc/hypodj/notes.txt", "text, not executable\n")
-        r = self.check()
+        # The libraries are judged by their notice rows (finding 3), not as helpers.
+        self.write("THIRD-PARTY-NOTICES.txt", "libmpv.so.2         mpv 0.42.0    LGPL-2.1-or-later\n"
+                   "libmpv.2.dylib      mpv 0.42.0    LGPL-2.1-or-later\n")
+        exc = self.exc("allow\tSparkle\tMIT\tmay-ship\ta bundled framework, reviewed\n")
+        r = self.check("--exceptions", exc)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("shipped executable", r.stdout)
         # A Mach-O executable that is not the product's is a helper.
@@ -489,7 +493,8 @@ class Check(Fixture):
         r = self.check("--deps", deps)
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("runtime dependency planted is AGPL-3.0-only", r.stdout)
-        self.assertNotIn("dependency mpv", r.stdout)
+        self.assertNotIn("runtime dependency mpv", r.stdout)
+        self.assertIn("note: dependency mpv (GPL-2.0-or-later) via wrapper", r.stdout)
         with open(deps, "w") as f:
             f.write("songrec\t\tdepend\n")
         self.assertFails("runtime dependency songrec via depend: licence unknown", "--deps", deps)
@@ -509,11 +514,11 @@ class Check(Fixture):
         self.assertIn("optional dependency: ffmpeg (GPL-3.0-or-later): optional, installed by the "
                       "user, not shipped", r.stdout)
         r = self.check("--deps", deps, "--exceptions",
-                       self.exc("allow\tclaude-code\tLicenseRef-Vendor-Terms\tmay-ship\tseparate program\n"))
+                       self.exc("allow\tclaude-code\tApache-2.0\tnever-shipped\tseparate program\n"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("claude-code: optional, installed by the user, not shipped (.PKGINFO optdepend); "
-                      "no licence data here, allowlisted as claude-code: recorded licence "
-                      "LicenseRef-Vendor-Terms (separate program)", r.stdout)
+                      "no licence data; allowlisted as claude-code: recorded licence "
+                      "Apache-2.0 (separate program)", r.stdout)
 
     def test_optional_agpl_or_essentia_dependency_still_fails(self):
         deps = os.path.join(self.tmp, "deps.tsv")
@@ -522,7 +527,7 @@ class Check(Fixture):
         self.assertFails("runtime: runtime dependency essentia-extractor", "--deps", deps)
 
     def test_helper_programs_named_by_binaries_are_denied_unless_allowlisted(self):
-        self.write("bin/hypodj", "\x7fELF..\0ffmpeg\0-i\0songrec\0recognize\0ffmpegx\0")
+        self.plant_exe("bin/hypodj", "\x7fELF..\0ffmpeg\0-i\0songrec\0recognize\0ffmpegx\0")
         r = self.check()
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("runtime: reaches ffmpeg (helper named by bin/hypodj): no licence data and "
@@ -532,8 +537,9 @@ class Check(Fixture):
                        "allow\tsongrec\tGPL-3.0-or-later\tnever-shipped\tuser's songrec\n")
         r = self.check("--exceptions", exc)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("allowlisted runtime name: ffmpeg (helper named by bin/hypodj): allowlisted as "
-                      "ffmpeg, recorded licence LGPL-2.1-or-later AND GPL-2.0-or-later (user's ffmpeg)",
+        self.assertIn("allowlisted runtime name: ffmpeg (helper named by bin/hypodj): no licence data; "
+                      "allowlisted as ffmpeg, recorded licence LGPL-2.1-or-later AND GPL-2.0-or-later "
+                      "(user's ffmpeg)",
                       r.stdout)
         self.write("bin/ffmpeg", "\x7fELF..")
         r = self.check("--exceptions", exc)
@@ -610,7 +616,7 @@ class Check(Fixture):
         os.remove(os.path.join(self.stage, "bin/planted"))
         deps = self.unreadable_dep("songrec")
         exc = self.exc("dep\tsongrec\tGPL-3.0-only\treviewed\n")
-        self.write("bin/hypodj", "\x7fELF..\0songrec\0")
+        self.plant_exe("bin/hypodj", "\x7fELF..\0songrec\0")
         self.assertFails("dep entry does not apply because a shipped binary runs it (bin/hypodj)",
                          "--deps", deps, "--exceptions", exc)
         self.write("bin/hypodj", "\x7fELF")
@@ -643,8 +649,13 @@ class Check(Fixture):
         self.assertIn(("libmpv2", "LGPL-2.1"), exc.crates)
         self.assertEqual(exc.deps, {})
         scopes = {g: scope for g, _, scope, _ in exc.allow}
-        for h in ("ffmpeg", "ffprobe", "songrec", "ssh", "claude", "claude-code"):
+        for h in tpl.HELPER_NAMES:
+            if h == "claude":
+                continue
             self.assertEqual(scopes.get(h), "never-shipped", h)
+        self.assertEqual([(p, g) for p, g, _ in exc.pending_runtime_entries],
+                         [("claude-proprietary-backend", ["claude", "claude-code"])])
+        self.assertIsNotNone(exc.never_shipped("claude"))
         for g, lic, scope, _ in exc.allow:
             self.assertIsNone(tpl.allow_entry_refusal(g, lic, "x"), g)
             self.assertIn(scope, tpl.ALLOW_SCOPES)
@@ -665,6 +676,169 @@ class Check(Fixture):
             self.assertTrue(any(fnmatch.fnmatchcase(lib, g) for g in globs), lib)
 
 
+class ReviewFindings(Fixture):
+    """The review of 85d8572: one rule for readable runtime licences (HIGH),
+    every program the code runs is known (MEDIUM), every shipped shared
+    library is accounted for (MEDIUM)."""
+
+    REPO_EXC = os.path.join(HERE, "..", "licence-exceptions.txt")
+
+    def deps(self, *rows):
+        p = os.path.join(self.tmp, "deps.tsv")
+        with open(p, "w") as f:
+            f.write("".join(f"{n}\t{l}\t{via}\n" for n, l, via in rows))
+        return p
+
+    def closure(self, *rows):
+        p = os.path.join(self.tmp, "closure")
+        with open(p, "w") as f:
+            for i, (name, lic) in enumerate(rows):
+                f.write(f"/nix/store/{str(i) * 32}-{name}" + (f"\t{lic}" if lic is not None else "") + "\n")
+        return p
+
+    # HIGH: readable runtime licences
+
+    def test_forbidden_readable_licences_fail_and_cannot_be_allowlisted(self):
+        for lic in ("SSPL-1.0", "BUSL-1.1", "LicenseRef-Proprietary", "Elastic-2.0",
+                    "MIT AND Commons-Clause", "proprietary"):
+            with self.subTest(lic=lic):
+                self.assertFails(f"runtime dependency planted is {lic}",
+                                 "--deps", self.deps(("planted", lic, "depend")))
+                self.assertFails(f"reaches planted-1.0 (runtime closure), which is {lic}",
+                                 "--closure", self.closure(("planted-1.0", lic)))
+                r = self.check("--closure", self.closure(("planted-1.0", lic)), "--exceptions",
+                               self.exc("allow\tplanted-*\tMIT\tmay-ship\tclaims MIT\n"))
+                self.assertEqual(r.returncode, 1, r.stdout)
+
+    def test_placeholder_readable_licences_fail_unless_allowlisted(self):
+        for lic in ("unknown", "custom", "custom:Foo", "free", "LicenseRef-Vendor", "Cannot Represent",
+                    "see the website"):
+            with self.subTest(lic=lic):
+                self.assertFails("runtime dependency planted via depend: licence unknown",
+                                 "--deps", self.deps(("planted", lic, "depend")))
+                self.assertFails("reaches planted-1.0 (runtime closure):",
+                                 "--closure", self.closure(("planted-1.0", lic)))
+                r = self.check("--closure", self.closure(("planted-1.0", lic)), "--exceptions",
+                               self.exc("allow\tplanted-*\tMIT\tmay-ship\tread its LICENSE\n"))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("allowlisted as planted-*, recorded licence MIT (read its LICENSE)", r.stdout)
+        lmap = os.path.join(self.tmp, "map.tsv")
+        with open(lmap, "w") as f:
+            f.write("planted-1.0\tfree\n")
+        self.assertFails("reaches planted-1.0 (runtime closure): free is a placeholder",
+                         "--closure", self.closure(("planted-1.0", None)), "--licence-map", lmap)
+
+    def test_judgeable_readable_licences_pass(self):
+        r = self.check("--deps", self.deps(("a", "GPL-3.0-or-later WITH GCC-exception-3.1", "depend"),
+                                           ("b", "publicDomain", "depend"),
+                                           ("c", "MIT OR Apache-2.0", ".PKGINFO optdepend")),
+                       "--closure", self.closure(("d-1.0", "LGPL-2.1-or-later AND BSD-3-Clause")))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("runtime names with licence data that passes: 1", r.stdout)
+
+    def test_brew_public_domain_is_judgeable(self):
+        self.assertEqual(tpl.brew_spdx("Public Domain"), "publicDomain")
+        self.assertIsNone(tpl.runtime_licence_problem(tpl.brew_spdx("Public Domain")))
+        self.assertIsNotNone(tpl.runtime_licence_problem(tpl.brew_spdx("Cannot Represent")))
+
+    def test_recorded_licences_follow_the_same_rule(self):
+        for lic in ("LicenseRef-Anthropic-Commercial-Terms", "SSPL-1.0", "BUSL-1.1", "custom", "free"):
+            with self.subTest(lic=lic):
+                for line in (f"allow\tplanted\t{lic}\tnever-shipped\treviewed\n",
+                             f"dep\tplanted\t{lic}\treviewed\n"):
+                    r = self.check("--exceptions", self.exc(line))
+                    self.assertNotEqual(r.returncode, 0, r.stdout)
+                    self.assertIn("rejected", r.stderr)
+
+    # MEDIUM: every program the code runs is known
+
+    NOT_RUN_BY_SHIPPED_CODE = {
+        "false": "tests only (trash.rs and mir/guard.rs test modules)",
+        "kill": "tests only (transition_witness, compiled under cfg(test))",
+        "git": "build time only (hypodj-build-info, a build-dependency)",
+        "cargo": "tests only (hypodj-nl test module)",
+        "/nonexistent/hypodj-worker": "tests only (mir/guard.rs)",
+    }
+
+    def test_every_command_literal_in_the_crates_is_a_known_helper(self):
+        import re as _re
+        crates = os.path.join(HERE, "..", "..", "crates")
+        if not os.path.isdir(crates):
+            self.skipTest("no crates/ beside packaging/")
+        found = {}
+        for dirpath, _, files in os.walk(crates):
+            if "/target" in dirpath:
+                continue
+            for n in files:
+                if n.endswith(".rs"):
+                    with open(os.path.join(dirpath, n), encoding="utf-8") as f:
+                        for m in _re.finditer(r'Command::new\(\s*r?"([^"]+)"', f.read()):
+                            found.setdefault(m.group(1), os.path.relpath(os.path.join(dirpath, n), crates))
+        self.assertTrue(found, "no Command::new literal found; the scan is broken")
+        missing = {p: where for p, where in found.items()
+                   if p not in tpl.HELPER_NAMES and p not in self.NOT_RUN_BY_SHIPPED_CODE}
+        self.assertEqual(missing, {}, "programs the code runs that the check does not know: add each "
+                         "to HELPER_NAMES and give it an allow or pending-runtime entry")
+        # Names built from strings rather than Command::new literals.
+        for p in ("systemctl", "launchctl", "ssh"):
+            self.assertIn(p, tpl.HELPER_NAMES)
+
+    def test_every_helper_is_covered_by_the_repo_exceptions(self):
+        exc = tpl.read_exceptions(self.REPO_EXC)
+        for h in tpl.HELPER_NAMES:
+            with self.subTest(helper=h):
+                self.assertTrue(exc.allowed_runtime(h) or exc.pending_runtime(h), h)
+                self.assertIsNotNone(exc.never_shipped(h), h)
+
+    def test_planted_djc_running_xdg_open_and_systemctl_is_judged(self):
+        self.plant_exe("bin/djc", "\x7fELF..xdg-open..systemctl..agpltool")
+        r = self.check("--exceptions", self.REPO_EXC)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("allowlisted runtime name: xdg-open (helper named by bin/djc)", r.stdout)
+        self.assertIn("allowlisted runtime name: systemctl (helper named by bin/djc)", r.stdout)
+        # Without their entries they fail: nothing the code runs passes unjudged.
+        with open(self.REPO_EXC) as f:
+            text = "".join(l for l in f if not l.startswith(("allow\txdg-open\t", "allow\tsystemctl\t")))
+        self.assertFails("reaches xdg-open (helper named by bin/djc): no licence data and not on the "
+                         "allowlist", "--exceptions", self.exc(text))
+
+    def test_claude_is_an_open_decision_never_an_approval(self):
+        self.plant_exe("bin/djc", "\x7fELF..claude..")
+        r = self.check("--exceptions", self.REPO_EXC)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("OPEN DECISION [claude-proprietary-backend]: 1 programs this artefact reaches", r.stdout)
+        self.assertIn("reaches: claude (helper named by bin/djc; no licence data)", r.stdout)
+        self.plant_exe("bin/claude", "\x7fELF")
+        self.assertFails("ships bin/claude, which allow entry claude marks never-shipped",
+                         "--exceptions", self.REPO_EXC)
+        os.remove(os.path.join(self.stage, "bin/claude"))
+        with open(self.REPO_EXC) as f:
+            text = "".join(l for l in f if not l.startswith("pending-runtime\t"))
+        self.assertFails("reaches claude (helper named by bin/djc): no licence data and not on the "
+                         "allowlist", "--exceptions", self.exc(text))
+
+    # MEDIUM: shared libraries
+
+    def test_unlisted_shared_libraries_fail(self):
+        self.write_bin("lib/libmystery.dylib", "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00")
+        self.write_bin("lib/libagplthing.so.1", "\x7fELF\x02\x01\x01")
+        r = self.check()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("shared library lib/libmystery.dylib ships without a row in a dylib notice", r.stdout)
+        self.assertIn("shared library lib/libagplthing.so.1 ships without a row", r.stdout)
+        # Named in a notice: judged by the notice's rule (AGPL fails, LGPL passes).
+        self.write("THIRD-PARTY-NOTICES.txt", "libmystery.dylib    mystery 1     LGPL-2.1-or-later\n"
+                   "libagplthing.so.1   agplthing 1   AGPL-3.0-only\n")
+        r = self.check()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("bundled library not allowed: libagplthing.so.1", r.stdout)
+        self.assertNotIn("shared library lib/libmystery.dylib", r.stdout)
+        # A may-ship entry with a recorded licence also accounts for one.
+        self.write("THIRD-PARTY-NOTICES.txt", "libmystery.dylib    mystery 1     LGPL-2.1-or-later\n")
+        r = self.check("--exceptions", self.exc("allow\tlibagplthing.so.*\tMIT\tmay-ship\treviewed\n"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
 QT_NOTICE_SCRIPT = os.path.join(HERE, "..", "macos", "qt-notice.py")
 
 
@@ -675,13 +849,13 @@ class QtNotice(Fixture):
         super().setUp()
         self.app = os.path.join(self.stage, "HypoDJ.app")
         for fw in ("QtCore", "QtQml", "QtQuick"):
-            self.write(f"HypoDJ.app/Contents/Frameworks/{fw}.framework/Versions/A/{fw}", "\xcf\xfa\xed\xfe")
+            self.write_bin(f"HypoDJ.app/Contents/Frameworks/{fw}.framework/Versions/A/{fw}", "\xcf\xfa\xed\xfe")
         import plistlib
         p = os.path.join(self.app, "Contents/Frameworks/QtCore.framework/Resources/Info.plist")
         os.makedirs(os.path.dirname(p))
         with open(p, "wb") as f:
             plistlib.dump({"CFBundleShortVersionString": "6.10.1"}, f)
-        self.write("HypoDJ.app/Contents/PlugIns/platforms/libqcocoa.dylib", "\xcf\xfa\xed\xfe")
+        self.write_bin("HypoDJ.app/Contents/PlugIns/platforms/libqcocoa.dylib", "\xcf\xfa\xed\xfe")
         self.write("HypoDJ.app/Contents/Resources/qml/QtQuick/Controls/qmldir", "module QtQuick.Controls\n")
 
     def test_qt_without_notice_fails(self):
@@ -755,9 +929,23 @@ class QtNotice(Fixture):
         spec.loader.exec_module(qtn)
         self.assertEqual(qtn.ARCHIVE_URL, tpl.QT_ARCHIVE_URL)
 
+    def test_notice_lists_qt_library_files_and_an_unlisted_one_fails(self):
+        subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app], check=True, capture_output=True)
+        with open(os.path.join(self.app, "Contents/Resources/QT-NOTICE.txt")) as f:
+            text = f.read()
+        self.assertIn("Qt library files in this bundle (paths under Contents/):", text)
+        self.assertIn("  PlugIns/platforms/libqcocoa.dylib\n", text)
+        self.assertIn("  Frameworks/QtCore.framework/Versions/A/QtCore\n", text)
+        self.assertIn("The Qt source is unmodified", text)
+        self.assertIn("install_name_tool", text)
+        self.assertEqual(self.check().returncode, 0)
+        self.write_bin("HypoDJ.app/Contents/PlugIns/imageformats/libqjpeg.dylib", "\xcf\xfa\xed\xfe")
+        self.assertFails("shared library HypoDJ.app/Contents/PlugIns/imageformats/libqjpeg.dylib ships "
+                         "without a row")
+
     def test_notice_missing_a_framework_fails(self):
         subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app], check=True, capture_output=True)
-        self.write("HypoDJ.app/Contents/Frameworks/QtNetwork.framework/Versions/A/QtNetwork", "\xcf\xfa\xed\xfe")
+        self.write_bin("HypoDJ.app/Contents/Frameworks/QtNetwork.framework/Versions/A/QtNetwork", "\xcf\xfa\xed\xfe")
         self.assertFails("does not list QtNetwork")
 
     def test_notice_without_lgpl_text_fails(self):
@@ -814,6 +1002,8 @@ class ContentSniffing(Fixture):
         # The app's own binaries, however big, are executables, not blobs.
         self.write_bytes("bin/hypodj", b"\x7fELF" + os.urandom(1024) * (tpl.SUSPICIOUS_BYTES // 1024 + 1))
         self.write_bytes("lib/libmpv.2.dylib", b"\xcf\xfa\xed\xfe" + os.urandom(65536))
+        self.write_bytes("THIRD-PARTY-NOTICES.txt",
+                         b"libmpv.2.dylib      mpv 0.42.0    LGPL-2.1-or-later\n")
         self.write_bytes("share/big.txt", b"hello world\n" * (tpl.SUSPICIOUS_BYTES // 12 + 1))
         with zipfile.ZipFile(os.path.join(self.stage, "share/docs.zip"), "w") as z:
             z.writestr("README.txt", "hi")

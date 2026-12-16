@@ -107,7 +107,9 @@ run time, and fails on any of these:
   read from QtCore.framework's Info.plist in the bundle; if that holds only
   `x.y`, the build's `qmake` value is used when it agrees with it.
   `macos/qt-notice.py` writes the notice after `macdeployqt` and before
-  signing. The notice lists the frameworks, plugins and QML
+  signing. It says the Qt source is unmodified, and that `macdeployqt`
+  rewrote only the libraries' install names and search paths
+  (`install_name_tool`) before the bundle was signed. The notice lists the frameworks, plugins and QML
   modules; states that Qt is used under the LGPL-3.0 (Qt is also offered
   under the GPL and commercially), unmodified and dynamically linked, and
   replaceable inside the bundle; points to the exact version's source at
@@ -130,12 +132,29 @@ run time, and fails on any of these:
   non-commercial or nonfree fails too, and so does a required dependency
   whose licence cannot be read.
 
+**One rule for runtime licences.** Every licence the check reads for a
+runtime name gets the same rule: pacman, `brew info`, nixpkgs metadata, a
+`--deps` or `--closure` list, and the licence recorded in an entry.
+
+- **Forbidden, never excused:** AGPL, non-commercial, nonfree or unfree,
+  proprietary, SSPL, BUSL, Commons Clause and Elastic.
+- **Unjudgeable:** empty data, a placeholder (`unknown`, `custom`, `free`,
+  `Cannot Represent`, any `LicenseRef-`), or anything that is not an SPDX
+  expression. Such a value fails unless an `allow` entry records a licence
+  that itself passes. Homebrew's `Public Domain` is read as `publicDomain`.
+
 **Deny by default.** Every name an artefact reaches at run time needs either
 licence data that passes the rule or an `allow` entry with a recorded
 licence. Anything else fails a paid artefact. Reached names are:
 
-- the helper programs the shipped binaries name (`ffmpeg`, `ffprobe`,
-  `songrec`, `ssh`, `claude`), unless they ship;
+- the helper programs the product's code runs, found by name in every
+  shipped executable: `ffmpeg`, `ffprobe`, `songrec`, `ssh`, `claude`,
+  `xdg-open`, `systemctl`, `launchctl`, `sh`, `xdg-terminal-exec`, `kgx`,
+  `gnome-terminal` and `pw-record`. This is `HELPER_NAMES`.
+  `test_third_party_licences.py` fails when a `Command::new("...")` literal
+  in any crate is missing from it, unless the program runs only in tests or
+  at build time. The same test fails when a helper has no allow or
+  pending-runtime entry, so a new helper cannot arrive unseen;
 - every `PATH` and `LD_LIBRARY_PATH` entry of a wrapper script;
 - the program a systemd or D-Bus service, a desktop entry or a launchd plist
   starts, unless it ships;
@@ -176,7 +195,7 @@ uses it, with the reason kept in `nix/package.nix` (`nonPaidReason`):
 `hypodj-clients` has no `hypodj-mir` and is checked as PAID. No paid
 artefact (the tarballs, the dmg, Homebrew, the AUR) builds `hypodj-mir`.
 
-**`licence-exceptions.txt`** is reviewed like code. It has four kinds of
+**`licence-exceptions.txt`** is reviewed like code. It has five kinds of
 entry:
 
 - `crate`: a crate that ships although it is outside the rule, named with
@@ -231,11 +250,34 @@ entry:
   - `never-shipped`: the helpers `ffmpeg` and `ffprobe` (LGPL-2.1-or-later
     AND GPL-2.0-or-later, as distribution builds are), `songrec`
     (GPL-3.0-or-later) and `ssh` (SSH-OpenSSH);
-  - `never-shipped`: `claude` and `claude-code`
-    (`LicenseRef-Anthropic-Commercial-Terms`: the optional backend,
-    proprietary and installed by the user);
+  - `never-shipped`: `xdg-open` (MIT), `systemctl` (systemd's licence),
+    `launchctl` (Apache-2.0, as Apple published launchd), `sh`
+    (bash or dash), `xdg-terminal-exec`, `kgx` and `gnome-terminal`
+    (GPL-3.0-or-later), and `pw-record` (MIT);
   - `may-ship`: 14 Nix closure members, with nixpkgs' recorded licence or,
     where that is empty or not SPDX, the licence the project publishes.
+
+**Shared libraries.** Every shipped `.so`, `.dylib`, framework binary, or
+Mach-O library or bundle must be accounted for:
+
+- a row in a dylib notice (`THIRD-PARTY-NOTICES.txt`; the dmg now carries
+  one for the non-Qt dylibs `macdeployqt` copies, written by
+  `macos-third-party-notices.py` in `make-djq-app.sh`);
+- a line in `QT-NOTICE.txt`, which now lists every Qt library file;
+- or a `may-ship` allow entry with a recorded licence.
+
+Anything else fails, and a row is judged by the dylib rule.
+
+- `pending-runtime`: `pending-runtime<TAB>id<TAB>globs<TAB>text`, an open
+  decision about a program the user installs whose licence the rule cannot
+  pass. It is not an approval. Every run prints an `OPEN DECISION [id]`
+  block, and the program is never-shipped. Today: `claude-proprietary-backend`
+  for `claude` and `claude-code`, the optional planning backend, which is
+  proprietary under Anthropic's terms, with the text "pending Guilherme's
+  decision on the optional client-side planning backend (Claude Code), a
+  proprietary program the user installs under Anthropic's terms; HypoDJ runs
+  it only when present and never ships it". Removing the entry fails every
+  artefact that reaches it.
 
 **Where it runs.** CI runs `check` in every job of `package.yml` on the
 artefact that job built. The Nix packages run it on `$out` with their direct

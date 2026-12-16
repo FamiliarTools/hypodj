@@ -53,6 +53,23 @@ done < <(find "$app" -type f)
 qtver=""
 command -v "${QMAKE:-qmake}" >/dev/null && qtver=$("${QMAKE:-qmake}" -query QT_VERSION 2>/dev/null || true)
 python3 "$root/packaging/macos/qt-notice.py" "$app" "$qtver" >&2
+# The non-Qt dylibs macdeployqt copied (ICU, PCRE2, GLib and the like), traced
+# to the Homebrew packages that shipped them, the same way as the tarball's
+# lib/: the paid-bundle check fails on any shipped library no notice names.
+if ls "$app/Contents/Frameworks/"*.dylib >/dev/null 2>&1; then
+  command -v brew >/dev/null || { echo "non-Qt dylibs in the bundle but no Homebrew to trace them" >&2; exit 1; }
+  notice_stage=$(mktemp -d)
+  ln -s "$(cd "$app/Contents/Frameworks" && pwd)" "$notice_stage/lib"
+  python3 "$root/packaging/scripts/macos-third-party-notices.py" "$notice_stage" "$(brew --prefix)" >&2
+  python3 - "$notice_stage/THIRD-PARTY-NOTICES.txt" "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt" <<'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+text = open(src).read().replace("Third-party libraries bundled in lib/",
+                                "Third-party libraries bundled in Contents/Frameworks/ (besides Qt)", 1)
+open(dst, "w").write(text)
+PY
+  rm -rf "$notice_stage"
+fi
 python3 "$root/packaging/scripts/third-party-licences.py" generate \
   --manifest-path "$root/Cargo.toml" \
   --exceptions "$root/packaging/licence-exceptions.txt" \
