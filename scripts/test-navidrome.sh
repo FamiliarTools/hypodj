@@ -15,7 +15,7 @@
 #
 # Exit codes: 0 success; 1 a refusal or failure (port busy, download or digest
 # failure under --library cc, scan timeout, nothing running); 2 usage; under
-# `run`, the command's own status (130 on interrupt).
+# `run`, the command's own status (130 on SIGINT, 143 on SIGTERM).
 #
 # Guarantees: binds 127.0.0.1 only; every byte of state (database, cache, music
 # folder, password) lives in one mktemp dir that `stop` deletes; every Navidrome
@@ -46,6 +46,8 @@ ADMIN="admin"
 
 say() { printf 'test-navidrome: %s\n' "$*" >&2; }
 die() { say "$*"; exit 1; }
+# A malformed command line: exit 2, distinct from a refusal.
+usage() { say "$*"; exit 2; }
 
 # is_navidrome <pid>: the pid is alive AND still a Navidrome (a stale env file's
 # pid may since have been reused by an unrelated process).
@@ -89,7 +91,9 @@ fetch() {
     return 0
   fi
   mkdir -p "$CACHE"
-  part=$(mktemp "$CACHE/.part.XXXXXX")
+  # Named after this run's pid, so an interrupted start removes its own partial
+  # download (see on_start_exit) and never another run's.
+  part=$(mktemp "$CACHE/.part.$$.XXXXXX")
   if ! curl -sfL --retry 2 --connect-timeout 15 --max-time 600 -o "$part" "$url"; then
     rm -f "$part"
     say "download failed: $url"
@@ -186,6 +190,22 @@ resolve_env() {
   printf '%s' "$f"
 }
 
+# state_dir <envfile>: the state dir an env file names, only when it is exactly
+# what `start` makes: the env file's own parent, an absolute path with no `.`
+# or `..` component, named hypodj-test-navidrome.<suffix>. Anything else (a
+# stale or forged env file) is refused, never handed to rm -rf.
+state_dir() {
+  local envf=$1 dir parent
+  dir=$(env_get "$envf" TEST_NAVIDROME_DIR)
+  case $envf in /*) ;; *) envf=$PWD/$envf ;; esac
+  parent=$(dirname "$envf")
+  case $dir/ in *//* | */./* | */../*) die "refusing to remove $dir (not a plain absolute path)" ;; esac
+  case $dir in /*) ;; *) die "refusing to remove $dir (not absolute)" ;; esac
+  case ${dir##*/} in hypodj-test-navidrome.?*) ;; *) die "refusing to remove $dir (not a test Navidrome dir)" ;; esac
+  [ "$dir" = "$parent" ] || die "refusing to remove $dir (the env file $envf is not inside it)"
+  printf '%s' "$dir"
+}
+
 # api_call <url> <passwordfile> <endpoint> [query]: Subsonic token auth, JSON out.
 api_call() {
   local url=$1 pwfile=$2 ep=$3 q=${4:-} salt tok
@@ -198,12 +218,14 @@ cmd_start() {
   local library=${TEST_NAVIDROME_LIBRARY:-auto}
   while [ $# -gt 0 ]; do
     case $1 in
-      --library) library=${2:?--library needs auto, cc or synthetic}; shift 2 ;;
+      --library)
+        [ $# -ge 2 ] || usage "--library needs auto, cc or synthetic"
+        library=$2; shift 2 ;;
       --library=*) library=${1#*=}; shift ;;
-      *) die "start: unknown argument $1" ;;
+      *) usage "start: unknown argument $1" ;;
     esac
   done
-  case $library in auto | cc | synthetic) ;; *) die "library must be auto, cc or synthetic" ;; esac
+  case $library in auto | cc | synthetic) ;; *) usage "library must be auto, cc or synthetic" ;; esac
 
   local dir port url pwfile envf pid served i status count expected
   # Its own process group, so stop can signal anything it spawns. macOS has no
@@ -213,9 +235,13 @@ cmd_start() {
   if command -v setsid >/dev/null; then setsid=(setsid); fi
   dir=$(mktemp -d "$BASE/hypodj-test-navidrome.XXXXXX")
   chmod 700 "$dir"
-  # Until the env file exists, a failure must not leave the dir or a server behind.
+  # Until the env file exists, a failure (or an interrupt: the INT and TERM traps
+  # make bash run the EXIT trap) must not leave the dir, a server or a partial
+  # download behind.
   pid=""
-  trap 'signal_server TERM "$pid"; rm -rf "$dir"' EXIT
+  trap 'signal_server TERM "$pid"; rm -rf "$dir"; rm -f "$CACHE/.part.$$."*' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   mkdir -p "$dir/music" "$dir/data" "$dir/cache" "$dir/home" "$dir/tmp"
 
   served=$library
@@ -306,8 +332,10 @@ cmd_start() {
     printf "TEST_NAVIDROME_PID='%s'\n" "$pid"
     printf "TEST_NAVIDROME_ENV='%s'\n" "$envf"
   } >"$envf"
-  printf '%s\n' "$envf" >"$POINTER"
-  trap - EXIT
+  # Under `run` the pointer stays as it was: that server is torn down when the
+  # command ends, and overwriting the pointer would orphan an earlier `start`.
+  [ -n "${TEST_NAVIDROME_NO_POINTER:-}" ] || printf '%s\n' "$envf" >"$POINTER"
+  trap - EXIT INT TERM
   say "up on $url (pid $pid, $count tracks, library $served)"
   printf '%s\n' "$envf"
 }
@@ -315,9 +343,8 @@ cmd_start() {
 cmd_stop() {
   local envf dir pid i
   envf=$(resolve_env "${1:-}")
-  dir=$(env_get "$envf" TEST_NAVIDROME_DIR)
+  dir=$(state_dir "$envf")
   pid=$(env_get "$envf" TEST_NAVIDROME_PID)
-  case $dir in */hypodj-test-navidrome.*) ;; *) die "refusing to remove $dir" ;; esac
   if is_navidrome "$pid"; then
     signal_server TERM "$pid"
     for i in $(seq 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
@@ -343,9 +370,12 @@ cmd_status() {
 
 cmd_api() {
   local envf
+  [ $# -ge 1 ] && [ -n "$1" ] || usage "api needs an endpoint, e.g. ping"
+  [ $# -le 2 ] || usage "api takes an endpoint and at most one query"
   envf=$(resolve_env "")
+  # curl's own codes (7, 22, ...) are not this script's; a failed call is a 1.
   api_call "$(env_get "$envf" TEST_NAVIDROME_URL)" "$(env_get "$envf" TEST_NAVIDROME_PASSWORD_FILE)" \
-    "${1:?api needs an endpoint, e.g. ping}" "${2:-}"
+    "$1" "${2:-}" || die "api $1 failed (server down, or no such endpoint)"
   echo 2>/dev/null || true
 }
 
@@ -353,12 +383,15 @@ cmd_run() {
   local args=()
   while [ $# -gt 0 ] && [ "$1" != -- ]; do args+=("$1"); shift; done
   [ "${1:-}" = -- ] && shift
-  [ $# -gt 0 ] || die "run needs -- <command>"
+  [ $# -gt 0 ] || usage "run needs -- <command>"
   local envf rc=0
-  envf=$(cmd_start ${args[@]+"${args[@]}"})
+  envf=$(TEST_NAVIDROME_NO_POINTER=1 cmd_start ${args[@]+"${args[@]}"})
+  # The stop runs in a subshell: if it refuses (the command already stopped the
+  # server, say), its exit must not replace the command's status.
   # shellcheck disable=SC2064
-  trap "TEST_NAVIDROME_ENV='' cmd_stop '$envf'" EXIT
-  trap 'exit 130' INT TERM
+  trap "(TEST_NAVIDROME_ENV='' cmd_stop '$envf') || true" EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   set -a
   # The env file is our own output (quoted literals), not a secret.
   # shellcheck disable=SC1090
