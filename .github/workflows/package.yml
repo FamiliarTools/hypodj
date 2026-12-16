@@ -226,8 +226,10 @@ jobs:
         run: |
           mnt=$(mktemp -d)
           hdiutil attach -nobrowse -readonly -mountpoint "$mnt" artefacts/*.dmg
-          test -f "$mnt/HypoDJ.app/Contents/Resources/THIRD-PARTY-CRATES.txt" \
-            || { echo "THIRD-PARTY-CRATES.txt missing from the app"; hdiutil detach "$mnt"; exit 1; }
+          for f in THIRD-PARTY-CRATES.txt QT-NOTICE.txt; do
+            test -f "$mnt/HypoDJ.app/Contents/Resources/$f" \
+              || { echo "$f missing from the app"; hdiutil detach "$mnt"; exit 1; }
+          done
           rc=0
           python3 packaging/scripts/third-party-licences.py check --exceptions packaging/licence-exceptions.txt "$mnt/HypoDJ.app" || rc=$?
           hdiutil detach "$mnt"

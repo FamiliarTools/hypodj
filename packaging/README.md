@@ -52,7 +52,7 @@ publishes (identical texts printed once).
 | Artefact | Where |
 | --- | --- |
 | macOS tarball | `THIRD-PARTY-CRATES.txt` and `THIRD-PARTY-NOTICES.txt` (the bundled dylibs) at the top |
-| macOS dmg | `HypoDJ.app/Contents/Resources/THIRD-PARTY-CRATES.txt` (the crates in `djq`) |
+| macOS dmg | `HypoDJ.app/Contents/Resources/THIRD-PARTY-CRATES.txt` (the crates in `djq`) and `QT-NOTICE.txt` (Qt) |
 | Linux tarball | `THIRD-PARTY-CRATES.txt` at the top |
 | AUR | `/usr/share/licenses/hypodj-git/`, beside `LICENSE.md` |
 | Homebrew | the keg root, beside `LICENSE.md` |
@@ -79,6 +79,34 @@ run time, and fails on any of these:
   `.gguf`, `.safetensors` and similar, or the MTG model names, which are
   CC BY-NC-SA 4.0); a licence file holding a non-commercial or AGPL text;
   no `THIRD-PARTY-CRATES.txt`; a crate outside the crate rule.
+- **Model weights by content**, whatever the file is called:
+  - safetensors: an 8-byte little-endian header length, then a JSON header
+    with `"dtype"` or `"__metadata__"`;
+  - GGUF: the magic `GGUF`;
+  - PyTorch: a zip holding `data.pkl` or `*/data.pkl`, or the legacy pickle
+    with torch's magic number;
+  - NumPy `.npz`: a zip of `.npy` files;
+  - ONNX: a ModelProto opening with `ir_version` (field 1, varint) followed
+    by `producer_name` (field 2, a short printable string), or the
+    `ai.onnx` operator-set marker near the start;
+  - TensorFlow GraphDef `.pb` graphs, as Essentia's models are: field 1
+    (node) whose NodeDef op is `Const`, `Placeholder` or `VarHandleOp`.
+
+  Any file of **16 MiB or more** that is neither an executable or library
+  (ELF, Mach-O) nor mostly text is reported as a suspicious blob and fails.
+  Nothing in a HypoDJ bundle besides the binaries comes near that size, and
+  a quantised model rarely comes under it.
+- **Qt in the dmg:** Qt frameworks in the bundle need
+  `Contents/Resources/QT-NOTICE.txt`, which must list every Qt framework the
+  bundle carries, carry the LGPL-3.0 text and say where the Qt source is. A
+  missing notice fails. `macos/qt-notice.py` writes it after `macdeployqt`
+  and before signing. The notice lists the frameworks, plugins and QML
+  modules; states that Qt is used under the LGPL-3.0 (Qt is also offered
+  under the GPL and commercially), unmodified and dynamically linked, and
+  replaceable inside the bundle; points to the exact version's source at
+  download.qt.io and code.qt.io; and appends the LGPL-3.0 text, which
+  includes the GPL-3.0 text it supplements (`licences/LGPL-3.0-only.txt`,
+  from the SPDX licence list).
 - **Bundled dylibs** (the macOS tarball's `THIRD-PARTY-NOTICES.txt`): a
   library that is AGPL, non-commercial, nonfree or of unknown licence, or
   whose declared licence cannot be met without GPL and that no pending
@@ -92,7 +120,20 @@ run time, and fails on any of these:
   licences from pacman), the Homebrew keg's runtime dependencies
   (`INSTALL_RECEIPT.json`, with licences from `brew info`), a `--deps` list
   or a `--closure` list (a Nix closure). A dependency that is AGPL,
-  non-commercial or nonfree, or whose licence cannot be read, fails too.
+  non-commercial or nonfree fails too, and so does a required dependency
+  whose licence cannot be read.
+
+The check also **reports**, without failing:
+
+- the helper programs the shipped binaries name (`ffmpeg`, `ffprobe`,
+  `songrec`, `ssh`, `claude`), saying whether each ships, is reached through
+  a wrapper's `PATH`, or is run from the user's `PATH` if installed;
+- every `PATH` and `LD_LIBRARY_PATH` entry of a Nix wrapper script;
+- optional dependencies (Arch optdepends) as "optional, installed by the
+  user, not shipped".
+
+An optional dependency still fails if it is Essentia, the GPU daemon,
+`hypodj-mir`, or AGPL or non-commercial.
 
 The crate rule: a crate passes if its licence expression can be met with
 permissive licences (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode and similar) or
@@ -123,21 +164,24 @@ entry:
 
 - `crate`: a crate that ships although it is outside the rule, named with
   its exact licence string, so a relicensed release fails again. Today that
-  is `libmpv2` and `libmpv2-sys` (LGPL-2.1). HypoDJ's whole source is public,
+  is `libmpv2` and `libmpv2-sys` (LGPL-2.1), the Rust bindings to libmpv.
+  libmpv itself is linked dynamically in every artefact (`NEEDED
+  libmpv.so.2`; `@executable_path/../lib/libmpv.2.dylib` on macOS), and the
+  bindings are compiled in like every crate. HypoDJ's whole source is public,
   so a user can change those crates and relink.
 - `pending`: an open decision, not an approval. `macos-gpl-dylibs` names the
   GPL libraries the macOS tarballs bundle today: mpv and FFmpeg (GPL builds),
   x264, x265, rubberband and lzo, plus fribidi, gettext's libintl and xz's
   liblzma, whose package metadata declares GPL in an AND. Its text is
-  "pending Guilherme's open macOS licence choice". CI stays green on it, but
+  "pending Guilherme's open macOS licence decision". CI stays green on it, but
   every run prints an `OPEN DECISION [macos-gpl-dylibs]` block listing each
   GPL library that ships, plus a GitHub warning annotation. A GPL library
   that its globs do not name still fails, and deleting the entry fails all
   of them.
-- `dep`: a runtime dependency whose licence the check cannot read because it
-  is not in the distribution's repositories (the AUR optdepends `songrec`
-  and `claude-code`), with the reviewed licence in words. A `dep` entry never
-  excuses an AGPL, non-commercial or forbidden dependency.
+- `dep`: a required runtime dependency whose licence the check cannot read
+  because it is not in the distribution's repositories, with the reviewed
+  licence in words. A `dep` entry never excuses an AGPL, non-commercial or
+  forbidden dependency. There are none today.
 
 **Where it runs.** CI runs `check` in every job of `package.yml` on the
 artefact that job built. The Nix packages run it on `$out` with their direct
@@ -146,7 +190,10 @@ runtime inputs and nixpkgs licences (`postInstall`), and
 package's whole closure. The tests (`scripts/test_third_party_licences.py`,
 run in the Linux job) plant each forbidden file, exec, wrapper, dependency,
 closure entry, crate and dylib in a throwaway directory and expect the check
-to fail. They also cover the non-paid marking and the pending exception.
+to fail. They also cover the non-paid marking, the pending exception, the
+Qt notice, and renamed weights detected by content (a safetensors file named
+`cover.jpg`, a GGUF named `notes.bin`, a torch zip named `cache.dat`), while
+icons, text and the app's own binaries pass.
 
 ## Conventions for Familiar Tools products
 

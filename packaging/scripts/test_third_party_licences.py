@@ -88,7 +88,9 @@ class Rule(unittest.TestCase):
         self.assertFalse(tpl.verdict("x", "", exc)[0])
 
 
-class Check(unittest.TestCase):
+class Fixture(unittest.TestCase):
+    """A clean staged bundle in a throwaway directory, and helpers. No tests."""
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="tpl-test-")
         self.stage = os.path.join(self.tmp, "hypodj-0.0.0-test")
@@ -124,6 +126,9 @@ class Check(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn(needle, r.stdout)
 
+
+
+class Check(Fixture):
     def test_clean_bundle_passes(self):
         r = self.check()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -193,14 +198,14 @@ class Check(unittest.TestCase):
               "libavcodec.63.dylib  ffmpeg 9.1   GPL-3.0-or-later\n"
               "libplacebo.dylib    libplacebo 7  LGPL-2.1-or-later\n")
     PENDING = ("pending\tmacos-gpl-dylibs\tlibmpv.*.dylib libavcodec.*.dylib\t"
-               "pending Guilherme's open macOS licence choice\n")
+               "pending Guilherme's open macOS licence decision\n")
 
     def test_gpl_dylibs_under_pending_exception_pass_loudly(self):
         self.write("THIRD-PARTY-NOTICES.txt", self.DYLIBS)
         r = self.check("--exceptions", self.exc(self.PENDING))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("OPEN DECISION [macos-gpl-dylibs]: 2 GPL libraries ship", r.stdout)
-        self.assertIn("pending Guilherme's open macOS licence choice", r.stdout)
+        self.assertIn("pending Guilherme's open macOS licence decision", r.stdout)
         self.assertIn("GPL: libmpv.2.dylib", r.stdout)
         self.assertIn("GPL: libavcodec.63.dylib", r.stdout)
         self.assertNotIn("libplacebo", r.stdout)
@@ -236,7 +241,7 @@ class Check(unittest.TestCase):
     # Runtime reach: what the artefact execs or depends on.
 
     WRAPPER = ("#! /bin/bash -e\n"
-               "PATH=/nix/store/aaaa-essentia-extractor-2.1/bin${PATH:+':'}$PATH\n"
+               "PATH=/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-essentia-extractor-2.1/bin${PATH:+':'}$PATH\n"
                "exec -a \"$0\" \"/x/bin/.hypodj-wrapped\" \"$@\"\n")
     REASON = "the Nix flake is never sold; test reason"
 
@@ -327,11 +332,49 @@ class Check(unittest.TestCase):
         self.assertIn("runtime dependency planted is AGPL-3.0-only", r.stdout)
         self.assertNotIn("dependency mpv", r.stdout)
         with open(deps, "w") as f:
-            f.write("songrec\t\toptdepend\n")
-        self.assertFails("runtime dependency songrec via optdepend: licence unknown", "--deps", deps)
+            f.write("songrec\t\tdepend\n")
+        self.assertFails("runtime dependency songrec via depend: licence unknown", "--deps", deps)
         r = self.check("--deps", deps, "--exceptions", self.exc("dep\tsongrec\treviewed: GPL-3.0\n"))
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("reviewed: GPL-3.0", r.stdout)
+
+    def test_optional_dependency_is_reported_not_failed(self):
+        deps = os.path.join(self.tmp, "deps.tsv")
+        with open(deps, "w") as f:
+            f.write("claude-code\t\t.PKGINFO optdepend\n")
+        r = self.check("--deps", deps)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("optional dependency: claude-code (licence not readable here): optional, "
+                      "installed by the user, not shipped", r.stdout)
+
+    def test_optional_agpl_or_essentia_dependency_still_fails(self):
+        deps = os.path.join(self.tmp, "deps.tsv")
+        with open(deps, "w") as f:
+            f.write("essentia-extractor\tAGPL-3.0-or-later\t.PKGINFO optdepend\n")
+        self.assertFails("runtime: runtime dependency essentia-extractor", "--deps", deps)
+
+    def test_helper_programs_named_by_binaries_are_reported(self):
+        self.write("bin/hypodj", "\x7fELF..\0ffmpeg\0-i\0songrec\0recognize\0ffmpegx\0")
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("helper program: ffmpeg named by bin/hypodj; not shipped: run from the "
+                      "user's PATH if installed (optional)", r.stdout)
+        self.assertIn("helper program: songrec named by bin/hypodj", r.stdout)
+        self.write("bin/ffmpeg", "\x7fELF..")
+        r = self.check()
+        self.assertIn("helper program: ffmpeg named by bin/hypodj; ships in this artefact", r.stdout)
+
+    def test_wrapper_path_entries_are_listed(self):
+        self.plant_exe("bin/dj", "#! /bin/bash -e\nexport LD_LIBRARY_PATH='/nix/store/"
+                       "33333333333333333333333333333333-mpv-0.41.0/lib'${LD_LIBRARY_PATH:+':'}"
+                       "$LD_LIBRARY_PATH\nexec /x/.dj-wrapped\n")
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("wrapper: bin/dj: LD_LIBRARY_PATH += mpv-0.41.0", r.stdout)
+        self.plant_exe("bin/hypodj", self.WRAPPER)
+        r = self.check()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("wrapper: bin/hypodj: PATH += essentia-extractor-2.1", r.stdout)
 
     def test_dep_exception_never_excuses_agpl(self):
         deps = os.path.join(self.tmp, "deps.tsv")
@@ -348,7 +391,7 @@ class Check(unittest.TestCase):
         exc = tpl.read_exceptions(os.path.join(HERE, "..", "licence-exceptions.txt"))
         self.assertIn(("libmpv2", "LGPL-2.1"), exc.crates)
         self.assertEqual([p[0] for p in exc.pending], ["macos-gpl-dylibs"])
-        self.assertIn("pending Guilherme's open macOS licence choice", exc.pending[0][2])
+        self.assertIn("pending Guilherme's open macOS licence decision", exc.pending[0][2])
 
     def test_repo_pending_entry_covers_every_gpl_dylib_shipped_today(self):
         # The GPL-only dylibs the macOS jobs bundled on master (run 49653604642).
@@ -362,6 +405,111 @@ class Check(unittest.TestCase):
                     "librubberband.3.dylib", "liblzo2.2.0.0.dylib", "libfribidi.0.dylib",
                     "libintl.8.dylib", "liblzma.5.dylib"):
             self.assertTrue(any(fnmatch.fnmatchcase(lib, g) for g in globs), lib)
+
+
+QT_NOTICE_SCRIPT = os.path.join(HERE, "..", "macos", "qt-notice.py")
+
+
+class QtNotice(Fixture):
+    """A fake macdeployqt'd app: Qt frameworks need QT-NOTICE.txt."""
+
+    def setUp(self):
+        super().setUp()
+        self.app = os.path.join(self.stage, "HypoDJ.app")
+        for fw in ("QtCore", "QtQml", "QtQuick"):
+            self.write(f"HypoDJ.app/Contents/Frameworks/{fw}.framework/Versions/A/{fw}", "\xcf\xfa\xed\xfe")
+        import plistlib
+        p = os.path.join(self.app, "Contents/Frameworks/QtCore.framework/Resources/Info.plist")
+        os.makedirs(os.path.dirname(p))
+        with open(p, "wb") as f:
+            plistlib.dump({"CFBundleShortVersionString": "6.10.1"}, f)
+        self.write("HypoDJ.app/Contents/PlugIns/platforms/libqcocoa.dylib", "\xcf\xfa\xed\xfe")
+        self.write("HypoDJ.app/Contents/Resources/qml/QtQuick/Controls/qmldir", "module QtQuick.Controls\n")
+
+    def test_qt_without_notice_fails(self):
+        self.assertFails("Qt frameworks ship (QtCore, QtQml, QtQuick) but no QT-NOTICE.txt does")
+
+    def test_generated_notice_passes_and_says_what_it_must(self):
+        r = subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(os.path.join(self.app, "Contents/Resources/QT-NOTICE.txt")) as f:
+            text = f.read()
+        self.assertIn("version 6.10.1", text)
+        self.assertIn("under the terms of the LGPL-3.0", text)
+        self.assertIn("https://download.qt.io/archive/qt/6.10/6.10.1/", text)
+        self.assertIn("  QtQuick\n", text)
+        self.assertIn("platforms/libqcocoa.dylib", text)
+        self.assertIn("QtQuick.Controls", text)
+        self.assertIn("GNU LESSER GENERAL PUBLIC LICENSE", text)
+        self.assertIn("GNU GENERAL PUBLIC LICENSE", text)
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("note: Qt frameworks (3) carry QT-NOTICE.txt", r.stdout)
+
+    def test_notice_missing_a_framework_fails(self):
+        subprocess.run([sys.executable, QT_NOTICE_SCRIPT, self.app], check=True, capture_output=True)
+        self.write("HypoDJ.app/Contents/Frameworks/QtNetwork.framework/Versions/A/QtNetwork", "\xcf\xfa\xed\xfe")
+        self.assertFails("does not list QtNetwork")
+
+    def test_notice_without_lgpl_text_fails(self):
+        self.write("HypoDJ.app/Contents/Resources/QT-NOTICE.txt",
+                   "Qt\nCorresponding source: x\n  QtCore\n  QtQml\n  QtQuick\n")
+        self.assertFails("no LGPL-3.0 text")
+
+
+class ContentSniffing(Fixture):
+    """Renamed weights are caught by content; ordinary files are not."""
+
+    def safetensors(self):
+        import json
+        import struct
+        hdr = json.dumps({"w": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}}).encode()
+        return struct.pack("<Q", len(hdr)) + hdr + b"\0" * 8
+
+    def write_bytes(self, rel, data):
+        p = os.path.join(self.stage, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(data)
+        return p
+
+    def test_renamed_weights_fail(self):
+        import zipfile
+        cases = {
+            "share/cover.jpg": (self.safetensors(), "safetensors"),
+            "share/notes.bin": (b"GGUF\x03\0\0\0" + b"\0" * 64, "GGUF"),
+            "share/legacy.dat": (b"\x80\x02" + tpl.TORCH_LEGACY_MAGIC + b".", "PyTorch (legacy pickle)"),
+            "share/graph.dat": (b"\x0a\x20\x0a\x05input\x12\x0bPlaceholder*\x0b\x0a\x05dtype\x12\x020\x01",
+                                "TensorFlow graph"),
+            "share/model.cfg": (b"\x08\x07\x12\x07pytorch\x1a\x032.1:\x00", "ONNX (ModelProto)"),
+        }
+        for rel, (data, kind) in cases.items():
+            with self.subTest(rel=rel):
+                self.write_bytes(rel, data)
+                self.assertFails(f"model weights by content ({kind}")
+                os.remove(os.path.join(self.stage, rel))
+        p = os.path.join(self.stage, "share/cache.dat")
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr("archive/data.pkl", b"\x80\x02}q\x00.")
+            z.writestr("archive/data/0", b"\0" * 16)
+        self.assertFails("model weights by content (PyTorch (zip with data.pkl)): share/cache.dat")
+
+    def test_big_unrecognised_blob_is_suspicious(self):
+        self.write_bytes("share/blob.dat", os.urandom(1024) * (tpl.SUSPICIOUS_BYTES // 1024))
+        self.assertFails("unrecognised binary blob of 16 MiB (suspicious")
+
+    def test_ordinary_files_do_not_trip(self):
+        import zipfile
+        self.write_bytes("share/icons/hypodj.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>")
+        self.write_bytes("share/icon.png", b"\x89PNG\r\n\x1a\n" + os.urandom(4096))
+        # The app's own binaries, however big, are executables, not blobs.
+        self.write_bytes("bin/hypodj", b"\x7fELF" + os.urandom(1024) * (tpl.SUSPICIOUS_BYTES // 1024 + 1))
+        self.write_bytes("lib/libmpv.2.dylib", b"\xcf\xfa\xed\xfe" + os.urandom(65536))
+        self.write_bytes("share/big.txt", b"hello world\n" * (tpl.SUSPICIOUS_BYTES // 12 + 1))
+        with zipfile.ZipFile(os.path.join(self.stage, "share/docs.zip"), "w") as z:
+            z.writestr("README.txt", "hi")
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 @unittest.skipUnless(shutil.which("cargo"), "needs cargo")

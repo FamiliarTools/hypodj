@@ -47,7 +47,12 @@ while IFS= read -r f; do
     case "$rp" in @executable_path/*|@loader_path/*) ;; *) install_name_tool -delete_rpath "$rp" "$f" ;; esac
   done
 done < <(find "$app" -type f)
-# The Rust crates compiled into djq, before signing seals Resources.
+# The Qt licence notice (modules macdeployqt copied, LGPL-3.0 terms and text,
+# where the Qt source is) and the Rust crates compiled into djq, before
+# signing seals Resources.
+qtver=""
+command -v "${QMAKE:-qmake}" >/dev/null && qtver=$("${QMAKE:-qmake}" -query QT_VERSION 2>/dev/null || true)
+python3 "$root/packaging/macos/qt-notice.py" "$app" "$qtver" >&2
 python3 "$root/packaging/scripts/third-party-licences.py" generate \
   --manifest-path "$root/Cargo.toml" \
   --exceptions "$root/packaging/licence-exceptions.txt" \

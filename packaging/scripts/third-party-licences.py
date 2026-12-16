@@ -28,6 +28,20 @@ What ships:
   - model weights by file type (.pb .onnx .h5 .tflite .gguf .safetensors
     and the like), or any file named after the MTG Essentia models
     (CC BY-NC-SA 4.0);
+  - model weights by CONTENT, whatever the name (see sniff_model):
+    safetensors (8-byte little-endian header length, then a JSON header
+    with "dtype" or "__metadata__"), GGUF (magic "GGUF"), PyTorch (a zip
+    holding data.pkl, or the legacy pickle with torch's magic number), ONNX
+    (a ModelProto: ir_version as field 1 varint, then producer_name as
+    field 2 string, or the "ai.onnx" domain marker near the start) and
+    TensorFlow GraphDef .pb graphs (a NodeDef whose op is Const,
+    Placeholder or VarHandleOp in the first bytes);
+  - any file of SUSPICIOUS_BYTES (16 MiB) or more that is neither a known
+    executable or library format nor mostly text: an unrecognised blob
+    that big has no business in a CLI bundle;
+  - Qt frameworks without QT-NOTICE.txt (the Qt modules, the LGPL-3.0 terms
+    and text, and where the Qt source is), or a notice that misses a
+    framework the bundle carries;
   - a licence file (LICENSE*, COPYING*, NOTICE*) whose text is a
     non-commercial (CC BY-NC*) or AGPL licence;
   - no THIRD-PARTY-CRATES.txt, or one listing a crate outside the crate rule;
@@ -48,6 +62,12 @@ What it reaches at run time (the runtime findings):
     Homebrew keg, with licences read from pacman or brew when present),
     `--deps` files (name<TAB>licence<TAB>via) and a `--closure` file (one
     store path per line, optionally <TAB>licence, e.g. a Nix closure).
+
+Helper programs the shipped binaries name (ffmpeg, ffprobe, songrec, ssh,
+claude) and optional dependencies (an Arch optdepend) are REPORTED, with
+whether they ship or are installed by the user; they fail only when they are
+one of the forbidden components or AGPL or non-commercial. Nix wrapper
+scripts have their PATH and LD_LIBRARY_PATH entries listed.
 
 A runtime finding fails a paid artefact, always. `--non-paid <reason>` marks
 an artefact that is never sold (the Nix flake): its runtime findings are then
@@ -93,6 +113,7 @@ import tarfile
 import tempfile
 
 NOTICE_NAME = "THIRD-PARTY-CRATES.txt"
+QT_NOTICE_NAME = "QT-NOTICE.txt"
 DYLIB_NOTICE_NAME = "THIRD-PARTY-NOTICES.txt"
 LICENCE_FORBIDDEN = re.compile(r"AGPL|CC[- ]BY-NC|NonCommercial|nonfree|non-free", re.I)
 DYLIB_FORBIDDEN = re.compile(LICENCE_FORBIDDEN.pattern + r"|\bunknown\b", re.I)
@@ -124,6 +145,13 @@ RUNTIME_EXACT = {"gpud"}
 # "hypodj-mir": the product's binaries carry it as the feature-file schema
 # tag, not an exec.
 BINARY_RE = re.compile(rb"essentia[-_]|streaming_extractor|spirivia-gpud")
+# Programs a shipped binary may run from the user's PATH: reported, not failed.
+HELPER_RE = re.compile(rb"(?<![A-Za-z0-9_./-])(ffmpeg|ffprobe|songrec|ssh|claude)(?![A-Za-z0-9_-])")
+SUSPICIOUS_BYTES = 16 << 20
+KNOWN_BINARY_MAGIC = (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe",
+                      b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce")
+TORCH_LEGACY_MAGIC = b"\x8a\x0a\x6c\xfc\x9c\x46\xf9\x20\x6a\xa8\x50\x19"
+TF_OPS = (b"Const", b"Placeholder", b"VarHandleOp")
 TEXT_SUFFIXES = (".sh", ".service", ".plist", ".plist.in", ".desktop", ".rb",
                  ".py", ".fish", ".json")
 META_NAMES = {".PKGINFO", ".INSTALL", "INSTALL_RECEIPT.json"}
@@ -429,6 +457,85 @@ def parse_notice(text):
     return [(n, v, "" if l in (None, "unknown") else l) for n, v, l in crates]
 
 
+def varint(buf, i):
+    v = shift = 0
+    while i < len(buf) and shift < 64:
+        b = buf[i]
+        v |= (b & 0x7F) << shift
+        i += 1
+        if not b & 0x80:
+            return v, i
+        shift += 7
+    return None, i
+
+
+def sniff_model(path, size):
+    """The model format a file's content shows, or None."""
+    with open(path, "rb") as f:
+        head = f.read(1 << 16)
+    if len(head) < 4 or head.startswith(KNOWN_BINARY_MAGIC):
+        return None
+    if head[:4] == b"GGUF":
+        return "GGUF"
+    if size >= 10:
+        n = int.from_bytes(head[:8], "little")
+        if 2 <= n <= size - 8 and head[8:9] == b"{":
+            with open(path, "rb") as f:
+                f.seek(8)
+                hdr = f.read(min(n, 1 << 20))
+            if b'"dtype"' in hdr or b'"__metadata__"' in hdr:
+                return "safetensors"
+    if head[:4] == b"PK\x03\x04":
+        import zipfile
+        try:
+            with zipfile.ZipFile(path) as z:
+                names = z.namelist()
+        except (zipfile.BadZipFile, OSError):
+            names = []
+        if any(n == "data.pkl" or n.endswith("/data.pkl") for n in names):
+            return "PyTorch (zip with data.pkl)"
+        if any(n.endswith(".npy") for n in names):
+            return "NumPy array archive (.npz)"
+        return None
+    if head[:1] == b"\x80" and TORCH_LEGACY_MAGIC in head[:32]:
+        return "PyTorch (legacy pickle)"
+    # ONNX ModelProto: field 1 (ir_version, varint, tag 0x08), then field 2
+    # (producer_name, length-delimited, tag 0x12) holding printable text; or
+    # the default operator-set domain marker near the start.
+    if head[:1] == b"\x08":
+        v, i = varint(head, 1)
+        if v is not None and 1 <= v <= 64 and head[i:i + 1] == b"\x12":
+            ln, j = varint(head, i + 1)
+            text = head[j:j + ln] if ln else b""
+            if ln and 0 < ln <= 256 and len(text) == ln and all(32 <= c < 127 for c in text):
+                return "ONNX (ModelProto)"
+    if b"ai.onnx" in head[:4096] and b"\x00" in head[:4096]:
+        return "ONNX (operator-set marker)"
+    # TensorFlow GraphDef: field 1 (node, tag 0x0a); a NodeDef carries its op
+    # as field 2 (tag 0x12, length, name).
+    if head[:1] == b"\x0a":
+        for op in TF_OPS:
+            if b"\x12" + bytes([len(op)]) + op in head:
+                return "TensorFlow graph (GraphDef)"
+    if size >= SUSPICIOUS_BYTES:
+        sample = head[:8192]
+        printable = sum(1 for c in sample if c in b"\t\n\r" or 32 <= c < 127)
+        if printable < len(sample) * 0.9:
+            return f"unrecognised binary blob of {size >> 20} MiB (suspicious; threshold " \
+                   f"{SUSPICIOUS_BYTES >> 20} MiB)"
+    return None
+
+
+def wrapper_paths(text):
+    """Nix store entries a makeWrapper script puts on PATH or LD_LIBRARY_PATH."""
+    out = []
+    for m in re.finditer(r"^\s*(?:export\s+)?(PATH|LD_LIBRARY_PATH|DYLD_LIBRARY_PATH)=(.*)$",
+                         text, re.M):
+        for e in re.findall(r"/nix/store/[0-9a-z]{32}-([^/'\":\s]+)", m.group(2)):
+            out.append((m.group(1), e))
+    return out
+
+
 def runtime_hit(name):
     return bool(RUNTIME_RE.search(name)) or name.lower() in RUNTIME_EXACT
 
@@ -436,6 +543,8 @@ def runtime_hit(name):
 class Report:
     def __init__(self):
         self.problems, self.runtime, self.pending, self.notes = [], [], [], []
+        self.helpers, self.optional, self.wrappers = {}, [], []
+        self.shipped_names = set()
 
 
 def is_binary_exe(head):
@@ -520,6 +629,9 @@ def check_deps(deps, exceptions, rep):
             rep.runtime.append(f"runtime dependency {name} ({lic or 'licence unknown'}) via {via}")
         elif lic and LICENCE_FORBIDDEN.search(lic):
             rep.runtime.append(f"runtime dependency {name} is {lic} via {via}")
+        elif "optdepend" in via:
+            rep.optional.append(f"{name} ({lic or 'licence not readable here'}): optional, "
+                                f"installed by the user, not shipped ({via})")
         elif not lic.strip():
             if name in exceptions.deps:
                 rep.notes.append(f"runtime dependency {name}: licence not readable here; "
@@ -555,12 +667,14 @@ def read_closure(path):
 
 
 def check_tree(root, exceptions, rep):
-    notices = []
+    notices, qt_notices, qt_frameworks = [], [], []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames.sort()
         rel_dir = os.path.relpath(dirpath, root)
         for d in list(dirnames):
             low, rel = d.lower(), os.path.normpath(os.path.join(rel_dir, d))
+            if d.startswith("Qt") and d.endswith(".framework"):
+                qt_frameworks.append((d[:-len(".framework")], rel))
             if os.path.splitext(low)[1] in MODEL_EXTENSIONS:
                 rep.problems.append(f"model bundle: {rel}")
             if any(x in low for x in FORBIDDEN_NAMES):
@@ -577,7 +691,16 @@ def check_tree(root, exceptions, rep):
                 rep.problems.append(f"model files: {rel}")
             if runtime_hit(n):
                 rep.runtime.append(f"ships {rel}")
+            rep.shipped_names.add(n)
             if os.path.islink(p) or not os.path.isfile(p):
+                continue
+            size = os.path.getsize(p)
+            if n not in (NOTICE_NAME, DYLIB_NOTICE_NAME, QT_NOTICE_NAME):
+                kind = sniff_model(p, size)
+                if kind:
+                    rep.problems.append(f"model weights by content ({kind}): {rel}")
+            if n == QT_NOTICE_NAME:
+                qt_notices.append(p)
                 continue
             if n == NOTICE_NAME:
                 notices.append(p)
@@ -602,19 +725,43 @@ def check_tree(root, exceptions, rep):
             executable = os.access(p, os.X_OK)
             if is_binary_exe(head):
                 with open(p, "rb") as f:
-                    m = BINARY_RE.search(f.read())
+                    data = f.read()
+                m = BINARY_RE.search(data)
                 if m:
                     rep.runtime.append(f"binary {rel} carries the executable name "
                                        f"{m.group(0).decode()}")
+                for h in sorted({x.decode() for x in HELPER_RE.findall(data)}):
+                    rep.helpers.setdefault(h, []).append(rel)
+                del data
             elif (b"\0" not in head and (head.startswith(b"#!") or executable
                                          or n in META_NAMES or low.endswith(TEXT_SUFFIXES))):
                 with open(p, "rb") as f:
-                    m = RUNTIME_RE.search(f.read(4 << 20).decode("utf-8", "replace"))
+                    text = f.read(4 << 20).decode("utf-8", "replace")
+                m = RUNTIME_RE.search(text)
+                for var, entry in wrapper_paths(text):
+                    rep.wrappers.append(f"{rel}: {var} += {entry}")
                 if m:
                     rep.runtime.append(f"{rel} names {m.group(0)} (a helper it runs, a PATH "
                                        "entry or a dependency)")
     if not notices:
         rep.problems.append(f"no {NOTICE_NAME} in the bundle")
+    if qt_frameworks:
+        names = sorted({n for n, _ in qt_frameworks})
+        if not qt_notices:
+            rep.problems.append(f"Qt frameworks ship ({', '.join(names)}) but no "
+                                f"{QT_NOTICE_NAME} does")
+        for p in qt_notices:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            rel = os.path.relpath(p, root)
+            if "GNU LESSER GENERAL PUBLIC LICENSE" not in text:
+                rep.problems.append(f"{rel}: no LGPL-3.0 text")
+            if "Corresponding source" not in text:
+                rep.problems.append(f"{rel}: no statement of where the Qt source is")
+            missing = [n for n in names if f"  {n}\n" not in text]
+            if missing:
+                rep.problems.append(f"{rel}: does not list {', '.join(missing)}")
+        rep.notes.append(f"Qt frameworks ({len(names)}) carry {QT_NOTICE_NAME}")
     for p in notices:
         rel = os.path.relpath(p, root)
         with open(p, encoding="utf-8", errors="replace") as f:
@@ -640,6 +787,23 @@ def report(a, rep, notices, root):
         print(f"crate notice: {os.path.relpath(p, root)}")
     for n in rep.notes:
         print(f"note: {n}")
+    wrapped = []
+    for w in dict.fromkeys(rep.wrappers):
+        print(f"wrapper: {w}")
+        wrapped.append(w.rsplit(" += ", 1)[1])
+    shipped = rep.shipped_names
+    for h, where in sorted(rep.helpers.items()):
+        via = [e for e in wrapped if e.startswith(h + "-") or e.startswith("open" + h + "-")
+               or e.startswith(h + "-headless-")]
+        if h in shipped:
+            state = "ships in this artefact"
+        elif via:
+            state = "reached through the wrapper PATH (" + ", ".join(sorted(set(via))) + ")"
+        else:
+            state = "not shipped: run from the user's PATH if installed (optional)"
+        print(f"helper program: {h} named by {', '.join(sorted(set(where)))}; {state}")
+    for o in rep.optional:
+        print(f"optional dependency: {o}")
     for f in rep.runtime:
         if paid:
             rep.problems.append(f"runtime: {f}")
