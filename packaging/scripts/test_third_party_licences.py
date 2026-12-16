@@ -788,6 +788,61 @@ class ReviewFindings(Fixture):
         r = self.check("--exceptions", self.exc("allow\tlibplanted.2.dylib\tFDK-AAC\tmay-ship\tx\n"))
         self.assertNotEqual(r.returncode, 0)
 
+    def test_pending_applies_only_to_gpl_rows(self):
+        # Review of 7edfb6b: libavcodec under macos-gpl-dylibs with Prosperity passed.
+        self.write_bin("lib/libavcodec.61.dylib", "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00")
+        for lic in ("Prosperity-3.0.0", "LGPL-2.1-or-later", "EPL-2.0"):
+            with self.subTest(lic=lic):
+                self.write("THIRD-PARTY-NOTICES.txt", f"libavcodec.61.dylib  ffmpeg 9  {lic}\n")
+                r = self.check("--exceptions", self.REPO_EXC)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(f"bundled library libavcodec.61.dylib: {lic} is not accepted by the crate rule",
+                              r.stdout)
+                self.assertNotIn("OPEN DECISION [macos-gpl-dylibs]", r.stdout)
+        for lic in ("GPL-3.0-or-later", "GPL-2.0-or-later AND LGPL-2.1-or-later"):
+            with self.subTest(lic=lic):
+                self.write("THIRD-PARTY-NOTICES.txt", f"libavcodec.61.dylib  ffmpeg 9  {lic}\n")
+                r = self.check("--exceptions", self.REPO_EXC)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("OPEN DECISION [macos-gpl-dylibs]: 1 GPL libraries ship in this artefact", r.stdout)
+                self.assertIn(f"  GPL: libavcodec.61.dylib ({lic})", r.stdout)
+
+    def test_an_allow_entry_never_overrides_readable_judgeable_licence_data(self):
+        # Review of 7edfb6b: allow entries recording MIT excused readable
+        # Prosperity and PolyForm data.
+        for lic in ("Prosperity-3.0.0", "PolyForm-Small-Business-1.0.0", "EPL-2.0"):
+            with self.subTest(path="closure", lic=lic):
+                r = self.check("--closure", self.closure(("foo-1.0", lic)), "--exceptions",
+                               self.exc("allow\tfoo-*\tMIT\tmay-ship\treviewed\n"))
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("reaches foo-1.0 (runtime closure):", r.stdout)
+                self.assertIn("an allow entry excuses only missing or unreadable licence data", r.stdout)
+            with self.subTest(path="depend", lic=lic):
+                for exc in ("allow\tbar\tMIT\tnever-shipped\treviewed\n", "dep\tbar\tMIT\treviewed\n"):
+                    r = self.check("--deps", self.deps(("bar", lic, "depend")), "--exceptions", self.exc(exc))
+                    self.assertEqual(r.returncode, 1, r.stdout)
+                    self.assertIn("runtime dependency bar via depend:", r.stdout)
+                    self.assertIn("excuses only missing or unreadable licence data", r.stdout)
+            with self.subTest(path="optdepend", lic=lic):
+                r = self.check("--deps", self.deps(("baz", lic, ".PKGINFO optdepend")), "--exceptions",
+                               self.exc("allow\tbaz\tMIT\tnever-shipped\treviewed\n"))
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("optional dependency baz via .PKGINFO optdepend:", r.stdout)
+        # A name with no licence data, or a placeholder, still passes through its entry.
+        for lic in ("", "unknown", "free"):
+            with self.subTest(unjudgeable=lic):
+                r = self.check("--closure", self.closure(("foo-1.0", lic or None)), "--exceptions",
+                               self.exc("allow\tfoo-*\tMIT\tmay-ship\treviewed\n"))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                r = self.check("--deps", self.deps(("bar", lic, "depend"), ("baz", lic, ".PKGINFO optdepend")),
+                               "--exceptions", self.exc("allow\tbar\tMIT\tnever-shipped\treviewed\n"
+                                                        "allow\tbaz\tMIT\tnever-shipped\treviewed\n"))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # An open decision still applies to its judgeable licence (fdk-aac).
+        r = self.check("--closure", self.closure(("fdk-aac-2.0.3", "FDK-AAC")), "--exceptions", self.REPO_EXC)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("OPEN DECISION [fdk-aac-in-nix-closure]", r.stdout)
+
     def test_content_detection_runs_on_notice_files_too(self):
         import json
         import struct

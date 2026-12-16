@@ -352,6 +352,14 @@ icons, text and the app's own binaries pass.
 .#checks.<system>.licence-closure-hypodj-clients`. `package.yml` is not
 changed for this; whoever merges runs them on the final head.
 
+**Known limit: what content detection cannot see.**
+- It skips any file that starts with ELF or Mach-O magic, so weights
+  embedded in a binary are not detected.
+- It cannot see weights that are compressed, or nested inside an archive
+  (tar, gzip, a zip other than a PyTorch or NumPy one), when the file is
+  under 16 MiB.
+- At 16 MiB and above, such a file is caught as an unrecognised blob.
+
 ## Conventions for Familiar Tools products
 
 Locked for HypoDJ; another product copying this follows the same rules.

@@ -996,8 +996,11 @@ def scan_dylib_notice(path, rel, exceptions, rep):
                 rep.notes.append(f"{rel}: {lib} ({licence}): named exception, may-ship entry "
                                  f"{named[0]} ({named[2]})")
                 continue
+            # A pending exception is for GPL-only rows; any other non-crate
+            # licence needs the library's own exact-name entry, or fails.
             hit = next(((pid, text) for pid, globs, text in exceptions.pending
-                        if any(fnmatch.fnmatchcase(lib, g) for g in globs)), None)
+                        if any(fnmatch.fnmatchcase(lib, g) for g in globs)), None) \
+                if gpl_forced(licence) else None
             if hit:
                 rep.pending.append((hit[0], hit[1], f"{lib} ({licence})"))
             elif gpl_forced(licence):
@@ -1143,6 +1146,10 @@ def judge_reached(exceptions, rep):
                 # An open decision takes precedence: no allow entry may answer it.
                 rep.pending_runtime_ids.add(pend[0])
                 rep.pending.append((pend[0], pend[1], f"{name} ({how}; {problem[1]})"))
+            elif problem[0] != "unjudgeable":
+                # Readable, judgeable and not accepted: no entry overrides it.
+                rep.runtime.append(f"reaches {name} ({how}): {problem[1]}; an allow entry "
+                                   "excuses only missing or unreadable licence data")
             elif hit:
                 rep.allowed_seen.append(f"{name} ({how}): {problem[1]}; allowlisted as {hit[0]}, "
                                         f"recorded licence {hit[1]} ({hit[2]})")
@@ -1170,6 +1177,9 @@ def judge_deps(exceptions, rep):
                     rep.pending_runtime_ids.add(pend[0])
                     rep.pending.append((pend[0], pend[1], f"{name} (optional dependency, {via}; "
                                                           f"{problem[1]})"))
+                elif problem[0] != "unjudgeable":
+                    rep.runtime.append(f"optional dependency {name} via {via}: {problem[1]}; an "
+                                       "allow entry excuses only missing or unreadable licence data")
                 elif hit:
                     rep.optional.append(f"{name}: optional, installed by the user, not shipped "
                                         f"({via}); {problem[1]}; allowlisted as "
@@ -1181,6 +1191,12 @@ def judge_deps(exceptions, rep):
             rep.notes.append(f"dependency {name} ({lic}) via {via}")
         else:
             problem = runtime_licence_problem(lic)
+            if problem[0] != "unjudgeable":
+                # Readable, judgeable and not accepted: no allow or dep entry overrides it.
+                rep.problems.append(f"runtime dependency {name} via {via}: {problem[1]}; an "
+                                    "allow or dep entry excuses only missing or unreadable "
+                                    "licence data")
+                continue
             hit = exceptions.allowed_runtime(name)
             if name not in exceptions.deps and hit:
                 rep.notes.append(f"dependency {name} via {via}: {problem[1]}; allowlisted as "
