@@ -59,6 +59,19 @@ allow	xdg-terminal-exec	GPL-3.0-or-later	os-provided	dj-search-provider opens dj
 allow	kgx	GPL-3.0-or-later	os-provided	The same, through GNOME Console when it is on PATH; never shipped. nixpkgs licence (gnome-console).
 allow	gnome-terminal	GPL-3.0-or-later	os-provided	The same, through GNOME Terminal when it is on PATH; never shipped. nixpkgs licence.
 allow	pw-record	MIT	os-provided	Tape capture from PipeWire runs the user's pw-record as a separate program; never shipped. PipeWire's licence as nixpkgs records it.
+# Programs the shipped macOS script bin/hypodj-install-launchd runs (found by
+# the check's script scan). Part of macOS, never shipped; macOS's userland
+# commands are Apple's open-source file_cmds, shell_cmds and text_cmds,
+# derived from FreeBSD under the BSD-3-Clause licence.
+allow	chmod	BSD-3-Clause	os-provided	Run by bin/hypodj-install-launchd; macOS's chmod (file_cmds, derived from FreeBSD), part of the operating system, never shipped.
+allow	cp	BSD-3-Clause	os-provided	Run by bin/hypodj-install-launchd; macOS's cp (file_cmds, derived from FreeBSD), part of the operating system, never shipped.
+allow	mkdir	BSD-3-Clause	os-provided	Run by bin/hypodj-install-launchd; macOS's mkdir (file_cmds, derived from FreeBSD), part of the operating system, never shipped.
+allow	rm	BSD-3-Clause	os-provided	Run by bin/hypodj-install-launchd; macOS's rm (file_cmds, derived from FreeBSD), part of the operating system, never shipped.
+allow	dirname	BSD-3-Clause	os-provided	Run by bin/hypodj-install-launchd; macOS's dirname (shell_cmds, derived from FreeBSD), part of the operating system, never shipped.
+allow	id	BSD-3-Clause	os-provided	Run by bin/hypodj-install-launchd; macOS's id (shell_cmds, derived from FreeBSD), part of the operating system, never shipped.
+allow	sleep	BSD-3-Clause	os-provided	Run by bin/hypodj-install-launchd; macOS's sleep (shell_cmds, derived from FreeBSD), part of the operating system, never shipped.
+allow	sed	BSD-3-Clause	os-provided	Run by bin/hypodj-install-launchd; macOS's sed (text_cmds, derived from FreeBSD), part of the operating system, never shipped.
+allow	xmllint	MIT	os-provided	Run by bin/hypodj-install-launchd to check the generated plist is well-formed XML; part of macOS (libxml2, MIT), never shipped.
 #
 # pending-runtime<TAB>id<TAB>globs<TAB>text
 #   NOT an approval: a program the user installs whose licence this rule

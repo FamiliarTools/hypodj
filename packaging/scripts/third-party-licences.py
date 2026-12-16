@@ -373,12 +373,20 @@ def dep_entry_refusal(name, licence, reason):
     if runtime_hit(name):
         return f"{name} is a forbidden component (Essentia, its extractor, " \
                "hypodj-mir or the GPU daemon); no entry can excuse it"
+    # The recorded licence passes the positive rule of the scope it covers:
+    # RUNTIME_ACCEPTED (dep, never-shipped, os-provided, may-ship). A may-ship
+    # entry that names a shipped file is the named exception to the crate
+    # rule, so its gate is RUNTIME_ACCEPTED too, plus the shipped_allow
+    # conditions (exact name, not GPL-only, the row's own licence).
     problem = runtime_licence_problem(licence)
     if problem and problem[0] == "forbidden":
         return f"recorded licence {licence} is AGPL, non-commercial or nonfree ({problem[1]})"
     if problem and problem[0] == "unjudgeable":
         return f"recorded licence {licence!r} is not an SPDX expression a person can judge " \
                f"({problem[1]})"
+    if problem:
+        return f"recorded licence {licence} is not on the accepted list (RUNTIME_ACCEPTED), " \
+               "so no entry may record it"
     if LICENCE_FORBIDDEN.search(reason):
         return "the reason names an AGPL, non-commercial, nonfree or proprietary licence"
     return None
@@ -784,6 +792,108 @@ def sniff_model(path, size):
     return None
 
 
+SHELLS = {"sh", "bash", "dash", "zsh", "ksh"}
+# Keywords: the command follows them. Builtins: no separate program runs.
+SHELL_KEYWORDS = {"if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done",
+                  "case", "esac", "in", "function", "select", "time", "!", "{", "}"}
+SHELL_BUILTINS = {
+    "[[", "]]", "[", "test", "echo", "printf", "cd", "pwd", "true", "false", "exit",
+    "return", "set", "shift", "export", "local", "unset", "read", "trap", "eval", "wait",
+    "break", "continue", ".", "source", ":", "umask", "alias", "type", "hash", "getopts",
+    "let", "declare", "readonly", "builtin",
+}
+
+
+def is_shell_script(head):
+    if not head.startswith(b"#!"):
+        return False
+    words = head[2:head.find(b"\n") if b"\n" in head else len(head)].decode("utf-8", "replace").split()
+    if not words:
+        return False
+    prog = os.path.basename(words[0])
+    if prog == "env" and len(words) > 1:
+        prog = os.path.basename(words[1])
+    return prog in SHELLS
+
+
+def script_commands(text):
+    """The programs a shell script runs by name: the first word of every
+    simple command, after assignments, keywords, builtins, the script's own
+    functions and `exec`/`command` options. Heredoc bodies and comments are
+    skipped; single-quoted text is never split. Words built from variables
+    are dynamic and not reported. Approximate on purpose: over-reporting a
+    name only means it must be accepted by an entry."""
+    lines, skip_to = [], None
+    for line in text.splitlines():
+        if skip_to is not None:
+            if line.strip() == skip_to:
+                skip_to = None
+            continue
+        m = re.search(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?", line)
+        if m:
+            skip_to = m.group(1)
+        lines.append(line)
+    funcs = set(re.findall(r"(?m)^\s*(?:function\s+)?([A-Za-z_][A-Za-z0-9_-]*)\s*\(\)", "\n".join(lines)))
+    segments, cur, quote, i = [], [], None, 0
+    src = "\n".join(lines)
+    # Arithmetic and parameter expansions never run a program.
+    src = re.sub(r"\$\(\((?:[^()]|\([^()]*\))*\)\)", "0", src)
+    src = re.sub(r"\$\{[^{}]*\}", "$X", src)
+    while i < len(src):
+        c = src[i]
+        if quote == "'":
+            cur.append(c)
+            if c == "'":
+                quote = None
+        elif c == "#" and quote is None and (not cur or cur[-1] in " \t\n;&|(){}"):
+            while i < len(src) and src[i] != "\n":
+                i += 1
+            continue
+        elif c == "\\" and i + 1 < len(src):
+            cur.append(src[i:i + 2])
+            i += 1
+        elif c == "'" and quote is None:
+            quote = "'"
+            cur.append(c)
+        elif c == '"':
+            quote = None if quote == '"' else ('"' if quote is None else quote)
+            cur.append(c)
+        elif c == "$" and src[i + 1:i + 2] == "(":
+            segments.append("".join(cur)); cur = []
+            i += 1
+        elif c == "`" or (quote is None and c in ";&|\n(){}"):
+            segments.append("".join(cur)); cur = []
+        else:
+            cur.append(c)
+        i += 1
+    segments.append("".join(cur))
+    found = []
+    for seg in segments:
+        words = seg.split()
+        k = 0
+        while k < len(words):
+            w = words[k].strip("'\"")
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[k]) or w in SHELL_KEYWORDS:
+                k += 1
+                continue
+            if w in ("exec", "command"):
+                k += 1
+                while k < len(words) and words[k].startswith("-"):
+                    k += 2 if words[k] == "-a" else 1
+                continue
+            break
+        if k >= len(words):
+            continue
+        if words[k].strip("'\"") in SHELL_BUILTINS or words[k].strip("'\"") in funcs:
+            continue
+        w = words[k].strip("'\"")
+        if not w or "$" in w or w.startswith(("-", ">", "<", "(")) or re.match(r"^[0-9&>]", w) \
+                or not re.match(r"^[A-Za-z0-9_./+@-]+$", w):
+            continue
+        found.append(os.path.basename(w))
+    return sorted(set(found))
+
+
 def wrapper_paths(text):
     """Nix store entries a makeWrapper script puts on PATH or LD_LIBRARY_PATH."""
     out = []
@@ -810,6 +920,7 @@ class Report:
         self.services = []         # (file, program)
         self.reached_ok = 0
         self.shipped_exes = []     # (product-normalised name, rel)
+        self.script_cmds = []      # (command, script rel)
         self.shared_libs = []      # rel paths
         self.noticed_libs = set()  # basenames and Contents-relative paths named by a notice
         self.pending_runtime_ids = set()
@@ -823,20 +934,22 @@ def normalised(name):
 
 
 def is_executable_program(path, head):
-    """A program the artefact can run: an ELF file with the exec bit (Rust
-    builds are PIE, so the ELF type cannot tell), a Mach-O of type
+    """A program the artefact can run: an ELF file, with or without its exec
+    bit (Rust builds are PIE, so the ELF type cannot tell), a Mach-O of type
     MH_EXECUTE (dylibs and bundles are judged by the dylib notice), or an
     executable script. Shared libraries by name are not programs."""
     name = os.path.basename(path)
     if re.search(r"\.(so(\.\d+)*|dylib)$", name):
         return False
     x = os.access(path, os.X_OK)
+    # ELF and Mach-O executables are judged whatever their mode bits: a file
+    # without its exec bit is one chmod away from running.
     if head[:4] == b"\x7fELF":
-        return x
+        return True
     if head[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe") and len(head) >= 16:
         return int.from_bytes(head[12:16], "little") == 2
     if head[:4] == b"\xca\xfe\xba\xbe":
-        return x
+        return True
     return x and head[:2] == b"#!"
 
 
@@ -997,6 +1110,11 @@ def collect_reached(rep):
         rep.reached.append((h, "", "helper named by " + ", ".join(sorted(set(where)))))
     for name, rel in rep.shipped_exes:
         rep.reached.append((name, "", f"shipped executable {rel}"))
+    for cmd, rel in rep.script_cmds:
+        if cmd in rep.shipped_names or normalised(cmd) in PRODUCT_BINARIES or \
+                normalised(cmd) in {normalised(n) for n in rep.shipped_names}:
+            continue
+        rep.reached.append((cmd, "", f"run by script {rel}"))
     for rel, prog in rep.services:
         if prog not in rep.shipped_names:
             rep.reached.append((prog, "", f"started by {rel}"))
@@ -1145,10 +1263,9 @@ def check_tree(root, exceptions, rep):
             if os.path.islink(p) or not os.path.isfile(p):
                 continue
             size = os.path.getsize(p)
-            if n not in (NOTICE_NAME, DYLIB_NOTICE_NAME, QT_NOTICE_NAME):
-                kind = sniff_model(p, size)
-                if kind:
-                    rep.problems.append(f"model weights by content ({kind}): {rel}")
+            kind = sniff_model(p, size)
+            if kind:
+                rep.problems.append(f"model weights by content ({kind}): {rel}")
             if n == QT_NOTICE_NAME:
                 qt_notices.append(p)
                 continue
@@ -1195,6 +1312,9 @@ def check_tree(root, exceptions, rep):
                 with open(p, "rb") as f:
                     text = f.read(4 << 20).decode("utf-8", "replace")
                 m = RUNTIME_RE.search(text)
+                if is_shell_script(head):
+                    for cmd in script_commands(text):
+                        rep.script_cmds.append((cmd, rel))
                 if low.endswith((".service", ".desktop")):
                     for cmd in re.findall(r"^\s*Exec(?:Start(?:Pre|Post)?)?=[-@:+!]*(.+)$", text, re.M):
                         try:

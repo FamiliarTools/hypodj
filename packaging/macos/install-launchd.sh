@@ -62,7 +62,8 @@ mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs" \
 esc() { printf '%s' "$1" | sed -e 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g' -e 's/[&|\\]/\\&/g'; }
 sed -e "s|@PREFIX@|$(esc "$prefix")|g" -e "s|@HOME@|$(esc "$HOME")|g" \
   "$prefix/share/hypodj/$label.plist.in" > "$plist"
-plutil -lint "$plist" >/dev/null
+# Well-formed XML or stop (xmllint ships with macOS; libxml2, MIT).
+xmllint --noout "$plist"
 drop_agent "$label"
 drop_agent "$old_label"
 wait_gone

@@ -178,6 +178,12 @@ licence. Anything else fails a paid artefact. Reached names are:
   in any crate is missing from it, unless the program runs only in tests or
   at build time. The same test fails when a helper has no allow or
   pending-runtime entry, so a new helper cannot arrive unseen;
+- every program a shipped shell script runs: the first word of each
+  command, after assignments, keywords, builtins and the script's own
+  functions; heredocs, comments and quoted text are skipped. For example,
+  `bin/hypodj-install-launchd` runs `chmod`, `cp`, `dirname`, `id`,
+  `launchctl`, `mkdir`, `rm`, `sed`, `sleep` and `xmllint`, each an
+  `os-provided` entry;
 - every `PATH` and `LD_LIBRARY_PATH` entry of a wrapper script;
 - the program a systemd or D-Bus service, a desktop entry or a launchd plist
   starts, unless it ships;
@@ -320,6 +326,13 @@ Anything else fails, and a row is judged by the dylib rule.
   Debian treat as non-free. It reaches the Nix packages' closures through
   mpv, then pipewire, then fdk-aac, and no other artefact.
 
+ELF and Mach-O executables are judged whatever their mode bits. Content
+detection (model weights, suspicious blobs) runs on every file, the
+licence notices included. The licence an `allow` or `dep` entry records
+must itself pass `RUNTIME_ACCEPTED`. A licence that is judgeable but not
+on the list (Prosperity, PolyForm, EPL, FDK-AAC and so on) is rejected
+when the file is read, so no entry can excuse it.
+
 **Where it runs.** CI runs `check` in every job of `package.yml` on the
 artefact that job built. The Nix packages run it on `$out` with their direct
 runtime inputs and nixpkgs licences (`postInstall`), and
@@ -331,6 +344,13 @@ to fail. They also cover the non-paid marking, the pending exception, the
 Qt notice, and renamed weights detected by content (a safetensors file named
 `cover.jpg`, a GGUF named `notes.bin`, a torch zip named `cache.dat`), while
 icons, text and the app's own binaries pass.
+
+**Known limit: no CI job builds the Nix packages.** The Nix in-build check
+(`postInstall` of `nix/package.nix` and `nix/clients.nix`) and the two
+`checks.licence-closure-*` derivations in `flake.nix` run only locally, with
+`nix build .#hypodj .#hypodj-clients .#checks.<system>.licence-closure-hypodj
+.#checks.<system>.licence-closure-hypodj-clients`. `package.yml` is not
+changed for this; whoever merges runs them on the final head.
 
 ## Conventions for Familiar Tools products
 

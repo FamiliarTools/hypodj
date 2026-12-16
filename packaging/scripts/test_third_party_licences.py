@@ -339,7 +339,7 @@ class Check(Fixture):
         # An unknown helper a shipped service starts, and one a wrapper puts on PATH.
         self.write("share/systemd/user/x.service", "[Service]\nExecStart=/usr/bin/mystery-helper --serve\n")
         self.plant_exe("bin/dj", "#! /bin/bash -e\nPATH='/nix/store/"
-                       "66666666666666666666666666666666-oddtool-2.0/bin'\nexec x\n")
+                       "66666666666666666666666666666666-oddtool-2.0/bin'\nexec /x/.dj-wrapped\n")
         r = self.check()
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("reaches mystery-helper (started by share/systemd/user/x.service): no licence "
@@ -747,19 +747,99 @@ class ReviewFindings(Fixture):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("runtime names with licence data that passes: 1", r.stdout)
 
-    def test_not_shipped_licences_outside_the_runtime_list_need_an_allow_entry(self):
-        # The lead's fe40dab probe: these passed as a dependency. They are not on
-        # RUNTIME_ACCEPTED, so a not-shipped dependency needs a recorded entry.
+    def test_not_shipped_licences_outside_the_runtime_list_fail_and_no_entry_may_record_them(self):
+        # The lead's fe40dab probe passed these as a dependency. They are not on
+        # RUNTIME_ACCEPTED, so they fail; and (review of 87338dd) no allow or
+        # dep entry may record them, so they cannot be excused either.
         for lic in ("EPL-2.0", "CC-BY-SA-4.0", "EUPL-1.2", "Artistic-2.0"):
             with self.subTest(lic=lic):
                 self.assertEqual(tpl.runtime_licence_problem(lic)[0], "needs-allow")
                 self.assertFails(f"runtime dependency planted via depend: {lic} cannot be met with "
                                  "the accepted runtime licences", "--deps", self.deps(("planted", lic, "depend")))
-                exc = self.exc(f"allow\tplanted\t{lic}\tnever-shipped\tread its LICENSE\n")
-                r = self.check("--deps", self.deps(("planted", lic, "depend")), "--exceptions", exc)
-                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                self.assertIn(f"allowlisted as planted, recorded licence {lic} (never-shipped; read its LICENSE)",
-                              r.stdout)
+                for line in (f"allow\tplanted\t{lic}\tnever-shipped\tread its LICENSE\n",
+                             f"dep\tplanted\t{lic}\tread its LICENSE\n"):
+                    r = self.check("--deps", self.deps(("planted", lic, "depend")), "--exceptions", self.exc(line))
+                    self.assertNotEqual(r.returncode, 0, r.stdout)
+                    self.assertIn("is not on the accepted list (RUNTIME_ACCEPTED)", r.stderr)
+
+    def test_recorded_licences_pass_the_positive_rule_of_their_scope(self):
+        # Review of 87338dd: Prosperity and PolyForm recorded for songrec passed.
+        self.plant_exe("bin/djc", "\x7fELF..songrec..")
+        for lic in ("Prosperity-3.0.0", "PolyForm-Strict-1.0.0", "PolyForm-Noncommercial-1.0.0",
+                    "FDK-AAC", "EPL-2.0"):
+            for scope in ("never-shipped", "os-provided", "may-ship"):
+                with self.subTest(lic=lic, scope=scope):
+                    r = self.check("--exceptions", self.exc(f"allow\tsongrec\t{lic}\t{scope}\treviewed\n"))
+                    self.assertNotEqual(r.returncode, 0, r.stdout)
+                    self.assertIn("rejected", r.stderr)
+                    self.assertNotIn("passed", r.stdout)
+        # A never-shipped entry recording GPL-3.0-or-later is accepted (RUNTIME_ACCEPTED).
+        r = self.check("--exceptions", self.exc("allow\tsongrec\tGPL-3.0-or-later\tnever-shipped\treviewed\n"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # Shipped-library may-ship entries: their recorded licence must pass
+        # RUNTIME_ACCEPTED, then shipped_allow adds exact name, not GPL-only and
+        # the row's own licence. The real per-library entries all pass.
+        exc = tpl.read_exceptions(self.REPO_EXC)
+        shipped = [(g, lic) for g, lic, scope, _ in exc.allow if scope == "may-ship" and ".dylib" in g]
+        self.assertEqual(len(shipped), 33)
+        for g, lic in shipped:
+            self.assertIsNone(tpl.runtime_licence_problem(lic), (g, lic))
+            self.assertFalse(tpl.gpl_forced(lic), g)
+        r = self.check("--exceptions", self.exc("allow\tlibplanted.2.dylib\tFDK-AAC\tmay-ship\tx\n"))
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_content_detection_runs_on_notice_files_too(self):
+        import json
+        import struct
+        hdr = json.dumps({"w": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}}).encode()
+        weights = struct.pack("<Q", len(hdr)) + hdr + b"\0" * 8
+        for rel in ("HypoDJ.app/Contents/Resources/QT-NOTICE.txt", "share/THIRD-PARTY-NOTICES.txt",
+                    "share/doc/THIRD-PARTY-CRATES.txt"):
+            with self.subTest(rel=rel):
+                p = os.path.join(self.stage, rel)
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                with open(p, "wb") as f:
+                    f.write(weights)
+                self.assertFails(f"model weights by content (safetensors): {rel}")
+                os.remove(p)
+        # Real notices are text and pass (the generated crate notice is in the fixture).
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_programs_run_by_shipped_scripts_are_denied_by_default(self):
+        self.plant_exe("bin/helper-script", "#!/bin/sh\nset -eu\nx=$(mystery-tool --flag)\n"
+                       "cat <<EOF\nnot a command\nEOF\necho \"rm -rf is only text here\"\n")
+        r = self.check("--exceptions", self.REPO_EXC)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("reaches mystery-tool (run by script bin/helper-script): no licence data and not "
+                      "on the allowlist", r.stdout)
+        self.assertIn("reaches cat (run by script bin/helper-script)", r.stdout)
+        self.assertNotIn("reaches rm", r.stdout)
+        self.assertNotIn("reaches not", r.stdout)
+
+    def test_the_real_install_launchd_script_passes_with_its_entries(self):
+        src = os.path.join(HERE, "..", "macos", "install-launchd.sh")
+        with open(src) as f:
+            text = f.read()
+        self.assertEqual(tpl.script_commands(text),
+                         ["chmod", "cp", "dirname", "id", "launchctl", "mkdir", "rm", "sed", "sleep", "xmllint"])
+        self.plant_exe("bin/hypodj-install-launchd", text)
+        r = self.check("--exceptions", self.REPO_EXC)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("allowlisted runtime name: sed (run by script bin/hypodj-install-launchd)", r.stdout)
+        self.assertIn("(os-provided, never-shipped;", r.stdout)
+        with open(self.REPO_EXC) as f:
+            without = "".join(l for l in f if not l.startswith("allow\tsed\t"))
+        self.assertFails("reaches sed (run by script bin/hypodj-install-launchd): no licence data",
+                         "--exceptions", self.exc(without))
+
+    def test_elf_and_macho_without_exec_bit_are_judged(self):
+        self.write_bin("libexec/mystery", "\x7fELF\x02\x01\x01")
+        self.assertFalse(os.access(os.path.join(self.stage, "libexec/mystery"), os.X_OK))
+        self.assertFails("reaches mystery (shipped executable libexec/mystery)")
+        os.remove(os.path.join(self.stage, "libexec/mystery"))
+        self.write_bin("libexec/machtool", "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x02\x00\x00\x00")
+        self.assertFails("reaches machtool (shipped executable libexec/machtool)")
     def test_pacman_licences_field_is_read_entry_by_entry(self):
         # Real pacman -Si output from the AUR job on 393ea3b.
         self.assertEqual(tpl.pacman_licences("GPL-2.0-or-later AND LGPL-2.1-or-later"),
