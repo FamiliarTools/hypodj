@@ -31,7 +31,8 @@
 # own TMPDIR is deleted when the shell exits, which would take a started server
 # with it).
 set -euo pipefail
-shopt -s inherit_errexit
+# bash 3.2 (macOS /bin/bash) lacks it; every substitution that matters checks itself.
+shopt -s inherit_errexit 2>/dev/null || true
 # A caller's LD_LIBRARY_PATH (a devshell's alsa-lib, say) breaks nix-built
 # ffmpeg and navidrome with glibc symbol errors; nothing here needs one.
 unset LD_LIBRARY_PATH
@@ -65,6 +66,15 @@ signal_server() {
   kill "-$sig" -- "-$pid" 2>/dev/null || kill "-$sig" "$pid" 2>/dev/null || true
 }
 
+# GNU coreutils' digests where they exist, else the macOS tools (a CI runner
+# runs this with plain bash, outside nix-shell).
+sha256_of() {
+  if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
+}
+md5_stdin() {
+  if command -v md5sum >/dev/null; then md5sum | cut -d' ' -f1; else md5 -q; fi
+}
+
 # --- library -----------------------------------------------------------------
 
 # A path component from a tag: no slashes, no leading dot.
@@ -74,7 +84,7 @@ safe() { local s=${1//\//-}; printf '%s' "${s#.}"; }
 fetch() {
   local url=$1 sha=$2 ext=$3 dst part
   dst=$CACHE/$sha.$ext
-  if [ -f "$dst" ] && [ "$(sha256sum "$dst" | cut -d' ' -f1)" = "$sha" ]; then
+  if [ -f "$dst" ] && [ "$(sha256_of "$dst")" = "$sha" ]; then
     printf '%s' "$dst"
     return 0
   fi
@@ -85,7 +95,7 @@ fetch() {
     say "download failed: $url"
     return 1
   fi
-  if [ "$(sha256sum "$part" | cut -d' ' -f1)" != "$sha" ]; then
+  if [ "$(sha256_of "$part")" != "$sha" ]; then
     rm -f "$part"
     say "sha256 mismatch: $url"
     return 1
@@ -180,7 +190,7 @@ resolve_env() {
 api_call() {
   local url=$1 pwfile=$2 ep=$3 q=${4:-} salt tok
   salt=$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
-  tok=$(printf '%s%s' "$(cat "$pwfile")" "$salt" | md5sum | cut -d' ' -f1)
+  tok=$(printf '%s%s' "$(cat "$pwfile")" "$salt" | md5_stdin)
   curl -sf --max-time 30 "$url/rest/$ep.view?u=$ADMIN&t=$tok&s=$salt&v=1.16.1&c=hypodj-test&f=json${q:+&$q}"
 }
 
@@ -198,6 +208,7 @@ cmd_start() {
   local dir port url pwfile envf pid served i status count expected
   # Its own process group, so stop can signal anything it spawns. macOS has no
   # setsid(1); there stop falls back to signalling the pid alone.
+  # (empty arrays expand as ${a[@]+"${a[@]}"}: bash 3.2 calls "${a[@]}" unbound)
   local setsid=()
   if command -v setsid >/dev/null; then setsid=(setsid); fi
   dir=$(mktemp -d "$BASE/hypodj-test-navidrome.XXXXXX")
@@ -248,7 +259,7 @@ cmd_start() {
     ND_ARTISTARTPRIORITY="artist.*, album/artist.*" \
     ND_COVERARTPRIORITY="cover.*, folder.*, front.*, embedded" \
     ND_SCANNER_SCANONSTARTUP=true ND_SCANNER_SCHEDULE=0 ND_LOGLEVEL=info \
-    "${setsid[@]}" navidrome </dev/null >"$dir/navidrome.log" 2>&1 &
+    ${setsid[@]+"${setsid[@]}"} navidrome </dev/null >"$dir/navidrome.log" 2>&1 &
   pid=$!
 
   local answered=0
@@ -344,7 +355,7 @@ cmd_run() {
   [ "${1:-}" = -- ] && shift
   [ $# -gt 0 ] || die "run needs -- <command>"
   local envf rc=0
-  envf=$(cmd_start "${args[@]}")
+  envf=$(cmd_start ${args[@]+"${args[@]}"})
   # shellcheck disable=SC2064
   trap "TEST_NAVIDROME_ENV='' cmd_stop '$envf'" EXIT
   trap 'exit 130' INT TERM
