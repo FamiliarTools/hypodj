@@ -136,26 +136,32 @@ run time, and fails on any of these:
 runtime name gets the same rule: pacman, `brew info`, nixpkgs metadata, a
 `--deps` or `--closure` list, and the licence recorded in an entry.
 
-The rule is **positive**: the expression must be satisfiable with
-`RUNTIME_ACCEPTED`. That is the crate list plus two groups:
-
-- the copyleft licences that are fine at runtime distance, as a separate
-  program or a dynamically linked system library, but never compiled in:
-  GPL, LGPL, MPL-1.x, CECILL-C, Sleepycat, and GFDL for documentation;
-- the permissive and data licences found in the real closures and notices.
-
-Anything else fails:
+The rule is **the crate rule itself**: `allowed()`, satisfiable with the
+crate list `ALLOWED` (permissive licences and MPL-2.0; LGPL and GPL are not
+on it). It is applied to runtime licence data in `runtime_licence_problem`.
 
 - **Forbidden, never excused:** AGPL, non-commercial, nonfree or unfree,
   proprietary, SSPL, BUSL, Commons Clause and Elastic.
-- **Unjudgeable, excused only by an `allow` entry recording an accepted
-  licence:** empty data, a placeholder (`unknown`, `custom`, `free`,
-  `Cannot Represent`), any `LicenseRef-`, anything that is not SPDX, and
-  any id not on the list.
+- **Unjudgeable:** empty data, a placeholder (`unknown`, `custom`, `free`,
+  `Cannot Represent`), any `LicenseRef-`, or anything that is not SPDX.
+- **Judgeable but not crate-accepted:** GPL, LGPL, EPL, CC-BY, EUPL,
+  Artistic, publicDomain and so on.
 
-Homebrew's `Public Domain` and `LicenseRef-Homebrew-public-domain` are read
-as `publicDomain`. Dylib notice rows get the same rule, and GPL rows go
-through the pending entry.
+The last two pass only through an `allow` entry for that name, which
+records the licence the source states, and the report prints the entry and
+its scope. Homebrew's `Public Domain`, and exactly
+`LicenseRef-Homebrew-public-domain` (no other `LicenseRef-`), are read as
+`publicDomain`. That is judgeable, but the crate rule does not accept it on
+its own, so flac and fontconfig have recorded entries. Dylib notice rows
+get the same rule, and GPL rows go through the pending entry.
+
+Every runtime licence that real artefacts carry and the crate rule does not
+accept is recorded in `licence-exceptions.txt`, with the licence the source
+states. That covers the Homebrew keg's dependencies, the AUR depends, the
+macOS dylib rows and the Nix closures. The entries were generated from CI
+run 49726445699 and reviewed; Nix globs are `name-[0-9]*`. An open
+decision is never recorded there, and a `pending-runtime` entry takes
+precedence over any allow entry.
 
 **Deny by default.** Every name an artefact reaches at run time needs either
 licence data that passes the rule or an `allow` entry with a recorded
@@ -264,10 +270,11 @@ entry:
   `dep` one, and a glob that would cover Essentia, its extractor,
   `hypodj-mir` or the GPU daemon (even `*`) is rejected when read. Today:
   - `never-shipped`: the helpers `ffmpeg` and `ffprobe` (LGPL-2.1-or-later
-    AND GPL-2.0-or-later, as distribution builds are), `songrec`
-    (GPL-3.0-or-later) and `ssh` (SSH-OpenSSH);
+    AND GPL-2.0-or-later, as distribution builds are) and `songrec`
+    (GPL-3.0-or-later), which the user installs;
   - `os-provided` (part of the operating system, so never shipped either):
-    `xdg-open` (MIT), `systemctl` (systemd's licence), `launchctl`
+    `ssh` (SSH-OpenSSH: macOS ships it, and mainstream Linux installs carry
+    the distribution's OpenSSH client), `xdg-open` (MIT), `systemctl` (systemd's licence), `launchctl`
     (Apache-2.0, as Apple published launchd), `sh` (bash or dash),
     `xdg-terminal-exec`, `kgx` and `gnome-terminal` (GPL-3.0-or-later), and
     `pw-record` (MIT);

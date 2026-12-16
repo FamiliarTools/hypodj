@@ -177,27 +177,6 @@ ALLOWED = {
     "Zlib", "bzip2-1.0.6", "X11",
 }
 ALLOWED_EXCEPTIONS = {"LLVM-exception", "GCC-exception-3.1"}
-# The positive list for RUNTIME licence data: what a paid artefact may reach
-# as a separate program or a dynamically linked system library (never what it
-# compiles in; crates keep ALLOWED). It is ALLOWED plus the copyleft licences
-# that are fine at that distance (GPL, LGPL, MPL-1.x, CECILL-C, Sleepycat,
-# GFDL for documentation) and the permissive and data licences found in the
-# real closures and notices. Reviewed like code: an id not listed here fails
-# unless an allow entry covers the name.
-RUNTIME_ACCEPTED = ALLOWED | {
-    "GPL-2.0", "GPL-2.0-only", "GPL-2.0-or-later", "GPL-3.0", "GPL-3.0-only", "GPL-3.0-or-later",
-    "LGPL-2.0", "LGPL-2.0-only", "LGPL-2.0-or-later", "LGPL-2.1", "LGPL-2.1-only",
-    "LGPL-2.1-or-later", "LGPL-3.0", "LGPL-3.0-only", "LGPL-3.0-or-later",
-    "MPL-1.0", "MPL-1.1", "CECILL-C", "Sleepycat", "GFDL-1.2-or-later", "GFDL-1.3-or-later",
-    "GFDL-1.3-only", "OFL-1.1", "CC-BY-4.0", "AFL-2.1",
-    "BSD-2-Clause-Patent", "BSD-4-Clause", "BSD-4-Clause-UC", "Cronyx", "FTL", "HPND",
-    "HPND-doc", "HPND-doc-sell", "HPND-sell-variant", "ICU", "IJG", "MIT-Modern-Variant",
-    "MIT-open-group", "Python-2.0", "SGI-B-2.0", "TekHVC", "Unicode-TOU", "WTFPL",
-    "X11-no-permit-persons", "aom", "blessing", "curl", "hyphen-bulgarian", "libpng-2.0",
-    "libtiff", "zlib-acknowledgement", "Bitstream-Vera", "SSH-OpenSSH",
-    # nixpkgs short names for licences without an SPDX id
-    "publicDomain", "hpndDifferentDisclaimer",
-}
 
 MODEL_EXTENSIONS = {
     ".pb", ".pbtxt", ".onnx", ".h5", ".hdf5", ".keras", ".tflite", ".gguf",
@@ -227,6 +206,8 @@ PRODUCT_BINARIES = {"hypodj", "djc", "dj", "dj-gui", "dj-mcp", "dj-search-provid
 # system (also never shipped); may-ship: may be inside the artefact.
 ALLOW_SCOPES = ("never-shipped", "os-provided", "may-ship")
 NEVER_SHIPPED_SCOPES = ("never-shipped", "os-provided")
+SCOPE_LABEL = {"never-shipped": "never-shipped", "os-provided": "os-provided, never-shipped",
+               "may-ship": "may-ship"}
 # Programs a shipped binary may run from the user's PATH.
 # Every program the product's code runs by name: the Command::new literals in
 # crates/ plus the names it builds from strings (systemctl and launchctl in
@@ -340,7 +321,7 @@ def dep_entry_refusal(name, licence, reason):
     problem = runtime_licence_problem(licence)
     if problem and problem[0] == "forbidden":
         return f"recorded licence {licence} is AGPL, non-commercial or nonfree ({problem[1]})"
-    if problem:
+    if problem and problem[0] == "unjudgeable":
         return f"recorded licence {licence!r} is not an SPDX expression a person can judge " \
                f"({problem[1]})"
     if LICENCE_FORBIDDEN.search(reason):
@@ -361,12 +342,16 @@ def allow_entry_refusal(glob, licence, reason):
 def runtime_licence_problem(lic):
     """Why a readable runtime licence (pacman, brew, nixpkgs, a --deps or
     --closure list, a dylib notice row, or a recorded one in an entry) does
-    not pass, as (kind, text), or None. The rule is POSITIVE: the expression
-    must be satisfiable with RUNTIME_ACCEPTED. kind "forbidden" (AGPL,
-    non-commercial, nonfree, proprietary, SSPL, BUSL, Commons Clause,
-    Elastic) can never be excused; kind "unjudgeable" (empty, a placeholder,
-    a LicenseRef, not SPDX, or simply not on the accepted list) passes only
-    through an allow entry that records a licence which itself passes."""
+    not pass, as (kind, text), or None. The rule is the crate rule,
+    allowed(): the expression must be satisfiable with ALLOWED (permissive
+    licences and MPL-2.0; LGPL and GPL are not on it). kind "forbidden"
+    (AGPL, non-commercial, nonfree, proprietary, SSPL, BUSL, Commons
+    Clause, Elastic) can never be excused. kind "unjudgeable" (empty, a
+    placeholder, a LicenseRef, not SPDX) and kind "needs-allow" (judgeable
+    but not crate-accepted: GPL, LGPL, EPL, CC-BY, EUPL, Artistic,
+    publicDomain, ...) pass only through an allow entry with a recorded
+    licence. Homebrew's LicenseRef-Homebrew-public-domain, and only that
+    LicenseRef, is read as publicDomain."""
     lic = re.sub(r"\bLicenseRef-Homebrew-public-domain\b", "publicDomain", (lic or "").strip())
     if not lic:
         return ("unjudgeable", "no licence data")
@@ -379,12 +364,11 @@ def runtime_licence_problem(lic):
         if low in LICENCE_PLACEHOLDERS or low.startswith("custom") or i.startswith("LicenseRef-"):
             return ("unjudgeable", f"{lic} is a placeholder or private reference, not a licence "
                                    "this check can judge")
-    v = satisfiable(lic, lambda i: i.rstrip("+") in RUNTIME_ACCEPTED)
-    if v is None:
+    if satisfiable(lic, lambda i: True) is None:
         return ("unjudgeable", f"{lic!r} is not an SPDX expression")
-    if not v:
-        return ("unjudgeable", f"{lic} cannot be met with the accepted runtime licences "
-                               "(RUNTIME_ACCEPTED)")
+    # The SAME positive rule as the crates: allowed() (ALLOWED, the crate list).
+    if not allowed(lic):
+        return ("needs-allow", f"{lic} is not accepted by the crate rule on its own")
     return None
 
 
@@ -399,9 +383,9 @@ class Exceptions:
                      if any(fnmatch.fnmatchcase(name, g) for g in globs)), None)
 
     def allowed_runtime(self, name, shipped=False):
-        """The allow entry covering `name`; for a file the artefact ships,
-        only a may-ship entry counts."""
-        return next(((g, lic, why) for g, lic, scope, why in self.allow
+        """The allow entry covering `name`, as (glob, licence, "scope; reason");
+        for a file the artefact ships, only a may-ship entry counts."""
+        return next(((g, lic, f"{SCOPE_LABEL[scope]}; {why}") for g, lic, scope, why in self.allow
                      if fnmatch.fnmatchcase(name, g) and (not shipped or scope == "may-ship")),
                     None)
 
@@ -947,13 +931,13 @@ def judge_reached(exceptions, rep):
             shipped = how.startswith("shipped")
             hit = exceptions.allowed_runtime(name, shipped=shipped)
             pend = exceptions.pending_runtime(name)
-            if pend:
+            if pend and not shipped:
+                # An open decision takes precedence: no allow entry may answer it.
                 rep.pending_runtime_ids.add(pend[0])
-            if hit:
+                rep.pending.append((pend[0], pend[1], f"{name} ({how}; {problem[1]})"))
+            elif hit:
                 rep.allowed_seen.append(f"{name} ({how}): {problem[1]}; allowlisted as {hit[0]}, "
                                         f"recorded licence {hit[1]} ({hit[2]})")
-            elif pend and not shipped:
-                rep.pending.append((pend[0], pend[1], f"{name} ({how}; {problem[1]})"))
             else:
                 rep.runtime.append(f"reaches {name} ({how}): {problem[1]} and not on the "
                                    "allowlist" + (" as may-ship" if shipped else "")
@@ -974,14 +958,14 @@ def judge_deps(exceptions, rep):
             else:
                 hit = exceptions.allowed_runtime(name)
                 pend = exceptions.pending_runtime(name)
-                if hit:
-                    rep.optional.append(f"{name}: optional, installed by the user, not shipped "
-                                        f"({via}); {problem[1]}; allowlisted as "
-                                        f"{hit[0]}: recorded licence {hit[1]} ({hit[2]})")
-                elif pend:
+                if pend:
                     rep.pending_runtime_ids.add(pend[0])
                     rep.pending.append((pend[0], pend[1], f"{name} (optional dependency, {via}; "
                                                           f"{problem[1]})"))
+                elif hit:
+                    rep.optional.append(f"{name}: optional, installed by the user, not shipped "
+                                        f"({via}); {problem[1]}; allowlisted as "
+                                        f"{hit[0]}: recorded licence {hit[1]} ({hit[2]})")
                 else:
                     rep.runtime.append(f"optional dependency {name} via {via}: {problem[1]} "
                                        "and not on the allowlist (deny by default)")
@@ -998,15 +982,14 @@ def judge_deps(exceptions, rep):
                 recorded, reason = exceptions.deps[name]
                 reached = reached_by_artefact(name, rep)
                 if reached:
-                    rep.problems.append(f"runtime dependency {name} via {via}: licence unknown "
-                                        f"({problem[1]}), and its dep entry does not apply "
-                                        f"because {reached}")
+                    rep.problems.append(f"runtime dependency {name} via {via}: {problem[1]}, "
+                                        f"and its dep entry does not apply because {reached}")
                 else:
                     rep.notes.append(f"runtime dependency {name}: licence not readable here; "
                                      f"recorded licence {recorded} (reviewed: {reason})")
             else:
-                rep.problems.append(f"runtime dependency {name} via {via}: licence unknown "
-                                    f"({problem[1]})")
+                rep.problems.append(f"runtime dependency {name} via {via}: {problem[1]}, and "
+                                    "no allow entry records it")
 
 
 def read_tsv_deps(path):

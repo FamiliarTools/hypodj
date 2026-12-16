@@ -202,7 +202,7 @@ class Check(Fixture):
               "------------------  ------------  ---------------------\n"
               "libmpv.2.dylib      mpv 0.42.0    GPL-2.0-or-later AND LGPL-2.1-or-later\n"
               "libavcodec.63.dylib  ffmpeg 9.1   GPL-3.0-or-later\n"
-              "libplacebo.dylib    libplacebo 7  LGPL-2.1-or-later\n")
+              "libplacebo.dylib    libplacebo 7  ISC\n")
     PENDING = ("pending\tmacos-gpl-dylibs\tlibmpv.*.dylib libavcodec.*.dylib\t"
                "pending Guilherme's open macOS licence decision\n")
 
@@ -333,7 +333,7 @@ class Check(Fixture):
         r = self.check("--closure", closure, "--exceptions",
                        self.exc("allow\tmystery-*\tMIT\tmay-ship\tread its LICENSE\n"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("allowlisted as mystery-*, recorded licence MIT (read its LICENSE)", r.stdout)
+        self.assertIn("allowlisted as mystery-*, recorded licence MIT (may-ship; read its LICENSE)", r.stdout)
 
     def test_unknown_helper_with_no_licence_data_fails_until_allowlisted(self):
         # An unknown helper a shipped service starts, and one a wrapper puts on PATH.
@@ -424,7 +424,7 @@ class Check(Fixture):
                                                  "allow\trun-me.sh\tMIT\tmay-ship\tours\n"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("mystery-helper (shipped executable libexec/hypodj/mystery-helper): no licence "
-                      "data; allowlisted as mystery-helper, recorded licence MIT (reviewed)", r.stdout)
+                      "data; allowlisted as mystery-helper, recorded licence MIT (may-ship; reviewed)", r.stdout)
 
     def test_product_binaries_libraries_and_data_are_not_helpers(self):
         for b in ("hypodj", "djc", "dj", "dj-gui", "dj-mcp", "dj-search-provider", "djq",
@@ -436,8 +436,8 @@ class Check(Fixture):
         self.write_bin("Contents/Frameworks/Sparkle.framework/Versions/A/Sparkle", dylib)
         self.write("share/doc/hypodj/notes.txt", "text, not executable\n")
         # The libraries are judged by their notice rows (finding 3), not as helpers.
-        self.write("THIRD-PARTY-NOTICES.txt", "libmpv.so.2         mpv 0.42.0    LGPL-2.1-or-later\n"
-                   "libmpv.2.dylib      mpv 0.42.0    LGPL-2.1-or-later\n")
+        self.write("THIRD-PARTY-NOTICES.txt", "libmpv.so.2         mpv 0.42.0    MIT\n"
+                   "libmpv.2.dylib      mpv 0.42.0    MIT\n")
         exc = self.exc("allow\tSparkle\tMIT\tmay-ship\ta bundled framework, reviewed\n")
         r = self.check("--exceptions", exc)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -489,15 +489,16 @@ class Check(Fixture):
     def test_planted_agpl_and_unknown_deps_fail(self):
         deps = os.path.join(self.tmp, "deps.tsv")
         with open(deps, "w") as f:
-            f.write("mpv\tGPL-2.0-or-later\twrapper\nplanted\tAGPL-3.0-only\twrapper\n")
+            f.write("mpv\tMIT\twrapper\nplanted\tAGPL-3.0-only\twrapper\n")
         r = self.check("--deps", deps)
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("runtime dependency planted is AGPL-3.0-only", r.stdout)
         self.assertNotIn("runtime dependency mpv", r.stdout)
-        self.assertIn("note: dependency mpv (GPL-2.0-or-later) via wrapper", r.stdout)
+        self.assertIn("note: dependency mpv (MIT) via wrapper", r.stdout)
         with open(deps, "w") as f:
             f.write("songrec\t\tdepend\n")
-        self.assertFails("runtime dependency songrec via depend: licence unknown", "--deps", deps)
+        self.assertFails("runtime dependency songrec via depend: no licence data, and no allow entry "
+                         "records it", "--deps", deps)
         r = self.check("--deps", deps, "--exceptions",
                        self.exc("dep\tsongrec\tGPL-3.0-only\tupstream LICENSE read by a reviewer\n"))
         self.assertEqual(r.returncode, 0, r.stdout)
@@ -507,18 +508,18 @@ class Check(Fixture):
     def test_optional_dependency_without_licence_data_is_denied_unless_allowlisted(self):
         deps = os.path.join(self.tmp, "deps.tsv")
         with open(deps, "w") as f:
-            f.write("claude-code\t\t.PKGINFO optdepend\nffmpeg\tGPL-3.0-or-later\t.PKGINFO optdepend\n")
+            f.write("claude-code\t\t.PKGINFO optdepend\nffmpeg\tMIT\t.PKGINFO optdepend\n")
         r = self.check("--deps", deps)
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("optional dependency claude-code via .PKGINFO optdepend: no licence data", r.stdout)
-        self.assertIn("optional dependency: ffmpeg (GPL-3.0-or-later): optional, installed by the "
+        self.assertIn("optional dependency: ffmpeg (MIT): optional, installed by the "
                       "user, not shipped", r.stdout)
         r = self.check("--deps", deps, "--exceptions",
                        self.exc("allow\tclaude-code\tApache-2.0\tnever-shipped\tseparate program\n"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("claude-code: optional, installed by the user, not shipped (.PKGINFO optdepend); "
                       "no licence data; allowlisted as claude-code: recorded licence "
-                      "Apache-2.0 (separate program)", r.stdout)
+                      "Apache-2.0 (never-shipped; separate program)", r.stdout)
 
     def test_optional_agpl_or_essentia_dependency_still_fails(self):
         deps = os.path.join(self.tmp, "deps.tsv")
@@ -539,7 +540,7 @@ class Check(Fixture):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("allowlisted runtime name: ffmpeg (helper named by bin/hypodj): no licence data; "
                       "allowlisted as ffmpeg, recorded licence LGPL-2.1-or-later AND GPL-2.0-or-later "
-                      "(user's ffmpeg)",
+                      "(never-shipped; user's ffmpeg)",
                       r.stdout)
         self.write("bin/ffmpeg", "\x7fELF..")
         r = self.check("--exceptions", exc)
@@ -557,7 +558,7 @@ class Check(Fixture):
         self.assertIn("reaches mpv-0.41.0 (wrapper bin/dj: LD_LIBRARY_PATH): no licence data", r.stdout)
         lmap = os.path.join(self.tmp, "map.tsv")
         with open(lmap, "w") as f:
-            f.write("mpv-0.41.0\tGPL-2.0-or-later\n")
+            f.write("mpv-0.41.0\tMIT\n")
         r = self.check("--licence-map", lmap)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("runtime names with licence data that passes: 1", r.stdout)
@@ -653,7 +654,7 @@ class Check(Fixture):
             if h == "claude":
                 continue
             self.assertIn(scopes.get(h), tpl.NEVER_SHIPPED_SCOPES, h)
-        for h in ("sh", "xdg-open", "systemctl", "launchctl", "pw-record", "xdg-terminal-exec",
+        for h in ("ssh", "sh", "xdg-open", "systemctl", "launchctl", "pw-record", "xdg-terminal-exec",
                   "kgx", "gnome-terminal"):
             self.assertEqual(scopes.get(h), "os-provided", h)
         self.assertEqual(sorted((p, tuple(g)) for p, g, _ in exc.pending_runtime_entries),
@@ -718,28 +719,47 @@ class ReviewFindings(Fixture):
         for lic in ("unknown", "custom", "custom:Foo", "free", "LicenseRef-Vendor", "Cannot Represent",
                     "see the website"):
             with self.subTest(lic=lic):
-                self.assertFails("runtime dependency planted via depend: licence unknown",
+                self.assertFails("runtime dependency planted via depend: ",
                                  "--deps", self.deps(("planted", lic, "depend")))
                 self.assertFails("reaches planted-1.0 (runtime closure):",
                                  "--closure", self.closure(("planted-1.0", lic)))
                 r = self.check("--closure", self.closure(("planted-1.0", lic)), "--exceptions",
                                self.exc("allow\tplanted-*\tMIT\tmay-ship\tread its LICENSE\n"))
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                self.assertIn("allowlisted as planted-*, recorded licence MIT (read its LICENSE)", r.stdout)
+                self.assertIn("allowlisted as planted-*, recorded licence MIT (may-ship; read its LICENSE)", r.stdout)
         lmap = os.path.join(self.tmp, "map.tsv")
         with open(lmap, "w") as f:
             f.write("planted-1.0\tfree\n")
         self.assertFails("reaches planted-1.0 (runtime closure): free is a placeholder",
                          "--closure", self.closure(("planted-1.0", None)), "--licence-map", lmap)
 
-    def test_judgeable_readable_licences_pass(self):
-        r = self.check("--deps", self.deps(("a", "GPL-3.0-or-later WITH GCC-exception-3.1", "depend"),
-                                           ("b", "publicDomain", "depend"),
+    def test_crate_accepted_runtime_licences_pass_alone(self):
+        r = self.check("--deps", self.deps(("a", "MIT", "depend"), ("b", "MPL-2.0", "depend"),
                                            ("c", "MIT OR Apache-2.0", ".PKGINFO optdepend")),
-                       "--closure", self.closure(("d-1.0", "LGPL-2.1-or-later AND BSD-3-Clause")))
+                       "--closure", self.closure(("d-1.0", "BSD-3-Clause AND Zlib")))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("runtime names with licence data that passes: 1", r.stdout)
 
+    def test_lead_probe_judgeable_but_not_crate_accepted_needs_an_allow_entry(self):
+        # fe40dab passed these (rc 0, "note: dependency planted").
+        for lic in ("EPL-2.0", "GPL-2.0-only", "CC-BY-SA-4.0", "EUPL-1.2", "Artistic-2.0",
+                    "LGPL-2.1-or-later", "GPL-3.0-or-later WITH GCC-exception-3.1"):
+            with self.subTest(lic=lic):
+                self.assertFalse(tpl.allowed(lic))
+                self.assertEqual(tpl.runtime_licence_problem(lic)[0], "needs-allow")
+                self.assertFails(f"runtime dependency planted via depend: {lic} is not accepted by "
+                                 "the crate rule on its own, and no allow entry records it",
+                                 "--deps", self.deps(("planted", lic, "depend")))
+                self.assertFails("reaches planted-1.0 (runtime closure):",
+                                 "--closure", self.closure(("planted-1.0", lic)))
+                exc = self.exc(f"allow\tplanted\t{lic}\tnever-shipped\tread its LICENSE\n"
+                               f"allow\tplanted-[0-9]*\t{lic}\tmay-ship\tread its LICENSE\n")
+                r = self.check("--deps", self.deps(("planted", lic, "depend")),
+                               "--closure", self.closure(("planted-1.0", lic)), "--exceptions", exc)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn(f"allowlisted as planted, recorded licence {lic} (never-shipped; read its LICENSE)",
+                              r.stdout)
+                self.assertIn(f"allowlisted as planted-[0-9]*, recorded licence {lic} (may-ship;", r.stdout)
     def test_pacman_licences_field_is_read_entry_by_entry(self):
         # Real pacman -Si output from the AUR job on 393ea3b.
         self.assertEqual(tpl.pacman_licences("GPL-2.0-or-later AND LGPL-2.1-or-later"),
@@ -750,28 +770,24 @@ class ReviewFindings(Fixture):
         self.assertEqual(tpl.pacman_licences("None"), "")
         for field in ("GPL-2.0-or-later AND LGPL-2.1-or-later",
                       "GPL-3.0-or-later WITH GCC-exception-3.1  GFDL-1.3-or-later"):
-            self.assertIsNone(tpl.runtime_licence_problem(tpl.pacman_licences(field)), field)
+            # Parsed and judgeable, but not crate-accepted: an allow entry must record it.
+            self.assertEqual(tpl.runtime_licence_problem(tpl.pacman_licences(field))[0], "needs-allow")
         self.assertIsNotNone(tpl.runtime_licence_problem(tpl.pacman_licences("custom")))
 
-    def test_runtime_rule_is_positive(self):
-        # Not forbidden, but not on the accepted list: fails, and an allow
-        # entry recording an accepted licence covers the name.
-        for lic in ("Unlisted-1.0", "FDK-AAC", "GPL-2.0-or-later AND Unlisted-1.0"):
+    def test_runtime_rule_is_the_crate_rule(self):
+        for lic in ("Unlisted-1.0", "FDK-AAC", "GPL-2.0-or-later", "LGPL-2.1-or-later AND BSD-3-Clause",
+                    "publicDomain"):
             with self.subTest(lic=lic):
-                self.assertFails("cannot be met with the accepted runtime licences",
+                self.assertEqual(tpl.runtime_licence_problem(lic)[0], "needs-allow")
+                self.assertFalse(tpl.allowed(lic))
+                self.assertFails("is not accepted by the crate rule on its own",
                                  "--deps", self.deps(("planted", lic, "depend")))
-                self.assertFails("reaches planted-1.0 (runtime closure):",
-                                 "--closure", self.closure(("planted-1.0", lic)))
                 r = self.check("--closure", self.closure(("planted-1.0", lic)), "--exceptions",
-                               self.exc("allow\tplanted-*\tMIT\tmay-ship\treviewed\n"))
+                               self.exc(f"allow\tplanted-*\t{lic}\tmay-ship\treviewed\n"))
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        # GPL is accepted at runtime distance (a separate program or a system
-        # library) but never compiled in: the crate rule still refuses it.
-        self.assertIsNone(tpl.runtime_licence_problem("GPL-2.0-or-later"))
-        self.assertFalse(tpl.allowed("GPL-2.0-or-later"))
-        for lic in ("MIT OR Apache-2.0", "LGPL-2.1-or-later AND BSD-3-Clause", "publicDomain"):
+        for lic in ("MIT", "MPL-2.0", "MIT OR Apache-2.0", "BSD-3-Clause AND Zlib"):
             self.assertIsNone(tpl.runtime_licence_problem(lic), lic)
-
+            self.assertTrue(tpl.allowed(lic))
     def test_the_artefact_itself_is_not_judged_in_its_own_closure(self):
         own = os.path.join(self.tmp, "0" * 32 + "-hypodj-clients-0.3.2")
         shutil.copytree(self.stage, own)
@@ -791,7 +807,7 @@ class ReviewFindings(Fixture):
         self.assertIn("OPEN DECISION [fdk-aac-in-nix-closure]: 1 programs this artefact reaches", r.stdout)
         with open(self.REPO_EXC) as f:
             text = "".join(l for l in f if not l.startswith("pending-runtime\tfdk-aac"))
-        self.assertFails("reaches fdk-aac-2.0.3 (runtime closure): FDK-AAC cannot be met",
+        self.assertFails("reaches fdk-aac-2.0.3 (runtime closure): FDK-AAC is not accepted by the crate rule",
                          "--closure", closure, "--exceptions", self.exc(text))
 
     def test_os_provided_helpers(self):
@@ -799,10 +815,10 @@ class ReviewFindings(Fixture):
         r = self.check("--exceptions", self.REPO_EXC)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("allowlisted runtime name: xdg-open (helper named by bin/djc)", r.stdout)
-        self.assertIn("allowlisted as xdg-open, recorded licence MIT", r.stdout)
+        self.assertIn("allowlisted as xdg-open, recorded licence MIT (os-provided, never-shipped;", r.stdout)
         self.assertFails("reaches xdg-open (helper named by bin/djc): no licence data and not on the "
                          "allowlist", "--exceptions", self.exc(""))
-        for rel in ("bin/xdg-open", "bin/sh", "libexec/systemctl"):
+        for rel in ("bin/xdg-open", "bin/sh", "libexec/systemctl", "bin/ssh"):
             with self.subTest(rel=rel):
                 self.plant_exe(rel, "\x7fELF")
                 self.assertFails(f"ships {rel}, which allow entry {os.path.basename(rel)} marks "
@@ -812,25 +828,43 @@ class ReviewFindings(Fixture):
     def test_dylib_rows_follow_the_positive_rule(self):
         self.write_bin("lib/libok.dylib", "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00")
         for row, ok in (("libok.dylib         ok 1          MIT OR Apache-2.0", True),
-                        ("libok.dylib         ok 1          HPND-sell-variant AND MIT AND LicenseRef-Homebrew-public-domain", True),
+                        ("libok.dylib         ok 1          HPND-sell-variant AND MIT AND LicenseRef-Homebrew-public-domain", False),
+                        ("libok.dylib         ok 1          LGPL-2.1-or-later", False),
                         ("libok.dylib         ok 1          FDK-AAC", False),
                         ("libok.dylib         ok 1          AGPL-3.0-only", False)):
             with self.subTest(row=row):
                 self.write("THIRD-PARTY-NOTICES.txt", row + "\n")
                 r = self.check()
                 self.assertEqual(r.returncode, 0 if ok else 1, r.stdout)
+        # A may-ship entry recording the row's licence covers a non-crate-accepted row.
+        self.write("THIRD-PARTY-NOTICES.txt", "libok.dylib         ok 1          LGPL-2.1-or-later\n")
+        r = self.check("--exceptions", self.exc("allow\tlibok.dylib\tLGPL-2.1-or-later\tmay-ship\tx\n"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_brew_public_domain_is_judgeable(self):
         self.assertEqual(tpl.brew_spdx("Public Domain"), "publicDomain")
-        self.assertIsNone(tpl.runtime_licence_problem(tpl.brew_spdx("Public Domain")))
-        self.assertIsNotNone(tpl.runtime_licence_problem(tpl.brew_spdx("Cannot Represent")))
-        # Real brew info output from the Homebrew job on fe40dab (fontconfig).
+        # Exactly LicenseRef-Homebrew-public-domain is a public-domain dedication:
+        # judgeable, but the crate rule does not accept public domain on its own,
+        # so it needs an allow entry (flac and fontconfig have recorded ones).
         lic = tpl.brew_spdx(["HPND-sell-variant", "Unicode-3.0", "MIT-Modern-Variant", "MIT",
                              "LicenseRef-Homebrew-public-domain"])
         self.assertEqual(lic, "HPND-sell-variant AND Unicode-3.0 AND MIT-Modern-Variant AND MIT AND publicDomain")
-        self.assertIsNone(tpl.runtime_licence_problem(lic))
-        self.assertIsNotNone(tpl.runtime_licence_problem(tpl.brew_spdx("LicenseRef-Homebrew-cannot-represent")))
-
+        self.assertEqual(tpl.runtime_licence_problem(lic)[0], "needs-allow")
+        self.assertEqual(tpl.runtime_licence_problem("MIT AND LicenseRef-Homebrew-public-domain")[0],
+                         "needs-allow")
+        deps = self.deps(("fontconfig", "MIT AND LicenseRef-Homebrew-public-domain",
+                          "INSTALL_RECEIPT.json runtime dependency"))
+        self.assertFails("runtime dependency fontconfig via INSTALL_RECEIPT.json runtime dependency: "
+                         "MIT AND publicDomain is not accepted", "--deps", deps)
+        r = self.check("--deps", deps, "--exceptions", self.REPO_EXC)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("allowlisted as fontconfig", r.stdout)
+        for other in ("LicenseRef-Proprietary", "LicenseRef-Homebrew-cannot-represent",
+                      "MIT AND LicenseRef-Homebrew-anything-else"):
+            with self.subTest(other=other):
+                self.assertNotEqual(tpl.runtime_licence_problem(tpl.brew_spdx(other))[0], "needs-allow")
+                self.assertFails("runtime dependency planted",
+                                 "--deps", self.deps(("planted", other, "depend")))
     def test_recorded_licences_follow_the_same_rule(self):
         for lic in ("LicenseRef-Anthropic-Commercial-Terms", "SSPL-1.0", "BUSL-1.1", "custom", "free"):
             with self.subTest(lic=lic):
@@ -917,14 +951,14 @@ class ReviewFindings(Fixture):
         self.assertIn("shared library lib/libmystery.dylib ships without a row in a dylib notice", r.stdout)
         self.assertIn("shared library lib/libagplthing.so.1 ships without a row", r.stdout)
         # Named in a notice: judged by the notice's rule (AGPL fails, LGPL passes).
-        self.write("THIRD-PARTY-NOTICES.txt", "libmystery.dylib    mystery 1     LGPL-2.1-or-later\n"
+        self.write("THIRD-PARTY-NOTICES.txt", "libmystery.dylib    mystery 1     MIT\n"
                    "libagplthing.so.1   agplthing 1   AGPL-3.0-only\n")
         r = self.check()
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("bundled library not allowed: libagplthing.so.1", r.stdout)
         self.assertNotIn("shared library lib/libmystery.dylib", r.stdout)
         # A may-ship entry with a recorded licence also accounts for one.
-        self.write("THIRD-PARTY-NOTICES.txt", "libmystery.dylib    mystery 1     LGPL-2.1-or-later\n")
+        self.write("THIRD-PARTY-NOTICES.txt", "libmystery.dylib    mystery 1     MIT\n")
         r = self.check("--exceptions", self.exc("allow\tlibagplthing.so.*\tMIT\tmay-ship\treviewed\n"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
@@ -1093,7 +1127,7 @@ class ContentSniffing(Fixture):
         self.write_bytes("bin/hypodj", b"\x7fELF" + os.urandom(1024) * (tpl.SUSPICIOUS_BYTES // 1024 + 1))
         self.write_bytes("lib/libmpv.2.dylib", b"\xcf\xfa\xed\xfe" + os.urandom(65536))
         self.write_bytes("THIRD-PARTY-NOTICES.txt",
-                         b"libmpv.2.dylib      mpv 0.42.0    LGPL-2.1-or-later\n")
+                         b"libmpv.2.dylib      mpv 0.42.0    MIT\n")
         self.write_bytes("share/big.txt", b"hello world\n" * (tpl.SUSPICIOUS_BYTES // 12 + 1))
         with zipfile.ZipFile(os.path.join(self.stage, "share/docs.zip"), "w") as z:
             z.writestr("README.txt", "hi")
