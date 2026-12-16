@@ -85,7 +85,10 @@ run time, and fails on any of these:
   - GGUF: the magic `GGUF`;
   - PyTorch: a zip holding `data.pkl` or `*/data.pkl`, or the legacy pickle
     with torch's magic number;
-  - NumPy `.npz`: a zip of `.npy` files;
+  - NumPy: a `.npy` array by its magic number (`\x93NUMPY`), and a `.npz`
+    archive (a zip of `.npy` files); `.npy` is also a model extension;
+  - HDF5 and Keras weights by their magic number (`\x89HDF\r\n\x1a\n`);
+  - TensorFlow Lite by its magic number (`TFL3` at offset 4);
   - ONNX: a ModelProto opening with `ir_version` (field 1, varint) followed
     by `producer_name` (field 2, a short printable string), or the
     `ai.onnx` operator-set marker near the start;
@@ -231,12 +234,18 @@ listed as ACCEPTED with the reason.
 The crate rule: a crate passes if its licence expression can be met with
 permissive licences (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode and similar),
 MPL-2.0 or a public-domain dedication. Everything else fails, including GPL,
-LGPL, unknown or missing licences. A `crate` entry in
-`licence-exceptions.txt` can excuse a crate only under a licence on
-`RUNTIME_ACCEPTED` (the LGPL-2.1 of `libmpv2` and `libmpv2-sys`, for
-example). No entry can excuse AGPL, non-commercial, nonfree, SSPL, BUSL, a
-placeholder or `LicenseRef-`, or a forbidden component: such an entry is
-refused when the file is read, by `check` and `generate` alike.
+LGPL, unknown or missing licences. Crates are linked into the paid
+binaries, so a `crate` entry in `licence-exceptions.txt` is held to the crate
+rule too:
+- it must record an SPDX expression that passes `allowed()`, or be one of the
+  known crate exceptions, by exact name and licence: `libmpv2` and
+  `libmpv2-sys` under LGPL-2.1 (`KNOWN_CRATE_EXCEPTIONS` in the check; adding
+  one is a reviewed code change);
+- no GPL variant, AGPL, non-commercial, nonfree, SSPL, BUSL, placeholder or
+  `LicenseRef-` can be recorded, and no forbidden component can be named.
+
+Any other entry is refused when the file is read, by `check` and `generate`
+alike. `RUNTIME_ACCEPTED` applies only to things the artefact does not ship.
 
 **Paid and non-paid.** Every artefact is PAID by default, and in a paid
 artefact every runtime finding fails. Whether a paid product may ever run an
@@ -411,6 +420,10 @@ changed for this; whoever merges runs them on the final head.
 - Inside a zip it reads only the first 1 MiB of each entry, so weights in an
   entry whose first 1 MiB looks like text are caught only by the entry's
   name or by the 16 MiB rule.
+- Formats with no reliable magic number (raw tensors, custom layouts)
+  under 16 MiB are seen only by their file name; the magic-number formats
+  above (GGUF, safetensors, NumPy, HDF5, TFLite, PyTorch, ONNX, TensorFlow
+  graphs) are caught at any size.
 
 ## Conventions for Familiar Tools products
 

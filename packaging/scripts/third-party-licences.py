@@ -35,7 +35,9 @@ What ships:
     (a ModelProto: ir_version as field 1 varint, then producer_name as
     field 2 string, or the "ai.onnx" domain marker near the start) and
     TensorFlow GraphDef .pb graphs (a NodeDef whose op is Const,
-    Placeholder or VarHandleOp in the first bytes);
+    Placeholder or VarHandleOp in the first bytes), and, by magic number
+    at any size, NumPy .npy (\\x93NUMPY), HDF5 or Keras weights
+    (\\x89HDF\\r\\n\\x1a\\n) and TensorFlow Lite (TFL3 at offset 4);
   - any file of SUSPICIOUS_BYTES (16 MiB) or more that is neither a known
     executable or library format nor mostly text: an unrecognised blob
     that big has no business in a CLI bundle;
@@ -216,7 +218,7 @@ RUNTIME_ACCEPTED = ALLOWED | {
 MODEL_EXTENSIONS = {
     ".pb", ".pbtxt", ".onnx", ".h5", ".hdf5", ".keras", ".tflite", ".gguf",
     ".ggml", ".safetensors", ".pt", ".pth", ".ckpt", ".mlmodel", ".mlmodelc",
-    ".mlpackage", ".npz",
+    ".mlpackage", ".npz", ".npy",
 }
 # Lower-case substrings of a file name that must never ship: the MTG Essentia
 # models (CC BY-NC-SA 4.0) and their families.
@@ -423,13 +425,21 @@ def dep_entry_refusal(name, licence, reason):
     return None
 
 
+# The only crate exceptions whose licence the crate rule does not accept:
+# the Rust bindings to libmpv (LGPL-2.1; libmpv itself is linked
+# dynamically). Adding one is a reviewed code change. Crates are compiled
+# into the paid binaries, so a crate entry is never judged by
+# RUNTIME_ACCEPTED, and no GPL variant can be recorded on one.
+KNOWN_CRATE_EXCEPTIONS = {("libmpv2", "LGPL-2.1"), ("libmpv2-sys", "LGPL-2.1")}
+
+
 def crate_entry_refusal(name, licence, reason):
-    """Why a crate entry can never be accepted, or None. A crate entry
-    excuses a compiled-in crate the crate rule refuses, so it may record
-    only a licence on RUNTIME_ACCEPTED (LGPL-2.1 for libmpv2, for example):
-    never AGPL, non-commercial, nonfree, SSPL, BUSL, a placeholder, a
-    LicenseRef or anything off the list; never a forbidden component; and
-    the reason follows the same forbidden-wording rule as other entries."""
+    """Why a crate entry can never be accepted, or None. A crate entry must
+    record an SPDX expression that passes the crate rule, allowed(), or be
+    one of KNOWN_CRATE_EXCEPTIONS by exact name and licence. AGPL,
+    non-commercial, nonfree, SSPL, BUSL, GPL, placeholders, LicenseRefs and
+    forbidden components are refused; the reason follows the same
+    forbidden-wording rule as other entries."""
     if GLOB_CHARS.search(name):
         return f"{name}: a crate entry names one crate exactly"
     if runtime_hit(name):
@@ -438,9 +448,14 @@ def crate_entry_refusal(name, licence, reason):
     if problem and problem[0] == "forbidden":
         return f"recorded licence {licence} is AGPL, non-commercial, nonfree or proprietary " \
                f"({problem[1]}); no entry can excuse it"
-    if problem:
-        return f"recorded licence {licence!r} is not on the accepted list (RUNTIME_ACCEPTED): " \
-               f"{problem[1]}"
+    if problem and problem[0] == "unjudgeable":
+        return f"recorded licence {licence!r} is not an SPDX expression a person can judge " \
+               f"({problem[1]})"
+    if (name, licence) not in KNOWN_CRATE_EXCEPTIONS and not allowed(licence):
+        return (f"recorded licence {licence} does not pass the crate rule, and {name} is not one "
+                "of the known crate exceptions (libmpv2, libmpv2-sys LGPL-2.1); crates are "
+                "linked into the paid binaries, so no GPL or other licence outside the crate "
+                "rule can be recorded")
     if LICENCE_FORBIDDEN.search(reason):
         return "the reason names an AGPL, non-commercial, nonfree or proprietary licence"
     return None
@@ -862,6 +877,13 @@ def sniff_bytes(data, size):
     head = data[:1 << 16]
     if head[:4] == b"GGUF":
         return "GGUF"
+    # Formats with a reliable magic number, caught at any size.
+    if head[:6] == b"\x93NUMPY":
+        return "NumPy array (.npy)"
+    if head[:8] == b"\x89HDF\r\n\x1a\n":
+        return "HDF5 (Keras weights)"
+    if head[4:8] == b"TFL3":
+        return "TensorFlow Lite (TFL3)"
     if size >= 10:
         n = int.from_bytes(head[:8], "little")
         if 2 <= n <= size - 8 and head[8:9] == b"{":

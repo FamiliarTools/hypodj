@@ -249,6 +249,28 @@ class Check(Fixture):
         e.crates[("evil", "AGPL-3.0-only")] = "fine"
         self.assertFalse(tpl.verdict("evil", "AGPL-3.0-only", e)[0])
 
+    def test_a_crate_entry_is_held_to_the_crate_rule(self):
+        # Lead decision on 4f9090c: crates are linked into the paid binaries.
+        for lic in ("GPL-3.0-only", "GPL-2.0-or-later", "GPL-2.0-only", "LGPL-2.1-or-later",
+                    "MPL-1.1", "AGPL-3.0-only", "CC-BY-NC-SA-4.0"):
+            with self.subTest(lic=lic):
+                r = self.check("--exceptions", self.exc(f"crate\tsomecrate\t{lic}\treviewed\n"))
+                self.assertNotEqual(r.returncode, 0, r.stdout)
+                self.assertIn("crate entry rejected", r.stderr)
+                out = os.path.join(self.tmp, "out.txt")
+                g = run("generate", "--bin", "x", "--exceptions",
+                        self.exc(f"crate\tsomecrate\t{lic}\treviewed\n"), out)
+                self.assertNotEqual(g.returncode, 0)
+                self.assertFalse(os.path.exists(out))
+        # LGPL-2.1 only for the two known crates, by exact name.
+        r = self.check("--exceptions", self.exc("crate\tlibmpv3\tLGPL-2.1\treviewed\n"))
+        self.assertIn("is not one of the known crate exceptions", r.stderr)
+        r = self.check("--exceptions", self.exc("crate\tlibmpv2\tLGPL-2.1-or-later\treviewed\n"))
+        self.assertNotEqual(r.returncode, 0)
+        r = self.check("--exceptions", self.exc("crate\tlibmpv2\tLGPL-2.1\treviewed\n"
+                                                 "crate\tlibmpv2-sys\tLGPL-2.1\treviewed\n"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_lgpl_crate_needs_exception(self):
         self.write(tpl.NOTICE_NAME, GOOD_NOTICE +
                    "\nCrate: libmpv2 4.1.0\nLicence: LGPL-2.1\nSource: x\n")
@@ -1703,6 +1725,38 @@ class ContentSniffing(Fixture):
         # An ordinary zip of text and resources passes, even a big one.
         self.make_zip("share/docs.zip", [("README.txt", b"hello\n"), ("icons/app.svg", b"<svg/>"),
                                          ("strings/big.txt", b"text line\n" * ((17 << 20) // 10))])
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_small_npy_hdf5_and_tflite_are_caught_by_magic(self):
+        # Lead decision on 4f9090c: about 4 KB samples, whatever their name.
+        samples = {
+            "share/a.dat": (b"\x93NUMPY\x01\x00v\x00{'descr': '<f4', 'fortran_order': False, 'shape': (1000,), }"
+                            + b" " * 40 + b"\n" + os.urandom(4000), "NumPy array (.npy)"),
+            "share/b.dat": (b"\x89HDF\r\n\x1a\n" + os.urandom(4088), "HDF5 (Keras weights)"),
+            "share/c.dat": (os.urandom(4) + b"TFL3" + os.urandom(4088), "TensorFlow Lite (TFL3)"),
+        }
+        for rel, (data, kind) in samples.items():
+            with self.subTest(rel=rel):
+                self.write_bytes(rel, data)
+                self.assertFails(f"model weights by content ({kind}): {rel}")
+                os.remove(os.path.join(self.stage, rel))
+                # The same inside a zip, under an innocent name.
+                import zipfile
+                zp = os.path.join(self.stage, "share/res.zip")
+                with zipfile.ZipFile(zp, "w") as z:
+                    z.writestr("resource.bin", data)
+                self.assertFails(f"{kind} in zip entry resource.bin")
+                os.remove(zp)
+        # .npy by name, in the tree and in a zip.
+        self.write_bytes("share/w.npy", b"plain")
+        self.assertFails("model weights: share/w.npy")
+        os.remove(os.path.join(self.stage, "share/w.npy"))
+        # Ordinary small binaries still pass.
+        self.write_bytes("lib/libsmall.so", b"\x7fELF" + os.urandom(4092))
+        self.write_bytes("THIRD-PARTY-NOTICES.txt", b"libsmall.so  small 1  MIT\n")
+        self.write_bytes("share/random.bin", b"\x00\x01" + os.urandom(4094))
+        self.write_bytes("share/icon.icns", b"icns" + os.urandom(4092))
         r = self.check()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
