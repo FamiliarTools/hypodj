@@ -253,7 +253,14 @@ class Check(unittest.TestCase):
 
     def test_planted_essentia_name_in_a_binary_fails_paid(self):
         self.write("bin/hypodj", "\x7fELF......\0run essentia_streaming_extractor_music\0")
-        self.assertFails("binary bin/hypodj carries the executable name essentia")
+        self.assertFails("binary bin/hypodj carries the executable name essentia_")
+
+    def test_english_essential_is_not_essentia(self):
+        # libbrotlicommon carries Brotli's dictionary, which has "essential".
+        self.write("lib/libbrotlicommon.1.dylib", "\xcf\xfa\xed\xfe..essentially essential\0")
+        self.plant_exe("bin/helper", "#!/bin/sh\n# essential setup\nexec true\n")
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_planted_hypodj_mir_fails_paid(self):
         self.plant_exe("bin/hypodj-mir", "\x7fELF fake")

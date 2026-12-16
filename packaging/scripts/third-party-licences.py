@@ -77,7 +77,7 @@ The exceptions file is reviewed like code. Tab-separated, # comments:
       distribution's repositories) was reviewed by a person. It never
       excuses a forbidden name or an AGPL or non-commercial licence.
 
-Product-agnostic apart from FORBIDDEN_NAMES and RUNTIME_NAMES. Python 3.8+,
+Product-agnostic apart from FORBIDDEN_NAMES, RUNTIME_RE and BINARY_RE. Python 3.8+,
 standard library.
 """
 import argparse
@@ -116,11 +116,14 @@ FORBIDDEN_NAMES = ("discogs-effnet", "msd-musicnn", "musicnn", "mir-models")
 # Lower-case substrings naming what a paid artefact must not ship, exec or
 # depend on: Essentia and its extractor (AGPL-3.0), the local GPU inference
 # daemon (AGPL-3.0, ADR 0003), and hypodj-mir, which runs the extractor.
-RUNTIME_NAMES = ("essentia", "streaming_extractor", "spirivia-gpud", "hypodj-mir")
+# "essentia" only as a whole word, never inside "essential".
+RUNTIME_RE = re.compile(r"essentia(?![a-z])|streaming_extractor|spirivia-gpud|hypodj-mir", re.I)
 RUNTIME_EXACT = {"gpud"}
-# Executable names searched for inside binaries. Not "hypodj-mir": the
-# product's binaries carry it as the feature-file schema tag, not an exec.
-BINARY_NAMES = (b"essentia", b"streaming_extractor", b"spirivia-gpud")
+# Executable names searched for inside binaries, stricter still: binaries are
+# full of English (Brotli's built-in dictionary has "essential"). Not
+# "hypodj-mir": the product's binaries carry it as the feature-file schema
+# tag, not an exec.
+BINARY_RE = re.compile(rb"essentia[-_]|streaming_extractor|spirivia-gpud")
 TEXT_SUFFIXES = (".sh", ".service", ".plist", ".plist.in", ".desktop", ".rb",
                  ".py", ".fish", ".json")
 META_NAMES = {".PKGINFO", ".INSTALL", "INSTALL_RECEIPT.json"}
@@ -427,8 +430,7 @@ def parse_notice(text):
 
 
 def runtime_hit(name):
-    low = name.lower()
-    return any(x in low for x in RUNTIME_NAMES) or low in RUNTIME_EXACT
+    return bool(RUNTIME_RE.search(name)) or name.lower() in RUNTIME_EXACT
 
 
 class Report:
@@ -600,20 +602,17 @@ def check_tree(root, exceptions, rep):
             executable = os.access(p, os.X_OK)
             if is_binary_exe(head):
                 with open(p, "rb") as f:
-                    data = f.read()
-                for b in BINARY_NAMES:
-                    if b in data:
-                        rep.runtime.append(f"binary {rel} carries the executable name {b.decode()}")
-                        break
+                    m = BINARY_RE.search(f.read())
+                if m:
+                    rep.runtime.append(f"binary {rel} carries the executable name "
+                                       f"{m.group(0).decode()}")
             elif (b"\0" not in head and (head.startswith(b"#!") or executable
                                          or n in META_NAMES or low.endswith(TEXT_SUFFIXES))):
                 with open(p, "rb") as f:
-                    text = f.read(4 << 20).decode("utf-8", "replace").lower()
-                for x in RUNTIME_NAMES:
-                    if x in text:
-                        rep.runtime.append(f"{rel} names {x} (a helper it runs, a PATH entry "
-                                           "or a dependency)")
-                        break
+                    m = RUNTIME_RE.search(f.read(4 << 20).decode("utf-8", "replace"))
+                if m:
+                    rep.runtime.append(f"{rel} names {m.group(0)} (a helper it runs, a PATH "
+                                       "entry or a dependency)")
     if not notices:
         rep.problems.append(f"no {NOTICE_NAME} in the bundle")
     for p in notices:
