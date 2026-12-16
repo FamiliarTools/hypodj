@@ -116,15 +116,26 @@ pub struct Plan {
     pub password: Password,
 }
 
-/// A keyring entry the replaced config named and the new one does not.
+/// A keyring entry the replaced config named and the new one does not. Setup
+/// never deletes it: an entry is keyed by login (`user@url`), not by config, so
+/// another config (a second `--config`) may still read it. The plan and the
+/// result name it, with how to remove it if nothing uses it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StaleKeyring {
     pub label: String,
     pub service: String,
     pub account: String,
-    /// Apply deletes it: setup wrote the old config (its header says so), so the
-    /// entry under setup's own service name is setup's. Otherwise it is left.
-    pub remove: bool,
+}
+
+impl StaleKeyring {
+    /// The command that removes the entry by hand (names the account, never the secret).
+    pub fn remove_hint(&self) -> String {
+        if cfg!(target_os = "macos") {
+            format!("security delete-generic-password -s {} -a '{}'", self.service, self.account)
+        } else {
+            format!("secret-tool clear service {} username '{}'", self.service, self.account)
+        }
+    }
 }
 
 /// A password file the replaced config named and the new one does not.
@@ -392,7 +403,6 @@ pub fn prepare(req: &SetupRequest, keyring: &dyn SecretBackend) -> Result<Plan, 
             label: keyring.label(),
             service: KEYRING_SERVICE.into(),
             account: old,
-            remove: old_written_by_setup,
         });
 
     let mut unreachable = None;
@@ -491,17 +501,13 @@ impl Plan {
             });
         }
         if let Some(k) = &self.stale_keyring {
-            l.push(if k.remove {
-                format!(
-                    "remove the old config's password from {}, service \"{}\", account \"{}\", which nothing will read",
-                    k.label, k.service, k.account
-                )
-            } else {
-                format!(
-                    "leave the password in {}, service \"{}\", account \"{}\" (setup did not write the old config); nothing will read it",
-                    k.label, k.service, k.account
-                )
-            });
+            l.push(format!(
+                "leave the old config's password in {}, service \"{}\", account \"{}\": this config will not read it, another may; if none does, remove it with: {}",
+                k.label,
+                k.service,
+                k.account,
+                k.remove_hint()
+            ));
         }
         l.push(format!("serve MPD on {}", self.mpd_bind));
         if let Some(n) = &self.mpd_note {
@@ -699,6 +705,15 @@ pub fn apply(plan: &Plan, keyring: &dyn SecretBackend) -> Result<Applied, SetupE
         // run is not locked out by a leftover.
         let cfg = plan.config_path.display();
         let msg = match &plan.store {
+            // Same login as the config being replaced: that entry now holds the
+            // new password, and the old config (unchanged) reads it.
+            StorePlan::Keyring { label, service, account }
+                if plan.config_exists && existing_keyring_account(&plan.config_path).as_deref() == Some(account.as_str()) =>
+            {
+                format!(
+                    "stored the new password in {label}, service \"{service}\", account \"{account}\", but cannot write {cfg} ({e}); the keyring entry now holds the new password, and the existing config, unchanged, reads it from there"
+                )
+            }
             StorePlan::Keyring { label, service, account } => format!(
                 "stored the password in {label}, service \"{service}\", account \"{account}\", but cannot write {cfg} ({e}); the keyring entry stays, and running setup again replaces it"
             ),
@@ -727,14 +742,13 @@ pub fn apply(plan: &Plan, keyring: &dyn SecretBackend) -> Result<Applied, SetupE
         }
     });
     let stale_keyring_note = plan.stale_keyring.as_ref().map(|k| {
-        let entry = format!("{}, service \"{}\", account \"{}\"", k.label, k.service, k.account);
-        if !k.remove {
-            return format!("Left the password in {entry}: setup did not write the old config, and nothing reads it now.");
-        }
-        match keyring.delete(&k.account) {
-            Ok(()) => format!("Removed the old config's password from {entry}."),
-            Err(why) => format!("Could not remove the old config's password from {entry} ({why}); nothing reads it now, so delete it yourself."),
-        }
+        format!(
+            "Left the old config's password in {}, service \"{}\", account \"{}\": this config does not read it, another may. If none does, remove it with: {}",
+            k.label,
+            k.service,
+            k.account,
+            k.remove_hint()
+        )
     });
     Ok(Applied { plan: plan.clone(), stale_note, stale_keyring_note })
 }
@@ -1243,10 +1257,10 @@ bind = "127.0.0.1:6600"
     }
 
     /// `--replace` onto another server or username, or onto the file store: the old
-    /// keyring entry is named in the plan and deleted on apply when setup wrote the
-    /// old config; one a hand-written config named is named and left.
+    /// keyring entry is named (account only, with how to remove it) and NEVER
+    /// deleted: another config may sign in with the same login.
     #[test]
-    fn replace_names_the_stale_keyring_entry_and_removes_only_its_own() {
+    fn replace_names_the_stale_keyring_entry_and_never_deletes_it() {
         let Some(one) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
         let Some(two) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
         let d = tmpdir("stalekr");
@@ -1254,42 +1268,53 @@ bind = "127.0.0.1:6600"
         let first = req(&one.url(), &d, StoreChoice::Keyring);
         apply(&prepare(&first, &kr).unwrap(), &kr).unwrap();
         let old_account = format!("alice@{}", one.url());
-        assert_eq!(kr.stored(&old_account).as_deref(), Some("right"));
+        // A second setup-written config on the same login.
+        let other = SetupRequest { config_path: d.join("other").join("config.toml"), ..first.clone() };
+        apply(&prepare(&other, &kr).unwrap(), &kr).unwrap();
 
-        // Same login again: nothing is stale.
         let same = SetupRequest { replace: true, ..first.clone() };
-        assert_eq!(prepare(&same, &kr).unwrap().stale_keyring, None);
+        assert_eq!(prepare(&same, &kr).unwrap().stale_keyring, None, "same login: nothing is stale");
 
         let moved = SetupRequest { url: two.url(), replace: true, ..first.clone() };
         let plan = prepare(&moved, &kr).unwrap();
-        let st = plan.stale_keyring.clone().unwrap();
-        assert_eq!((st.account.as_str(), st.remove), (old_account.as_str(), true));
-        assert!(plan.spoken().lines.iter().any(|l| l.contains("remove the old config's password from") && l.contains(&old_account)));
+        assert_eq!(plan.stale_keyring.as_ref().map(|k| k.account.clone()), Some(old_account.clone()));
+        let line = plan.spoken().lines.into_iter().find(|l| l.contains("leave the old config's password")).unwrap();
+        assert!(line.contains(&old_account) && line.contains("another may") && line.contains("remove it with"), "{line}");
+        assert!(!line.contains("right"), "the account, never the secret");
         assert_eq!(plan.json("plan", false)["stale_keyring"]["account"], serde_json::json!(old_account));
         let done = apply(&plan, &kr).unwrap();
-        assert_eq!(kr.stored(&old_account), None, "the old entry is gone");
-        assert_eq!(kr.stored(&format!("alice@{}", two.url())).as_deref(), Some("right"));
-        assert!(done.spoken().lines.iter().any(|l| l.starts_with("Removed the old config's password from")), "{:?}", done.spoken().lines);
+        assert_eq!(kr.stored(&old_account).as_deref(), Some("right"), "the other config still signs in");
+        assert!(check(&other.config_path, &kr).error.is_none(), "{:?}", check(&other.config_path, &kr).error);
+        let note = done.spoken().lines.into_iter().find(|l| l.starts_with("Left the old config's password")).unwrap();
+        assert!(note.contains(&old_account) && note.contains("remove it with"), "{note}");
 
-        // Onto the file store: the keyring entry the replaced config used is stale too.
+        // Onto the file store: named too, still left.
         let to_file = SetupRequest { url: two.url(), store: StoreChoice::File, replace: true, ..first.clone() };
         let plan = prepare(&to_file, &kr).unwrap();
         assert_eq!(plan.stale_keyring.as_ref().map(|k| k.account.clone()), Some(format!("alice@{}", two.url())));
         apply(&plan, &kr).unwrap();
-        assert_eq!(kr.stored(&format!("alice@{}", two.url())), None);
+        assert_eq!(kr.stored(&format!("alice@{}", two.url())).as_deref(), Some("right"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
-        // A hand-written config reading the keyring: named, left in place.
-        kr.set(&old_account, &Password::new("theirs")).unwrap();
-        std::fs::write(
-            &first.config_path,
-            format!("[server]\nurl = \"{}\"\nusername = \"alice\"\npassword_source = \"keyring\"\n", one.url()),
-        )
-        .unwrap();
-        let plan = prepare(&moved, &kr).unwrap();
-        assert_eq!(plan.stale_keyring.as_ref().map(|k| k.remove), Some(false));
-        let done = apply(&plan, &kr).unwrap();
-        assert_eq!(kr.stored(&old_account).as_deref(), Some("theirs"));
-        assert!(done.spoken().lines.iter().any(|l| l.starts_with("Left the password in")));
+    /// A keyring `--replace` on the same login whose config write fails: the
+    /// entry already holds the new password, and the sentence says so.
+    #[test]
+    fn a_failed_same_login_replace_says_the_entry_holds_the_new_password() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(srv) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
+        let d = tmpdir("samefail");
+        let kr = MemKeyring::default();
+        let r = req(&srv.url(), &d, StoreChoice::Keyring);
+        apply(&prepare(&r, &kr).unwrap(), &kr).unwrap();
+        let plan = prepare(&SetupRequest { replace: true, ..r.clone() }, &kr).unwrap();
+        let dir = r.config_path.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let e = apply(&plan, &kr).unwrap_err();
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        assert_eq!(e.code, ErrorCode::WriteFailed);
+        assert!(e.message.contains("the keyring entry now holds the new password"), "{}", e.message);
+        assert!(!e.message.contains("running setup again replaces it"), "{}", e.message);
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -588,9 +588,6 @@ mod tests {
             let _ = self.gate.lock().unwrap().recv();
             self.inner.set(a, p)
         }
-        fn delete(&self, a: &str) -> Result<(), String> {
-            self.inner.delete(a)
-        }
     }
 
     #[test]

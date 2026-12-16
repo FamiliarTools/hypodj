@@ -59,8 +59,6 @@ pub trait SecretBackend: Send + Sync {
     fn probe(&self, account: &str) -> Result<(), String>;
     fn get(&self, account: &str) -> Result<Option<Password>, String>;
     fn set(&self, account: &str, password: &Password) -> Result<(), String>;
-    /// Remove the entry; an entry that is not there is not an error.
-    fn delete(&self, account: &str) -> Result<(), String>;
 }
 
 /// The operating system's keyring through the `keyring` crate.
@@ -137,14 +135,6 @@ impl SecretBackend for OsKeyring {
             }
         })?
     }
-
-    fn delete(&self, account: &str) -> Result<(), String> {
-        let account = account.to_string();
-        Self::on_thread(move || match Self::entry(&account)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(describe(&e)),
-        })?
-    }
 }
 
 /// An in-memory keyring for tests and the parity harness. `unavailable` makes it
@@ -182,11 +172,6 @@ impl SecretBackend for MemKeyring {
     fn set(&self, account: &str, password: &Password) -> Result<(), String> {
         self.probe(account)?;
         self.entries.lock().unwrap().insert(account.into(), password.expose().into());
-        Ok(())
-    }
-    fn delete(&self, account: &str) -> Result<(), String> {
-        self.probe(account)?;
-        self.entries.lock().unwrap().remove(account);
         Ok(())
     }
 }

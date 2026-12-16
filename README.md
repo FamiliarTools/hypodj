@@ -255,8 +255,8 @@ server error. A server that is down blocks `--yes` (exit 10) unless you add
 `--offline`: the config is written with the sign-in untested (the daemon starts
 without its server and connects when it is back), and `djc setup --check` tests it
 later. A server that answers and refuses still stops setup. `--replace` onto
-another server or user removes the old keyring entry when setup wrote the old
-config, and names it otherwise.
+another server or user leaves the old keyring entry (another config may sign in
+with it) and names it, with the command that removes it.
 
 Setup writes `~/.config/hypodj/config.toml` (on Linux `$XDG_CONFIG_HOME/hypodj/config.toml`
 when set; macOS always uses `~/.config`, like the launchd agent), mode 0600, the path the packaged service reads. The password goes into
