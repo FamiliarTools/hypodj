@@ -65,6 +65,15 @@ signal_server() {
   kill "-$sig" -- "-$pid" 2>/dev/null || kill "-$sig" "$pid" 2>/dev/null || true
 }
 
+# GNU coreutils' digests where they exist, else the macOS tools (a CI runner
+# runs this with plain bash, outside nix-shell).
+sha256_of() {
+  if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
+}
+md5_stdin() {
+  if command -v md5sum >/dev/null; then md5sum | cut -d' ' -f1; else md5 -q; fi
+}
+
 # --- library -----------------------------------------------------------------
 
 # A path component from a tag: no slashes, no leading dot.
@@ -74,7 +83,7 @@ safe() { local s=${1//\//-}; printf '%s' "${s#.}"; }
 fetch() {
   local url=$1 sha=$2 ext=$3 dst part
   dst=$CACHE/$sha.$ext
-  if [ -f "$dst" ] && [ "$(sha256sum "$dst" | cut -d' ' -f1)" = "$sha" ]; then
+  if [ -f "$dst" ] && [ "$(sha256_of "$dst")" = "$sha" ]; then
     printf '%s' "$dst"
     return 0
   fi
@@ -85,7 +94,7 @@ fetch() {
     say "download failed: $url"
     return 1
   fi
-  if [ "$(sha256sum "$part" | cut -d' ' -f1)" != "$sha" ]; then
+  if [ "$(sha256_of "$part")" != "$sha" ]; then
     rm -f "$part"
     say "sha256 mismatch: $url"
     return 1
@@ -180,7 +189,7 @@ resolve_env() {
 api_call() {
   local url=$1 pwfile=$2 ep=$3 q=${4:-} salt tok
   salt=$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')
-  tok=$(printf '%s%s' "$(cat "$pwfile")" "$salt" | md5sum | cut -d' ' -f1)
+  tok=$(printf '%s%s' "$(cat "$pwfile")" "$salt" | md5_stdin)
   curl -sf --max-time 30 "$url/rest/$ep.view?u=$ADMIN&t=$tok&s=$salt&v=1.16.1&c=hypodj-test&f=json${q:+&$q}"
 }
 

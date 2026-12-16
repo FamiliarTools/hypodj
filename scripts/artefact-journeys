@@ -1,0 +1,489 @@
+#!/usr/bin/env nix-shell
+#! nix-shell -i python3 -p python3 tmux
+"""Scripted user journeys against a BUILT HypoDJ artefact (sale-readiness G9).
+
+    scripts/artefact-journeys <bin-dir> [<test-navidrome-env-file>]
+
+<bin-dir> holds the shipped hypodj, djc and dj-gui (a staged tarball's bin/, an
+installed package's /usr/bin, a Homebrew prefix's bin). The music server is the
+D7 test Navidrome: the env file `scripts/test-navidrome.sh start` printed, or
+TEST_NAVIDROME_HYPODJ_SERVER in the environment (as under `test-navidrome.sh
+run`). CI runs it with plain `python3`; tmux must be on PATH.
+
+The daemon runs silent and private: an empty environment with a throwaway
+HOME / XDG_RUNTIME_DIR / state dir, HYPODJ_AUDIO=null, [mpris] off, [store] off,
+[tape] off, [recognize] auto off, on a free port that is never 6600. The clients
+get the same kind of empty environment and that port, so nothing here can reach
+a daemon, display, session bus or speaker of whoever runs it. dj-gui is driven
+as a user would: a real terminal (a private tmux server), real key presses,
+judged on the words on its screen.
+
+Every check compares what a surface SHOWS with what the daemon IS (MPD status,
+currentsong, playlistinfo) and what the server HAS (the album list); an exit
+code alone never passes a check. Fail-closed: any failed check, a timeout or an
+unexpected error exits non-zero, after tearing everything down.
+"""
+
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+REAL_DAEMON_PORT = 6600
+COLS, ROWS = 120, 36
+SETTLE = 20.0  # seconds a surface or the daemon gets to reach a state
+
+failures = []
+passes = 0
+
+
+def log(msg):
+    print(f"journeys: {msg}", flush=True)
+
+
+def check(journey, claim, ok, observed):
+    """Record one judged claim. `observed` is what was actually seen."""
+    global passes
+    if ok:
+        passes += 1
+        log(f"PASS [{journey}] {claim} (observed: {observed})")
+    else:
+        failures.append(f"[{journey}] {claim}")
+        log(f"FAIL [{journey}] {claim} (observed: {observed})")
+
+
+def wait_for(pred, timeout=SETTLE, step=0.25):
+    """Poll `pred` until it returns a truthy value or the timeout ends; returns
+    the last value either way, so the caller judges and reports it."""
+    end = time.monotonic() + timeout
+    val = pred()
+    while not val and time.monotonic() < end:
+        time.sleep(step)
+        val = pred()
+    return val
+
+
+# ---------------------------------------------------------------- MPD truth
+
+class Mpd:
+    def __init__(self, port):
+        self.port = port
+
+    def raw(self, line, timeout=15):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=timeout) as s:
+            f = s.makefile("rwb")
+            greet = f.readline().decode()
+            if not greet.startswith("OK MPD "):
+                raise RuntimeError(f"bad greeting: {greet!r}")
+            f.write(line.encode() + b"\n")
+            f.flush()
+            out = []
+            while True:
+                ln = f.readline().decode("utf-8", "replace")
+                if not ln:
+                    raise RuntimeError(f"{line}: connection closed")
+                ln = ln.rstrip("\n")
+                if ln == "OK":
+                    return out
+                if ln.startswith("ACK"):
+                    raise RuntimeError(f"{line}: {ln}")
+                out.append(ln)
+
+    def kv(self, line):
+        d = {}
+        for ln in self.raw(line):
+            k, _, v = ln.partition(": ")
+            d.setdefault(k, v)
+        return d
+
+    def songs(self, line):
+        """A song list (playlistinfo, find): one dict per `file:` record."""
+        out = []
+        for ln in self.raw(line):
+            k, _, v = ln.partition(": ")
+            if k == "file":
+                out.append({})
+            if out:
+                out[-1].setdefault(k, v)
+        return out
+
+    def values(self, line, key):
+        return [ln.partition(": ")[2] for ln in self.raw(line) if ln.partition(": ")[0] == key]
+
+    def status(self):
+        return self.kv("status")
+
+    def current(self):
+        return self.kv("currentsong")
+
+    def queue(self):
+        return self.songs("playlistinfo")
+
+
+def quote(v):
+    return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+# ---------------------------------------------------------------- the world
+
+def free_port():
+    for _ in range(50):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            p = s.getsockname()[1]
+        if p != REAL_DAEMON_PORT:
+            return p
+    raise RuntimeError("no free port")
+
+
+def server_block(argv):
+    """The [server] TOML block test-navidrome.sh wrote (0600, never printed)."""
+    path = os.environ.get("TEST_NAVIDROME_HYPODJ_SERVER")
+    if len(argv) > 2:
+        envf = Path(argv[2])
+        for ln in envf.read_text().splitlines():
+            k, _, v = ln.partition("=")
+            if k == "TEST_NAVIDROME_HYPODJ_SERVER":
+                path = v.strip("'")
+    if not path or not Path(path).is_file():
+        raise SystemExit("journeys: no test Navidrome (give its env file, or run under "
+                         "scripts/test-navidrome.sh run)")
+    return Path(path).read_text()
+
+
+class World:
+    def __init__(self, bins, server_toml):
+        self.bins = bins
+        # /tmp, not $TMPDIR: macOS's is long enough to overflow a unix socket path.
+        self.dir = Path(tempfile.mkdtemp(prefix="hypodj-journeys.", dir="/tmp"))
+        self.port = free_port()
+        self.mpd = Mpd(self.port)
+        self.daemon = None
+        self.tmux_sock = self.dir / "tmux.sock"
+        for d in ("home", "xdg", "state", "config", "tmp"):
+            (self.dir / d).mkdir()
+        os.chmod(self.dir / "xdg", 0o700)
+        self.cfg = self.dir / "hypodj.toml"
+        self.cfg.write_text(server_toml + f"""
+[mpd]
+bind = "127.0.0.1:{self.port}"
+
+[mpris]
+enable = false
+
+[store]
+enable = false
+
+[tape]
+enable = false
+
+[recognize]
+auto = false
+
+[restart]
+state_dir = "{self.dir / 'state'}"
+""")
+        os.chmod(self.cfg, 0o600)
+
+    def env(self, **extra):
+        """An empty environment plus only what a run needs. The port is set
+        three ways so no client can fall back to the default 6600."""
+        e = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self.dir / "home"),
+            "XDG_RUNTIME_DIR": str(self.dir / "xdg"),
+            "XDG_CONFIG_HOME": str(self.dir / "config"),
+            "XDG_STATE_HOME": str(self.dir / "state"),
+            "TMPDIR": str(self.dir / "tmp"),
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "HYPODJ_AUDIO": "null",
+            "MPD_HOST": "127.0.0.1",
+            "MPD_PORT": str(self.port),
+            "HYPODJ_PORT": str(self.port),
+            "HYPODJ_NL_TRANSLATOR": "rules",
+        }
+        e.update(extra)
+        return e
+
+    def start_daemon(self):
+        logf = open(self.dir / "daemon.log", "w")
+        self.daemon = subprocess.Popen(
+            [str(self.bins / "hypodj"), str(self.cfg)], env=self.env(RUST_LOG="info"),
+            cwd=self.dir, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT,
+            start_new_session=True)
+        end = time.monotonic() + 90
+        while time.monotonic() < end:
+            if self.daemon.poll() is not None:
+                raise RuntimeError(f"daemon exited {self.daemon.returncode}:\n{self.daemon_log()}")
+            try:
+                self.mpd.raw("ping", timeout=2)
+                return
+            except (OSError, RuntimeError):
+                time.sleep(0.5)
+        raise RuntimeError("daemon never answered MPD")
+
+    def daemon_log(self, tail=60):
+        try:
+            return "\n".join((self.dir / "daemon.log").read_text(errors="replace").splitlines()[-tail:])
+        except OSError:
+            return ""
+
+    def djc(self, *args, timeout=60, exe="djc"):
+        p = subprocess.run([str(self.bins / exe), "--port", str(self.port), *args],
+                           env=self.env(), cwd=self.dir, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout + p.stderr
+
+    # dj-gui in a private tmux server: its own socket, no config file, an empty
+    # environment, so it never attaches to (or shows up on) anyone's terminal.
+    def tmux(self, *args, check=True):
+        return subprocess.run(["tmux", "-S", str(self.tmux_sock), "-f", "/dev/null", *args],
+                              env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                                   "HOME": str(self.dir / "home"), "TERM": "xterm-256color",
+                                   "TMUX_TMPDIR": str(self.dir / "tmp"), "LANG": "C.UTF-8"},
+                              capture_output=True, text=True, check=check, timeout=30)
+
+    def gui_start(self):
+        envs = [f"{k}={v}" for k, v in self.env(TERM="xterm-256color").items()]
+        self.tmux("new-session", "-d", "-s", "gui", "-x", str(COLS), "-y", str(ROWS),
+                  "env", "-i", *envs, str(self.bins / "dj-gui"))
+        self.tmux("set-option", "-t", "gui", "remain-on-exit", "on")
+
+    def screen(self, styled=False):
+        r = self.tmux("capture-pane", "-p", *(["-e"] if styled else []), "-t", "gui", check=False)
+        return r.stdout if r.returncode == 0 else ""
+
+    def selected(self):
+        """The text drawn in reverse video: dj-gui's cursor (a run at the end of
+        a line has no closing escape on that line)."""
+        return [m.strip() for m in re.findall(r"\x1b\[7m(.*?)(?:\x1b\[|$)", self.screen(styled=True), re.M)]
+
+    def keys(self, *keys):
+        self.tmux("send-keys", "-t", "gui", *keys)
+
+    def gui_dead(self):
+        r = self.tmux("display-message", "-p", "-t", "gui", "#{pane_dead}", check=False)
+        return r.returncode != 0 or r.stdout.strip() == "1"
+
+    def teardown(self):
+        if self.tmux_sock.exists():
+            self.tmux("kill-server", check=False)
+        if self.daemon and self.daemon.poll() is None:
+            os.killpg(self.daemon.pid, signal.SIGTERM)
+            try:
+                self.daemon.wait(15)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.daemon.pid, signal.SIGKILL)
+                self.daemon.wait()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- journeys
+
+def norm(s):
+    return " ".join(s.split())
+
+
+def on_screen(text, needle):
+    """A non-empty title is judged present if its first 18 characters are shown:
+    a narrow column may ellipsise the rest."""
+    return bool(needle) and needle[:18] in text
+
+
+def line_with(text, pattern):
+    """The screen line that proves a claim, for the report."""
+    return next((norm(ln) for ln in text.splitlines() if re.search(pattern, ln)), "<none>")
+
+
+def until_state(w, state):
+    return wait_for(lambda: (lambda s: s if s.get("state") == state else None)(w.mpd.status())) or w.mpd.status()
+
+
+def until_current(w, key, want):
+    return wait_for(lambda: (lambda c: c if c.get(key) == want else None)(w.mpd.current())) or w.mpd.current()
+
+
+def journey_gui(w, album, tracks):
+    """dj-gui on a real terminal: open it idle, find the album in Albums and play
+    it, pause and resume with a key, read the queue, quit with the music playing."""
+    j = "dj-gui"
+    st = w.mpd.status()
+    check(j, "the fresh daemon is stopped with an empty queue",
+          st.get("state") == "stop" and st.get("playlistlength") == "0",
+          f"state={st.get('state')} playlistlength={st.get('playlistlength')}")
+    w.gui_start()
+    scr = wait_for(lambda: (lambda s: s if "nothing playing" in s and "server online" in s else None)(w.screen()))
+    check(j, "dj-gui opens and says nothing is playing and the server is online",
+          bool(scr), f"screen={norm(w.screen())[:160]!r}")
+
+    w.keys("2")
+    scr = wait_for(lambda: (lambda s: s if on_screen(s, album) else None)(w.screen()))
+    check(j, "the Albums view shows the album from the server", bool(scr),
+          f"want {album!r}; screen line={line_with(w.screen(), re.escape(album[:18]))!r}")
+
+    # Walk the grid cursor (dj-gui draws it in reverse video) to the album's tile.
+    # A tile's label may wrap onto a second line, so the highlighted fragments are
+    # joined before the whole name is looked for.
+    sel = []
+    for _ in range(40):
+        # Read the cursor twice in a row: a frame caught mid-redraw can lack it.
+        sel = wait_for(lambda: (lambda f: f if norm(album) in " ".join(f) else None)(w.selected()),
+                       timeout=1.0) or w.selected()
+        if norm(album) in " ".join(sel):
+            break
+        w.keys("Right")
+    check(j, "the cursor reaches the album", norm(album) in " ".join(sel), f"cursor={sel}")
+
+    w.keys("M-Enter")
+    cur = until_current(w, "Album", album)
+    st = w.mpd.status()
+    check(j, "Alt+Enter on the album makes the daemon play it",
+          cur.get("Album") == album and st.get("state") == "play",
+          f"album={cur.get('Album')!r} state={st.get('state')}")
+    got = [s.get("Title") for s in w.mpd.queue()]
+    want = [t["Title"] for t in tracks]
+    check(j, "the queue holds exactly that album's tracks, in album order", got == want,
+          f"queue={got} album={want}")
+
+    title = w.mpd.current().get("Title", "")
+    scr = wait_for(lambda: (lambda s: s if on_screen(s, title) and "nothing playing" not in s else None)(w.screen()))
+    check(j, "the screen names the song the daemon is playing", bool(scr),
+          f"daemon={title!r} screen line={line_with(w.screen(), re.escape(title[:18]))!r}")
+
+    w.keys("p")
+    st = until_state(w, "pause")
+    check(j, "the p key pauses the daemon", st.get("state") == "pause", f"state={st.get('state')}")
+    scr = wait_for(lambda: (lambda s: s if re.search(r"(?i)paused", s) else None)(w.screen()))
+    check(j, "the screen says paused", bool(scr), f"screen line={line_with(w.screen(), '(?i)paused')!r}")
+    w.keys("p")
+    st = until_state(w, "play")
+    check(j, "the p key again resumes the daemon", st.get("state") == "play", f"state={st.get('state')}")
+
+    w.keys("1")
+    scr = wait_for(lambda: (lambda s: s if all(on_screen(s, t) for t in want) else None)(w.screen()))
+    missing = [t for t in want if not on_screen(w.screen(), t)]
+    check(j, "the Queue view lists every queued title", bool(scr), f"missing={missing}")
+
+    w.keys("q")
+    dead = wait_for(w.gui_dead, timeout=10)
+    check(j, "q quits dj-gui", bool(dead), f"pane_dead={dead}")
+    st = w.mpd.status()
+    check(j, "the music keeps playing after the TUI quits", st.get("state") == "play",
+          f"state={st.get('state')}")
+
+
+def journey_cli(w, album, tracks, library_titles):
+    """djc (and dj, its non-TTY twin): read what plays and the queue, skip, pause
+    and resume, start radio, clear."""
+    j = "djc"
+    want = [t["Title"] for t in tracks]
+    title = w.mpd.current().get("Title", "")
+    rc, out = w.djc("now")
+    check(j, "djc now names the song and album the daemon is playing",
+          rc == 0 and on_screen(out, title) and album in out, f"daemon={title!r} djc={norm(out)[:160]!r}")
+
+    rc, out = w.djc("queue")
+    missing = [t for t in want if not on_screen(out, t)]
+    check(j, "djc queue lists every queued title", rc == 0 and not missing, f"rc={rc} missing={missing}")
+    rc2, out2 = w.djc("queue", exe="dj")
+    check(j, "dj (no terminal) answers exactly as djc", rc2 == 0 and out2 == out,
+          f"rc={rc2} same={out2 == out}")
+
+    if len(want) > 1:
+        pos = int(w.mpd.status().get("song", "0"))
+        nxt = want[pos + 1] if pos + 1 < len(want) else None
+        rc, _ = w.djc("next")
+        cur = until_current(w, "Title", nxt)
+        check(j, "djc next moves the daemon to the album's next track",
+              nxt is not None and cur.get("Title") == nxt, f"rc={rc} want={nxt!r} now={cur.get('Title')!r}")
+        rc, out = w.djc("now")
+        check(j, "djc now names the new song", on_screen(out, cur.get("Title", "")), f"djc={norm(out)[:120]!r}")
+
+    rc, _ = w.djc("pause")
+    st = until_state(w, "pause")
+    check(j, "djc pause pauses the daemon", st.get("state") == "pause", f"rc={rc} state={st.get('state')}")
+    rc, out = w.djc("now")
+    check(j, "djc now says paused", re.search(r"(?i)paused", out) is not None, f"djc={norm(out)[:120]!r}")
+    rc, _ = w.djc("play")
+    st = until_state(w, "play")
+    check(j, "djc play resumes the daemon", st.get("state") == "play", f"rc={rc} state={st.get('state')}")
+
+    e1 = float(w.mpd.status().get("elapsed", "0"))
+    st = wait_for(lambda: (lambda s: s if float(s.get("elapsed", "0")) > e1 + 1.0 else None)(w.mpd.status())) \
+        or w.mpd.status()
+    e2 = float(st.get("elapsed", "0"))
+    check(j, "the song really advances (the null audio output still plays the stream)",
+          e2 > e1 + 1.0, f"elapsed {e1:.1f}s -> {e2:.1f}s")
+
+    rc, out = w.djc("clear", "--go", "--wait")
+    st = wait_for(lambda: (lambda s: s if s.get("playlistlength") == "0" else None)(w.mpd.status())) or w.mpd.status()
+    check(j, "djc clear --go empties the daemon's queue", st.get("playlistlength") == "0",
+          f"rc={rc} playlistlength={st.get('playlistlength')} djc={norm(out)[:120]!r}")
+    rc, out = w.djc("queue")
+    check(j, "djc queue then says it is empty", rc == 0 and re.search(r"(?i)empty", out) is not None,
+          f"djc={norm(out)[:120]!r}")
+
+    rc, out = w.djc("radio", "random")
+    st = until_state(w, "play")
+    cur = w.mpd.current()
+    check(j, "djc radio random starts a song from the server's library",
+          st.get("state") == "play" and cur.get("Title") in library_titles,
+          f"rc={rc} state={st.get('state')} title={cur.get('Title')!r}")
+    rc, out = w.djc("now")
+    check(j, "djc now names that song and says radio continues",
+          on_screen(out, cur.get("Title", "")) and re.search(r"(?i)more like", out) is not None,
+          f"djc={norm(out)[:160]!r}")
+
+    rc, _ = w.djc("stop")
+    st = until_state(w, "stop")
+    check(j, "djc stop stops the daemon", st.get("state") == "stop", f"rc={rc} state={st.get('state')}")
+
+
+def main(argv):
+    if len(argv) < 2:
+        raise SystemExit(__doc__)
+    bins = Path(argv[1]).resolve()
+    for b in ("hypodj", "djc", "dj", "dj-gui"):
+        if not os.access(bins / b, os.X_OK):
+            raise SystemExit(f"journeys: missing {bins / b}")
+    if not shutil.which("tmux"):
+        raise SystemExit("journeys: tmux is not on PATH (dj-gui needs a terminal)")
+    w = World(bins, server_block(argv))
+    log(f"world {w.dir}, daemon port {w.port}, audio null")
+    try:
+        w.start_daemon()
+        albums = sorted(a for a in w.mpd.values("list album", "Album") if a)
+        check("library", "the daemon lists the test server's albums", len(albums) >= 1, f"albums={albums}")
+        songs = {a: w.mpd.songs(f"find album {quote(a)}") for a in albums}
+        library_titles = {s.get("Title") for ss in songs.values() for s in ss}
+        # The album with the most tracks (next needs two), ties broken by name.
+        album = max(albums, key=lambda a: (len(songs[a]), a))
+        tracks = sorted(songs[album], key=lambda s: int((s.get("Track") or "0").split("/")[0] or 0))
+        check("library", "the journey album has at least two tracks", len(tracks) >= 2,
+              f"{album!r}: {len(tracks)} tracks")
+        log(f"journey album {album!r} ({len(tracks)} tracks)")
+        journey_gui(w, album, tracks)
+        journey_cli(w, album, tracks, library_titles)
+    except BaseException as e:  # fail-closed: any surprise is a failure, with the evidence
+        failures.append(f"error: {e!r}")
+        log(f"ERROR {e!r}")
+    finally:
+        if failures:
+            log("daemon log tail:\n" + w.daemon_log())
+            log("last dj-gui screen:\n" + w.screen())
+        w.teardown()
+    log(f"{passes} passed, {len(failures)} failed")
+    for f in failures:
+        log(f"  failed: {f}")
+    return 1 if failures or passes == 0 else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
