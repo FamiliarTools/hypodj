@@ -849,13 +849,14 @@ class ReviewFindings(Fixture):
         self.write_bin("lib/libplanted.2.dylib", "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00")
         self.write("THIRD-PARTY-NOTICES.txt", "libplanted.2.dylib  planted 2     LGPL-2.1-or-later\n")
         self.assertFails("libplanted.2.dylib: LGPL-2.1-or-later is not accepted by the crate rule")
-        for name in ("libplanted.2.dylib", "libplanted.*.dylib"):
-            with self.subTest(name=name):
-                r = self.check("--exceptions", self.exc(f"allow\t{name}\tLGPL-2.1-or-later\tmay-ship\treviewed\n"))
-                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                self.assertIn(f"libplanted.2.dylib (LGPL-2.1-or-later): named exception, may-ship entry "
-                              f"{name} (may-ship; reviewed)", r.stdout)
-                self.assertNotIn("OPEN DECISION", r.stdout)
+        r = self.check("--exceptions", self.exc("allow\tlibplanted.2.dylib\tLGPL-2.1-or-later\tmay-ship\treviewed\n"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("libplanted.2.dylib (LGPL-2.1-or-later): named exception, may-ship entry "
+                      "libplanted.2.dylib (may-ship; reviewed)", r.stdout)
+        self.assertNotIn("OPEN DECISION", r.stdout)
+        # A version-part glob is valid in the file but never covers a shipped file.
+        self.assertFails("libplanted.2.dylib: LGPL-2.1-or-later is not accepted", "--exceptions",
+                         self.exc("allow\tlibplanted.*.dylib\tLGPL-2.1-or-later\tmay-ship\treviewed\n"))
         # The same dylib with a different licence in its row fails.
         self.write("THIRD-PARTY-NOTICES.txt", "libplanted.2.dylib  planted 2     LGPL-2.1-only\n")
         self.assertFails("libplanted.2.dylib: LGPL-2.1-only is not accepted", "--exceptions",
@@ -864,34 +865,46 @@ class ReviewFindings(Fixture):
         self.assertFails("libplanted.2.dylib", "--exceptions",
                          self.exc("allow\tlibplanted.2.dylib\tLGPL-2.1-or-later\tnever-shipped\tx\n"))
 
-    def test_wildcards_for_shipped_files_only_in_the_version_part(self):
-        # Rejected when the exceptions file is read, for bundled entries and for
-        # may-ship and pending entries that name shipped libraries.
-        for kind_line in ("bundled\t{g}\tLGPL-2.1-or-later\treviewed\n",
-                          "allow\t{g}\tLGPL-2.1-or-later\tmay-ship\treviewed\n",
-                          "pending\tmacos-gpl-dylibs\t{g}\topen\n"):
-            for g in ("lib*.dylib", "*.dylib", "libglib*.dylib", "lib[a-z]*.dylib",
-                      "libplanted.[0-9].dylib", "lib*.so.1"):
-                with self.subTest(line=kind_line, g=g):
-                    r = self.check("--exceptions", self.exc(kind_line.replace("{g}", g)))
+    def test_names_broader_than_a_version_part_are_rejected_on_read(self):
+        # Lead 07:07: every entry kind that takes a name or glob. The lead's
+        # probe at 61bf1cc accepted lib*.dylib, *.dylib and lib[a-z]*.dylib.
+        lines = ("allow\t{g}\tLGPL-2.1-or-later\tmay-ship\treviewed\n",
+                 "allow\t{g}\tMIT\tnever-shipped\treviewed\n",
+                 "allow\t{g}\tMIT\tos-provided\treviewed\n",
+                 "pending\tmacos-gpl-dylibs\t{g}\topen\n",
+                 "pending-runtime\tsome-id\t{g}\topen\n",
+                 "dep\t{g}\tMIT\treviewed\n")
+        for line in lines:
+            for g in ("lib*.dylib", "*.dylib", "lib[a-z]*.dylib", "libglib*", "libplanted.[0-9].dylib",
+                      "lib*.so.1", "core*utils-*", "?ffmpeg", "*"):
+                with self.subTest(line=line, g=g):
+                    r = self.check("--exceptions", self.exc(line.replace("{g}", g)))
                     self.assertNotEqual(r.returncode, 0, r.stdout)
-                    self.assertIn("wildcard outside the version part", r.stderr)
+                    # A bare * is caught first as covering a forbidden component.
+                    self.assertTrue("version part" in r.stderr or "forbidden component" in r.stderr,
+                                    r.stderr)
                     self.assertNotIn("passed", r.stdout)
-        for g in ("libfreetype.*.dylib", "libglib-2.0.*.dylib", "libfoo.so.*", "libfreetype.6.dylib"):
+        for g in ("coreutils-*", "alsa-topology-conf-*", "lua-5.2.*", "xgcc-*-libgcc",
+                  "libfreetype.*.dylib", "libglib-2.0.*.dylib", "libfoo.so.*", "libfreetype.6.dylib"):
             with self.subTest(accepted=g):
-                r = self.check("--exceptions", self.exc(f"bundled\t{g}\tFTL\treviewed\n"))
+                r = self.check("--exceptions", self.exc(f"allow\t{g}\tMIT\tmay-ship\treviewed\n"))
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        # A bundled entry is a shipped-library may-ship entry.
+        # The bundled kind is gone (07:07): a bundled line is rejected.
+        r = self.check("--exceptions", self.exc("bundled\tlibfreetype.6.dylib\tFTL\treviewed\n"))
+        self.assertNotEqual(r.returncode, 0)
+        # A shipped dylib is covered only by its exact-name entry.
         self.write_bin("lib/libfreetype.6.dylib", "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00")
         self.write("THIRD-PARTY-NOTICES.txt", "libfreetype.6.dylib  freetype 2  FTL\n")
-        r = self.check("--exceptions", self.exc("bundled\tlibfreetype.*.dylib\tFTL\treviewed\n"))
+        self.assertFails("libfreetype.6.dylib: FTL is not accepted by the crate rule", "--exceptions",
+                         self.exc("allow\tlibfreetype.*.dylib\tFTL\tmay-ship\treviewed\n"))
+        r = self.check("--exceptions", self.exc("allow\tlibfreetype.6.dylib\tFTL\tmay-ship\treviewed\n"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("libfreetype.6.dylib (FTL): named exception, may-ship entry libfreetype.*.dylib", r.stdout)
-        # Wildcards that do not name libraries (Nix closure members, not shipped) stay valid.
-        os.remove(os.path.join(self.stage, "lib/libfreetype.6.dylib"))
-        os.remove(os.path.join(self.stage, "THIRD-PARTY-NOTICES.txt"))
-        r = self.check("--exceptions", self.exc("allow\tcoreutils-*\tGPL-3.0-or-later\tmay-ship\tclosure\n"))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("libfreetype.6.dylib (FTL): named exception, may-ship entry libfreetype.6.dylib", r.stdout)
+        # Every existing entry in the repo passes the rule.
+        exc = tpl.read_exceptions(self.REPO_EXC)
+        names = [g for g, _, _, _ in exc.allow] + [g for _, gl, _ in exc.pending for g in gl] + \
+            [g for _, gl, _ in exc.pending_runtime_entries for g in gl]
+        self.assertEqual([g for g in names if tpl.name_glob_refusal(g)], [])
     def test_shipped_gpl_only_passes_only_through_pending(self):
         self.write_bin("lib/libplanted.so", "\x7fELF\x02\x01\x01")
         self.write("THIRD-PARTY-NOTICES.txt", "libplanted.so       planted 1     GPL-2.0-only\n")
@@ -1088,7 +1101,9 @@ class ReviewFindings(Fixture):
         r = self.check("--exceptions", self.exc("allow\tlib*.so.1\tMIT\tmay-ship\treviewed\n"))
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("wildcard outside the version part", r.stderr)
-        r = self.check("--exceptions", self.exc("allow\tlibagplthing.so.*\tMIT\tmay-ship\treviewed\n"))
+        self.assertFails("shared library lib/libagplthing.so.1 ships without", "--exceptions",
+                         self.exc("allow\tlibagplthing.so.*\tMIT\tmay-ship\treviewed\n"))
+        r = self.check("--exceptions", self.exc("allow\tlibagplthing.so.1\tMIT\tmay-ship\treviewed\n"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         r = self.check("--exceptions", self.exc("allow\tlibagplthing.so.1\tMIT\tmay-ship\treviewed\n"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

@@ -141,7 +141,7 @@ runtime name gets the same rule: pacman, `brew info`, nixpkgs metadata, a
 | What | Rule |
 | --- | --- |
 | Crates compiled into the binaries | the crate rule, `allowed()`: `ALLOWED` (permissive licences, MPL-2.0, `publicDomain`), plus the `crate` exceptions |
-| Anything SHIPPED inside a paid tarball, dmg or Homebrew/AUR payload: every bundled `.so`, `.dylib`, framework or helper executable | the crate rule, plus named exceptions only: a `may-ship` (or `bundled`) entry that names that ONE library, exactly or with a wildcard in its version part only (`libfreetype.*.dylib`; `lib*.dylib`, `*.dylib`, `libglib*` and the like are rejected when the file is read) and, for a library with a notice row, records exactly the row's licence; `pending macos-gpl-dylibs` for GPL-only files (the only way they pass, printed as an open decision every run); the Qt notice. Never `RUNTIME_ACCEPTED`. A shipped non-crate licence with none of these fails |
+| Anything SHIPPED inside a paid tarball, dmg or Homebrew/AUR payload: every bundled `.so`, `.dylib`, framework or helper executable | the crate rule, plus named exceptions only: a `may-ship` entry whose name equals that ONE file name exactly (a glob never covers a shipped file) and, for a library with a notice row, records exactly the row's licence; `pending macos-gpl-dylibs` for GPL-only files (the only way they pass, printed as an open decision every run); the Qt notice. Never `RUNTIME_ACCEPTED`. A shipped non-crate licence with none of these fails |
 | Reached but NOT shipped: system libraries, user-installed programs, package dependencies, Nix closure members outside the download | `RUNTIME_ACCEPTED`: the crate list plus the copyleft licences fine at that distance (GPL, LGPL, MPL-1.x, CECILL-C, Sleepycat, GFDL for documentation) and the permissive and data licences found in the real closures, reviewed id by id; anything else needs an `allow` entry recording its licence |
 
 In every case these always fail: AGPL, non-commercial, nonfree or unfree,
@@ -218,8 +218,13 @@ uses it, with the reason kept in `nix/package.nix` (`nonPaidReason`):
 `hypodj-clients` has no `hypodj-mir` and is checked as PAID. No paid
 artefact (the tarballs, the dmg, Homebrew, the AUR) builds `hypodj-mir`.
 
-**`licence-exceptions.txt`** is reviewed like code. It has six kinds of
-entry:
+**`licence-exceptions.txt`** is reviewed like code. Every name or glob in it,
+of any kind, is exact or carries `*` only in the version part, after the
+exact package or library name and a `-` or `.` (for example `coreutils-*`,
+`alsa-topology-conf-*`, `lua-5.2.*` or `libmpv.*.dylib`). Broader patterns
+such as `lib*.dylib`, `*.dylib`, `libglib*` or `lib[a-z]*.dylib`, a
+wildcard inside a name, and `?` or `[...]`, are rejected when the file is
+read. It has five kinds of entry:
 
 - `crate`: a crate that ships although it is outside the rule, named with
   its exact licence string, so a relicensed release fails again. Today that
@@ -237,8 +242,6 @@ entry:
   GPL library that ships, plus a GitHub warning annotation. A GPL library
   that its globs do not name still fails, and deleting the entry fails all
   of them.
-- `bundled`: `bundled<TAB>library<TAB>licence<TAB>reason`, the shipped-library
-  form of a `may-ship` allow entry, under the same name rule.
 - `dep`: `dep<TAB>name<TAB>recorded SPDX licence<TAB>reason`, for a
   required runtime dependency whose licence the check cannot read because it
   is not in the distribution's repositories. The licence a reviewer found is
@@ -264,13 +267,11 @@ entry:
     `libexec/`, `share/` and so on), fails.
   - `may-ship`: for something the artefact may carry. For a SHIPPED file
     (an executable that is not one of the product's own, or a library
-    outside the crate rule) it counts only under three conditions: it names
-    that one library, exactly or with a wildcard in the version part only;
-    its recorded licence is not GPL-only; and, for a library with a notice
-    row, the recorded licence equals the row's. A library name with a
-    broader wildcard is rejected when the file is read; so is a
-    `pending` glob with one. Other wildcard `may-ship` entries serve Nix
-    closure members, which are not shipped.
+    outside the crate rule) it counts only under three conditions: its
+    name equals that file name exactly, its recorded licence is not
+    GPL-only, and, for a library with a notice row, the recorded licence
+    equals the row's. A glob never covers a shipped file; wildcard
+    `may-ship` entries serve Nix closure members, which are not shipped.
 
   The product's own executables are `hypodj`, `djc`, `dj`, `dj-gui`,
   `dj-mcp`, `dj-search-provider`, `djg`, `djq` and `hypodj-install-launchd`,

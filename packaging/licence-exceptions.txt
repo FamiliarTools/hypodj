@@ -1,6 +1,8 @@
 # Exceptions to the paid-bundle check (packaging/scripts/third-party-licences.py).
 # Reviewed like code. Tab-separated; the exact formats are in the script's
-# docstring and in packaging/README.md.
+# docstring and in packaging/README.md. Every name or glob is exact or has *
+# only in the version part (coreutils-*, libmpv.*.dylib); broader patterns
+# are rejected when this file is read.
 #
 # crate<TAB>name<TAB>exact licence from Cargo.toml<TAB>reason
 #   The licence string must match exactly, so a relicensed release fails again.
@@ -87,8 +89,7 @@ allow	zvbi-*	LGPL-2.0-or-later AND GPL-2.0-or-later	may-ship	Teletext decoding l
 #
 # Libraries that SHIP inside a paid artefact under a licence the crate rule
 # does not list and that are not GPL-only: one may-ship entry per shipped
-# library, named exactly (a wildcard only ever in the version part, as in
-# libfreetype.*.dylib; anything broader is rejected on read), with the
+# file, named exactly (a glob never covers a shipped file), with the
 # licence the dylib notice row states; the check matches both, so a renamed
 # or relicensed library fails again. Shipped GPL-only libraries pass only
 # through pending macos-gpl-dylibs. Rows as printed by the macOS jobs of CI
