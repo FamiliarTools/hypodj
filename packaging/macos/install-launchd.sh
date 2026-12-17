@@ -7,9 +7,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 prefix=$(cd "$here/.." && pwd)
 label=tech.familiartools.HypoDJ
 plist="$HOME/Library/LaunchAgents/$label.plist"
-# Early packaging builds, and early test builds of `djc service` (PR 27, merged),
-# used this lowercase label. Both channels should be the same
-# agent; drop the old one so it cannot fight over port 6600 at the next login.
+# Early packaging test builds (never on master) used this lowercase label.
+# Both channels should be the same agent; drop the old one so it cannot fight
+# over port 6600 at the next login.
 old_label=tech.familiartools.hypodj
 old_plist="$HOME/Library/LaunchAgents/$old_label.plist"
 domain="gui/$(id -u)"

@@ -8,6 +8,8 @@
 #   lib/       bundled dylibs (macOS only, added by macos-bundle-dylibs.sh)
 #   share/     completions, unit/agent files, icon, example config
 #   LICENSE.md README.md
+#   THIRD-PARTY-CRATES.txt   the Rust crates compiled into bin/, their licences
+#              and licence texts (third-party-licences.py, from Cargo.lock)
 #   THIRD-PARTY-NOTICES.txt  bundled dylibs and their licences (macOS only,
 #              added by macos-third-party-notices.py)
 set -euo pipefail
@@ -26,6 +28,11 @@ done
 "$rel/dj" --completions fish > "$stage/share/fish/vendor_completions.d/dj.fish"
 
 install -m644 "$root/LICENSE.md" "$root/README.md" "$stage/"
+python3 "$root/packaging/scripts/third-party-licences.py" generate \
+  --manifest-path "$root/Cargo.toml" --target "$target" \
+  --exceptions "$root/packaging/licence-exceptions.txt" \
+  --bin hypodj --bin djc --bin dj --bin dj-gui --bin dj-mcp \
+  "$stage/THIRD-PARTY-CRATES.txt" >&2
 install -m644 "$root/packaging/config.toml.example" "$stage/share/doc/hypodj/"
 install -m644 "$root/packaging/INSTALL.md" "$stage/share/doc/hypodj/"
 mkdir -p "$stage/share/icons/hicolor/scalable/apps"

@@ -14,9 +14,11 @@ nix run .#test-navidrome -- run -- <command...>      # the same, tools pinned by
 ```
 
 Exit codes: 0 success; 1 a refusal or failure (port busy, download or digest
-failure under `--library cc`, scan timeout, nothing running); 2 usage; `run`
-exits with the command's own status (130 on interrupt). The reason is on stderr,
-prefixed `test-navidrome:`.
+failure under `--library cc`, scan timeout, nothing running, a failed `api`
+call); 2 usage (an unknown verb or argument, a missing value); `start` and `run`
+exit 130 on SIGINT and 143 on SIGTERM, and otherwise `run` exits with the
+command's own status, even when the command stopped the server itself. The
+reason is on stderr, prefixed `test-navidrome:`.
 
 A failed `start` cleans up after itself and signals only a Navidrome it
 launched, never the caller: `scripts/test-navidrome-selftest.sh` checks that.
@@ -74,7 +76,11 @@ The port is free and random unless `TEST_NAVIDROME_PORT` names one. The state
 dir is made under `/tmp` (`TEST_NAVIDROME_TMPDIR` overrides; not `$TMPDIR`,
 which nix-shell deletes on exit). `stop`,
 `status` and `api` act on the last `start` (a pointer in `$XDG_RUNTIME_DIR`), or
-on the env file given as an argument or in `TEST_NAVIDROME_ENV`.
+on the env file given as an argument or in `TEST_NAVIDROME_ENV`. `run` never
+writes the pointer, so an earlier `start` stays reachable through it. `stop`
+deletes only a state dir that is the env file's own parent, named
+`hypodj-test-navidrome.*`, with no `.` or `..` in its path; any other env file
+is refused.
 
 ## A silent hypodj against it
 
@@ -125,10 +131,11 @@ proof run shows them in its `getNowPlaying`, and they vanish with it at `stop`.
 - **No scrobble reaches anyone.** hypodj's scrobbles go to this Navidrome, which
   has no Last.fm or ListenBrainz link and no way to forward them; they die with
   its database at `stop`.
-- **Throwaway credentials.** The admin password is a random alphanumeric string (about 30 characters from 24
-  random bytes) generated at
-  start, written to a 0600 file and never printed or passed on a command line;
-  it is deleted with everything else.
+- **Throwaway credentials.** The admin password is a random alphanumeric string
+  (about 30 characters from 24 random bytes) generated at start, written to a
+  0600 file and never printed or passed on a command line; it is deleted with
+  everything else.
 - **Nothing left behind.** Database, cache, music folder, logs and password live
   in one `mktemp -d` dir that `stop` (and `run`, always) deletes along with the
-  pointer file. Only the download cache persists, by design.
+  pointer file. Only the download cache persists, by design; an interrupted
+  download removes its own partial file.

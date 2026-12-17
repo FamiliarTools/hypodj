@@ -188,8 +188,8 @@ The one mention, only when stopped, in the status line slot:
 ```
 
 Feedback draft: `f` suspends the TUI and opens `$EDITOR` on a temp file (the
-same way `git commit` does), falling back to an in-app text area when no
-editor is set. On save, a two-line chooser: `m mail  g GitHub issue  Esc
+same way `git commit` does), falling back to the input line (`feedback> `) as
+the text area when no editor is set. On save, a two-line chooser: `m mail  g GitHub issue  Esc
 discard`. The temp file is deleted after hand-off.
 
 ```
@@ -283,7 +283,11 @@ Days, not hours, so a person who leaves it on overnight is not counted as a fan.
 The number is Guilherme's to tune.
 
 The moment: `Due` and the player is `stop` with an empty or finished queue, and
-the client has been open at least 60 s, and no text input has focus. Each front
+the client has been open at least 60 s, and no text input has focus. A
+resume is told apart from rest by time: a restarting daemon answers stopped and
+empty for the seconds before its resume restores the deck, so the resting moment
+must have held for `RESUME_SETTLE_SECS` (20 s) on the client's own open clock,
+and a lost connection starts that window again. Each front
 end evaluates that from state it already has; the decision function lives in
 `hypodj-client` and is pure, so it is unit tested with no clock.
 

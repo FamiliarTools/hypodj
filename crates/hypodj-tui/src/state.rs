@@ -643,6 +643,12 @@ pub enum Intent {
     Supporter(bool),
     /// Hand a URL to the person's own browser or mail client (`xdg-open`).
     OpenUrl(String),
+    /// The feedback typed on the input line (no `$EDITOR` set): build the draft
+    /// from it and show it for the mail / GitHub choice.
+    FeedbackLine(String),
+    /// Put the full draft on the terminal's clipboard (OSC 52), only on `c`, only
+    /// when the hand-off link had to cut it.
+    CopyDraft(String),
     /// Read the egress status (the daemon's view when it answers, else the consent
     /// file) and open the Egress page with `note` lines on top.
     EgressOpen(Vec<String>),
@@ -1260,6 +1266,14 @@ pub struct TuiState {
     /// The feedback text on show in the [`Panel::Feedback`] panel, the exact text the
     /// hand-off would carry.
     pub draft: Option<String>,
+    /// The `:` line is collecting a feedback draft (no `$EDITOR`), not a command.
+    pub feedback_line: bool,
+}
+
+/// Either hand-off link had to cut `text` to fit, so `c` may copy it in full.
+fn draft_is_cut(text: &str) -> bool {
+    use hypodj_client::feedback::{is_cut, issue_url, mailto_url};
+    is_cut(&mailto_url(text), text) || is_cut(&issue_url(text), text)
 }
 
 /// Perceptual floor / ceiling (dBFS) for the level normalize. Below the floor is
@@ -1368,6 +1382,7 @@ impl Default for TuiState {
             mention: false,
             supporter: false,
             draft: None,
+            feedback_line: false,
         }
     }
 }
@@ -1489,6 +1504,9 @@ impl TuiState {
         self.connected = false;
         self.board.clear();
         self.mode = Mode::Normal;
+        // A draft line open on the dead socket ends with it, or the next `:` would
+        // still read as `feedback> ` and turn a command into a draft.
+        self.feedback_line = false;
         // A refresh outstanding on the dead socket will never land a Snapshot (a
         // Disconnected arrives instead); clear the gate so a post-reconnect wake can
         // drive a fresh refresh.
@@ -1670,8 +1688,19 @@ impl TuiState {
         let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
         lines.push(String::new());
         lines.push(hypodj_client::support::copy::SEND_CHOOSER.to_string());
+        if draft_is_cut(&text) {
+            lines.push(hypodj_client::support::copy::COPY_CHOOSER.to_string());
+        }
         self.open_panel(Panel::Feedback, lines);
         self.draft = Some(text);
+    }
+
+    /// No `$EDITOR`: the input line becomes the draft's text area.
+    pub fn open_feedback_line(&mut self) {
+        self.take_screen();
+        self.mode = Mode::Command;
+        self.input.clear();
+        self.feedback_line = true;
     }
 
     /// A text input has focus: the `:` / `/` line, the DJ ask line, or
@@ -2040,6 +2069,7 @@ impl TuiState {
             }
             Act::CommandLine => {
                 self.mode = Mode::Command;
+                self.feedback_line = false;
                 self.input.clear();
                 None
             }
@@ -2322,6 +2352,10 @@ impl TuiState {
     fn key_feedback(&mut self, key: KeyEvent) -> Option<Intent> {
         use hypodj_client::feedback;
         let plain = key.modifiers.is_empty();
+        if key.code == KeyCode::Char('c') && plain {
+            // Copy keeps the draft open: the person still chooses where it goes.
+            return self.draft.as_deref().filter(|t| draft_is_cut(t)).map(|t| Intent::CopyDraft(t.to_string()));
+        }
         let url = match key.code {
             KeyCode::Char('m') if plain => self.draft.as_deref().map(feedback::mailto_url),
             KeyCode::Char('g') if plain => self.draft.as_deref().map(feedback::issue_url),
@@ -3430,11 +3464,19 @@ impl TuiState {
             KeyCode::Esc => {
                 self.mode = Mode::Normal;
                 self.input.clear();
+                if std::mem::take(&mut self.feedback_line) {
+                    self.set_status("Discarded; nothing sent.");
+                }
                 None
             }
             KeyCode::Backspace => {
                 self.input.pop();
                 None
+            }
+            KeyCode::Enter if self.feedback_line => {
+                self.feedback_line = false;
+                self.mode = Mode::Normal;
+                Some(Intent::FeedbackLine(std::mem::take(&mut self.input)))
             }
             KeyCode::Enter => self.submit(),
             KeyCode::Char(c) => {
@@ -6174,6 +6216,19 @@ mod tests {
         s.mark_connected();
         assert!(s.connected);
         assert!(s.status_msg.as_ref().unwrap().contains("reconnected"));
+    }
+
+    #[test]
+    fn a_draft_line_ends_with_its_socket() {
+        let mut s = TuiState::new();
+        s.open_feedback_line();
+        assert!(s.feedback_line);
+        s.mark_disconnected();
+        assert!(!s.feedback_line, "the next `:` is a command, not the dead draft");
+        s.open_feedback_line();
+        s.mode = Mode::Normal;
+        s.apply_act(keymap::Act::CommandLine);
+        assert!(!s.feedback_line, "`:` always opens the command line");
     }
     // The row context menu.
 

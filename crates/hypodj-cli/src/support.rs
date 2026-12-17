@@ -175,5 +175,9 @@ pub fn feedback(mut conn: Option<MpdConn>, words: &[String]) -> bool {
     } else {
         println!("No mail client or browser to hand it to. Open this yourself:\n{url}");
     }
+    if feedback::is_cut(&url, &text) {
+        // The full text is already on the terminal above; djc touches no clipboard.
+        println!("{}", copy::CUT_IN_TERMINAL);
+    }
     true
 }

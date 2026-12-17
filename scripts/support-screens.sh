@@ -14,6 +14,7 @@
 #   app can ever open (the stub logs the URL it was handed).
 #
 # Usage: scripts/support-screens.sh <djg> <djq> <hypodj-daemon> <out-dir>
+# SHOTS="<app>-<name> ..." takes only those shots.
 set -euo pipefail
 # Its own /tmp before anything else (scripts/private-x.sh): the Xvfb below can
 # never touch the host's /tmp/.X11-unix or take :0.
@@ -83,6 +84,8 @@ due_state() { # dir
 shot() { # app name settle [env...]
   local app=$1 name=$2 settle=$3
   shift 3
+  # SHOTS="djq-cut djg-mention" re-takes only those.
+  case " ${SHOTS:-$app-$name} " in *" $app-$name "*) ;; *) return 0 ;; esac
   local home="$TMP/home-$app-$name"
   mkdir -p "$home/run" "$home/state"
   chmod 700 "$home/run"
@@ -101,7 +104,7 @@ shot() { # app name settle [env...]
   fi
   local pid=$!
   sleep 3
-  DISPLAY=$DISP xwininfo -root -tree | grep -ci hypodj | sed "s/^/$app-$name windows on $DISP: /"
+  echo "$app-$name windows on $DISP: $(DISPLAY=$DISP xwininfo -root -tree | grep -ci hypodj || true)"
   wait "$pid" || true
   echo "$OUT/$app-$name.png"
   [ -f "$home/state/hypodj/support.toml" ] && sed "s/^/  $app-$name support.toml: /" "$home/state/hypodj/support.toml"
@@ -114,3 +117,8 @@ shot djg mention 72
 shot djq support 5 DJQ_OPEN=support
 shot djq feedback 6 DJQ_OPEN=feedback "DJQ_FEEDBACK_BODY=$BODY" DJQ_FEEDBACK_JOURNAL=1
 shot djq mention 72
+# A draft over the link cap: the confirm offers Copy Full Text (nothing is copied
+# or handed over until a click).
+LONGBODY=$(printf 'every word of it %.0s' $(seq 400))
+shot djg cut 7 DJG_ACTION=app.feedback "DJG_FEEDBACK_BODY=$LONGBODY" DJG_FEEDBACK_SEND=issue
+shot djq cut 7 DJQ_OPEN=feedback "DJQ_FEEDBACK_BODY=$LONGBODY" DJQ_FEEDBACK_SEND=issue

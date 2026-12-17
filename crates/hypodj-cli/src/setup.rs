@@ -45,6 +45,10 @@ OPTIONS:
                         or HYPODJ_HOST/HYPODJ_PORT then MPD_HOST/MPD_PORT when
                         those resolve to a loopback address other than the default)
   --replace             overwrite an existing config
+  --offline             write the config even if the server does not answer
+                        now (it is still tested, and a server that answers and
+                        refuses still stops setup); the daemon starts without
+                        its server and connects when it is back
   --yes                 apply the plan
   --json                one JSON object (schema hypodj.setup.v1), no colour
   --check               re-run the connection test against the config
@@ -83,6 +87,7 @@ struct Flags {
     json: bool,
     yes: bool,
     replace: bool,
+    offline: bool,
     check: bool,
     help: bool,
 }
@@ -115,6 +120,7 @@ fn parse(args: &[String]) -> Result<Flags, String> {
             "--json" => f.json = true,
             "--yes" | "-y" => f.yes = true,
             "--replace" => f.replace = true,
+            "--offline" => f.offline = true,
             "--check" => f.check = true,
             "-h" | "--help" => f.help = true,
             other => return Err(format!("unknown setup option \"{other}\" (djc setup --help lists them)")),
@@ -251,6 +257,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             hypodj_setup::mpd_bind_for_front(&host, port)
         }),
         replace: f.replace,
+        offline: f.offline,
     };
     if !f.json {
         let _ = writeln!(io.out, "Testing the connection to the server...");
@@ -299,7 +306,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         let _ = writeln!(io.out, "Nothing was written.");
         return 0;
     }
-    match plan::apply(&p, &req.password, io.keyring) {
+    match plan::apply(&p, io.keyring) {
         Ok(done) => {
             if f.json {
                 let _ = writeln!(io.out, "{}", done.json());
@@ -310,11 +317,9 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
         }
         Err(e) => {
             if f.json {
-                let mut j = p.json("apply", false);
-                j["error"] = serde_json::json!({ "code": e.code.as_str(), "exit": e.code.exit_code(), "message": e.message });
-                let _ = writeln!(io.out, "{j}");
+                let _ = writeln!(io.out, "{}", p.failed_json(&e));
             } else {
-                show(io, &Spoken::new(hypodj_style::State::Refused, vec![e.sentence()]));
+                show(io, &plan::apply_failed_spoken(&e));
             }
             e.code.exit_code()
         }
@@ -483,6 +488,30 @@ mod tests {
         let (code, out, _) = drive(&v(&["--check", "--config", cfg.to_str().unwrap()]), "", &[], &kr);
         assert_eq!(code, 0, "{out}");
         assert!(out.contains("alice signs in to"), "{out}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// An unreachable server refuses `--yes` with exit 10; `--offline` writes the
+    /// config anyway and says the sign-in was not tested.
+    #[test]
+    fn offline_writes_a_config_for_a_server_that_does_not_answer() {
+        if !hypodj_setup::testing::http_client_available() {
+            return;
+        }
+        let d = tmp("offline");
+        let kr = MemKeyring::default();
+        let cfg = d.join("hypodj/config.toml");
+        let mut args = v(&["--url", "http://127.0.0.1:1", "--user", "alice", "--password-env", "PW", "--config", cfg.to_str().unwrap(), "--yes"]);
+        let (code, out, _) = drive(&args, "", &[("PW", "right")], &kr);
+        assert_eq!(code, 10, "{out}");
+        assert!(!cfg.exists());
+        args.push("--offline".into());
+        let (code, out, _) = drive(&args, "", &[("PW", "right")], &kr);
+        assert_eq!(code, 0, "{out}");
+        assert!(cfg.exists());
+        assert!(out.contains("not tested, the server did not answer"), "{out}");
+        assert!(out.contains("djc setup --check"), "{out}");
+        assert!(HELP.contains("--offline"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

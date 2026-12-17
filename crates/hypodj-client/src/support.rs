@@ -61,6 +61,18 @@ You support HypoDJ. Thank you.
     pub const SEND_CHOOSER: &str = "m mail   g GitHub issue   anything else: discard";
     /// Over-cap marker appended to a shortened URL body.
     pub const CUT: &str = "(cut, paste the rest)";
+    /// Offered only when a hand-off URL had to cut the text: the full text goes
+    /// to the clipboard on this key, never silently.
+    pub const COPY_CHOOSER: &str = "c copy the full text (the link is cut)";
+    /// djc: the link had to cut the text; the full draft is printed above it.
+    pub const CUT_IN_TERMINAL: &str = "The link is cut; the full text is printed above, paste the rest from there.";
+    pub const COPIED: &str = "Full text copied; paste the rest after the cut.";
+    /// The terminal's word for the same moment: OSC 52 is write-and-forget, so the
+    /// copy is offered to the terminal, never known to have landed.
+    pub const SENT_TO_TERMINAL: &str =
+        "Full text sent to your terminal's clipboard (if it allows OSC 52); paste the rest after the cut.";
+    /// dj-gui with no `$EDITOR`: the draft is typed on the input line instead.
+    pub const LINE_PROMPT: &str = "feedback> ";
     pub const MAIL_TO: &str = "hello@familiartools.tech";
     pub const MAIL_SUBJECT: &str = "HypoDJ feedback";
     pub const ISSUE_REPO: &str = "FamiliarTools/hypodj";
@@ -108,6 +120,9 @@ and then your own app sends it.";
         pub const HANDED: &str = "Handed over; send it from there.";
         pub const NO_HANDLER: &str = "No mail app or browser took it. Open this yourself:";
         pub const OPEN: &str = "Open";
+        /// Shown beside Open only when the link had to cut the text.
+        pub const COPY_FULL: &str = "Copy Full Text";
+        pub const CUT_NOTE: &str = "The link is too long for some apps, so it is cut. Copy the full text to paste the rest.";
         pub const CANCEL: &str = "Cancel";
         pub const CLOSE: &str = "Close";
     }
@@ -119,6 +134,11 @@ pub const THRESHOLD_LISTENED_DAYS: u32 = 14;
 pub const THRESHOLD_SPAN_DAYS: i64 = 21;
 /// A client must have been open this long before the mention may show.
 pub const MIN_OPEN_SECS: u64 = 60;
+/// A resting moment must have held this long before the mention may show. A
+/// daemon that restarts (a deploy, a smooth restart) answers stopped with an
+/// empty queue for the seconds before its resume restores the deck; that is a
+/// resume, not a resting moment, and it never lasts this long.
+pub const RESUME_SETTLE_SECS: u64 = 20;
 
 /// A calendar day, as days since 1970-01-01 (UTC). Stored as `YYYY-MM-DD`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -325,7 +345,8 @@ impl SupportState {
 pub struct Moment {
     /// Player is `stop` and the queue is empty or finished.
     pub stopped_and_done: bool,
-    /// A resume is in progress.
+    /// A resume may be in progress: the resting moment is younger than
+    /// [`RESUME_SETTLE_SECS`] (or the connection was just regained).
     pub resuming: bool,
     /// Seconds this client has been open.
     pub open_secs: u64,

@@ -33,6 +33,7 @@ Left out on purpose:
   answers an MPD `ping`, `HYPODJ_AUDIO=null` throughout. No server, no network,
   no sound.
 - `scripts/`: product-agnostic and the part to copy: `workspace-version.sh`,
+  `third-party-licences.py` (crate licences and the paid-bundle check),
   `make-tarball.sh`, `macos-bundle-dylibs.sh`, `macos-sign-notarize.sh`.
 - `linux/hypodj.service`, `macos/*`: the daemon as a user service. Both set
   `HYPODJ_AUDIO=device`, because an installed player is meant to be heard; the
@@ -40,6 +41,389 @@ Left out on purpose:
 - `homebrew/hypodj.rb`: formula for a future `FamiliarTools/homebrew-tap`.
 - `aur/`: the PKGBUILD and the Omarchy menu patch (see `aur/README.md`).
 - `.github/workflows/package.yml`: builds and tests all of the above.
+
+## Licences in each artefact
+
+Every artefact carries HypoDJ's own licence (`LICENSE.md`, FSL-1.1-MIT) and
+`THIRD-PARTY-CRATES.txt`: each Rust crate compiled into its binaries, with
+version, SPDX licence, source and the text of every licence file the crate
+publishes (identical texts printed once).
+
+| Artefact | Where |
+| --- | --- |
+| macOS tarball | `THIRD-PARTY-CRATES.txt` and `THIRD-PARTY-NOTICES.txt` (the bundled dylibs) at the top |
+| macOS dmg | `HypoDJ.app/Contents/Resources/THIRD-PARTY-CRATES.txt` (the crates in `djq`) and `QT-NOTICE.txt` (Qt) |
+| Linux tarball | `THIRD-PARTY-CRATES.txt` at the top |
+| AUR | `/usr/share/licenses/hypodj-git/`, beside `LICENSE.md` |
+| Homebrew | the keg root, beside `LICENSE.md` |
+| Nix | `share/doc/hypodj/` and `share/doc/hypodj-clients/` |
+
+The crate list is a separate file from the dylib notice on purpose: the two
+come from different sources (the Cargo lock against the libraries actually
+bundled), the macOS dylib notice stays exactly as it was, and the Linux
+tarball, the AUR, Homebrew and Nix, which bundle no dylibs, carry the same
+file under the same name.
+
+`scripts/third-party-licences.py generate` writes it from `cargo tree -e
+normal` (what the named binaries link on that target; build and dev
+dependencies are out) and `cargo metadata` (licences and licence files from
+the registry or vendor directory). It runs offline, and the output is sorted
+with no timestamps or local paths, so the same lock gives the same file.
+
+`scripts/third-party-licences.py check <artefact>` is the paid-bundle check.
+It reads what ships (a staged directory, a tarball, an unpacked package, the
+mounted dmg, a Homebrew keg, a Nix output) and what that artefact reaches at
+run time, and fails on any of these:
+
+- **Shipped files:** model weights (`.pb`, `.onnx`, `.h5`, `.tflite`,
+  `.gguf`, `.safetensors` and similar, or the MTG model names, which are
+  CC BY-NC-SA 4.0); a licence file holding a non-commercial or AGPL text;
+  no `THIRD-PARTY-CRATES.txt`; a crate outside the crate rule.
+- **Model weights by content**, whatever the file is called:
+  - safetensors: an 8-byte little-endian header length, then a JSON header
+    with `"dtype"` or `"__metadata__"`;
+  - GGUF: the magic `GGUF`;
+  - PyTorch: a zip holding `data.pkl` or `*/data.pkl`, or the legacy pickle
+    with torch's magic number;
+  - NumPy: a `.npy` array by its magic number (`\x93NUMPY`), and a `.npz`
+    archive (a zip of `.npy` files); `.npy` is also a model extension;
+  - HDF5 and Keras weights by their magic number (`\x89HDF\r\n\x1a\n`);
+  - TensorFlow Lite by its magic number (`TFL3` at offset 4);
+  - ONNX: a ModelProto opening with `ir_version` (field 1, varint) followed
+    by `producer_name` (field 2, a short printable string), or the
+    `ai.onnx` operator-set marker near the start;
+  - TensorFlow GraphDef `.pb` graphs, as Essentia's models are: field 1
+    (node) whose NodeDef op is `Const`, `Placeholder` or `VarHandleOp`.
+
+  The content rules above catch small models of those formats at any size.
+  The **16 MiB** threshold is a separate backstop: any file of 16 MiB or more
+  that is neither an executable or library (ELF, Mach-O) nor mostly text, and
+  that no content rule recognised, is reported as a suspicious blob and
+  fails. It only catches big unrecognised blobs. Nothing in a HypoDJ bundle
+  besides the binaries comes near that size.
+
+  **Zips are inspected whatever their file name:**
+  - every entry's name goes through the same model-name rules as a file
+    (model extensions, MTG model names);
+  - the first 1 MiB of every entry goes through the content rules;
+  - a zip entry inside the zip is opened one level deep (up to 64 MiB); a
+    zip nested deeper is reported as suspicious;
+  - a zip whose entries total 16 MiB or more uncompressed is suspicious
+    unless every entry starts as mostly text or as an ELF or Mach-O header:
+    the blob rule, applied to the zip's contents.
+- **Qt in the dmg:** Qt frameworks in the bundle need
+  `Contents/Resources/QT-NOTICE.txt`, which must list every Qt framework the
+  bundle carries, carry the LGPL-3.0 text and say where the Qt source is. A
+  missing notice fails, and so does one without the exact `Qt version:
+  x.y.z` line or without the `Qt source archive:` URL of exactly that
+  version. The URL pattern is
+  `https://download.qt.io/archive/qt/<x.y>/<x.y.z>/single/qt-everywhere-src-<x.y.z>.tar.xz`,
+  the Qt Project's single source archive for that release. The version is
+  read from QtCore.framework's Info.plist in the bundle; if that holds only
+  `x.y`, the build's `qmake` value is used when it agrees with it.
+  `macos/qt-notice.py` writes the notice after `macdeployqt` and before
+  signing. The notice:
+  - lists the frameworks, plugins, QML modules and library files. A plugin
+    or QML library counts as Qt only when one of Homebrew's Qt kegs
+    (`--qt-prefix`, every installed `qt*` formula) holds a file with the same
+    path or name. Any other library under `PlugIns` or `Resources/qml` goes
+    into the app's dylib notice and is judged like any bundled library. The
+    check reads covered libraries only from the notice's "Qt library files"
+    section, never from other indented lines;
+  - states that Qt is used under the LGPL-3.0 (Qt is also offered under the
+    GPL and commercially), dynamically linked and replaceable inside the
+    bundle;
+  - says the libraries were built by Homebrew from Qt at the exact version,
+    with links to Homebrew's `qtbase` and `qtdeclarative` formulae, where
+    the upstream archive and any patches Homebrew applies are visible.
+    `make-djq-app.sh` passes `--homebrew` only when Homebrew's `qtbase` is
+    installed; otherwise the notice says the build did not record which
+    package supplied Qt;
+  - says that `macdeployqt` rewrote only the libraries' install names and
+    search paths (`install_name_tool`) before the bundle was signed;
+  - points to the exact version's upstream source at download.qt.io and
+    code.qt.io;
+  - appends the LGPL-3.0 text, which includes the GPL-3.0 text it
+    supplements (`licences/LGPL-3.0-only.txt`, from the SPDX licence list).
+
+  It makes no claim that the Qt source is unmodified.
+- **Bundled dylibs** (the macOS tarball's `THIRD-PARTY-NOTICES.txt`): a
+  library that is AGPL, non-commercial, nonfree or of unknown licence, or
+  whose declared licence cannot be met without GPL and that no pending
+  exception names.
+- **Runtime reach:** Essentia, its extractor, the local GPU inference daemon
+  (both AGPL-3.0, ADR 0003) or `hypodj-mir` (which runs the extractor), found
+  as a shipped file, named in a script, wrapper, service, plist, desktop
+  entry or package metadata (a `PATH` entry, an `Exec` line, a dependency),
+  carried as an executable name inside a binary, or present among the runtime
+  dependencies: the Arch package's `depends`/`optdepends` (`.PKGINFO`, with
+  licences from pacman), the Homebrew keg's runtime dependencies
+  (`INSTALL_RECEIPT.json`, with licences from `brew info`), a `--deps` list
+  or a `--closure` list (a Nix closure). A dependency that is AGPL,
+  non-commercial or nonfree fails too, and so does a required dependency
+  whose licence cannot be read.
+
+**One rule for runtime licences.** Every licence the check reads for a
+runtime name gets the same rule: pacman, `brew info`, nixpkgs metadata, a
+`--deps` or `--closure` list, and the licence recorded in an entry.
+
+**Which rule applies where** (lead decision, 16 Dec 2026):
+
+| What | Rule |
+| --- | --- |
+| Crates compiled into the binaries | the crate rule, `allowed()`: `ALLOWED` (permissive licences, MPL-2.0, `publicDomain`), plus the `crate` exceptions |
+| Anything SHIPPED inside a paid tarball, dmg or Homebrew/AUR payload: every bundled `.so`, `.dylib`, framework or helper executable | the crate rule, plus named exceptions only: a `may-ship` entry whose name equals that ONE file name exactly (a glob never covers a shipped file) and, for a library with a notice row, records exactly the row's licence; `pending macos-gpl-dylibs` for GPL-only files (the only way they pass, printed as an open decision every run); the Qt notice. Never `RUNTIME_ACCEPTED`. A shipped non-crate licence with none of these fails |
+| Reached but NOT shipped: system libraries, user-installed programs, package dependencies, Nix closure members outside the download | `RUNTIME_ACCEPTED`: the crate list plus the copyleft licences fine at that distance (GPL, LGPL, MPL-1.x, CECILL-C, Sleepycat, GFDL for documentation) and the permissive and data licences found in the real closures, reviewed id by id; anything else needs an `allow` entry recording its licence |
+
+In every case these always fail: AGPL, non-commercial, nonfree or unfree,
+proprietary, SSPL, BUSL, Commons Clause and Elastic. So do empty data,
+placeholders (`unknown`, `custom`, `free`, `Cannot Represent`), any other
+`LicenseRef-` and anything that is not SPDX, unless an entry covers the
+name. Homebrew's `Public Domain`, and exactly
+`LicenseRef-Homebrew-public-domain`, are read as `publicDomain`. `fdk-aac`
+is never on an accepted list; it is an open decision.
+
+The shipped libraries in the macOS tarballs and the dmg today:
+
+- 83 rows pass the crate rule on their own.
+- The GPL-only rows (14 arm64, 11 x86_64, 1 in the dmg) are under
+  `pending macos-gpl-dylibs`, the only way a shipped GPL-only file passes.
+- The other non-crate rows (LGPL ones such as GLib, Pango, Cairo,
+  libplacebo, mpg123, LAME, libbluray, libudfread, uchardet, librsvg,
+  gdk-pixbuf, libiconv, graphite2, and the x86_64 fribidi and libintl, plus
+  the permissive Fontconfig, FreeType, libjpeg-turbo, libpng, libvmaf, zimg
+  and D-Bus) each have one `may-ship` entry naming the exact shipped file
+  and the licence its row states: 33 entries, because a file name shipped
+  under two licences, for example Homebrew's and conda-forge's FreeType,
+  gets two. A renamed or relicensed library fails again.
+
+**Deny by default.** Every name an artefact reaches at run time needs either
+licence data that passes the rule or an `allow` entry with a recorded
+licence. Anything else fails a paid artefact. Reached names are:
+
+- the helper programs the product's code runs, found by name in every
+  shipped executable: `ffmpeg`, `ffprobe`, `songrec`, `ssh`, `claude`,
+  `xdg-open`, `systemctl`, `launchctl`, `sh`, `xdg-terminal-exec`, `kgx`,
+  `gnome-terminal` and `pw-record`. This is `HELPER_NAMES`.
+  `test_third_party_licences.py` fails when a `Command::new("...")` literal
+  in any crate is missing from it, unless the program runs only in tests or
+  at build time. The same test fails when a helper has no allow or
+  pending-runtime entry, so a new helper cannot arrive unseen;
+- every program a shipped shell script runs: the first word of each
+  command, after assignments, keywords, builtins and the script's own
+  functions; heredocs, comments and quoted text are skipped. For example,
+  `bin/hypodj-install-launchd` runs `chmod`, `cp`, `dirname`, `id`,
+  `launchctl`, `mkdir`, `plutil`, `rm`, `sed` and `sleep`, each an
+  `os-provided` entry;
+- every `PATH` and `LD_LIBRARY_PATH` entry of a wrapper script;
+- the program a systemd or D-Bus service, a desktop entry or a launchd plist
+  starts, unless it ships;
+- the package's dependencies and optional dependencies;
+- every member of a Nix closure.
+
+Licence data comes from pacman (AUR), `brew info` (Homebrew), the Nix
+packages' runtime inputs, and `nix/licence-map.nix`. That file walks a Nix
+package's host inputs and writes each derivation's nixpkgs `meta.license`
+per store name, and the check reads it with `--licence-map`. For
+`hypodj-clients` it explains 249 of the 260 closure members; the rest, and
+the members whose nixpkgs licence is empty, have `allow` entries. Optional
+dependencies are reported as "optional, installed by the user, not shipped",
+and are judged the same way. In the non-paid Nix `hypodj`, unknown names are
+listed as ACCEPTED with the reason.
+
+The crate rule: a crate passes if its licence expression can be met with
+permissive licences (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode and similar),
+MPL-2.0 or a public-domain dedication. Everything else fails, including GPL,
+LGPL, unknown or missing licences. Crates are linked into the paid
+binaries, so a `crate` entry in `licence-exceptions.txt` is held to the crate
+rule too:
+- it must record an SPDX expression that passes `allowed()`, or be one of the
+  known crate exceptions, by exact name and licence: `libmpv2` and
+  `libmpv2-sys` under LGPL-2.1 (`KNOWN_CRATE_EXCEPTIONS` in the check; adding
+  one is a reviewed code change);
+- no GPL variant, AGPL, non-commercial, nonfree, SSPL, BUSL, placeholder or
+  `LicenseRef-` can be recorded, and no forbidden component can be named.
+
+Any other entry is refused when the file is read, by `check` and `generate`
+alike. `RUNTIME_ACCEPTED` applies only to things the artefact does not ship.
+
+**Paid and non-paid.** Every artefact is PAID by default, and in a paid
+artefact every runtime finding fails. Whether a paid product may ever run an
+AGPL tool as a separate program is a licence question for a person, and the
+tool does not answer it. The only relaxation is `--non-paid <reason>`, for an
+artefact that is never sold. Its runtime findings are printed as `ACCEPTED`
+with the reason, and nothing else is relaxed. Only the Nix `hypodj` package
+uses it, with the reason kept in `nix/package.nix` (`nonPaidReason`):
+
+> The Nix flake is not sold: it is the source build for people who run Nix,
+> and no paid channel distributes it. Its hypodj package installs
+> hypodj-mir, which reaches the AGPL-3.0 Essentia extractor
+> (essentia-extractor) as a child process through its wrapper's PATH (never
+> linked). That is accepted only because this artefact is never sold; it has
+> to change (hypodj-mir out, or Essentia replaced) before any paid Nix
+> distribution.
+
+`hypodj-clients` has no `hypodj-mir` and is checked as PAID. No paid
+artefact (the tarballs, the dmg, Homebrew, the AUR) builds `hypodj-mir`.
+
+**`licence-exceptions.txt`** is reviewed like code. Every name or glob in it,
+of any kind, is exact or carries `*` only in the version part, after the
+exact package or library name and a `-` or `.` (for example `coreutils-*`,
+`alsa-topology-conf-*`, `lua-5.2.*` or `libmpv.*.dylib`). Broader patterns
+such as `lib*.dylib`, `*.dylib`, `libglib*` or `lib[a-z]*.dylib`, a
+wildcard inside a name, and `?` or `[...]`, are rejected when the file is
+read. It has five kinds of entry:
+
+- `crate`: a crate that ships although it is outside the rule, named with
+  its exact licence string, so a relicensed release fails again. Today that
+  is `libmpv2` and `libmpv2-sys` (LGPL-2.1), the Rust bindings to libmpv.
+  libmpv itself is linked dynamically in every artefact (`NEEDED
+  libmpv.so.2`; `@executable_path/../lib/libmpv.2.dylib` on macOS), and the
+  bindings are compiled in like every crate. HypoDJ's whole source is public,
+  so a user can change those crates and relink.
+- `pending`: an open decision, not an approval. `macos-gpl-dylibs` names the
+  GPL libraries the macOS tarballs bundle today: mpv and FFmpeg (GPL builds),
+  x264, x265, rubberband and lzo, plus fribidi, gettext's libintl and xz's
+  liblzma, whose package metadata declares GPL in an AND. Its text is
+  "pending Guilherme's open macOS licence decision". CI stays green on it, but
+  every run prints an `OPEN DECISION [macos-gpl-dylibs]` block listing each
+  GPL library that ships, plus a GitHub warning annotation. A GPL library
+  that its globs do not name still fails, and deleting the entry fails all
+  of them.
+- `dep`: `dep<TAB>name<TAB>recorded SPDX licence<TAB>reason`, for a
+  required runtime dependency whose licence the check cannot read because it
+  is not in the distribution's repositories. The licence a reviewer found is
+  recorded as SPDX and judged by the same rule as a readable one. When the
+  file is read, it is rejected for:
+  - a recorded licence that is AGPL, non-commercial, nonfree or not SPDX;
+  - a reason naming such a licence;
+  - an entry for Essentia, its extractor, `hypodj-mir` or the GPU daemon.
+
+  An entry never applies to an optional dependency, or to one the artefact
+  ships or runs itself (a shipped file, a helper its binaries name, a wrapper
+  path entry). A readable AGPL or non-commercial licence always fails. The
+  report prints the recorded licence. There are none today.
+- `allow`: `allow<TAB>name or glob<TAB>recorded SPDX licence<TAB>scope<TAB>reason`,
+  the allowlist for deny by default. A reached name with no licence data
+  passes only through one of these.
+
+  The scope is structural:
+  - `os-provided`: part of the operating system; treated exactly like
+    `never-shipped`.
+  - `never-shipped`: the user installs the program. A paid artefact that
+    ships a file or directory of that name, anywhere in its tree (`bin/`,
+    `libexec/`, `share/` and so on), fails.
+  - `may-ship`: for something the artefact may carry. For a SHIPPED file
+    (an executable that is not one of the product's own, or a library
+    outside the crate rule) it counts only under three conditions: its
+    name equals that file name exactly, its recorded licence is not
+    GPL-only, and, for a library with a notice row, the recorded licence
+    equals the row's. A glob never covers a shipped file; wildcard
+    `may-ship` entries serve Nix closure members, which are not shipped.
+
+  The product's own executables are `hypodj`, `djc`, `dj`, `dj-gui`,
+  `dj-mcp`, `dj-search-provider`, `djg`, `djq` and `hypodj-install-launchd`,
+  plus their Nix `.<name>-wrapped` targets. Executables are ELF files with
+  the exec bit, Mach-O files of type `MH_EXECUTE`, or executable scripts.
+  Every other shipped executable is judged on its own and denied unless a
+  `may-ship` entry covers it. Bundled dylibs and frameworks are judged by
+  their notices. The recorded licence is judged like a
+  `dep` one, and a glob that would cover Essentia, its extractor,
+  `hypodj-mir` or the GPU daemon (even `*`) is rejected when read. Today:
+  - `never-shipped`: the helpers `ffmpeg` and `ffprobe` (LGPL-2.1-or-later
+    AND GPL-2.0-or-later, as distribution builds are) and `songrec`
+    (GPL-3.0-or-later), which the user installs;
+  - `os-provided` (part of the operating system, so never shipped either):
+    `ssh` (SSH-OpenSSH: macOS ships it, and mainstream Linux installs carry
+    the distribution's OpenSSH client), `xdg-open` (MIT), `systemctl` (systemd's licence), `sh` (bash or dash),
+    `xdg-terminal-exec`, `kgx` and `gnome-terminal` (GPL-3.0-or-later), and
+    `pw-record` (MIT), and the BSD-3-Clause macOS userland the install
+    script runs (`chmod`, `cp`, `dirname`, `id`, `mkdir`, `rm`, `sed`,
+    `sleep`);
+  - `os-provided` with the recorded licence `OS-provided`: `launchctl` and
+    `plutil`, Apple's own tools, part of macOS and not redistributed, whose
+    source Apple does not publish. The rules for this marker:
+    - it is accepted only in an entry with scope `os-provided`; with any
+      other scope the entry is refused when the file is read;
+    - it covers only a program the artefact runs, namely a program a shipped
+      script runs (`plutil` and `launchctl` in `bin/hypodj-install-launchd`)
+      or a helper the shipped binaries name (`launchctl`, which `djc
+      service` runs);
+    - it never covers a shipped file, a dependency or a closure member, and
+      a shipped file named `plutil` or `launchctl` fails as never-shipped.
+  - `may-ship`: 14 Nix closure members, with nixpkgs' recorded licence or,
+    where that is empty or not SPDX, the licence the project publishes.
+
+**Shared libraries.** Every shipped `.so`, `.dylib`, framework binary, or
+Mach-O library or bundle must be accounted for:
+
+- a row in a dylib notice (`THIRD-PARTY-NOTICES.txt`; the dmg now carries
+  one for the non-Qt dylibs `macdeployqt` copies, written by
+  `macos-third-party-notices.py` in `make-djq-app.sh`);
+- a line in `QT-NOTICE.txt`, which now lists every Qt library file;
+- or a `may-ship` allow entry with a recorded licence.
+
+Anything else fails, and a row is judged by the dylib rule.
+
+- `pending-runtime`: `pending-runtime<TAB>id<TAB>globs<TAB>text`, an open
+  decision about a program the user installs whose licence the rule cannot
+  pass. It is not an approval. Only the ids and names listed in
+  `KNOWN_PENDING_RUNTIME` in the check are accepted: `claude-proprietary-backend`
+  for `claude` and `claude-code`, and `fdk-aac-in-nix-closure` for
+  `fdk-aac-*`. Any other id or name is refused when the file is read, so a
+  new open decision is a reviewed code change, never a line in this file. Every run prints an `OPEN DECISION [id]`
+  block, and the program is never-shipped. Today: `claude-proprietary-backend`
+  for `claude` and `claude-code`, the optional planning backend, which is
+  proprietary under Anthropic's terms, with the text "pending Guilherme's
+  decision on the optional client-side planning backend (Claude Code), a
+  proprietary program the user installs under Anthropic's terms; HypoDJ runs
+  it only when present and never ships it". Removing the entry fails every
+  artefact that reaches it. Also `fdk-aac-in-nix-closure` for `fdk-aac-*`:
+  the Fraunhofer FDK AAC library, under its own FDK-AAC licence, which
+  allows redistribution but grants no patent licence and which the FSF and
+  Debian treat as non-free. It reaches the Nix packages' closures through
+  mpv, then pipewire, then fdk-aac, and no other artefact.
+
+ELF and Mach-O executables are judged whatever their mode bits. Content
+detection (model weights, suspicious blobs) runs on every file, the
+licence notices included. The licence an `allow` or `dep` entry records
+must itself pass `RUNTIME_ACCEPTED`. A licence that is judgeable but not
+on the list (Prosperity, PolyForm, EPL, FDK-AAC and so on) is rejected
+when the file is read, so no entry can excuse it.
+
+**Where it runs.** CI runs `check` in every job of `package.yml` on the
+artefact that job built. The Nix packages run it on `$out` with their direct
+runtime inputs and nixpkgs licences (`postInstall`), and
+`checks.licence-closure-hypodj{,-clients}` in `flake.nix` run it over each
+package's whole closure. The tests (`scripts/test_third_party_licences.py`,
+run in the Linux job) plant each forbidden file, exec, wrapper, dependency,
+closure entry, crate and dylib in a throwaway directory and expect the check
+to fail. They also cover the non-paid marking, the pending exception, the
+Qt notice, and renamed weights detected by content (a safetensors file named
+`cover.jpg`, a GGUF named `notes.bin`, a torch zip named `cache.dat`), while
+icons, text and the app's own binaries pass.
+
+**Known limit: no CI job builds the Nix packages.** The Nix in-build check
+(`postInstall` of `nix/package.nix` and `nix/clients.nix`) and the two
+`checks.licence-closure-*` derivations in `flake.nix` run only locally, with
+`nix build .#hypodj .#hypodj-clients .#checks.<system>.licence-closure-hypodj
+.#checks.<system>.licence-closure-hypodj-clients`. `package.yml` is not
+changed for this; whoever merges runs them on the final head.
+
+**Known limit: what content detection cannot see.**
+- It skips any file that starts with ELF or Mach-O magic, so weights
+  embedded in a binary are not detected.
+- It inspects zips (entry names, the first 1 MiB of each entry, one nested
+  level), but no other archive or compression format. Weights inside a tar,
+  gzip, xz or similar file under 16 MiB are not seen; at 16 MiB and above,
+  such a file is caught as an unrecognised blob.
+- Inside a zip it reads only the first 1 MiB of each entry, so weights in an
+  entry whose first 1 MiB looks like text are caught only by the entry's
+  name or by the 16 MiB rule.
+- Formats with no reliable magic number (raw tensors, custom layouts)
+  under 16 MiB are seen only by their file name; the magic-number formats
+  above (GGUF, safetensors, NumPy, HDF5, TFLite, PyTorch, ONNX, TensorFlow
+  graphs) are caught at any size.
 
 ## Conventions for Familiar Tools products
 

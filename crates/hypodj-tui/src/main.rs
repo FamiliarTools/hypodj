@@ -324,7 +324,16 @@ fn event_loop(
         // they run here, never in `dispatch` (which the headless pump shares).
         let (mine, intents): (Vec<Intent>, Vec<Intent>) = intents
             .into_iter()
-            .partition(|i| matches!(i, Intent::Feedback | Intent::Supporter(_) | Intent::OpenUrl(_)));
+            .partition(|i| {
+                matches!(
+                    i,
+                    Intent::Feedback
+                        | Intent::Supporter(_)
+                        | Intent::OpenUrl(_)
+                        | Intent::FeedbackLine(_)
+                        | Intent::CopyDraft(_)
+                )
+            });
         for intent in mine {
             run_local(terminal, state, local, &mut sixels, intent);
         }
@@ -565,7 +574,11 @@ fn dispatch(
             Intent::EgressSwitch { id, enable, retry } => egress_switch(tx, cc_tx, state, &id, enable, retry),
             // The interactive loop runs these itself (`run_local`): they need the
             // terminal or the support file, which the headless pump never touches.
-            Intent::Feedback | Intent::Supporter(_) | Intent::OpenUrl(_) => {}
+            Intent::Feedback
+            | Intent::Supporter(_)
+            | Intent::OpenUrl(_)
+            | Intent::FeedbackLine(_)
+            | Intent::CopyDraft(_) => {}
             Intent::Quit => {}
         }
     }
@@ -1353,12 +1366,30 @@ fn run_local(
                 state.set_status(format!("{} {url}", gui::NO_HANDLER));
             }
         }
-        Intent::Feedback => {
-            match write_feedback(terminal, local, sixels) {
+        Intent::Feedback => match editor() {
+            Some(editor) => match write_feedback(terminal, local, sixels, &editor) {
                 Ok(Some(text)) => state.open_draft(text),
                 Ok(None) => state.set_status("Nothing written; nothing sent."),
                 Err(e) => state.set_status(e),
+            },
+            // No editor: the input line (`feedback> `) is the text area.
+            None => state.open_feedback_line(),
+        },
+        Intent::FeedbackLine(body) => {
+            let mut conn = hypodj_client::mpd::MpdConn::connect(local.host, local.port).ok();
+            let ctx = draft_context(terminal, conn.as_mut());
+            match hypodj_app::support::draft_text(&ctx, &body, false, &[]) {
+                Some(text) => state.open_draft(text),
+                None => state.set_status("Nothing written; nothing sent."),
             }
+        }
+        Intent::CopyDraft(text) => {
+            // OSC 52: the terminal owns the clipboard, so this works over ssh and
+            // spawns nothing. Only ever on the person's `c`.
+            let seq = osc52(&text);
+            let _ = io::Write::write_all(terminal.backend_mut(), seq.as_bytes());
+            let _ = io::Write::flush(terminal.backend_mut());
+            state.set_status(copy::SENT_TO_TERMINAL);
         }
         _ => {}
     }
@@ -1372,22 +1403,12 @@ fn write_feedback(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     local: &Local,
     sixels: &mut ui::SixelScreen,
+    editor: &str,
 ) -> Result<Option<String>, String> {
-    use hypodj_client::feedback::{self, Context};
-    let editor = std::env::var("VISUAL")
-        .ok()
-        .or_else(|| std::env::var("EDITOR").ok())
-        .filter(|e| !e.trim().is_empty())
-        .ok_or_else(|| "set $EDITOR (or $VISUAL) to write feedback".to_string())?;
+    use hypodj_client::feedback;
     // A short-lived socket of its own: the version now, the journal later if asked.
     let mut conn = hypodj_client::mpd::MpdConn::connect(local.host, local.port).ok();
-    let ctx = Context {
-        version: hypodj_build_info::version(env!("CARGO_PKG_VERSION"), option_env!("HYPODJ_BUILD_INFO")),
-        front_end: "dj-gui".into(),
-        daemon: conn.as_ref().map(|c| c.protocol_version().to_string()),
-        os: Context::os_name(std::fs::read_to_string("/etc/os-release").ok().as_deref(), std::env::consts::OS),
-        layout: terminal.size().ok().map(|s| format!("{}x{}", s.width, s.height)),
-    };
+    let ctx = draft_context(terminal, conn.as_mut());
     let draft = feedback::Draft::create(&feedback::template(&ctx))
         .map_err(|e| format!("could not write the draft: {e}"))?;
     // Hand the terminal to the editor, then take it back whatever happened.
@@ -1428,6 +1449,49 @@ fn write_feedback(
         _ => Vec::new(),
     };
     Ok(Some(feedback::final_text(&edited, &journal)))
+}
+
+/// `$VISUAL`, else `$EDITOR`, when set to something.
+fn editor() -> Option<String> {
+    std::env::var("VISUAL")
+        .ok()
+        .filter(|e| !e.trim().is_empty())
+        .or_else(|| std::env::var("EDITOR").ok())
+        .filter(|e| !e.trim().is_empty())
+}
+
+/// The draft's context line for dj-gui: nothing beyond the five public fields.
+fn draft_context(
+    terminal: &Terminal<CrosstermBackend<Stdout>>,
+    conn: Option<&mut hypodj_client::mpd::MpdConn>,
+) -> hypodj_client::feedback::Context {
+    use hypodj_client::feedback::Context;
+    Context {
+        version: hypodj_build_info::version(env!("CARGO_PKG_VERSION"), option_env!("HYPODJ_BUILD_INFO")),
+        front_end: "dj-gui".into(),
+        daemon: conn.map(|c| c.protocol_version().to_string()),
+        os: Context::os_name(std::fs::read_to_string("/etc/os-release").ok().as_deref(), std::env::consts::OS),
+        layout: terminal.size().ok().map(|s| format!("{}x{}", s.width, s.height)),
+    }
+}
+
+/// The OSC 52 "set clipboard" sequence for `text` (standard base64).
+fn osc52(text: &str) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let b = text.as_bytes();
+    let mut out = String::from("\x1b]52;c;");
+    for c in b.chunks(3) {
+        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out.push('\x07');
+    out
 }
 
 fn setup_terminal() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {

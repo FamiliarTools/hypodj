@@ -1,5 +1,9 @@
 { lib
+, stdenv
+, callPackage
+, bash
 , rustPlatform
+, python3
 , pkg-config
 , mpv-unwrapped
 , makeWrapper
@@ -23,6 +27,30 @@
 , cargoVersion ? "0.1.0"
 }:
 
+let
+  # The paid-bundle check (packaging/scripts/third-party-licences.py) marks this
+  # package NON-PAID, with this reason printed in every report. It is not an
+  # allow entry: the check still lists everything accepted under it.
+  nonPaidReason = "The Nix flake is not sold: it is the source build for people who run Nix, "
+    + "and no paid channel distributes it. Its hypodj package installs hypodj-mir, which "
+    + "reaches the AGPL-3.0 Essentia extractor (essentia-extractor) as a child process "
+    + "through its wrapper's PATH (never linked). That is accepted only because this "
+    + "artefact is never sold; it has to change (hypodj-mir out, or Essentia replaced) "
+    + "before any paid Nix distribution.";
+  licenceOf = p:
+    let l = p.meta.license or null;
+        ls = if builtins.isList l then l else if l == null then [ ] else [ l ];
+    in lib.concatMapStringsSep " AND " (x: x.spdxId or x.shortName or "") ls;
+  # What the wrappers below put on PATH or LD_LIBRARY_PATH: name, licence, via.
+  runtimeRoots = [ mpv-unwrapped songrec ffmpeg-headless openssh essentia-extractor ];
+  # nixpkgs licence data for everything those inputs bring (nix/licence-map.nix),
+  # so the check can judge each wrapper entry: deny by default.
+  licenceMap = callPackage ./licence-map.nix { } "hypodj-runtime"
+    (runtimeRoots ++ [ stdenv.cc.libc stdenv.cc.cc.lib bash ]);
+  runtimeDeps = lib.concatMapStrings (p: "${lib.getName p}\t${licenceOf p}\twrapper PATH or LD_LIBRARY_PATH\n")
+    [ mpv-unwrapped songrec ffmpeg-headless openssh essentia-extractor ];
+in
+
 # Plain Cargo workspace with a committed Cargo.lock -> buildRustPackage is the
 # lower-footprint choice over crane. Only the `hypodj` daemon bin is installed;
 # probe/play-probe are dev-only provers.
@@ -34,7 +62,7 @@ rustPlatform.buildRustPackage {
 
   cargoLock.lockFile = ../Cargo.lock;
 
-  nativeBuildInputs = [ pkg-config makeWrapper ];
+  nativeBuildInputs = [ pkg-config makeWrapper python3 ];
   # mpv.pc (for libmpv2-sys at build) + libmpv.so (DT_NEEDED at runtime).
   buildInputs = [ mpv-unwrapped ];
 
@@ -87,7 +115,27 @@ rustPlatform.buildRustPackage {
     # The TF heads helper hypodj-mir runs under --tf-python (the module's
     # services.hypodj.features.models points --tf-script here).
     install -Dm444 tools/mir/mir_tf.py $out/share/hypodj/mir_tf.py
+
+    # The Rust crates compiled into these binaries, with their licence texts
+    # (offline, from the vendored sources), then the paid-bundle check on what
+    # this package installs and reaches: the runtime inputs its wrappers put on
+    # PATH or load, with their nixpkgs licences. This package is checked as
+    # NON-PAID (see nonPaidReason above); flake.nix checks its whole closure.
+    python3 packaging/scripts/third-party-licences.py generate \
+      --target ${stdenv.hostPlatform.rust.rustcTarget} \
+      --exceptions packaging/licence-exceptions.txt \
+      "--cargo-arg=--features=hypodj-daemon/llm-gpud" \
+      --bin hypodj --bin hypodj-mir \
+      $out/share/doc/hypodj/THIRD-PARTY-CRATES.txt
+    install -Dm444 LICENSE.md $out/share/doc/hypodj/LICENSE.md
+    printf '%s' ${lib.escapeShellArg runtimeDeps} > runtime-deps.tsv
+    python3 packaging/scripts/third-party-licences.py check \
+      --exceptions packaging/licence-exceptions.txt --deps runtime-deps.tsv \
+      --licence-map ${licenceMap} \
+      --non-paid ${lib.escapeShellArg nonPaidReason} $out
   '';
+
+  passthru = { inherit nonPaidReason runtimeRoots; };
 
   meta = {
     description = "MPD-speaking OpenSubsonic client daemon (the DJ underneath)";

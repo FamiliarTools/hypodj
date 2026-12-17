@@ -3,6 +3,11 @@
 #
 # Builds artefacts only. It never creates a tag or release, and never publishes
 # to the AUR or a tap. Every test is headless and silent (HYPODJ_AUDIO=null).
+#
+# Each artefact (both macOS tarballs, the Linux tarball, the AUR package, the
+# Homebrew keg) also runs scripts/artefact-journeys: its own daemon, djc, dj and
+# dj-gui (in tmux) against the throwaway test Navidrome of
+# scripts/test-navidrome.sh, judged on daemon state and on-screen words.
 name: package
 
 on:
@@ -13,6 +18,9 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "crates/**"
+      - "scripts/artefact-journeys"
+      - "scripts/test-navidrome.sh"
+      - "scripts/test-library/**"
   workflow_dispatch:
 
 permissions:
@@ -96,6 +104,27 @@ jobs:
             echo "RUSTFLAGS=-C link-arg=-Wl,-rpath,$root/deps/lib"
           } >> "$GITHUB_ENV"
           echo "$root/deps/bin" >> "$GITHUB_PATH"
+      - name: Start the test Navidrome (while the build-time ffmpeg still exists)
+        # It runs in the background until the journeys step stops it; the
+        # library is generated now because the dependency prefix (and with it
+        # ffmpeg on Intel) is removed before the bundle is tested.
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_UPGRADE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+        run: |
+          if [ "${{ matrix.deps }}" = homebrew ]; then
+            brew install tmux
+          else
+            # No Intel bottles: conda-forge's tmux, in its own prefix so it
+            # outlives the removal of the dependency prefix.
+            "$RUNNER_TEMP/micromamba/bin/micromamba" create --yes --root-prefix "$RUNNER_TEMP/micromamba" \
+              --prefix "$RUNNER_TEMP/tools" --channel conda-forge --override-channels tmux
+            echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+          fi
+          nd=$(packaging/scripts/fetch-navidrome.sh "$RUNNER_TEMP/navidrome")
+          envf=$(PATH="$nd:$PATH" TEST_NAVIDROME_TMPDIR="$RUNNER_TEMP" bash scripts/test-navidrome.sh start)
+          echo "TEST_NAVIDROME_ENV=$envf" >> "$GITHUB_ENV"
       - name: Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -151,8 +180,20 @@ jobs:
       - name: Tarball
         run: |
           tarball=$(packaging/scripts/make-tarball.sh "$STAGE" artefacts)
-          tar -tzf "$tarball" | grep -q '^[^/]*/THIRD-PARTY-NOTICES\.txt$' \
-            || { echo "THIRD-PARTY-NOTICES.txt missing from $tarball"; exit 1; }
+          for f in THIRD-PARTY-NOTICES.txt THIRD-PARTY-CRATES.txt; do
+            tar -tzf "$tarball" | grep -q "^[^/]*/$f\$" || { echo "$f missing from $tarball"; exit 1; }
+          done
+          echo "TARBALL=$tarball" >> "$GITHUB_ENV"
+      - name: Paid-bundle check (no models, no AGPL or non-commercial part, every crate licensed)
+        run: python3 packaging/scripts/third-party-licences.py check --exceptions packaging/licence-exceptions.txt "$TARBALL"
+      - name: User journeys on the tarball (djc, dj, dj-gui in tmux, test Navidrome, silent)
+        run: |
+          x=$(mktemp -d "$RUNNER_TEMP/journeys.XXXXXX")
+          tar -xzf "$TARBALL" -C "$x"
+          python3 -I scripts/artefact-journeys "$(echo "$x"/*/bin)" "$TEST_NAVIDROME_ENV"
+      - name: Stop the test Navidrome
+        if: always() && env.TEST_NAVIDROME_ENV != ''
+        run: bash scripts/test-navidrome.sh stop "$TEST_NAVIDROME_ENV"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: hypodj-${{ matrix.target }}
@@ -218,6 +259,18 @@ jobs:
           mkdir -p artefacts
           ln -s /Applications dist-app/Applications
           hdiutil create -volname HypoDJ -srcfolder dist-app -ov -format UDZO "artefacts/HypoDJ-$version-aarch64-apple-darwin.dmg"
+      - name: Paid-bundle check of the dmg (no models, no AGPL or non-commercial part, every crate licensed)
+        run: |
+          mnt=$(mktemp -d)
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" artefacts/*.dmg
+          for f in THIRD-PARTY-CRATES.txt QT-NOTICE.txt; do
+            test -f "$mnt/HypoDJ.app/Contents/Resources/$f" \
+              || { echo "$f missing from the app"; hdiutil detach "$mnt"; exit 1; }
+          done
+          rc=0
+          python3 packaging/scripts/third-party-licences.py check --exceptions packaging/licence-exceptions.txt "$mnt/HypoDJ.app" || rc=$?
+          hdiutil detach "$mnt"
+          exit "$rc"
       - name: Sign and notarise the dmg (manual runs of master, when the Apple secrets exist)
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
         env:
@@ -244,7 +297,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Native deps
         timeout-minutes: 20
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libmpv-dev pkg-config ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libmpv-dev pkg-config ffmpeg tmux
       - name: Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -256,8 +309,23 @@ jobs:
         run: echo "STAGE=$(packaging/stage-hypodj.sh x86_64-unknown-linux-gnu target/release dist-stage)" >> "$GITHUB_ENV"
       - name: Headless test
         run: packaging/test-hypodj-headless.sh "$STAGE/bin"
+      - name: Licence tool tests (planted examples in temp dirs)
+        run: python3 packaging/scripts/test_third_party_licences.py
       - name: Tarball
-        run: packaging/scripts/make-tarball.sh "$STAGE" artefacts
+        run: |
+          tarball=$(packaging/scripts/make-tarball.sh "$STAGE" artefacts)
+          tar -tzf "$tarball" | grep -q '^[^/]*/THIRD-PARTY-CRATES\.txt$' \
+            || { echo "THIRD-PARTY-CRATES.txt missing from $tarball"; exit 1; }
+          echo "TARBALL=$tarball" >> "$GITHUB_ENV"
+      - name: Paid-bundle check (no models, no AGPL or non-commercial part, every crate licensed)
+        run: python3 packaging/scripts/third-party-licences.py check --exceptions packaging/licence-exceptions.txt "$TARBALL"
+      - name: User journeys on the tarball (djc, dj, dj-gui in tmux, test Navidrome, silent)
+        run: |
+          x=$(mktemp -d "$RUNNER_TEMP/journeys.XXXXXX")
+          tar -xzf "$TARBALL" -C "$x"
+          nd=$(packaging/scripts/fetch-navidrome.sh "$RUNNER_TEMP/navidrome")
+          PATH="$nd:$PATH" TEST_NAVIDROME_TMPDIR="$RUNNER_TEMP" bash scripts/test-navidrome.sh run -- \
+            python3 -I scripts/artefact-journeys "$(echo "$x"/*/bin)"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: hypodj-x86_64-unknown-linux-gnu
@@ -271,7 +339,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Arch deps
-        run: pacman -Syu --noconfirm --needed git rust mpv cmake clang namcap
+        run: pacman -Syu --noconfirm --needed git rust mpv cmake clang namcap python tmux ffmpeg
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
@@ -302,11 +370,22 @@ jobs:
           # the main package by design, which namcap reports as errors.
           namcap PKGBUILD $(ls ./*.pkg.tar.zst | grep -v -- '-debug-') | tee namcap.log
           ! grep -q ' E: ' namcap.log
+      - name: Paid-bundle check of the package (no models, no AGPL or non-commercial part, every crate licensed)
+        run: |
+          pkg=$(ls /home/builder/pkg/*.pkg.tar.zst | grep -v -- '-debug-')
+          mkdir -p /tmp/pkg-check && tar -xf "$pkg" -C /tmp/pkg-check
+          test -f /tmp/pkg-check/usr/share/licenses/hypodj-git/THIRD-PARTY-CRATES.txt \
+            || { echo "THIRD-PARTY-CRATES.txt missing from $pkg"; exit 1; }
+          python3 packaging/scripts/third-party-licences.py check --exceptions packaging/licence-exceptions.txt /tmp/pkg-check
       - name: Install and headless test
         run: |
           pacman -U --noconfirm /home/builder/pkg/*.pkg.tar.zst
           su builder -c "$GITHUB_WORKSPACE/packaging/test-hypodj-headless.sh /usr/bin"
           systemd-analyze verify --man=no /usr/lib/systemd/user/hypodj.service
+      - name: User journeys on the installed package (djc, dj, dj-gui in tmux, test Navidrome, silent)
+        run: |
+          nd=$(packaging/scripts/fetch-navidrome.sh /tmp/navidrome)
+          PATH="$nd:$PATH" bash scripts/test-navidrome.sh run -- python3 -I scripts/artefact-journeys /usr/bin
 
   homebrew:
     name: Homebrew formula (build from source)
@@ -330,3 +409,15 @@ jobs:
         run: brew test familiartools/local/hypodj
       - name: Headless test of the installed formula
         run: packaging/test-hypodj-headless.sh "$(brew --prefix)/bin"
+      - name: User journeys on the installed formula (djc, dj, dj-gui in tmux, test Navidrome, silent)
+        run: |
+          brew install tmux
+          nd=$(packaging/scripts/fetch-navidrome.sh "$RUNNER_TEMP/navidrome")
+          PATH="$nd:$PATH" TEST_NAVIDROME_TMPDIR="$RUNNER_TEMP" bash scripts/test-navidrome.sh run -- \
+            python3 -I scripts/artefact-journeys "$(brew --prefix)/bin"
+      - name: Paid-bundle check of the installed keg (no models, no AGPL or non-commercial part, every crate licensed)
+        run: |
+          keg=$(cd "$(brew --prefix familiartools/local/hypodj)" && pwd -P)
+          ls "$keg"
+          test -f "$keg/THIRD-PARTY-CRATES.txt" || { echo "THIRD-PARTY-CRATES.txt missing from $keg"; exit 1; }
+          python3 packaging/scripts/third-party-licences.py check --exceptions packaging/licence-exceptions.txt "$keg"

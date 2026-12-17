@@ -758,6 +758,9 @@ impl App {
             }
             Msg::Down(why) => {
                 eprintln!("djg: down - {why}");
+                // What the daemon says when it is back is likely a resume, not rest.
+                self.asker.borrow_mut().lost();
+                self.hide_mention();
                 // The row's Cancel and Go now cannot reach a daemon that is gone:
                 // clear it (the worker refills it from `nl status` on reconnect).
                 self.strip.borrow_mut().fold(&Msg::Down(why.clone()), std::time::Instant::now());
