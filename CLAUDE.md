@@ -129,24 +129,25 @@ nix develop --command cargo test  -j4 --workspace
 
 ## Deploy (an agent CAN finish it on the dev workstation)
 
-hypodj is the `hypodj` flake input (`github:FamiliarTools/hypodj`) in the host
-configuration repo on bubble-gum, `~/os-configurations`. `sudo` is dead in an
-agent process (no-new-privileges), but the switch does not need it; see
+hypodj is the `hypodj` flake input (`github:FamiliarTools/hypodj`) in
+the host configuration repo. An agent can run all three steps. `sudo` is dead in an
+agent process (no-new-privileges), but the switch does not need it - see
 `hosts/<workstation>/agent-operations.nix`.
 
-1. Check the daemon is NOT playing (`djc status`). Never restart the daemon
-   while it is playing; deploy only when it is paused or stopped.
-2. In `~/os-configurations`: `git pull --ff-only`, then pin hypodj
-   (`nix flake update hypodj`), commit the bump scoped
-   (`git commit -m "..." -- flake.lock`, leaving unrelated lock churn unstaged),
-   and push.
-3. `systemctl start agent-nixos-switch.service` (it builds the toplevel
-   itself). Watch `ActiveState`, not `is-active`: a `Type=oneshot` reads
-   inactive while still activating. Read the run from
+1. push `master`, then in the host configuration repo: `nix flake update hypodj` and
+   commit the bump scoped (`git commit -m "..." -- flake.lock`, message BEFORE
+   the `--`), leaving unrelated lock churn unstaged.
+2. `nixos-rebuild build --flake .#<workstation> --cores 4 --max-jobs 1`
+3. `systemctl start agent-nixos-switch.service` (it builds the toplevel itself,
+   so step 2 is only a warm-up). Watch `ActiveState`, not `is-active` - a
+   `Type=oneshot` reads inactive while still activating. Read the run from
    `journalctl -u agent-nixos-switch`.
-4. Confirm the deployed build (`djc --version`) and `systemctl --user status hypodj`.
 
-Never run `sudo nixos-rebuild`.
+The switch restarts `hypodj.service`; smooth restart fades out, persists the
+resume state and picks the same track and position back up, so do not wait for
+the music to stop - deploy, then confirm it resumed (`djc status`, and
+"resume state found; restoring" in `journalctl --user -u hypodj`). A resume that
+does not come back is a bug to fix, not a reason to time deploys.
 
 The live daemon binds `127.0.0.1:6600`. NOTE: the running build can lag `master`
 by several merges (the user switches manually) - match the deployed
