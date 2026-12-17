@@ -39,7 +39,7 @@ You support HypoDJ. Thank you.
   manage your support         polar.sh customer portal";
 
     /// The single unasked line (front ends with a resting moment only, never djc).
-    pub const MENTION: &str = "Liking it?  f tell me   s support it   any key: never ask again";
+    pub const MENTION: &str = "Liking HypoDJ?  f tell me   s support it   any key: never ask again";
 
     /// `support done`.
     pub const THANKS: &str = "Thank you.";

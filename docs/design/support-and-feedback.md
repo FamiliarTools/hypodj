@@ -52,7 +52,7 @@ Three moments, in the order a person meets them.
    music has stopped, one line appears where the status line already lives:
 
    ```
-   Liking it?  f tell me   s support it   any key: never ask again
+   Liking HypoDJ?  f tell me   s support it   any key: never ask again
    ```
 
    It does not move anything else on screen, it makes no sound, it does not take
@@ -183,7 +183,7 @@ The one mention, only when stopped, in the status line slot:
 
 
 
- Liking it?  f tell me   s support it   any key: never ask again
+ Liking HypoDJ?  f tell me   s support it   any key: never ask again
  > _                       type to play, ask, or find   ? help
 ```
 

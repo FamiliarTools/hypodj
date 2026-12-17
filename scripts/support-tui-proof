@@ -97,7 +97,7 @@ start_gui() { # extra env...
 }
 say() { printf '\n== %s\n' "$*"; }
 has() { cap | grep -qF -e "$1"; }
-MENTION="Liking it?  f tell me   s support it   any key: never ask again"
+MENTION="Liking HypoDJ?  f tell me   s support it   any key: never ask again"
 
 say "dj-gui, due person, stopped empty deck: no mention before 60 s"
 start_gui EDITOR="$TMP/bin/fake-editor"
@@ -106,7 +106,7 @@ if has "$MENTION"; then echo "FAIL: mention at 45 s"; exit 1; fi
 echo "at 45 s: no mention; support.toml mention = $(grep mention "$STATE")"
 for _ in $(seq 40); do has "$MENTION" && break; sleep 1; done
 has "$MENTION" || { cap; echo "FAIL: no mention by 85 s"; exit 1; }
-echo "mention on screen:"; cap | grep -F -e "Liking it?"
+echo "mention on screen:"; cap | grep -F -e "Liking HypoDJ?"
 echo "on disk the moment it shows: $(grep mention "$STATE")"
 
 say "any key does its job and retires the line"
