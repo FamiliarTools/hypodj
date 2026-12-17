@@ -5,6 +5,8 @@ mpc) and is itself an **OpenSubsonic client + mpv audio player**. It replaced th
 mopidy + mopidy-subidy stack. This is a Cargo workspace: the daemon plus thin
 MPD/TCP client tools. See `README.md` for the full story, feature status, and Nix
 usage - this file is only what you need to work in the repo.
+Current state and next steps: [`docs/STATUS.md`](docs/STATUS.md). Task tracking
+lives in Memoria (project `hypodj`; `memo recall` before assuming what is done).
 
 ## Workspace
 
@@ -52,8 +54,9 @@ nix develop --command cargo test  -j4 --workspace
   in `crates/hypodj-core/src/player.rs`, needs a real libmpv runtime: run it
   manually with `cargo test -p hypodj-core -- --ignored`.
 - Prove feature paths against a REAL server - the `probe` / `play_probe` daemon
-  bins vs live Navidrome are the sanctioned proof, not mocks; unit tests cover
-  parsing / mapping / logic.
+  bins against the throwaway test Navidrome (`scripts/test-navidrome.sh`, D7)
+  are the sanctioned proof, not mocks; unit tests cover parsing / mapping /
+  logic. NEVER point a test or probe at Guilherme's real Navidrome.
 - **Time-based code is always fake-clocked.** Fades, timers, and the executor use
   `clock.rs` and `#[tokio::test(start_paused)]`, NEVER wall-clock (flaky). Apply
   the pattern to any new time-dependent logic before writing it.
@@ -93,31 +96,86 @@ nix develop --command cargo test  -j4 --workspace
   and fails the build while the devshell stays green). Run `nix build .#hypodj` (or
   `nixos-rebuild build`) before calling a change deploy-ready.
 
+## Testing rules (silent and headless)
+
+- Every test, probe or screenshot run is silent and headless:
+  `HYPODJ_AUDIO=null`, no `DISPLAY`, never speaker playback. Tear test daemons
+  down afterwards.
+- Any Xvfb goes through `scripts/private-x.sh` (private `/tmp`, `-displayfd`).
+  Never take `:0` and never touch the host's `/tmp/.X11-unix`.
+- Use a private `CARGO_TARGET_DIR` per worktree.
+- Never touch Guilherme's real Navidrome; use `scripts/test-navidrome.sh`.
+- A flaky test is fixed at its cause, never retried into green or ignored.
+
+## Merge rules
+
+- Full green on all six jobs of `.github/workflows/package.yml` (macOS arm64,
+  macOS x86_64, macOS app (djq) arm64, Linux x86_64 tarball, AUR, Homebrew) on
+  the exact merge head.
+- A cancelled job (no runner) or a runner failure is not green: re-dispatch it
+  on the same commit (`gh run rerun <run> --failed`). Never edit the workflow
+  or drop jobs to get green.
+- A rebased head needs its own green.
+- No tags without a decision from Guilherme or the lead. v0.4.0 is not tagged.
+
+## Licence facts
+
+- HypoDJ is FSL-1.1-MIT (`LICENSE.md`).
+- Paid artefacts never include essentia, `hypodj-mir` or anything AGPL. The
+  `mir` feature stays out of paid builds.
+- gpud (the shared local inference daemon) is never bundled (ADR 0003).
+- D5 (PR #44) adds the licence bundle and the paid-download check; its open
+  questions for Guilherme are listed in `docs/STATUS.md`.
+
 ## Deploy (an agent CAN finish it on the dev workstation)
 
-hypodj is the `hypodj` flake input (`github:FamiliarTools/hypodj`) in
-the host configuration repo. An agent can run all three steps. `sudo` is dead in an
-agent process (no-new-privileges), but the switch does not need it - see
+hypodj is the `hypodj` flake input (`github:FamiliarTools/hypodj`) in the host
+configuration repo on bubble-gum, `~/os-configurations`. `sudo` is dead in an
+agent process (no-new-privileges), but the switch does not need it; see
 `hosts/<workstation>/agent-operations.nix`.
 
-1. push `master`, then in the host configuration repo: `nix flake update hypodj` and
-   commit the bump scoped (`git commit -m "..." -- flake.lock`, message BEFORE
-   the `--`), leaving unrelated lock churn unstaged.
-2. `nixos-rebuild build --flake .#<workstation> --cores 4 --max-jobs 1`
-3. `systemctl start agent-nixos-switch.service` (it builds the toplevel itself,
-   so step 2 is only a warm-up). Watch `ActiveState`, not `is-active` - a
-   `Type=oneshot` reads inactive while still activating. Read the run from
+1. Check the daemon is NOT playing (`djc status`). Never restart the daemon
+   while it is playing; deploy only when it is paused or stopped.
+2. In `~/os-configurations`: `git pull --ff-only`, then pin hypodj
+   (`nix flake update hypodj`), commit the bump scoped
+   (`git commit -m "..." -- flake.lock`, leaving unrelated lock churn unstaged),
+   and push.
+3. `systemctl start agent-nixos-switch.service` (it builds the toplevel
+   itself). Watch `ActiveState`, not `is-active`: a `Type=oneshot` reads
+   inactive while still activating. Read the run from
    `journalctl -u agent-nixos-switch`.
+4. Confirm the deployed build (`djc --version`) and `systemctl --user status hypodj`.
 
-The switch restarts `hypodj.service`; smooth restart fades out, persists the
-resume state and picks the same track and position back up, so do not wait for
-the music to stop - deploy, then confirm it resumed (`djc status`, and
-"resume state found; restoring" in `journalctl --user -u hypodj`). A resume that
-does not come back is a bug to fix, not a reason to time deploys.
+Never run `sudo nixos-rebuild`.
 
 The live daemon binds `127.0.0.1:6600`. NOTE: the running build can lag `master`
 by several merges (the user switches manually) - match the deployed
 `crates/.../handler.rs` to a commit before diagnosing a "regression".
+
+## Surfaces and listening parity
+
+One daemon, several fronts for the SAME design. The shared core is the daemon's
+behaviour plus the client libraries (`hypodj-client`, `hypodj-app`,
+`hypodj-setup`, `hypodj-style`): a ports-and-adapters shape where each surface
+is a presentation adapter and product meaning is never forked per surface.
+
+- `djc`: the CLI. Its main audience is AI agents, especially language models:
+  agent-legible verbs, stable contracts (versioned JSON, the exit-code table
+  below), no guesswork, nothing read from stdin.
+- `dj`: the listening shell. On an interactive TTY with no args it opens
+  `dj-gui`; otherwise it is exactly `djc`.
+- `dj-gui`: the ratatui TUI (product name HypoDJ).
+- `djg` (GTK4 + libadwaita) and `djq` (Qt 6 / QML): the desktop apps, over
+  `hypodj-app`.
+- egui GUI port: in flight. Only the egui token adapter exists on master
+  (`crates/hypodj-style/src/egui_adapter.rs`).
+- `dj-mcp`: the stdio MCP server for agents, 19 tools, and deliberately no
+  `go` tool (an agent cannot skip an announcement's wait).
+- `dj-search-provider`: the GNOME Shell search provider.
+
+Listening parity: any user, human or agent, must be able to reach the same
+musical and control outcomes through CLI, TUI or GUI. The chrome differs; the
+outcomes must not. A behaviour change lands on every surface, or says why not.
 
 ## Architecture
 
@@ -137,6 +195,28 @@ from the owner or a declared listening surface (`hypodj_client dj-gui|djg|djq`).
 Every surface renders through `hypodj_client::announce` and formats nothing
 itself. There is no y/N confirm anywhere; egress consent and `djc service` keep
 their echo and `--yes`.
+
+The CLI contract (`docs/design/announce-then-act.md`, section 7): `djc`
+announces and exits 0; `--wait`, `go`, `cancel`, `status <id>` and `pending`
+use the versioned JSON schema `hypodj.announce.v1`. Exit codes are stable:
+
+| code | meaning |
+| --- | --- |
+| 0 | ok |
+| 1 | io: the daemon could not be reached |
+| 2 | usage |
+| 3 | not announced: the daemon refused the request, nothing changed |
+| 10 | cancelled |
+| 11 | too late: the act had already started or ran |
+| 12 | unknown id |
+| 13 | stale: nothing ran |
+| 14 | refused at act time: nothing ran |
+| 15 | lost: the daemon went away before a terminal state |
+| 16 | go refused: not an announcement of this invocation |
+| 17 | partial: some steps acted and some did not |
+
+Default waits: playback, queue and timer 5 s; station 10 s; library 15 s.
+Hard minimum 3 s, maximum 300 s. Announcements are text only, no voice.
 
 ## Invariants (foundational - do not violate)
 
@@ -240,3 +320,4 @@ Hard-won from the player/fade work; they apply to all player/state code:
   use a single hyphen with spaces for a parenthetical break.
 - Roadmap/task state and non-obvious project context live in Memoria (`memo
   recall` before assuming what is done); this file holds only stable facts.
+  The current work list is in `docs/STATUS.md`.
