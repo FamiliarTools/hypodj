@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# AGPL because it imports the AGPL-3.0 essentia module in-process.
 """hypodj-mir TensorFlow heads helper.
 
 usage: python3 -I mir_tf.py <models-dir> <audio-file>

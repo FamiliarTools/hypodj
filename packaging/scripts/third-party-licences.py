@@ -116,6 +116,12 @@ The exceptions file is reviewed like code. Tab-separated, # comments:
       an open decision about a program the user installs whose licence the
       rule cannot pass; printed as OPEN DECISION on every run, never-shipped,
       never an approval.
+  accepted-runtime<TAB>id<TAB>globs<TAB>text
+      a reviewed acceptance of a program the user installs and runs under its
+      own vendor's terms, whose licence the rule cannot pass (proprietary).
+      Only the ids and names in KNOWN_ACCEPTED_RUNTIME, a reviewed code
+      change. Printed on every run, never-shipped: a paid artefact that
+      ships a file of that name fails.
   dep<TAB>name<TAB>recorded SPDX licence<TAB>reason
       a REQUIRED runtime dependency whose licence this tool cannot read (not
       in the distribution's repositories) was reviewed by a person, who
@@ -177,7 +183,7 @@ LICENCE_PLACEHOLDERS = {"unknown", "custom", "free", "other", "none", "noasserti
 # Names an allow glob must not be able to match: a glob that covers any of
 # these is rejected when the exceptions file is read.
 FORBIDDEN_SAMPLES = ("essentia", "essentia-extractor-2.1", "essentia_streaming_extractor_music",
-                     "streaming_extractor", "hypodj-mir", "gpud", "gpud-1.0", "spirivia-gpud",
+                     "streaming_extractor", "hypodj-mir", "mir_tf", "mir_tf.py", "gpud", "gpud-1.0", "spirivia-gpud",
                      "spirivia-gpud-1.0")
 DYLIB_FORBIDDEN = re.compile(LICENCE_FORBIDDEN.pattern + r"|\bunknown\b", re.I)
 
@@ -225,9 +231,11 @@ MODEL_EXTENSIONS = {
 FORBIDDEN_NAMES = ("discogs-effnet", "msd-musicnn", "musicnn", "mir-models")
 # Lower-case substrings naming what a paid artefact must not ship, exec or
 # depend on: Essentia and its extractor (AGPL-3.0), the local GPU inference
-# daemon (AGPL-3.0, ADR 0003), and hypodj-mir, which runs the extractor.
+# daemon (AGPL-3.0, ADR 0003), hypodj-mir, which runs the extractor, and
+# mir_tf (tools/mir/mir_tf.py, AGPL-3.0-or-later: it imports the essentia
+# module in-process).
 # "essentia" only as a whole word, never inside "essential".
-RUNTIME_RE = re.compile(r"essentia(?![a-z])|streaming_extractor|spirivia-gpud|hypodj-mir|"
+RUNTIME_RE = re.compile(r"essentia(?![a-z])|streaming_extractor|spirivia-gpud|hypodj-mir|mir_tf|"
                         r"(?:^|[-_/])gpud(?:$|[-_.0-9])", re.I)
 RUNTIME_EXACT = {"gpud"}
 # Executable names searched for inside binaries, stricter still: binaries are
@@ -273,9 +281,29 @@ def name_glob_refusal(g):
 # for. Adding an id or a name is a reviewed code change, never a line in the
 # exceptions file: a pending-runtime entry is not an approval, and must not
 # become a way to let any unlicensed name through.
-KNOWN_PENDING_RUNTIME = {
-    "claude-proprietary-backend": {"claude", "claude-code"},
-    "fdk-aac-in-nix-closure": {"fdk-aac-*"},
+KNOWN_PENDING_RUNTIME = {}
+# The only accepted-runtime decisions: a proprietary program the user installs
+# and runs under its vendor's terms, never shipped, never downloaded by an
+# artefact. Same rule as KNOWN_PENDING_RUNTIME: adding an id or a name is a
+# reviewed code change. claude-code-user-installed: Claude Code, the optional
+# client-side planning backend; the user's own unmodified install and account
+# (https://code.claude.com/docs/en/legal-and-compliance), decided 17 Dec 2026.
+KNOWN_ACCEPTED_RUNTIME = {
+    "claude-code-user-installed": {"claude", "claude-code"},
+}
+# Shipped libraries whose package declares GPL in an AND only for the
+# package's programs, while the library file itself is under the second
+# licence: (file, the package licence as the notice row states it) -> the
+# library's own licence, which a may-ship entry for that exact file must
+# record. Homebrew's formula metadata (formulae.brew.sh, 17 Dec 2026): fribidi
+# 1.0.18 and gettext 1.0 ship their command-line tools under GPL and the
+# library under LGPL-2.1-or-later; xz 5.8.5 ships its tools under GPL and
+# liblzma under 0BSD. Adding a row is a reviewed code change, never a line in
+# the exceptions file, and a changed package licence fails again.
+KNOWN_LIBRARY_LICENCE = {
+    ("libfribidi.0.dylib", "GPL-2.0-or-later AND LGPL-2.1-or-later"): "LGPL-2.1-or-later",
+    ("libintl.8.dylib", "GPL-3.0-or-later AND LGPL-2.1-or-later"): "LGPL-2.1-or-later",
+    ("liblzma.5.dylib", "0BSD AND GPL-2.0-or-later"): "0BSD",
 }
 # The recorded-licence marker an os-provided entry may use for a program that
 # is part of the operating system and never redistributed (plutil, launchctl).
@@ -515,11 +543,17 @@ class Exceptions:
     def __init__(self):
         self.crates, self.pending, self.deps, self.allow = {}, [], {}, []
         self.pending_runtime_entries = []
+        self.accepted_runtime_entries = []
 
 
     def pending_runtime(self, name):
         """An open decision covering a reached program the user installs."""
         return next(((pid, text) for pid, globs, text in self.pending_runtime_entries
+                     if any(fnmatch.fnmatchcase(name, g) for g in globs)), None)
+
+    def accepted_runtime(self, name):
+        """A reviewed never-shipped acceptance covering a reached program."""
+        return next(((aid, text) for aid, globs, text in self.accepted_runtime_entries
                      if any(fnmatch.fnmatchcase(name, g) for g in globs)), None)
 
     def allowed_runtime(self, name, shipped=False):
@@ -547,8 +581,10 @@ class Exceptions:
                     if scope in NEVER_SHIPPED_SCOPES and fnmatch.fnmatchcase(name, g)), None)
         if hit:
             return hit
-        # A pending-runtime entry is a program the user installs: never shipped.
-        return next(((g, "", text) for pid, globs, text in self.pending_runtime_entries
+        # A pending-runtime or accepted-runtime entry is a program the user
+        # installs: never shipped.
+        return next(((g, "", text) for pid, globs, text in
+                     self.pending_runtime_entries + self.accepted_runtime_entries
                      for g in globs if fnmatch.fnmatchcase(name, g)), None)
 
 
@@ -578,26 +614,30 @@ def read_exceptions(path):
                     sys.exit(f"{path}:{n}: pending entry rejected: {forbidden[0]} would cover a "
                              "forbidden component")
                 exc.pending.append((parts[1], parts[2].split(), parts[3]))
-            elif kind == "pending-runtime" and len(parts) == 4 and all(parts):
+            elif kind in ("pending-runtime", "accepted-runtime") and len(parts) == 4 and all(parts):
+                table, what = (KNOWN_PENDING_RUNTIME, "open decision") \
+                    if kind == "pending-runtime" else (KNOWN_ACCEPTED_RUNTIME, "reviewed acceptance")
+                tname = "KNOWN_PENDING_RUNTIME" if kind == "pending-runtime" else "KNOWN_ACCEPTED_RUNTIME"
                 globs = parts[2].split()
-                known = KNOWN_PENDING_RUNTIME.get(parts[1])
+                known = table.get(parts[1])
                 if known is None:
-                    sys.exit(f"{path}:{n}: pending-runtime entry rejected: {parts[1]!r} is not a "
-                             f"known open decision ({', '.join(sorted(KNOWN_PENDING_RUNTIME))}); a new "
-                             "one is a reviewed change to KNOWN_PENDING_RUNTIME in the check")
+                    sys.exit(f"{path}:{n}: {kind} entry rejected: {parts[1]!r} is not a "
+                             f"known {what} ({', '.join(sorted(table)) or 'none'}); a new "
+                             f"one is a reviewed change to {tname} in the check")
                 extra = [g for g in globs if g not in known]
                 if extra:
-                    sys.exit(f"{path}:{n}: pending-runtime entry rejected: {parts[1]} covers only "
+                    sys.exit(f"{path}:{n}: {kind} entry rejected: {parts[1]} covers only "
                              f"{', '.join(sorted(known))}, not {', '.join(extra)}")
                 broad = [g for g in globs if name_glob_refusal(g)]
                 if broad:
-                    sys.exit(f"{path}:{n}: pending-runtime entry rejected: {name_glob_refusal(broad[0])}")
+                    sys.exit(f"{path}:{n}: {kind} entry rejected: {name_glob_refusal(broad[0])}")
                 bad = [g for g in globs if runtime_hit(g)
                        or any(fnmatch.fnmatchcase(x, g) for x in FORBIDDEN_SAMPLES)]
                 if bad:
-                    sys.exit(f"{path}:{n}: pending-runtime entry rejected: {', '.join(bad)} "
+                    sys.exit(f"{path}:{n}: {kind} entry rejected: {', '.join(bad)} "
                              "would cover a forbidden component")
-                exc.pending_runtime_entries.append((parts[1], globs, parts[3]))
+                (exc.pending_runtime_entries if kind == "pending-runtime"
+                 else exc.accepted_runtime_entries).append((parts[1], globs, parts[3]))
             elif kind == "allow" and len(parts) == 5 and all(parts) and parts[2] == OS_PROVIDED_MARKER:
                 # Part of the operating system, never redistributed: only for
                 # scope os-provided, and only ever counts for a program the
@@ -1202,7 +1242,11 @@ def scan_dylib_notice(path, rel, exceptions, rep):
                 continue
             if not unaccepted:
                 continue
-            named = None if gpl_forced(licence) else exceptions.shipped_allow(lib, licence)
+            own = KNOWN_LIBRARY_LICENCE.get((lib, " ".join(licence.split())))
+            if own:
+                named = exceptions.shipped_allow(lib, own)
+            else:
+                named = None if gpl_forced(licence) else exceptions.shipped_allow(lib, licence)
             if named:
                 rep.notes.append(f"{rel}: {lib} ({licence}): named exception, may-ship entry "
                                  f"{named[0]} ({named[2]})")
@@ -1353,10 +1397,16 @@ def judge_reached(exceptions, rep):
             shipped = how.startswith("shipped")
             hit = exceptions.allowed_runtime(name, shipped=shipped)
             pend = exceptions.pending_runtime(name)
+            acc = exceptions.accepted_runtime(name)
             if pend and not shipped:
                 # An open decision takes precedence: no allow entry may answer it.
                 rep.pending_runtime_ids.add(pend[0])
                 rep.pending.append((pend[0], pend[1], f"{name} ({how}; {problem[1]})"))
+            elif acc and not shipped and how.startswith(("helper named by", "run by script")):
+                # A reviewed acceptance covers a program the artefact RUNS from
+                # the user's PATH, never a closure member or a shipped file.
+                rep.allowed_seen.append(f"{name} ({how}): {problem[1]}; reviewed never-shipped "
+                                        f"acceptance [{acc[0]}] ({acc[1]})")
             elif problem[0] != "unjudgeable":
                 # Readable, judgeable and not accepted: no entry overrides it.
                 rep.runtime.append(f"reaches {name} ({how}): {problem[1]}; an allow entry "
@@ -1389,10 +1439,15 @@ def judge_deps(exceptions, rep):
             else:
                 hit = exceptions.allowed_runtime(name)
                 pend = exceptions.pending_runtime(name)
+                acc = exceptions.accepted_runtime(name)
                 if pend:
                     rep.pending_runtime_ids.add(pend[0])
                     rep.pending.append((pend[0], pend[1], f"{name} (optional dependency, {via}; "
                                                           f"{problem[1]})"))
+                elif acc:
+                    rep.optional.append(f"{name}: optional, installed by the user, not shipped "
+                                        f"({via}); {problem[1]}; reviewed never-shipped "
+                                        f"acceptance [{acc[0]}] ({acc[1]})")
                 elif problem[0] != "unjudgeable":
                     rep.runtime.append(f"optional dependency {name} via {via}: {problem[1]}; an "
                                        "allow entry excuses only missing or unreadable licence data")

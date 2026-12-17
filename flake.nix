@@ -51,12 +51,59 @@
             );
         # The Qt prefix djq builds against (one qmake that sees qtdeclarative).
         qtEnv = pkgs.qt6.env "hypodj-qt" [ pkgs.qt6.qtdeclarative ];
+        # The mpv the Nix packages link, built against a pipewire without
+        # Bluetooth, so the Fraunhofer FDK AAC library (FDK-AAC licence, no patent
+        # grant; non-free for the FSF and Debian) is in no closure. nixpkgs'
+        # pipewire has no AAC codec option: fdk_aac comes only with bluezSupport,
+        # the narrowest switch it exposes. Bluetooth codecs live in the user's
+        # pipewire server, not in the client library mpv's ao=pipewire loads, so
+        # Bluetooth output is unaffected (licence decision, 17 Dec 2026;
+        # packaging/README.md).
+        # openal-soft (an mpv dependency) links pipewire too, so it takes the
+        # same pipewire.
+        pipewireNoFdk = pkgs.pipewire.override { bluezSupport = false; };
+        mpvNoFdk = pkgs.mpv-unwrapped.override {
+          pipewire = pipewireNoFdk;
+          openal-soft = pkgs.openal-soft.override { pipewire = pipewireNoFdk; };
+        };
       in
       {
-        packages.hypodj = pkgs.callPackage ./nix/package.nix { inherit buildInfo cargoVersion; };
+        packages.hypodj = pkgs.callPackage ./nix/package.nix {
+          inherit buildInfo cargoVersion;
+          mpv-unwrapped = mpvNoFdk;
+          # songrec (on the daemon's wrapper PATH) reached fdk-aac through its
+          # GTK interface (gtk4 -> gst-plugins-bad, which links fdk_aac with no
+          # switch) and its full ffmpeg (SDL -> pipewire). The daemon runs only
+          # `songrec recognize`, so build its command line alone: no gui
+          # feature, ffmpeg-headless, the same pipewire as mpv.
+          songrec = (pkgs.songrec.override {
+            pipewire = pipewireNoFdk;
+            ffmpeg = pkgs.ffmpeg-headless;
+          }).overrideAttrs (old: {
+            # The cargo* names: buildRustPackage maps buildFeatures to them at
+            # call time, which overrideAttrs is too late for.
+            cargoBuildNoDefaultFeatures = true;
+            cargoBuildFeatures = [ "ffmpeg" "pulse" "pipewire" ];
+            cargoCheckNoDefaultFeatures = true;
+            cargoCheckFeatures = [ "ffmpeg" "pulse" "pipewire" ];
+            nativeBuildInputs = builtins.filter (d: d != pkgs.wrapGAppsHook4) old.nativeBuildInputs
+              # glib-compile-resources, which wrapGAppsHook4 used to bring.
+              ++ [ pkgs.makeWrapper pkgs.glib.dev ];
+            # gtk4 and libadwaita stay build inputs: the build script compiles
+            # the GUI resources whatever the features. Without the gui feature
+            # the binary does not link them, so they are not in the closure.
+            preFixup = "";
+            postFixup = (old.postFixup or "") + ''
+              wrapProgram $out/bin/songrec --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.ffmpeg-headless ]}
+            '';
+          });
+        };
         # The client bins (djc + dj + dj-gui) - libmpv-free, so a separate, lighter
         # derivation that a workstation can install without pulling mpv.
-        packages.hypodj-clients = pkgs.callPackage ./nix/clients.nix { inherit buildInfo cargoVersion; };
+        packages.hypodj-clients = pkgs.callPackage ./nix/clients.nix {
+          inherit buildInfo cargoVersion;
+          mpv-unwrapped = mpvNoFdk;
+        };
         # djg, the GNOME app: GTK4 + libadwaita over hypodj-client, no libmpv.
         packages.hypodj-gtk = pkgs.callPackage ./nix/gtk.nix { inherit buildInfo cargoVersion; };
         # djq, the Qt app: Qt 6 / QML (cxx-qt) over hypodj-client, no libmpv.

@@ -126,6 +126,13 @@ nix develop --command cargo test  -j4 --workspace
 - gpud (the shared local inference daemon) is never bundled (ADR 0003).
 - D5 (PR #44) adds the licence bundle and the paid-download check; its open
   questions for Guilherme are listed in `docs/STATUS.md`.
+- libmpv: HypoDJ uses only libmpv's LGPL client API and no GPL-only mpv or
+  FFmpeg feature. A user's system GPL libmpv is the user's own combination;
+  we carry GPL obligations only where we ship a GPL build ourselves (the macOS
+  tarballs until their LGPL build lands, or a binary cache). No PAID Nix
+  closure is ever published to a binary cache. Details and the other
+  17 Dec 2026 decisions (mir_tf AGPL, Claude Code, fdk-aac):
+  `packaging/README.md`, "Licence decisions".
 
 ## Deploy (an agent CAN finish it on the dev workstation)
 

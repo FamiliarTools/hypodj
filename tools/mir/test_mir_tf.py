@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# AGPL because it imports mir_tf, which imports the AGPL-3.0 essentia module in-process.
 """Tests for the pure parts of mir_tf.py (no TensorFlow, no audio):
 python3 -m unittest tools/mir/test_mir_tf.py"""
 import os
