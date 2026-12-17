@@ -997,9 +997,18 @@ impl Status {
         })
     }
 
-    /// The status as words: a headline, one line per path, and the hint. Every
-    /// surface shows exactly these lines.
+    /// The status as words: the head, each path's lines ([`row_lines`]), and the
+    /// hint. Every surface shows exactly these lines.
     pub fn lines(&self) -> Vec<String> {
+        let mut out = self.head_lines();
+        out.extend(self.rows.iter().flat_map(row_lines));
+        out.push(HINT.to_string());
+        out
+    }
+
+    /// The lines above the rows: the headline and, when the consent file is
+    /// unreadable, the line that says so.
+    pub fn head_lines(&self) -> Vec<String> {
         let mut out = Vec::new();
         let on: Vec<&Row> = self.rows.iter().filter(|r| r.gated && r.on).collect();
         out.push(if on.is_empty() {
@@ -1014,12 +1023,23 @@ impl Status {
         if let Some(e) = &self.error {
             out.push(format!("The consent file is unreadable, so every third-party path is off: {e}"));
         }
-        for r in &self.rows {
-            out.push(row_line(r));
-        }
-        out.push("Turn one on: djc egress enable <id> (it shows what leaves first).".to_string());
         out
     }
+}
+
+/// The line under every status listing.
+pub const HINT: &str = "Turn one on: djc egress enable <id> (it shows what leaves first).";
+
+/// One path as words in a listing: its row line, then its terms line when the
+/// catalogue gives it terms. A path already on (migrated, or switched long ago)
+/// still shows whose terms it runs under, not only the enable echo.
+pub fn row_lines(r: &Row) -> Vec<String> {
+    std::iter::once(row_line(r)).chain(terms_line(r)).collect()
+}
+
+/// The line under a row that carries terms, indented to the class column.
+pub fn terms_line(r: &Row) -> Option<String> {
+    r.terms.as_ref().map(|t| format!("{:<17} {t}", ""))
 }
 
 /// One status row as words.
@@ -1245,10 +1265,42 @@ mod tests {
         assert!(doc.contains(CLAUDE_TERMS), "egress.md lacks the claude disclosure");
         let row = doc.lines().find(|l| l.starts_with("| `claude` |")).unwrap();
         assert!(row.contains(CLAUDE_TERMS), "the claude inventory row lacks the disclosure");
+        let readme = include_str!("../../../README.md");
+        let row = readme.lines().find(|l| l.starts_with("| `claude` |")).expect("README claude row");
+        assert!(row.contains(CLAUDE_TERMS), "the README claude row lacks the disclosure");
         // Only claude carries terms today; the others echo as before.
         for q in CATALOGUE.iter().filter(|q| q.id != CLAUDE) {
             assert_eq!(q.terms, None, "{}", q.id);
         }
+    }
+
+    #[test]
+    fn every_listing_shows_the_terms_under_their_row_on_or_off() {
+        // Someone migrated with claude already on never sees the enable echo, so
+        // the plain listing carries the terms under the row whatever its state.
+        let f = tmp("terms-listing");
+        for on in [false, true] {
+            let mut legacy = Legacy::default();
+            if on {
+                legacy.on.insert(CLAUDE, Source::Config);
+            }
+            let st = status_at(Some(&f), &legacy, "file");
+            let lines = st.lines();
+            let row = st.rows.iter().find(|r| r.id == CLAUDE).unwrap();
+            assert_eq!(row.on, on);
+            let at = lines.iter().position(|l| *l == row_line(row)).unwrap();
+            assert_eq!(lines[at + 1].trim_start(), CLAUDE_TERMS, "on={on}");
+            assert_eq!(lines.iter().filter(|l| l.contains(CLAUDE_TERMS)).count(), 1);
+            // Rebuilt from the daemon's pairs, the row still carries them.
+            let back = Status::from_pairs(&st.to_pairs()).unwrap();
+            assert_eq!(back.lines().iter().filter(|l| l.trim_start() == CLAUDE_TERMS).count(), 1);
+        }
+        // The flattening is exactly head, each row's lines, hint.
+        let st = status_at(Some(&f), &Legacy::default(), "file");
+        let mut want = st.head_lines();
+        want.extend(st.rows.iter().flat_map(row_lines));
+        want.push(HINT.to_string());
+        assert_eq!(st.lines(), want);
     }
 
     #[test]

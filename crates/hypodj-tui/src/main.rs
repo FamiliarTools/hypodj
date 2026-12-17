@@ -1724,6 +1724,24 @@ mod tests {
     }
 
     #[test]
+    fn egress_page_shows_claudes_terms_under_its_numbered_row() {
+        let file = egress_tmp("terms");
+        let mut st = gui_state(&file);
+        let status = st.egress_gk.status("file");
+        st.open_egress(&status, Vec::new());
+        let n = st.egress_targets.iter().position(|(id, _)| id == hypodj_setup::egress::CLAUDE).unwrap() + 1;
+        let at = st.heard_lines.iter().position(|l| l.starts_with(&format!("{n}  claude "))).unwrap();
+        assert_eq!(st.heard_lines[at + 1].trim(), hypodj_setup::egress::CLAUDE_TERMS);
+        // The page carries every core listing line, terms included, in order.
+        let core = st.egress_gk.status("file").lines();
+        let page: Vec<&str> = st.heard_lines.iter().map(|l| l.as_str()).collect();
+        let mut i = 0;
+        for l in &core {
+            i += page[i..].iter().position(|x| x.ends_with(l.as_str())).unwrap_or_else(|| panic!("missing {l:?}")) + 1;
+        }
+    }
+
+    #[test]
     fn a_dj_ask_that_needs_claude_asks_once_then_only_refuses() {
         let file = egress_tmp("ask");
         let (tx, _rx) = mpsc::channel::<Req>();

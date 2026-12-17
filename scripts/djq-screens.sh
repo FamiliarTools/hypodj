@@ -145,6 +145,7 @@ KEYS="key Tab;key Tab;key Tab;key Tab;key Tab;key Tab;key Tab;key Tab;key Tab;ke
   shot queue-keys playing DJQ_SETTLE=12 DJQ_FOCUS_LOG=1
 KEYS="type lov;key Escape" shot type-to-search-escape playing DJQ_SETTLE=7
 shot ask-question playing "DJQ_ASK=what is downloaded" DJQ_SETTLE=8
+shot egress playing DJQ_OPEN=egress DJQ_SETTLE=6
 shot ask-action playing "DJQ_ASK=play something calmer" DJQ_SETTLE=15
 # The chrome is whatever style the host sets: the same window under a dark host
 # style, where the instrument follows the room to its dark ground.

@@ -26,6 +26,9 @@ pub struct RowView {
     pub name: String,
     /// The core's one line for this row ([`egress::row_line`]).
     pub line: String,
+    /// The core's terms for this row, when the catalogue gives it terms
+    /// ([`egress::terms_line`]); a listing shows it under the row.
+    pub terms: Option<String>,
     pub on: bool,
     /// Only a gated (third-party) row has a switch.
     pub switchable: bool,
@@ -72,6 +75,11 @@ impl Page {
         self.status.lines()
     }
 
+    /// The core's lines above the rows (headline, unreadable-file line).
+    pub fn head_lines(&self) -> Vec<String> {
+        self.status.head_lines()
+    }
+
     pub fn rows(&self) -> Vec<RowView> {
         self.status
             .rows
@@ -80,6 +88,7 @@ impl Page {
                 id: r.id.clone(),
                 name: r.name.clone(),
                 line: egress::row_line(r),
+                terms: egress::terms_line(r).map(|t| t.trim_start().to_string()),
                 on: r.on,
                 switchable: r.gated,
             })
@@ -146,8 +155,9 @@ impl Page {
         serde_json::json!({
             "title": self.title(),
             "lines": self.lines(),
+            "head": self.head_lines(),
             "rows": self.rows().iter().map(|r| serde_json::json!({
-                "id": r.id, "name": r.name, "line": r.line, "on": r.on, "switchable": r.switchable,
+                "id": r.id, "name": r.name, "line": r.line, "terms": r.terms, "on": r.on, "switchable": r.switchable,
             })).collect::<Vec<_>>(),
             "pending": self.pending.as_ref().map(|p| serde_json::json!({"id": p.id, "lines": p.lines})),
             "said": self.said,
@@ -184,6 +194,20 @@ mod tests {
         let door = p.rows().into_iter().find(|r| r.id == egress::TRASH_DOOR).unwrap();
         assert!(!door.on && !door.switchable && door.line.contains("unknown without the daemon"), "{}", door.line);
         assert_eq!(p.title(), egress::TITLE);
+    }
+
+    #[test]
+    fn a_row_with_terms_carries_them_for_the_list() {
+        let f = tmp("terms");
+        let p = page(&f, egress::BY_DJQ);
+        for r in p.rows() {
+            let want = (r.id == egress::CLAUDE).then(|| egress::CLAUDE_TERMS.to_string());
+            assert_eq!(r.terms, want, "{}", r.id);
+        }
+        let j = p.to_json();
+        let claude = j["rows"].as_array().unwrap().iter().find(|r| r["id"] == egress::CLAUDE).unwrap();
+        assert_eq!(claude["terms"], egress::CLAUDE_TERMS);
+        assert_eq!(j["head"].as_array().unwrap().len(), p.head_lines().len());
     }
 
     #[test]
