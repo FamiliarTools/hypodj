@@ -108,7 +108,7 @@ build_ffmpeg() {
   fi
 }
 # Build tools only: unpacked, then used by libplacebo's build.
-BUILD_TOOLS=" vulkan-headers jinja2 markupsafe "
+BUILD_TOOLS=" vulkan-headers jinja2 markupsafe fast_float "
 build_libplacebo() {
   # Its git submodules, which the release archive does not carry: Vulkan's
   # headers (for its API stubs) and jinja2 with markupsafe (for its shader
@@ -116,6 +116,9 @@ build_libplacebo() {
   mkdir -p "$1/3rdparty/jinja" "$1/3rdparty/markupsafe"
   rmdir "$1/3rdparty/Vulkan-Headers" 2>/dev/null || true
   cp -R "$(find "$work/src-vulkan-headers" -mindepth 1 -maxdepth 1 -type d)" "$1/3rdparty/Vulkan-Headers"
+  # fast_float: header-only number parsing, required with libc++ (macOS).
+  rmdir "$1/3rdparty/fast_float" 2>/dev/null || true
+  cp -R "$(find "$work/src-fast_float" -mindepth 1 -maxdepth 1 -type d)" "$1/3rdparty/fast_float"
   cp -R "$(find "$work/src-jinja2" -mindepth 1 -maxdepth 1 -type d)/src" "$1/3rdparty/jinja/"
   cp -R "$(find "$work/src-markupsafe" -mindepth 1 -maxdepth 1 -type d)/src" "$1/3rdparty/markupsafe/"
   meson_build "$1" -Dvulkan=disabled -Dopengl=disabled -Dd3d11=disabled -Ddemos=false \

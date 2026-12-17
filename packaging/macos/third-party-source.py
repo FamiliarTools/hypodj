@@ -46,7 +46,8 @@ BUILD_FILES = (
     PINS,
     os.path.join(ROOT, "packaging", "scripts", "macos-bundle-dylibs.sh"),
 )
-# Build inputs only (libplacebo's git submodules): nothing of them ships.
+# Build inputs only (libplacebo's git submodules): nothing of them ships
+# (fast_float, header-only, is compiled into libplacebo).
 BUILD_INPUTS = ("vulkan-headers", "jinja2", "markupsafe")
 RAW = "https://raw.githubusercontent.com/Homebrew/homebrew-core/{rev}/{path}"
 
