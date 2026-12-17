@@ -60,7 +60,7 @@ const QUIET: Duration = Duration::from_millis(600);
 /// never settles is itself evidence (a hang with no sign of life).
 const SETTLE_CAP: Duration = Duration::from_secs(12);
 
-enum Step {
+pub(crate) enum Step {
     Keys(String, Vec<KeyEvent>),
     Wait(f64),
     Exec(String),
@@ -115,7 +115,7 @@ fn parse_key(name: &str) -> Result<KeyEvent, String> {
     Ok(plain(code))
 }
 
-fn parse_script(text: &str) -> Result<Vec<Step>, String> {
+pub(crate) fn parse_script(text: &str) -> Result<Vec<Step>, String> {
     let mut steps = Vec::new();
     for (n, raw) in text.lines().enumerate() {
         let line = raw.trim();
@@ -418,7 +418,7 @@ pub fn run(args: &[String]) -> Result<(), MpdError> {
 /// reaches `Connected`), the script quits it, or the steps run out. Frames are
 /// dumped exactly like the jukebox's, numbered from 000; `truth.json` records that
 /// no daemon was there to read. Returns (steps used, quit).
-fn pump_setup(
+pub(crate) fn pump_setup(
     pane: &mut super::setup_pane::SetupPane,
     steps: &[Step],
     outdir: &Path,

@@ -62,6 +62,12 @@ pub struct SetupRequest {
     /// `None` = [`DEFAULT_MPD_BIND`].
     pub mpd_bind: Option<String>,
     pub replace: bool,
+    /// Write the config even when the server does not answer (`djc setup
+    /// --offline`). Only "unreachable" is waived: a server that answers and
+    /// refuses (wrong password, not Subsonic, too old) still blocks. The daemon
+    /// itself starts without its server (it warns and serves), so a config written
+    /// while the server is down is a working one once the server is back.
+    pub offline: bool,
 }
 
 /// The secret store the plan settled on.
@@ -93,10 +99,43 @@ pub struct Plan {
     /// The replaced config's password file, when the new config no longer uses it.
     pub stale_secret: Option<StaleSecret>,
     pub connection: Option<ConnectionReport>,
+    /// The server did not answer and the request said `offline`: the plan is
+    /// armable, the password untested, and every surface says so.
+    pub unreachable: Option<SetupError>,
+    /// The keyring entry the replaced config used, when the new config no longer
+    /// reads it (another server address or username, or the file store).
+    pub stale_keyring: Option<StaleKeyring>,
     /// The first reason this plan cannot be applied. `None` = armable.
     pub blocker: Option<SetupError>,
     /// The exact config.toml that apply writes.
     pub config_text: String,
+    /// The password the connection test used. Apply stores exactly this one, so
+    /// no front can store a password the echo did not test. Never serialised
+    /// (and `Password`'s Debug is redacted).
+    #[serde(skip)]
+    pub password: Password,
+}
+
+/// A keyring entry the replaced config named and the new one does not. Setup
+/// never deletes it: an entry is keyed by login (`user@url`), not by config, so
+/// another config (a second `--config`) may still read it. The plan and the
+/// result name it, with how to remove it if nothing uses it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StaleKeyring {
+    pub label: String,
+    pub service: String,
+    pub account: String,
+}
+
+impl StaleKeyring {
+    /// The command that removes the entry by hand (names the account, never the secret).
+    pub fn remove_hint(&self) -> String {
+        if cfg!(target_os = "macos") {
+            format!("security delete-generic-password -s {} -a '{}'", self.service, self.account)
+        } else {
+            format!("secret-tool clear service {} username '{}'", self.service, self.account)
+        }
+    }
 }
 
 /// A password file the replaced config named and the new one does not.
@@ -114,6 +153,8 @@ pub struct Applied {
     pub plan: Plan,
     /// What became of the stale password file, as a sentence (None when none).
     pub stale_note: Option<String>,
+    /// What became of the stale keyring entry, as a sentence (None when none).
+    pub stale_keyring_note: Option<String>,
 }
 
 /// The first line of every config setup writes: the proof it wrote one.
@@ -204,6 +245,18 @@ fn describe_existing(path: &Path) -> String {
 
 /// The `password_file` the config at `path` names, resolved as the daemon resolves
 /// it (relative to the config's directory). `None` when it names none.
+/// The keyring account an existing config reads its password from, when it says
+/// `password_source = "keyring"` (and has no plainer source that would win).
+fn existing_keyring_account(path: &Path) -> Option<String> {
+    let t = std::fs::read_to_string(path).ok()?.parse::<toml::Table>().ok()?;
+    let server = t.get("server")?.as_table()?;
+    if server.contains_key("password") || server.contains_key("password_file") {
+        return None;
+    }
+    (server.get("password_source")?.as_str()? == "keyring").then_some(())?;
+    Some(keyring_account(server.get("username")?.as_str()?, server.get("url")?.as_str()?))
+}
+
 fn existing_password_file(path: &Path) -> Option<PathBuf> {
     let t = std::fs::read_to_string(path).ok()?.parse::<toml::Table>().ok()?;
     let f = PathBuf::from(t.get("server")?.as_table()?.get("password_file")?.as_str()?);
@@ -331,16 +384,34 @@ pub fn prepare(req: &SetupRequest, keyring: &dyn SecretBackend) -> Result<Plan, 
         StorePlan::File { path, .. } => Some(path.as_path()),
         StorePlan::Keyring { .. } => None,
     };
+    let old_written_by_setup = std::fs::read_to_string(&config_path).is_ok_and(|t| t.starts_with(HEADER));
     let stale_secret = old_secret
         .filter(|old| Some(old.as_path()) != new_file && old.symlink_metadata().is_ok())
         .map(|old| {
-            let ours = std::fs::read_to_string(&config_path).is_ok_and(|t| t.starts_with(HEADER));
             let beside = old.parent() == config_path.parent();
-            StaleSecret { remove: ours && beside, path: old }
+            StaleSecret { remove: old_written_by_setup && beside, path: old }
+        });
+    let new_account = match &store {
+        StorePlan::Keyring { account, .. } => Some(account.as_str()),
+        StorePlan::File { .. } => None,
+    };
+    let stale_keyring = (config_exists && req.replace)
+        .then(|| existing_keyring_account(&config_path))
+        .flatten()
+        .filter(|old| Some(old.as_str()) != new_account)
+        .map(|old| StaleKeyring {
+            label: keyring.label(),
+            service: KEYRING_SERVICE.into(),
+            account: old,
         });
 
+    let mut unreachable = None;
     let connection = match test_connection(&url, &username, &req.password) {
         Ok(r) => Some(r),
+        Err(e) if req.offline && e.code == ErrorCode::Unreachable => {
+            unreachable = Some(e);
+            None
+        }
         Err(e) => {
             // A local refusal (config exists) outranks the server's answer: it is
             // the one the person must act on first, and it does not change on retry.
@@ -363,8 +434,11 @@ pub fn prepare(req: &SetupRequest, keyring: &dyn SecretBackend) -> Result<Plan, 
         replaces_secret_file,
         stale_secret,
         connection,
+        unreachable,
+        stale_keyring,
         blocker,
         config_text,
+        password: req.password.clone(),
     })
 }
 
@@ -400,7 +474,15 @@ impl Plan {
                 c.music_folders,
                 if c.music_folders == 1 { "" } else { "s" }
             )),
-            None => l.push(format!("sign in to {} as {}", self.url, self.username)),
+            None => match &self.unreachable {
+                Some(e) => l.push(format!(
+                    "sign in to {} as {}: not tested, the server did not answer ({}); writing it anyway (offline)",
+                    self.url,
+                    self.username,
+                    e.message
+                )),
+                None => l.push(format!("sign in to {} as {}", self.url, self.username)),
+            },
         }
         if let Some(n) = &self.url_note {
             l.push(format!("  ({n})"));
@@ -417,6 +499,15 @@ impl Plan {
             } else {
                 format!("leave {} in place (setup did not write it); nothing will read it", st.path.display())
             });
+        }
+        if let Some(k) = &self.stale_keyring {
+            l.push(format!(
+                "leave the old config's password in {}, service \"{}\", account \"{}\": this config will not read it, another may; if none does, remove it with: {}",
+                k.label,
+                k.service,
+                k.account,
+                k.remove_hint()
+            ));
         }
         l.push(format!("serve MPD on {}", self.mpd_bind));
         if let Some(n) = &self.mpd_note {
@@ -455,11 +546,30 @@ impl Plan {
             "secret_store": self.store,
             "replaces_secret_file": self.replaces_secret_file,
             "stale_secret": self.stale_secret,
+            "stale_keyring": self.stale_keyring,
             "connection": self.connection,
+            "unreachable": self.unreachable.as_ref().map(error_json),
             "error": self.blocker.as_ref().map(error_json),
             "lines": spoken.lines,
         })
     }
+
+    /// The `--json` object for an apply that failed: the plan's facts, with what
+    /// actually happened in `lines` and `error` (never the pre-apply echo, which
+    /// would still say "Nothing is written yet" after the password was stored).
+    pub fn failed_json(&self, e: &SetupError) -> serde_json::Value {
+        let mut j = self.json("apply", false);
+        j["armable"] = serde_json::json!(false);
+        j["error"] = error_json(e);
+        j["lines"] = serde_json::json!(apply_failed_spoken(e).lines);
+        j
+    }
+}
+
+/// What every front shows when apply fails: the one sentence, which says what was
+/// and was not written (apply's errors are written to be read alone).
+pub fn apply_failed_spoken(e: &SetupError) -> Spoken {
+    Spoken::new(State::Refused, vec![e.sentence()])
 }
 
 /// The `--json` plan object for a request `prepare` refused outright (a malformed
@@ -482,7 +592,9 @@ pub fn refused_json(req: &SetupRequest, e: &SetupError) -> serde_json::Value {
         "secret_store": null,
         "replaces_secret_file": false,
         "stale_secret": null,
+        "stale_keyring": null,
         "connection": null,
+        "unreachable": null,
         "error": error_json(e),
         "lines": e.spoken().lines,
     })
@@ -522,6 +634,12 @@ fn applied_spoken(plan: &Plan) -> Spoken {
             None => format!("Stored the password in {} (mode 0600).", path.display()),
         },
     });
+    if plan.unreachable.is_some() {
+        lines.push(format!(
+            "The sign-in is not tested, the server did not answer. Run djc setup --check --config {} when it is back.",
+            plan.config_path.display()
+        ));
+    }
     lines.extend(start_hint(&plan.config_path));
     lines.push(crate::egress::SETUP_LINE.to_string());
     Spoken::new(State::Live, lines)
@@ -530,8 +648,8 @@ fn applied_spoken(plan: &Plan) -> Spoken {
 impl Applied {
     pub fn spoken(&self) -> Spoken {
         let mut s = applied_spoken(&self.plan);
-        if let Some(n) = &self.stale_note {
-            // After what was stored, before the start hint.
+        // After what was stored, before the start hint.
+        for n in self.stale_keyring_note.iter().rev().chain(self.stale_note.iter().rev()) {
             s.lines.insert(2, n.clone());
         }
         s
@@ -547,7 +665,8 @@ impl Applied {
 /// at a secret that is not there), then the config. A plan with a blocker is
 /// refused; the store is never switched behind the echo's back (an `auto` plan that
 /// said keyring and finds it gone refuses rather than falling back to a file).
-pub fn apply(plan: &Plan, password: &Password, keyring: &dyn SecretBackend) -> Result<Applied, SetupError> {
+pub fn apply(plan: &Plan, keyring: &dyn SecretBackend) -> Result<Applied, SetupError> {
+    let password = &plan.password;
     if let Some(b) = &plan.blocker {
         return Err(b.clone());
     }
@@ -581,17 +700,36 @@ pub fn apply(plan: &Plan, password: &Password, keyring: &dyn SecretBackend) -> R
         })?,
     }
     write_private(&plan.config_path, plan.config_text.as_bytes()).map_err(|e| {
-        // The password was stored first. If this was a new file (not a replace of
-        // setup's own), remove it so a later run is not locked out by a leftover.
-        if let StorePlan::File { path, .. } = &plan.store {
-            if !plan.replaces_secret_file {
-                let _ = std::fs::remove_file(path);
+        // The password was stored first; say exactly what is left of it. A new
+        // password file (not a replace of setup's own) is removed again, so a later
+        // run is not locked out by a leftover.
+        let cfg = plan.config_path.display();
+        let msg = match &plan.store {
+            // Same login as the config being replaced: that entry now holds the
+            // new password, and the old config (unchanged) reads it.
+            StorePlan::Keyring { label, service, account }
+                if plan.config_exists && existing_keyring_account(&plan.config_path).as_deref() == Some(account.as_str()) =>
+            {
+                format!(
+                    "stored the new password in {label}, service \"{service}\", account \"{account}\", but cannot write {cfg} ({e}); the keyring entry now holds the new password, and the existing config, unchanged, reads it from there"
+                )
             }
-        }
-        SetupError::new(
-            ErrorCode::WriteFailed,
-            format!("stored the password but cannot write {} ({e})", plan.config_path.display()),
-        )
+            StorePlan::Keyring { label, service, account } => format!(
+                "stored the password in {label}, service \"{service}\", account \"{account}\", but cannot write {cfg} ({e}); the keyring entry stays, and running setup again replaces it"
+            ),
+            StorePlan::File { path, .. } if plan.replaces_secret_file => format!(
+                "wrote the password to {} but cannot write {cfg} ({e}); the old config is unchanged and does not read it",
+                path.display()
+            ),
+            StorePlan::File { path, .. } => match std::fs::remove_file(path) {
+                Ok(()) => format!("cannot write {cfg} ({e}); the password file was removed again, so nothing was written"),
+                Err(re) => format!(
+                    "cannot write {cfg} ({e}), and could not remove the password file {} again ({re}); delete it yourself",
+                    path.display()
+                ),
+            },
+        };
+        SetupError::new(ErrorCode::WriteFailed, msg)
     })?;
     let stale_note = plan.stale_secret.as_ref().map(|st| {
         if !st.remove {
@@ -603,7 +741,16 @@ pub fn apply(plan: &Plan, password: &Password, keyring: &dyn SecretBackend) -> R
             Err(e) => format!("Could not remove {} ({e}); nothing reads it now, so delete it yourself.", st.path.display()),
         }
     });
-    Ok(Applied { plan: plan.clone(), stale_note })
+    let stale_keyring_note = plan.stale_keyring.as_ref().map(|k| {
+        format!(
+            "Left the old config's password in {}, service \"{}\", account \"{}\": this config does not read it, another may. If none does, remove it with: {}",
+            k.label,
+            k.service,
+            k.account,
+            k.remove_hint()
+        )
+    });
+    Ok(Applied { plan: plan.clone(), stale_note, stale_keyring_note })
 }
 
 /// Re-run the connection test against the config at `config_path`, resolving the
@@ -727,6 +874,7 @@ mod tests {
             config_path: dir.join("hypodj").join("config.toml"),
             mpd_bind: None,
             replace: false,
+            offline: false,
         }
     }
 
@@ -799,7 +947,7 @@ bind = "127.0.0.1:6600"
         assert_eq!(s.lines[0], "Nothing is written yet. Setup will:");
         assert!(s.lines[1].contains("Navidrome 0.53.3"), "{:?}", s.lines);
 
-        let applied = apply(&plan, &r.password, &kr).unwrap();
+        let applied = apply(&plan, &kr).unwrap();
         let account = format!("alice@{}", srv.url());
         assert_eq!(kr.stored(&account).as_deref(), Some("right"));
         let written = std::fs::read_to_string(&r.config_path).unwrap();
@@ -828,11 +976,11 @@ bind = "127.0.0.1:6600"
         assert!(b.message.contains(&format!("for alice on {}", srv.url())), "{}", b.message);
         assert!(b.message.contains("--replace"), "{}", b.message);
         assert_eq!(again.spoken().state, State::Refused);
-        assert_eq!(apply(&again, &r.password, &kr).unwrap_err().code, ErrorCode::ConfigExists);
+        assert_eq!(apply(&again, &kr).unwrap_err().code, ErrorCode::ConfigExists);
         // ...and replaces it when asked.
         let rep = prepare(&SetupRequest { replace: true, ..r.clone() }, &kr).unwrap();
         assert!(rep.armable());
-        apply(&rep, &r.password, &kr).unwrap();
+        apply(&rep, &kr).unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -846,7 +994,7 @@ bind = "127.0.0.1:6600"
         assert!(plan.armable());
         let line = plan.spoken().lines.join("\n");
         assert!(line.contains("because there is no usable OS keyring: no keyring service is reachable"), "{line}");
-        apply(&plan, &r.password, &kr).unwrap();
+        apply(&plan, &kr).unwrap();
         let pw = d.join("hypodj").join("config.password");
         assert_eq!(std::fs::read_to_string(&pw).unwrap(), "right");
         #[cfg(unix)]
@@ -900,7 +1048,7 @@ bind = "127.0.0.1:6600"
         let keys: Vec<&str> = j.as_object().unwrap().keys().map(String::as_str).collect();
         for k in [
             "schema", "mode", "armed", "armable", "config_path", "config_exists", "replace", "server",
-            "url_note", "mpd_bind", "mpd_note", "secret_store", "replaces_secret_file", "stale_secret", "connection", "error", "lines",
+            "url_note", "mpd_bind", "mpd_note", "secret_store", "replaces_secret_file", "stale_secret", "stale_keyring", "connection", "unreachable", "error", "lines",
         ] {
             assert!(keys.contains(&k), "missing {k}");
         }
@@ -939,7 +1087,7 @@ bind = "127.0.0.1:6600"
         let plan = prepare(&r, &kr).unwrap();
         assert!(plan.armable(), "{:?}", plan.blocker);
         assert_eq!(plan.store, StorePlan::File { path: d.join("hypodj.password"), reason: None });
-        apply(&plan, &r.password, &kr).unwrap();
+        apply(&plan, &kr).unwrap();
         assert_eq!(std::fs::read_to_string(d.join("password")).unwrap(), "my notes", "an unrelated file is untouched");
 
         // A stranger at the derived name blocks the plan, in a sentence naming it.
@@ -969,7 +1117,7 @@ bind = "127.0.0.1:6600"
         let d = tmpdir("stale");
         let kr = MemKeyring::default();
         let r = req(&srv.url(), &d, StoreChoice::File);
-        apply(&prepare(&r, &kr).unwrap(), &r.password, &kr).unwrap();
+        apply(&prepare(&r, &kr).unwrap(), &kr).unwrap();
         let old = d.join("hypodj").join("config.password");
         assert!(old.exists());
 
@@ -978,7 +1126,7 @@ bind = "127.0.0.1:6600"
         assert_eq!(plan.stale_secret, Some(StaleSecret { path: old.clone(), remove: true }));
         assert!(plan.spoken().lines.iter().any(|l| l.contains("the old config's password file, which nothing will read")));
         assert_eq!(plan.json("plan", false)["stale_secret"]["remove"], true);
-        let done = apply(&plan, &r.password, &kr).unwrap();
+        let done = apply(&plan, &kr).unwrap();
         assert!(!old.exists(), "the stale plaintext secret is gone");
         assert!(done.spoken().lines.iter().any(|l| l.starts_with("Removed ")), "{:?}", done.spoken().lines);
         assert!(done.json()["lines"].to_string().contains("Removed "));
@@ -989,7 +1137,7 @@ bind = "127.0.0.1:6600"
         std::fs::write(&r.config_path, format!("[server]\nurl = \"{}\"\nusername = \"alice\"\npassword_file = \"{}\"\n", srv.url(), mine.display())).unwrap();
         let plan = prepare(&to_keyring, &kr).unwrap();
         assert_eq!(plan.stale_secret, Some(StaleSecret { path: mine.clone(), remove: false }));
-        let done = apply(&plan, &r.password, &kr).unwrap();
+        let done = apply(&plan, &kr).unwrap();
         assert!(mine.exists());
         assert!(done.spoken().lines.iter().any(|l| l.starts_with("Left ")));
         let _ = std::fs::remove_dir_all(&d);
@@ -1039,15 +1187,168 @@ bind = "127.0.0.1:6600"
             replaces_secret_file: false,
             stale_secret: None,
             connection: None,
+            unreachable: None,
+            stale_keyring: None,
             blocker: None,
             config_text: "dummy
 ".into(),
+            password: Password::new("right"),
         };
         std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let err = apply(&plan, &Password::new("right"), &MemKeyring::default()).unwrap_err();
+        let err = apply(&plan, &MemKeyring::default()).unwrap_err();
         let _ = std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o700));
         assert_eq!(err.code, ErrorCode::WriteFailed);
         assert!(!pw_path.exists(), "the password file apply just wrote must be removed");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The plan holds the password its connection test used; apply stores exactly
+    /// that one, and the password never reaches the plan's JSON or Debug.
+    #[test]
+    fn apply_stores_the_password_the_plan_tested() {
+        let Some(srv) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
+        let d = tmpdir("tested");
+        let kr = MemKeyring::default();
+        let plan = prepare(&req(&srv.url(), &d, StoreChoice::Keyring), &kr).unwrap();
+        assert_eq!(plan.password.expose(), "right");
+        assert!(!plan.json("plan", false).to_string().contains("right\""), "never serialised");
+        assert!(!format!("{plan:?}").contains("\"right\""), "Debug is redacted");
+        apply(&plan, &kr).unwrap();
+        assert_eq!(kr.stored(&format!("alice@{}", srv.url())).as_deref(), Some("right"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// An unreachable server blocks by default; `offline` waives exactly that
+    /// refusal (said on every surface), and never a server that answers and refuses.
+    #[test]
+    fn offline_waives_only_an_unreachable_server() {
+        if !crate::testing::http_client_available() {
+            return;
+        }
+        let d = tmpdir("offline");
+        let kr = MemKeyring::default();
+        // Nothing listens on port 1.
+        let down = req("http://127.0.0.1:1", &d, StoreChoice::Keyring);
+        let plan = prepare(&down, &kr).unwrap();
+        assert_eq!(plan.blocker.as_ref().unwrap().code, ErrorCode::Unreachable);
+        assert!(plan.unreachable.is_none());
+
+        let plan = prepare(&SetupRequest { offline: true, ..down.clone() }, &kr).unwrap();
+        assert!(plan.armable(), "{:?}", plan.blocker);
+        assert_eq!(plan.unreachable.as_ref().unwrap().code, ErrorCode::Unreachable);
+        let lines = plan.spoken().lines;
+        assert!(lines.iter().any(|l| l.contains("not tested, the server did not answer") && l.contains("(offline)")), "{lines:?}");
+        let j = plan.json("plan", false);
+        assert_eq!((j["armable"].clone(), j["unreachable"]["code"].clone()), (serde_json::json!(true), serde_json::json!("unreachable")));
+        assert_eq!(j["error"], serde_json::Value::Null);
+        apply(&plan, &kr).unwrap();
+        assert!(down.config_path.exists());
+        assert_eq!(kr.stored("alice@http://127.0.0.1:1").as_deref(), Some("right"));
+
+        // A server that answers and refuses still blocks under offline.
+        if let Some(srv) = FakeServer::start(Mode::Navidrome, "alice", "right") {
+            let d2 = tmpdir("offline-auth");
+            let r = SetupRequest { password: Password::new("wrong"), offline: true, ..req(&srv.url(), &d2, StoreChoice::Keyring) };
+            let plan = prepare(&r, &kr).unwrap();
+            assert_eq!(plan.blocker.as_ref().unwrap().code, ErrorCode::AuthFailed);
+            let _ = std::fs::remove_dir_all(&d2);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `--replace` onto another server or username, or onto the file store: the old
+    /// keyring entry is named (account only, with how to remove it) and NEVER
+    /// deleted: another config may sign in with the same login.
+    #[test]
+    fn replace_names_the_stale_keyring_entry_and_never_deletes_it() {
+        let Some(one) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
+        let Some(two) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
+        let d = tmpdir("stalekr");
+        let kr = MemKeyring::default();
+        let first = req(&one.url(), &d, StoreChoice::Keyring);
+        apply(&prepare(&first, &kr).unwrap(), &kr).unwrap();
+        let old_account = format!("alice@{}", one.url());
+        // A second setup-written config on the same login.
+        let other = SetupRequest { config_path: d.join("other").join("config.toml"), ..first.clone() };
+        apply(&prepare(&other, &kr).unwrap(), &kr).unwrap();
+
+        let same = SetupRequest { replace: true, ..first.clone() };
+        assert_eq!(prepare(&same, &kr).unwrap().stale_keyring, None, "same login: nothing is stale");
+
+        let moved = SetupRequest { url: two.url(), replace: true, ..first.clone() };
+        let plan = prepare(&moved, &kr).unwrap();
+        assert_eq!(plan.stale_keyring.as_ref().map(|k| k.account.clone()), Some(old_account.clone()));
+        let line = plan.spoken().lines.into_iter().find(|l| l.contains("leave the old config's password")).unwrap();
+        assert!(line.contains(&old_account) && line.contains("another may") && line.contains("remove it with"), "{line}");
+        assert!(!line.contains("right"), "the account, never the secret");
+        assert_eq!(plan.json("plan", false)["stale_keyring"]["account"], serde_json::json!(old_account));
+        let done = apply(&plan, &kr).unwrap();
+        assert_eq!(kr.stored(&old_account).as_deref(), Some("right"), "the other config still signs in");
+        assert!(check(&other.config_path, &kr).error.is_none(), "{:?}", check(&other.config_path, &kr).error);
+        let note = done.spoken().lines.into_iter().find(|l| l.starts_with("Left the old config's password")).unwrap();
+        assert!(note.contains(&old_account) && note.contains("remove it with"), "{note}");
+
+        // Onto the file store: named too, still left.
+        let to_file = SetupRequest { url: two.url(), store: StoreChoice::File, replace: true, ..first.clone() };
+        let plan = prepare(&to_file, &kr).unwrap();
+        assert_eq!(plan.stale_keyring.as_ref().map(|k| k.account.clone()), Some(format!("alice@{}", two.url())));
+        apply(&plan, &kr).unwrap();
+        assert_eq!(kr.stored(&format!("alice@{}", two.url())).as_deref(), Some("right"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A keyring `--replace` on the same login whose config write fails: the
+    /// entry already holds the new password, and the sentence says so.
+    #[test]
+    fn a_failed_same_login_replace_says_the_entry_holds_the_new_password() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(srv) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
+        let d = tmpdir("samefail");
+        let kr = MemKeyring::default();
+        let r = req(&srv.url(), &d, StoreChoice::Keyring);
+        apply(&prepare(&r, &kr).unwrap(), &kr).unwrap();
+        let plan = prepare(&SetupRequest { replace: true, ..r.clone() }, &kr).unwrap();
+        let dir = r.config_path.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let e = apply(&plan, &kr).unwrap_err();
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        assert_eq!(e.code, ErrorCode::WriteFailed);
+        assert!(e.message.contains("the keyring entry now holds the new password"), "{}", e.message);
+        assert!(!e.message.contains("running setup again replaces it"), "{}", e.message);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A failed apply's JSON says what happened (the password is in the keyring,
+    /// the config is not written), never the pre-apply echo, and keeps the plan's
+    /// field set.
+    #[test]
+    fn a_failed_apply_reports_what_happened_not_the_echo() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(srv) = FakeServer::start(Mode::Navidrome, "alice", "right") else { return };
+        let d = tmpdir("failedjson");
+        let kr = MemKeyring::default();
+        let r = req(&srv.url(), &d, StoreChoice::Keyring);
+        let cfg_dir = r.config_path.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let plan = prepare(&r, &kr).unwrap();
+        assert!(plan.armable());
+        std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let e = apply(&plan, &kr).unwrap_err();
+        let _ = std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o700));
+        assert_eq!(e.code, ErrorCode::WriteFailed);
+        let j = plan.failed_json(&e);
+        let keys = |v: &serde_json::Value| {
+            let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+            k.sort();
+            k
+        };
+        assert_eq!(keys(&j), keys(&plan.json("plan", false)));
+        assert_eq!((j["mode"].clone(), j["armed"].clone(), j["armable"].clone()), (serde_json::json!("apply"), serde_json::json!(false), serde_json::json!(false)));
+        assert_eq!(j["error"]["code"], "write_failed");
+        let lines = j["lines"].to_string();
+        assert!(!lines.contains("Nothing is written yet"), "{lines}");
+        assert!(lines.contains("Stored the password in") && lines.contains("the keyring entry stays"), "{lines}");
+        assert_eq!(kr.stored(&format!("alice@{}", srv.url())).as_deref(), Some("right"), "what the lines say is true");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
