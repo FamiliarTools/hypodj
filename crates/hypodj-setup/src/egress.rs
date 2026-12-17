@@ -34,6 +34,9 @@ pub const DIR_ENV: &str = "HYPODJ_EGRESS_DIR";
 pub const LISTENBRAINZ: &str = "listenbrainz";
 pub const IDENTIFY: &str = "identify";
 pub const CLAUDE: &str = "claude";
+/// The disclosure shown wherever the `claude` path is offered (licence
+/// decision, 17 Dec 2026; packaging/README.md).
+pub const CLAUDE_TERMS: &str = "Optional. It uses your own unmodified Claude Code install and your own account, billed by Anthropic under its terms (https://code.claude.com/docs/en/legal-and-compliance); an API key is the recommended route. HypoDJ is not affiliated with Anthropic.";
 pub const STATIONS: &str = "stations";
 pub const STATION_IDENTITY: &str = "station-identity";
 
@@ -103,6 +106,9 @@ pub struct PathInfo {
     /// the daemon reads that config, so a row for such a path says "configured" or
     /// "not configured" from the daemon's view, and "unknown" from a file alone.
     pub needs: Option<&'static str>,
+    /// Whose terms the path runs under, shown with the consent echo (`None`: no
+    /// note beyond the owner).
+    pub terms: Option<&'static str>,
 }
 
 impl PathInfo {
@@ -138,6 +144,7 @@ pub const CATALOGUE: &[PathInfo] = &[
         data: "the MusicBrainz ids of the seed song and its artist, and your IP address",
         runs_in: RunsIn::Daemon,
         needs: None,
+        terms: None,
     },
     PathInfo {
         id: IDENTIFY,
@@ -149,6 +156,7 @@ pub const CATALOGUE: &[PathInfo] = &[
         data: "an audio fingerprint of 12 seconds of the playing stream, a random request id, the time and a time zone, and your IP address; after a match, a request for the cover image",
         runs_in: RunsIn::Daemon,
         needs: None,
+        terms: None,
     },
     PathInfo {
         id: CLAUDE,
@@ -160,6 +168,7 @@ pub const CATALOGUE: &[PathInfo] = &[
         data: "your words, the queue length, whether something is playing, up to 20 matching artist, album and track names from your library, your genre list, and whatever the claude command sends under your Anthropic login for that request (usage data and error reports are switched off for it)",
         runs_in: RunsIn::Client,
         needs: None,
+        terms: Some(CLAUDE_TERMS),
     },
     PathInfo {
         id: STATIONS,
@@ -171,6 +180,7 @@ pub const CATALOGUE: &[PathInfo] = &[
         data: "the genre words of the lane, an artist name for the genre lookup, and your IP address",
         runs_in: RunsIn::Daemon,
         needs: None,
+        terms: None,
     },
     PathInfo {
         id: STATION_IDENTITY,
@@ -182,6 +192,7 @@ pub const CATALOGUE: &[PathInfo] = &[
         data: "which NTS channel or mixtape is playing, the station homepage you saved, and your IP address",
         runs_in: RunsIn::Daemon,
         needs: None,
+        terms: None,
     },
     PathInfo {
         id: "server",
@@ -193,6 +204,7 @@ pub const CATALOGUE: &[PathInfo] = &[
         data: "your username, a salted token, and requests for your own library",
         runs_in: RunsIn::Daemon,
         needs: None,
+        terms: None,
     },
     PathInfo {
         id: TRASH_DOOR,
@@ -204,6 +216,7 @@ pub const CATALOGUE: &[PathInfo] = &[
         data: "one JSON line with the remove or restore request, the song's path in your library, its id, title and artist, whether it is starred, who asked and when, and the date of its trash folder, over ssh with the key you configured",
         runs_in: RunsIn::Daemon,
         needs: Some("[acquire.door] ssh and key"),
+        terms: None,
     },
     PathInfo {
         id: "streams",
@@ -215,6 +228,7 @@ pub const CATALOGUE: &[PathInfo] = &[
         data: "an ordinary stream request and your IP address",
         runs_in: RunsIn::Daemon,
         needs: None,
+        terms: None,
     },
     PathInfo {
         id: "pasted-url",
@@ -226,6 +240,7 @@ pub const CATALOGUE: &[PathInfo] = &[
         data: "an ordinary page or stream request and your IP address",
         runs_in: RunsIn::Daemon,
         needs: None,
+        terms: None,
     },
     PathInfo {
         id: "stream-logo",
@@ -237,6 +252,7 @@ pub const CATALOGUE: &[PathInfo] = &[
         data: "an image request and your IP address",
         runs_in: RunsIn::Daemon,
         needs: None,
+        terms: None,
     },
     PathInfo {
         id: "mir-pull",
@@ -248,6 +264,7 @@ pub const CATALOGUE: &[PathInfo] = &[
         data: "a listing request, file downloads and your IP address",
         runs_in: RunsIn::Tool,
         needs: None,
+        terms: None,
     },
     PathInfo {
         id: "links",
@@ -259,6 +276,7 @@ pub const CATALOGUE: &[PathInfo] = &[
         data: "nothing from HypoDJ; your browser or mail client sends what you choose",
         runs_in: RunsIn::Client,
         needs: None,
+        terms: None,
     },
 ];
 
@@ -657,7 +675,10 @@ pub fn echo(p: &PathInfo, enable: bool) -> Spoken {
                 format!("What leaves: {}.", p.data),
                 format!("To: {}.", p.to_whom()),
                 format!("When: {}.", p.trigger),
-            ],
+            ]
+            .into_iter()
+            .chain(p.terms.map(str::to_string))
+            .collect(),
         )
     } else {
         Spoken::new(
@@ -825,6 +846,8 @@ pub struct Row {
     pub data: String,
     pub trigger: String,
     pub runs_in: String,
+    /// Whose terms the path runs under, when the catalogue says.
+    pub terms: Option<String>,
     /// When a switch applies to the running daemon: `now` or `next-stream`.
     pub applies: String,
 }
@@ -847,6 +870,7 @@ impl Row {
             data: p.data.to_string(),
             trigger: p.trigger.to_string(),
             runs_in: p.runs_in.as_str().to_string(),
+            terms: p.terms.map(str::to_string),
             applies: p.applies().to_string(),
         }
     }
@@ -918,6 +942,7 @@ impl Status {
                         data: p.map(|p| p.data).unwrap_or("").to_string(),
                         trigger: p.map(|p| p.trigger).unwrap_or("").to_string(),
                         runs_in: p.map(|p| p.runs_in.as_str()).unwrap_or("daemon").to_string(),
+                        terms: p.and_then(|p| p.terms).map(str::to_string),
                         applies: p.map(|p| p.applies()).unwrap_or("now").to_string(),
                     });
                 }
@@ -966,6 +991,7 @@ impl Status {
                 "data": r.data,
                 "trigger": r.trigger,
                 "runs_in": r.runs_in,
+                "terms": r.terms,
                 "applies": r.applies,
             })).collect::<Vec<_>>(),
         })
@@ -1200,6 +1226,28 @@ mod tests {
             let cells: Vec<&str> = rows[0].split('|').map(str::trim).collect();
             assert_eq!(cells.len(), 11, "{}: the row has a `|` inside a cell", p.id);
             assert!(cells[5].contains(p.data), "{}: egress.md says {:?}, the catalogue {:?}", p.id, cells[5], p.data);
+        }
+    }
+
+    /// The `claude` disclosure (licence decision, 17 Dec 2026) is in the consent
+    /// echo every surface shows, in the JSON row, and verbatim in egress.md.
+    #[test]
+    fn claude_terms_are_shown_wherever_the_path_is_offered() {
+        let p = info(CLAUDE).unwrap();
+        assert_eq!(p.terms, Some(CLAUDE_TERMS));
+        let lines = echo(p, true).lines;
+        assert_eq!(lines.last().map(String::as_str), Some(CLAUDE_TERMS));
+        for needle in ["your own unmodified Claude Code install", "your own account", "billed by Anthropic",
+            "API key is the recommended route", "not affiliated with Anthropic", "https://code.claude.com/docs/en/legal-and-compliance"] {
+            assert!(CLAUDE_TERMS.contains(needle), "{needle}");
+        }
+        let doc = include_str!("../../../docs/design/egress.md");
+        assert!(doc.contains(CLAUDE_TERMS), "egress.md lacks the claude disclosure");
+        let row = doc.lines().find(|l| l.starts_with("| `claude` |")).unwrap();
+        assert!(row.contains(CLAUDE_TERMS), "the claude inventory row lacks the disclosure");
+        // Only claude carries terms today; the others echo as before.
+        for q in CATALOGUE.iter().filter(|q| q.id != CLAUDE) {
+            assert_eq!(q.terms, None, "{}", q.id);
         }
     }
 

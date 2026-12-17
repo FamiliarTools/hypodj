@@ -195,7 +195,7 @@ class Check(Fixture):
         # short mention of the model licence in a comment.
         with open(os.path.join(HERE, "..", "licences", "LGPL-3.0-only.txt")) as f:
             self.write("share/doc/lgpl.txt", f.read())
-        self.write("share/hypodj/mir_tf.py", "# The models are CC BY-NC-SA 4.0, fetched by the user, never shipped.\n")
+        self.write("share/hypodj/notes.py", "# The models are CC BY-NC-SA 4.0, fetched by the user, never shipped.\n")
         self.write_bin("bin/blob", "\x7fELF..GNU AFFERO GENERAL PUBLIC LICENSE..")
         r = self.check()
         self.assertNotIn("licence text", r.stdout)
@@ -357,6 +357,11 @@ class Check(Fixture):
     def test_planted_hypodj_mir_fails_paid(self):
         self.plant_exe("bin/hypodj-mir", "\x7fELF fake")
         self.assertFails("runtime: ships bin/hypodj-mir")
+
+    def test_planted_mir_tf_fails_paid(self):
+        # mir_tf.py is AGPL-3.0-or-later (it imports the essentia module).
+        self.write("share/hypodj/mir_tf.py", "import essentia\n")
+        self.assertFails("runtime: ships share/hypodj/mir_tf.py")
 
     def test_planted_service_exec_of_gpu_daemon_fails_paid(self):
         self.write("share/systemd/user/x.service", "[Service]\nExecStart=/usr/bin/spirivia-gpud\n")
@@ -679,7 +684,7 @@ class Check(Fixture):
                 self.assertNotIn("passed", r.stdout)
 
     def test_dep_entry_for_a_forbidden_name_is_rejected(self):
-        for name in ("essentia-extractor", "essentia", "hypodj-mir", "spirivia-gpud", "gpud",
+        for name in ("essentia-extractor", "essentia", "hypodj-mir", "mir_tf", "spirivia-gpud", "gpud",
                      "essentia_streaming_extractor_music"):
             with self.subTest(name=name):
                 r = self.check("--deps", self.unreadable_dep(name), "--exceptions",
@@ -738,9 +743,9 @@ class Check(Fixture):
         for h in ("ssh", "sh", "xdg-open", "systemctl", "launchctl", "pw-record", "xdg-terminal-exec",
                   "kgx", "gnome-terminal"):
             self.assertEqual(scopes.get(h), "os-provided", h)
-        self.assertEqual(sorted((p, tuple(g)) for p, g, _ in exc.pending_runtime_entries),
-                         [("claude-proprietary-backend", ("claude", "claude-code")),
-                          ("fdk-aac-in-nix-closure", ("fdk-aac-*",))])
+        self.assertEqual(exc.pending_runtime_entries, [])
+        self.assertEqual([(p, tuple(g)) for p, g, _ in exc.accepted_runtime_entries],
+                         [("claude-code-user-installed", ("claude", "claude-code"))])
         self.assertIsNotNone(exc.never_shipped("claude"))
         for g, lic, scope, _ in exc.allow:
             self.assertIn(scope, tpl.ALLOW_SCOPES)
@@ -769,9 +774,39 @@ class Check(Fixture):
                     "libavfilter.12.8.100.dylib", "libavformat.63.16.100.dylib",
                     "libavutil.61.19.100.dylib", "libswresample.7.6.100.dylib",
                     "libswscale.10.5.100.dylib", "libx264.165.dylib", "libx265.217.dylib",
-                    "librubberband.3.dylib", "liblzo2.2.0.0.dylib", "libfribidi.0.dylib",
-                    "libintl.8.dylib", "liblzma.5.dylib"):
+                    "librubberband.3.dylib", "liblzo2.2.0.0.dylib"):
             self.assertTrue(any(fnmatch.fnmatchcase(lib, g) for g in globs), lib)
+        # fribidi, libintl and liblzma no longer ride it: their library files
+        # are LGPL-2.1-or-later and 0BSD (KNOWN_LIBRARY_LICENCE).
+        for lib in ("libfribidi.0.dylib", "libintl.8.dylib", "liblzma.5.dylib"):
+            self.assertFalse(any(fnmatch.fnmatchcase(lib, g) for g in globs), lib)
+
+    def test_homebrew_gpl_and_rows_pass_by_the_library_licence(self):
+        # The arm64 Homebrew rows declare the package licence (GPL for the
+        # tools AND the library's own); the exact may-ship entry for the
+        # library's own licence answers them, without the pending exception.
+        rows = (("libfribidi.0.dylib", "GPL-2.0-or-later AND LGPL-2.1-or-later"),
+                ("libintl.8.dylib", "GPL-3.0-or-later AND LGPL-2.1-or-later"),
+                ("liblzma.5.dylib", "0BSD AND GPL-2.0-or-later"))
+        for lib, lic in rows:
+            self.write_bin(f"lib/{lib}", "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00")
+        self.write("THIRD-PARTY-NOTICES.txt",
+                   "".join(f"{lib}         pkg 1          {lic}\n" for lib, lic in rows))
+        r = self.check("--exceptions", self.REPO_EXC)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for lib, _ in rows:
+            self.assertIn(f"{lib} (", r.stdout)
+            self.assertIn("named exception, may-ship entry " + lib, r.stdout)
+        self.assertNotIn("OPEN DECISION [macos-gpl-dylibs]", r.stdout)
+        # Without the may-ship entries they fail; an unknown package licence too.
+        with open(self.REPO_EXC) as f:
+            text = "".join(l for l in f if not l.startswith(("allow\tlibfribidi", "allow\tlibintl",
+                                                             "allow\tliblzma")))
+        self.assertFails("GPL bundled library with no pending exception naming it: libfribidi.0.dylib",
+                         "--exceptions", self.exc(text))
+        self.write("THIRD-PARTY-NOTICES.txt", "libfribidi.0.dylib         pkg 1          GPL-3.0-or-later AND LGPL-2.1-or-later\n")
+        self.assertFails("GPL bundled library with no pending exception naming it: libfribidi.0.dylib",
+                         "--exceptions", self.REPO_EXC)
 
 
 class ReviewFindings(Fixture):
@@ -867,7 +902,7 @@ class ReviewFindings(Fixture):
         # the row's own licence. The real per-library entries all pass.
         exc = tpl.read_exceptions(self.REPO_EXC)
         shipped = [(g, lic) for g, lic, scope, _ in exc.allow if scope == "may-ship" and ".dylib" in g]
-        self.assertEqual(len(shipped), 33)
+        self.assertEqual(len(shipped), 34)
         for g, lic in shipped:
             self.assertIsNone(tpl.runtime_licence_problem(lic), (g, lic))
             self.assertFalse(tpl.gpl_forced(lic), g)
@@ -924,10 +959,11 @@ class ReviewFindings(Fixture):
                                "--exceptions", self.exc("allow\tbar\tMIT\tnever-shipped\treviewed\n"
                                                         "allow\tbaz\tMIT\tnever-shipped\treviewed\n"))
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        # An open decision still applies to its judgeable licence (fdk-aac).
-        r = self.check("--closure", self.closure(("fdk-aac-2.0.3", "FDK-AAC")), "--exceptions", self.REPO_EXC)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("OPEN DECISION [fdk-aac-in-nix-closure]", r.stdout)
+        # A judgeable licence outside the rule fails: fdk-aac has no entry
+        # any more (the Nix packages build mpv against a pipewire without it).
+        self.assertFails("reaches fdk-aac-2.0.3 (runtime closure): FDK-AAC cannot be met",
+                         "--closure", self.closure(("fdk-aac-2.0.3", "FDK-AAC")),
+                         "--exceptions", self.REPO_EXC)
 
     def test_gpud_by_glob_or_version_is_refused(self):
         # Review of 3a54fcf: gpud-1.0 passed through allow gpud-* and allow gpud-1.0.
@@ -957,25 +993,29 @@ class ReviewFindings(Fixture):
         for line, why in (
                 ("pending-runtime\tplanted-id\tfoobar-agpl-tool-*\tanything at all\n",
                  "'planted-id' is not a known open decision"),
-                ("pending-runtime\tclaude-proprietary-backend\tclaude foobar-agpl-tool-*\topen\n",
-                 "claude-proprietary-backend covers only claude, claude-code, not foobar-agpl-tool-*"),
-                ("pending-runtime\tfdk-aac-in-nix-closure\tfoobar-agpl-tool-*\topen\n",
-                 "fdk-aac-in-nix-closure covers only fdk-aac-*, not foobar-agpl-tool-*")):
+                # The decided ids are gone from the pending table.
+                ("pending-runtime\tclaude-proprietary-backend\tclaude\topen\n",
+                 "'claude-proprietary-backend' is not a known open decision (none)"),
+                ("pending-runtime\tfdk-aac-in-nix-closure\tfdk-aac-*\topen\n",
+                 "'fdk-aac-in-nix-closure' is not a known open decision (none)"),
+                ("accepted-runtime\tplanted-id\tfoobar-agpl-tool-*\tanything at all\n",
+                 "'planted-id' is not a known reviewed acceptance"),
+                ("accepted-runtime\tclaude-code-user-installed\tclaude foobar-agpl-tool-*\tok\n",
+                 "claude-code-user-installed covers only claude, claude-code, not foobar-agpl-tool-*"),
+                ("accepted-runtime\tclaude-code-user-installed\tfdk-aac-*\tok\n",
+                 "claude-code-user-installed covers only claude, claude-code, not fdk-aac-*")):
             with self.subTest(line=line):
                 r = self.check("--closure", closure, "--exceptions", self.exc(line))
                 self.assertNotEqual(r.returncode, 0, r.stdout)
                 self.assertIn(why, r.stderr)
                 self.assertNotIn("OPEN DECISION", r.stdout)
-        # The two real entries still load and still print their open decisions.
+        # The real entry loads; no open runtime decision is left.
         exc = tpl.read_exceptions(self.REPO_EXC)
-        self.assertEqual(sorted((p, tuple(g)) for p, g, _ in exc.pending_runtime_entries),
-                         [("claude-proprietary-backend", ("claude", "claude-code")),
-                          ("fdk-aac-in-nix-closure", ("fdk-aac-*",))])
+        self.assertEqual(exc.pending_runtime_entries, [])
         self.plant_exe("bin/djc", "\x7fELF..claude..")
-        r = self.check("--closure", self.closure(("fdk-aac-2.0.3", "FDK-AAC")), "--exceptions", self.REPO_EXC)
+        r = self.check("--exceptions", self.REPO_EXC)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("OPEN DECISION [claude-proprietary-backend]", r.stdout)
-        self.assertIn("OPEN DECISION [fdk-aac-in-nix-closure]", r.stdout)
+        self.assertNotIn("OPEN DECISION", r.stdout)
 
     def test_content_detection_runs_on_notice_files_too(self):
         import json
@@ -1185,6 +1225,7 @@ class ReviewFindings(Fixture):
                  "allow\t{g}\tMIT\tos-provided\treviewed\n",
                  "pending\tmacos-gpl-dylibs\t{g}\topen\n",
                  "pending-runtime\tsome-id\t{g}\topen\n",
+                 "accepted-runtime\tsome-id\t{g}\tok\n",
                  "dep\t{g}\tMIT\treviewed\n")
         for line in lines:
             for g in ("lib*.dylib", "*.dylib", "lib[a-z]*.dylib", "libglib*", "libplanted.[0-9].dylib",
@@ -1195,7 +1236,8 @@ class ReviewFindings(Fixture):
                     # A bare * is caught first as covering a forbidden component; an
                     # unknown pending-runtime id is refused before its globs are read.
                     self.assertTrue(any(m in r.stderr for m in ("version part", "forbidden component",
-                                                                "not a known open decision")), r.stderr)
+                                                                "not a known open decision",
+                                                                "not a known reviewed acceptance")), r.stderr)
                     self.assertNotIn("passed", r.stdout)
         for g in ("coreutils-*", "alsa-topology-conf-*", "lua-5.2.*", "xgcc-*-libgcc",
                   "libfreetype.*.dylib", "libglib-2.0.*.dylib", "libfoo.so.*", "libfreetype.6.dylib"):
@@ -1216,7 +1258,7 @@ class ReviewFindings(Fixture):
         # Every existing entry in the repo passes the rule.
         exc = tpl.read_exceptions(self.REPO_EXC)
         names = [g for g, _, _, _ in exc.allow] + [g for _, gl, _ in exc.pending for g in gl] + \
-            [g for _, gl, _ in exc.pending_runtime_entries for g in gl]
+            [g for _, gl, _ in exc.pending_runtime_entries + exc.accepted_runtime_entries for g in gl]
         self.assertEqual([g for g in names if tpl.name_glob_refusal(g)], [])
     def test_shipped_gpl_only_passes_only_through_pending(self):
         self.write_bin("lib/libplanted.so", "\x7fELF\x02\x01\x01")
@@ -1245,15 +1287,12 @@ class ReviewFindings(Fixture):
         self.assertIn("reaches other-1.0 (runtime closure)", r.stdout)
         self.assertNotIn("reaches hypodj-clients-0.3.2", r.stdout)
 
-    def test_fdk_aac_is_an_open_decision(self):
+    def test_fdk_aac_in_a_closure_fails(self):
+        # Decided 17 Dec 2026: the Nix packages build mpv against a pipewire
+        # without fdk-aac, so no entry answers it any more.
         closure = self.closure(("fdk-aac-2.0.3", "FDK-AAC"))
-        r = self.check("--closure", closure, "--exceptions", self.REPO_EXC)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("OPEN DECISION [fdk-aac-in-nix-closure]: 1 programs this artefact reaches", r.stdout)
-        with open(self.REPO_EXC) as f:
-            text = "".join(l for l in f if not l.startswith("pending-runtime\tfdk-aac"))
         self.assertFails("reaches fdk-aac-2.0.3 (runtime closure): FDK-AAC cannot be met with the accepted runtime licences",
-                         "--closure", closure, "--exceptions", self.exc(text))
+                         "--closure", closure, "--exceptions", self.REPO_EXC)
 
     def test_os_provided_helpers(self):
         self.plant_exe("bin/djc", "\x7fELF..xdg-open..")
@@ -1363,7 +1402,8 @@ class ReviewFindings(Fixture):
         exc = tpl.read_exceptions(self.REPO_EXC)
         for h in tpl.HELPER_NAMES:
             with self.subTest(helper=h):
-                self.assertTrue(exc.allowed_runtime(h) or exc.pending_runtime(h), h)
+                self.assertTrue(exc.allowed_runtime(h) or exc.pending_runtime(h)
+                                or exc.accepted_runtime(h), h)
                 self.assertIsNotNone(exc.never_shipped(h), h)
 
     def test_planted_djc_running_xdg_open_and_systemctl_is_judged(self):
@@ -1378,18 +1418,41 @@ class ReviewFindings(Fixture):
         self.assertFails("reaches xdg-open (helper named by bin/djc): no licence data and not on the "
                          "allowlist", "--exceptions", self.exc(text))
 
-    def test_claude_is_an_open_decision_never_an_approval(self):
+    def test_claude_is_a_reviewed_never_shipped_acceptance(self):
+        # Decided 17 Dec 2026: the user's own Claude Code, run as a separate
+        # program, never shipped (https://code.claude.com/docs/en/legal-and-compliance).
         self.plant_exe("bin/djc", "\x7fELF..claude..")
         r = self.check("--exceptions", self.REPO_EXC)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("OPEN DECISION [claude-proprietary-backend]: 1 programs this artefact reaches", r.stdout)
-        self.assertIn("reaches: claude (helper named by bin/djc; no licence data)", r.stdout)
-        self.plant_exe("bin/claude", "\x7fELF")
-        self.assertFails("ships bin/claude, which allow entry claude marks never-shipped",
-                         "--exceptions", self.REPO_EXC)
-        os.remove(os.path.join(self.stage, "bin/claude"))
+        self.assertNotIn("OPEN DECISION", r.stdout)
+        self.assertIn("claude (helper named by bin/djc): no licence data; reviewed never-shipped "
+                      "acceptance [claude-code-user-installed]", r.stdout)
+        # As an optional dependency too.
+        r = self.check("--deps", self.deps(("claude-code", "", ".PKGINFO optdepend")),
+                       "--exceptions", self.REPO_EXC)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("claude-code: optional, installed by the user, not shipped (.PKGINFO optdepend); "
+                      "no licence data; reviewed never-shipped acceptance [claude-code-user-installed]",
+                      r.stdout)
+        # Shipping it fails, wherever it sits.
+        for rel in ("bin/claude", "lib/node_modules/claude-code/cli.js"):
+            with self.subTest(rel=rel):
+                self.plant_exe(rel, "\x7fELF")
+                r = self.check("--exceptions", self.REPO_EXC)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("never-shipped", r.stdout)
+                os.remove(os.path.join(self.stage, rel))
+        shutil.rmtree(os.path.join(self.stage, "lib/node_modules"))
+        # It never covers a closure member (a Nix closure that carried it would ship it).
+        self.assertFails("reaches claude-code-2.0.0 (runtime closure)", "--closure",
+                         self.closure(("claude-code-2.0.0", None)), "--exceptions", self.REPO_EXC)
+        # A proprietary licence it carries is still refused: the acceptance answers
+        # only missing licence data on a program the artefact runs.
+        self.assertFails("reaches claude (runtime closure), which is LicenseRef-Proprietary",
+                         "--exceptions", self.REPO_EXC,
+                         "--closure", self.closure(("claude", "LicenseRef-Proprietary")))
         with open(self.REPO_EXC) as f:
-            text = "".join(l for l in f if not l.startswith("pending-runtime\t"))
+            text = "".join(l for l in f if not l.startswith("accepted-runtime\t"))
         self.assertFails("reaches claude (helper named by bin/djc): no licence data and not on the "
                          "allowlist", "--exceptions", self.exc(text))
 

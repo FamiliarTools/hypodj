@@ -181,19 +181,25 @@ placeholders (`unknown`, `custom`, `free`, `Cannot Represent`), any other
 `LicenseRef-` and anything that is not SPDX, unless an entry covers the
 name. Homebrew's `Public Domain`, and exactly
 `LicenseRef-Homebrew-public-domain`, are read as `publicDomain`. `fdk-aac`
-is never on an accepted list; it is an open decision.
+is never on an accepted list, and no entry answers it: the Nix packages are
+built so that it is in no closure (see "Licence decisions" below).
 
 The shipped libraries in the macOS tarballs and the dmg today:
 
 - 83 rows pass the crate rule on their own.
-- The GPL-only rows (14 arm64, 11 x86_64, 1 in the dmg) are under
+- The GPL-only rows (11 arm64, 11 x86_64, 1 in the dmg) are under
   `pending macos-gpl-dylibs`, the only way a shipped GPL-only file passes.
+- The arm64 fribidi, libintl and liblzma rows state the Homebrew formula's
+  package licence, GPL for the package's tools AND the library's own
+  (`KNOWN_LIBRARY_LICENCE` in the check, a reviewed code change); they pass
+  through the `may-ship` entry for the library's own licence.
 - The other non-crate rows (LGPL ones such as GLib, Pango, Cairo,
   libplacebo, mpg123, LAME, libbluray, libudfread, uchardet, librsvg,
-  gdk-pixbuf, libiconv, graphite2, and the x86_64 fribidi and libintl, plus
-  the permissive Fontconfig, FreeType, libjpeg-turbo, libpng, libvmaf, zimg
-  and D-Bus) each have one `may-ship` entry naming the exact shipped file
-  and the licence its row states: 33 entries, because a file name shipped
+  gdk-pixbuf, libiconv, graphite2, fribidi and libintl, plus the permissive
+  Fontconfig, FreeType, libjpeg-turbo, libpng, libvmaf, zimg, liblzma and
+  D-Bus) each have one `may-ship` entry naming the exact shipped file and
+  the licence its row states (or, for the three above, the library's own):
+  34 entries, because a file name shipped
   under two licences, for example Homebrew's and conda-forge's FreeType,
   gets two. A renamed or relicensed library fails again.
 
@@ -283,8 +289,7 @@ read. It has five kinds of entry:
   so a user can change those crates and relink.
 - `pending`: an open decision, not an approval. `macos-gpl-dylibs` names the
   GPL libraries the macOS tarballs bundle today: mpv and FFmpeg (GPL builds),
-  x264, x265, rubberband and lzo, plus fribidi, gettext's libintl and xz's
-  liblzma, whose package metadata declares GPL in an AND. Its text is
+  x264, x265, rubberband and lzo. Its text is
   "pending Guilherme's open macOS licence decision". CI stays green on it, but
   every run prints an `OPEN DECISION [macos-gpl-dylibs]` block listing each
   GPL library that ships, plus a GitHub warning annotation. A GPL library
@@ -368,21 +373,20 @@ Anything else fails, and a row is judged by the dylib rule.
 - `pending-runtime`: `pending-runtime<TAB>id<TAB>globs<TAB>text`, an open
   decision about a program the user installs whose licence the rule cannot
   pass. It is not an approval. Only the ids and names listed in
-  `KNOWN_PENDING_RUNTIME` in the check are accepted: `claude-proprietary-backend`
-  for `claude` and `claude-code`, and `fdk-aac-in-nix-closure` for
-  `fdk-aac-*`. Any other id or name is refused when the file is read, so a
-  new open decision is a reviewed code change, never a line in this file. Every run prints an `OPEN DECISION [id]`
-  block, and the program is never-shipped. Today: `claude-proprietary-backend`
-  for `claude` and `claude-code`, the optional planning backend, which is
-  proprietary under Anthropic's terms, with the text "pending Guilherme's
-  decision on the optional client-side planning backend (Claude Code), a
-  proprietary program the user installs under Anthropic's terms; HypoDJ runs
-  it only when present and never ships it". Removing the entry fails every
-  artefact that reaches it. Also `fdk-aac-in-nix-closure` for `fdk-aac-*`:
-  the Fraunhofer FDK AAC library, under its own FDK-AAC licence, which
-  allows redistribution but grants no patent licence and which the FSF and
-  Debian treat as non-free. It reaches the Nix packages' closures through
-  mpv, then pipewire, then fdk-aac, and no other artefact.
+  `KNOWN_PENDING_RUNTIME` in the check are accepted, so a new open decision
+  is a reviewed code change, never a line in this file. Every run prints an
+  `OPEN DECISION [id]` block, and the program is never-shipped. None is open
+  today: Claude Code and fdk-aac were decided on 17 Dec 2026.
+- `accepted-runtime`: `accepted-runtime<TAB>id<TAB>globs<TAB>text`, a
+  reviewed acceptance of a program the user installs and runs under its
+  vendor's own terms, never shipped and never downloaded by an artefact.
+  Only the ids and names in `KNOWN_ACCEPTED_RUNTIME` in the check are
+  accepted. It answers only missing licence data for a program an artefact
+  runs from the user's `PATH` or names as an optional dependency: a shipped
+  file of that name fails, a closure member of that name is not covered, and
+  a readable proprietary licence still fails. Today:
+  `claude-code-user-installed` for `claude` and `claude-code` (see "Claude
+  Code" below).
 
 ELF and Mach-O executables are judged whatever their mode bits. Content
 detection (model weights, suspicious blobs) runs on every file, the
@@ -424,6 +428,65 @@ changed for this; whoever merges runs them on the final head.
   under 16 MiB are seen only by their file name; the magic-number formats
   above (GGUF, safetensors, NumPy, HDF5, TFLite, PyTorch, ONNX, TensorFlow
   graphs) are caught at any size.
+
+## Licence decisions (17 Dec 2026)
+
+Decided by adversarial review on the D5 open questions (PR #44). The macOS
+LGPL mpv and FFmpeg build, its entitlement and the source tarball are a
+follow-up PR; until it lands, `pending macos-gpl-dylibs` stays.
+
+**The MIR tools and the Essentia models.** `tools/mir/mir_tf.py` and its
+test are `AGPL-3.0-or-later` (SPDX header in each file), because the helper
+imports the AGPL-3.0 `essentia` module in-process. `mir_tf` is on the
+check's forbidden names next to `hypodj-mir`, so a paid artefact that ships
+or names it fails. The Essentia models (discogs-effnet, MusiCNN and the
+heads) are Creative Commons non-commercial (CC BY-NC-SA 4.0 for the ones
+HypoDJ uses; others in MTG's set are CC BY-NC-ND 4.0): they are
+never shipped in, and never downloaded by, any paid artefact. The user
+fetches them for the non-paid `hypodj-mir` (docs/mir.md).
+
+**libmpv.** HypoDJ uses only libmpv's client API, which mpv licenses
+LGPL-2.1-or-later, and needs no GPL-only feature of mpv or FFmpeg. On Linux,
+Arch and Homebrew the binaries link the user's system libmpv dynamically; if
+that build is GPL, the combination is the user's own, made on their machine.
+We carry GPL obligations only where we ship a GPL build ourselves: the macOS
+tarballs (which bundle Homebrew's and conda-forge's GPL mpv and FFmpeg until
+the follow-up PR replaces them with an LGPL build) and a binary cache. No
+PAID Nix closure is ever published to a binary cache. The arm64 fribidi,
+gettext (libintl) and xz (liblzma) libraries no longer ride the pending GPL
+exception: Homebrew's formula metadata (formulae.brew.sh, read 17 Dec 2026)
+declares fribidi 1.0.18 `GPL-2.0-or-later AND LGPL-2.1-or-later`, gettext
+1.0 `GPL-3.0-or-later AND LGPL-2.1-or-later` and xz 5.8.5 `0BSD AND
+GPL-2.0-or-later`, where the GPL part covers the command-line tools and the
+libraries are LGPL-2.1-or-later and 0BSD. Each has an exact `may-ship`
+entry under the library's own licence.
+
+**Claude Code.** `claude` and `claude-code` are a reviewed never-shipped
+acceptance (`accepted-runtime claude-code-user-installed`), not an open
+decision. Claude Code is Anthropic's proprietary program; HypoDJ never
+ships, downloads or modifies it, and runs the user's own install as a
+separate program only when the `claude` egress path is on. Anthropic's terms
+for it: https://code.claude.com/docs/en/legal-and-compliance. Wherever the
+`claude` path is offered (the consent echo in djc and the dj-gui DJ View,
+`egress --json`, docs/design/egress.md) the person reads: optional; it uses
+their own unmodified Claude Code install and their own account, billed by
+Anthropic under its terms; an API key is the recommended route; HypoDJ is
+not affiliated with Anthropic.
+
+**fdk-aac.** The Nix packages (`hypodj`, `hypodj-clients`) link an mpv built
+against a pipewire with `bluezSupport = false` (`mpvNoFdk` in `flake.nix`;
+the same pipewire goes to mpv's openal-soft). The `songrec` on the
+`hypodj` wrapper `PATH` reached fdk-aac too, through its GTK interface
+(gtk4, then gst-plugins-bad, which links fdk-aac with no switch) and its
+full FFmpeg (SDL, then pipewire); the daemon runs only `songrec recognize`,
+so the package builds songrec's command line alone (no `gui` feature,
+`ffmpeg-headless`, the same pipewire).
+nixpkgs' pipewire exposes no AAC codec switch: `fdk_aac` is pulled only by
+its Bluetooth support, so that is the narrowest override. Bluetooth codecs
+are loaded by the user's pipewire server, not by the client library mpv's
+`ao=pipewire` uses, so output to a Bluetooth device is unaffected. Neither
+closure contains fdk-aac, and the check has no entry for it: a closure that
+reached it again would fail.
 
 ## Conventions for Familiar Tools products
 

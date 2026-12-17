@@ -23,12 +23,10 @@ Each passed six-job CI, the whole-workspace build and test, `nix build .#hypodj 
 
 ## Waiting on Guilherme
 
-1. The five D5 licence questions:
+1. The D5 licence questions. Decided 17 Dec 2026 (part A PR, `packaging/README.md` "Licence decisions"): Claude Code is a reviewed never-shipped acceptance with a disclosure; fdk-aac is out of the Nix closures; libmpv's LGPL basis is recorded; `mir_tf` is AGPL and forbidden in paid artefacts; fribidi, libintl and liblzma ship as LGPL-2.1 and 0BSD libraries. Still open:
    1. May a paid product run an AGPL program as a separate process (Essentia via `hypodj-mir`, gpud)?
-   2. macOS licence choice for bundled GPL dylibs (mpv, FFmpeg, libx264, libx265, librubberband, liblzo2, libfribidi, libintl, liblzma): own LGPL decoders-only build (recommended), require Homebrew mpv, or keep GPL with legal advice.
+   2. macOS GPL dylibs (mpv, FFmpeg, libx264, libx265, librubberband, liblzo2): the own LGPL build, its entitlement and the source tarball are part B.
    3. Are upstream source pointers for Qt and the LGPL dylibs enough, or is a written offer or a mirror needed?
-   4. May a paid HypoDJ run the user-installed proprietary Claude Code backend?
-   5. fdk-aac in the Nix closures (no patent licence, FSF and Debian class it non-free).
 2. The wording of the one unasked line and the Support page copy (placeholder). The opening is settled: "Liking HypoDJ?" on every front.
 3. Tag v0.4.0 through the D1 release flow (`scripts/release-cut`, `docs/releasing.md`), on his decision.
 4. Deploy: bump `hypodj` in `~/os-configurations` when he wants master on bubble-gum.
