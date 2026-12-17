@@ -499,6 +499,7 @@ NEXT=(
   "AUR stable package (packaging/aur): set pkgver=$NEW and pkgrel=1, point source at $SRC_URL, run updpkgsums and makepkg --printsrcinfo > .SRCINFO"
   "Homebrew formula (packaging/homebrew/hypodj.rb): add url \"$SRC_URL\" and its sha256 (curl -sL <url> | sha256sum), keep head"
   "Release artefacts (packaging workflow): build from the tag so tarballs are named hypodj-$NEW-<target-triple>"
+  "Third-party source: attach HypoDJ-$NEW-third-party-source.tar (the packaging workflow's HypoDJ-third-party-source artefact from the tag) to the release next to the macOS tarballs and dmg; their notices point there"
 )
 
 # ---------------------------------------------------------------- report

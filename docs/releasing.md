@@ -149,6 +149,13 @@ script prints these steps after every run, as text only:
   its `sha256`, keeping `head`.
 - Release artefacts from the packaging workflow are built from the tag and named
   `hypodj-X.Y.Z-<target-triple>`.
+- The third-party source archive, `HypoDJ-X.Y.Z-third-party-source.tar` (the
+  workflow's `HypoDJ-third-party-source` artefact from the same run), is
+  attached to the release next to the macOS tarballs and the dmg, every time.
+  Their notices (`THIRD-PARTY-NOTICES.txt`, `QT-NOTICE.txt`) name it as the
+  place of the LGPL source (libmpv, FFmpeg, Qt and the rest), so a release
+  without it breaks the promise those files make. See packaging/README.md,
+  "macOS: the LGPL build, relinking and source".
 
 ## Testing the script
 

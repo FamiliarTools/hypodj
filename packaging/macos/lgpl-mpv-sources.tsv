@@ -1,0 +1,20 @@
+# The upstream source releases build-lgpl-mpv.sh builds for the macOS
+# tarballs, in build order. Tab separated: package, version, URL, sha256 of
+# the archive, the licence HypoDJ uses it under (SPDX). vulkan-headers,
+# jinja2 and markupsafe are build inputs only, at the commits libplacebo
+# 7.387.0 pins as git submodules (its release archive lacks them): Vulkan's
+# headers for its API stubs, and its shader generator's template engine.
+# Nothing of them ships.
+# Changing a line
+# changes what ships: the macOS jobs rebuild (the cache key hashes this file)
+# and the paid-bundle check judges the new rows.
+fribidi	1.0.18	https://github.com/fribidi/fribidi/releases/download/v1.0.18/fribidi-1.0.18.tar.xz	1de5e8073d035388b71d0b2d452b1da1f8caeea8a7702997b401fe1b6250727f	LGPL-2.1-or-later
+freetype	2.15.0	https://download.savannah.gnu.org/releases/freetype/freetype-2.15.0.tar.xz	93cd47eb719c325107f2d3cf087d06299e944c3b48a40b55537302304dea1dd5	FTL
+harfbuzz	15.2.0	https://github.com/harfbuzz/harfbuzz/releases/download/15.2.0/harfbuzz-15.2.0.tar.xz	e2ec49090744383cdbe7df808c1cedaafba06a97be8dc4211fe546ba585f12cb	MIT
+libass	0.17.5	https://github.com/libass/libass/releases/download/0.17.5/libass-0.17.5.tar.xz	2dca25c0e0c837ddf00b52011b3f82cac1e4ddd3ad018227806b0c2288864acc	ISC
+ffmpeg	9.1	https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz	1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433	LGPL-2.1-or-later
+vulkan-headers	74d8a6cb930c68ef617b202c3ff3c59d919e086b	https://github.com/KhronosGroup/Vulkan-Headers/archive/74d8a6cb930c68ef617b202c3ff3c59d919e086b.tar.gz	75967a8288ff16044a86d1af462b96d2e75c435937efb75f2bb4102ab0382f29	Apache-2.0 OR MIT
+jinja2	15206881c006c79667fe5154fe80c01c65410679	https://github.com/pallets/jinja/archive/15206881c006c79667fe5154fe80c01c65410679.tar.gz	b88a20dcc2e34072fcf4159325bc6c34cd4b29a81a8b83d15d2f28ba561da296	BSD-3-Clause
+markupsafe	297fc8e356e6836a62087949245d09a28e9f1b13	https://github.com/pallets/markupsafe/archive/297fc8e356e6836a62087949245d09a28e9f1b13.tar.gz	da7c010c9c81a66ac73036558c1fcb6212b50482f43211cd1254035b94f82414	BSD-3-Clause
+libplacebo	7.387.0	https://code.videolan.org/videolan/libplacebo/-/archive/v7.387.0/libplacebo-v7.387.0.tar.gz	3bf5d72786682c194387c33d563872f6bfe202a9816f9dde6535a31a9b2e0d74	LGPL-2.1-or-later
+mpv	0.42.0	https://github.com/mpv-player/mpv/archive/refs/tags/v0.42.0.tar.gz	bcfebbfa2b65a6d88dc97ea18117831072373e38b5785a2afb874ed4df5070dd	LGPL-2.1-or-later

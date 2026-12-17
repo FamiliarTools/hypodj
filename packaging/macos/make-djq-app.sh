@@ -63,7 +63,7 @@ if command -v brew >/dev/null && brew list --versions qtbase >/dev/null 2>&1; th
 fi
 non_qt=$(mktemp)
 python3 "$root/packaging/macos/qt-notice.py" "$app" "$qtver" ${qtfrom[@]+"${qtfrom[@]}"} \
-  --non-qt-out "$non_qt" >&2
+  --non-qt-out "$non_qt" --note "$root/packaging/macos/relinking-note.txt" --app-version "$version" >&2
 # The non-Qt dylibs macdeployqt copied (ICU, PCRE2, GLib and the like), traced
 # to the Homebrew packages that shipped them, the same way as the tarball's
 # lib/: the paid-bundle check fails on any shipped library no notice names.
@@ -78,7 +78,8 @@ if ls "$app/Contents/Frameworks/"*.dylib >/dev/null 2>&1 || [ -s "$non_qt" ]; th
   while IFS= read -r rel; do
     ln -s "$(cd "$app/Contents" && pwd)/$rel" "$notice_stage/lib/$(basename "$rel")"
   done < "$non_qt"
-  python3 "$root/packaging/scripts/macos-third-party-notices.py" "$notice_stage" "$(brew --prefix)" >&2
+  python3 "$root/packaging/scripts/macos-third-party-notices.py" "$notice_stage" "$(brew --prefix)" \
+    --note "$root/packaging/macos/relinking-note.txt" --version "$version" --libdir Contents/Frameworks/ >&2
   python3 - "$notice_stage/THIRD-PARTY-NOTICES.txt" "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt" <<'PY'
 import sys
 src, dst = sys.argv[1], sys.argv[2]

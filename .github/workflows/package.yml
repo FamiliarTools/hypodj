@@ -45,27 +45,30 @@ jobs:
           - runner: macos-15
             arch: arm64
             target: aarch64-apple-darwin
-            deps: homebrew
+            tools: homebrew
           # Homebrew stopped building bottles for Intel macOS (September 2026),
-          # so `brew install mpv` here compiles about 56 formulae from source
-          # (over an hour). conda-forge still publishes prebuilt osx-64 libmpv.
+          # so the build tools and the test-only ffmpeg and tmux come from
+          # conda-forge there. Neither job bundles anything from either: libmpv
+          # and FFmpeg are built here from source (packaging/macos/build-lgpl-mpv.sh).
           - runner: macos-15-intel
             arch: x86_64
             target: x86_64-apple-darwin
-            deps: conda-forge
+            tools: conda-forge
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Native deps (Homebrew)
-        if: matrix.deps == 'homebrew'
+      - name: Build and test tools (Homebrew; never bundled)
+        if: matrix.tools == 'homebrew'
         timeout-minutes: 20
-        run: |
-          brew install mpv dylibbundler pkgconf
-          echo "LIB_PREFIX=$(brew --prefix)" >> "$GITHUB_ENV"
-          "$(brew --prefix)/bin/ffmpeg" -hide_banner -buildconf || true
-      - name: Native deps (conda-forge libmpv, Homebrew dylibbundler)
-        if: matrix.deps == 'conda-forge'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_UPGRADE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+        # ffmpeg and tmux only for the test library and the journeys.
+        run: brew install dylibbundler pkgconf meson ninja ffmpeg tmux
+      - name: Build and test tools (conda-forge, Homebrew dylibbundler; never bundled)
+        if: matrix.tools == 'conda-forge'
         timeout-minutes: 20
         env:
           # dylibbundler only: never upgrade or rebuild what the image ships.
@@ -75,15 +78,11 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_UPGRADE: "1"
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
-          # Pinned so the shipped codec and licence set changes only on purpose.
           # The sha256 is the one mamba-org/micromamba-releases publishes.
           MICROMAMBA_VERSION: 2.10.0-0
           MICROMAMBA_SHA256: 8421462a1ef1df9f7acd114f9e2a24c1332ce4f4e29f44465b4acb44e2755172
-          CONDA_SPECS: mpv=0.42.0=haef1453_0 ffmpeg=9.1.0=gpl_h7d80a67_102 pkgconf=3.0.11=pkg_config_h6b79ad1_1
-        # libmpv's install name is @rpath/libmpv.2.dylib. The LC_RPATH into the
-        # env lets the unit tests load it. dylibbundler cannot follow an
-        # absolute LC_RPATH, so it gets the env's lib dir as a search dir
-        # (BUNDLE_SEARCH_DIRS) and rewrites that LC_RPATH to the bundle path.
+          # ffmpeg and tmux only for the test library and the journeys.
+          CONDA_SPECS: pkgconf meson ninja ffmpeg tmux
         run: |
           root="$RUNNER_TEMP/micromamba"
           mkdir -p "$root/bin"
@@ -92,36 +91,48 @@ jobs:
           echo "$MICROMAMBA_SHA256  $root/bin/micromamba" | shasum -a 256 -c -
           chmod +x "$root/bin/micromamba"
           # shellcheck disable=SC2086
-          "$root/bin/micromamba" create --yes --root-prefix "$root" --prefix "$root/deps" \
+          "$root/bin/micromamba" create --yes --root-prefix "$root" --prefix "$RUNNER_TEMP/tools" \
             --channel conda-forge --override-channels $CONDA_SPECS
-          "$root/bin/micromamba" list --prefix "$root/deps"
-          "$root/deps/bin/ffmpeg" -hide_banner -buildconf
           brew install dylibbundler
-          {
-            echo "LIB_PREFIX=$root/deps"
-            echo "BUNDLE_SEARCH_DIRS=$root/deps/lib"
-            echo "PKG_CONFIG_PATH=$root/deps/lib/pkgconfig"
-            echo "RUSTFLAGS=-C link-arg=-Wl,-rpath,$root/deps/lib"
-          } >> "$GITHUB_ENV"
-          echo "$root/deps/bin" >> "$GITHUB_PATH"
-      - name: Start the test Navidrome (while the build-time ffmpeg still exists)
-        # It runs in the background until the journeys step stops it; the
-        # library is generated now because the dependency prefix (and with it
-        # ffmpeg on Intel) is removed before the bundle is tested.
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_UPGRADE: "1"
-          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+      - name: LGPL libmpv and FFmpeg (restore the build of these exact sources)
+        id: lgpl-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/hypodj-lgpl/prefix
+          key: lgpl-mpv-${{ matrix.runner }}-${{ matrix.target }}-${{ hashFiles('packaging/macos/build-lgpl-mpv.sh', 'packaging/macos/lgpl-mpv-sources.tsv') }}
+      - name: LGPL libmpv and FFmpeg (build from the pinned sources)
+        if: steps.lgpl-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 60
+        # The deployment target matches the Rust build below.
         run: |
-          if [ "${{ matrix.deps }}" = homebrew ]; then
-            brew install tmux
-          else
-            # No Intel bottles: conda-forge's tmux, in its own prefix so it
-            # outlives the removal of the dependency prefix.
-            "$RUNNER_TEMP/micromamba/bin/micromamba" create --yes --root-prefix "$RUNNER_TEMP/micromamba" \
-              --prefix "$RUNNER_TEMP/tools" --channel conda-forge --override-channels tmux
-            echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
-          fi
+          # Neither tool set's own libraries may reach the build: only the
+          # prefix's .pc files are read (the script sets PKG_CONFIG_LIBDIR).
+          MACOSX_DEPLOYMENT_TARGET=15.0 JOBS=4 packaging/macos/build-lgpl-mpv.sh \
+            "$HOME/hypodj-lgpl/prefix" "$RUNNER_TEMP/lgpl-src"
+      - name: LGPL libmpv and FFmpeg (save the build)
+        if: steps.lgpl-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/hypodj-lgpl/prefix
+          key: ${{ steps.lgpl-cache.outputs.cache-primary-key }}
+      - name: Use the LGPL prefix
+        # meson gives libmpv the install name @rpath/libmpv.2.dylib; the
+        # LC_RPATH into the prefix lets the unit tests load it. dylibbundler
+        # cannot follow an absolute LC_RPATH, so it gets the prefix's lib dir
+        # as a search dir (BUNDLE_SEARCH_DIRS) and rewrites that LC_RPATH.
+        run: |
+          prefix="$HOME/hypodj-lgpl/prefix"
+          cat "$prefix/share/hypodj-lgpl/manifest.tsv"
+          {
+            echo "LIB_PREFIX=$prefix"
+            echo "BUNDLE_SEARCH_DIRS=$prefix/lib"
+            echo "RUSTFLAGS=-C link-arg=-Wl,-rpath,$prefix/lib"
+          } >> "$GITHUB_ENV"
+      - name: Start the test Navidrome
+        # It runs in the background until the journeys step stops it. The
+        # test library is made with the tool set's ffmpeg (never bundled).
+        run: |
           nd=$(packaging/scripts/fetch-navidrome.sh "$RUNNER_TEMP/navidrome")
           envf=$(PATH="$nd:$PATH" TEST_NAVIDROME_TMPDIR="$RUNNER_TEMP" bash scripts/test-navidrome.sh start)
           echo "TEST_NAVIDROME_ENV=$envf" >> "$GITHUB_ENV"
@@ -132,9 +143,8 @@ jobs:
           key: ${{ matrix.target }}
       - name: Build
         # libmpv2-sys links a bare -lmpv with no search path; point the linker
-        # at the lib dir of whichever prefix supplied libmpv. The deployment
-        # target matches the Homebrew bottles that get bundled on arm64, which
-        # are built for macOS 15 (the conda-forge libraries ask for less).
+        # at the LGPL prefix's lib dir. The deployment target is the one the
+        # prefix was built for, and the app's LSMinimumSystemVersion.
         run: |
           echo "LIBRARY_PATH=$LIB_PREFIX/lib" >> "$GITHUB_ENV"
           echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
@@ -148,21 +158,25 @@ jobs:
         # forever on an empty stdin; answer "quit" so that fails instead.
         timeout-minutes: 15
         run: packaging/scripts/macos-bundle-dylibs.sh "$STAGE" < <(yes quit)
+      - name: LGPL gate (the bundled FFmpeg and libmpv licences, a WAV encode, the astats viz node)
+        # Compiled against the bundle's own lib/ and run beside it, with dyld
+        # logging: any library loaded from the build prefix fails it.
+        run: FORBID_LIB_PREFIX="$LIB_PREFIX/" packaging/macos/check-lgpl-bundle.sh "$STAGE" "$LIB_PREFIX/include"
       - name: Third-party notice (from the bundle, before its source prefix goes)
-        # Traces every bundled dylib to the package that shipped it and that
-        # package's declared licence; fails if any has none.
-        run: python3 packaging/scripts/macos-third-party-notices.py "$STAGE" "$LIB_PREFIX"
-      - name: Test the bundle without the libmpv it was built against
-        # Homebrew's mpv (or the whole conda-forge env) is removed, and dyld
-        # logs every library the running daemon loads (dlopen included); any
-        # load from that prefix fails the test.
+        # Traces every bundled dylib to the source release that built it and
+        # its licence; fails if any has none.
         run: |
-          if [ "${{ matrix.deps }}" = homebrew ]; then
-            brew uninstall --ignore-dependencies mpv
-          else
-            rm -rf "$LIB_PREFIX"
-          fi
+          version=$(packaging/scripts/workspace-version.sh Cargo.toml)
+          python3 packaging/scripts/macos-third-party-notices.py "$STAGE" "$LIB_PREFIX" \
+            --note packaging/macos/relinking-note.txt --version "$version"
+      - name: Test the bundle without the libmpv it was built against
+        # The LGPL prefix is removed (the cache holds its copy), and dyld logs
+        # every library the running daemon loads (dlopen included); any load
+        # from that prefix, or from Homebrew's, fails the test.
+        run: |
+          rm -rf "$LIB_PREFIX"
           FORBID_LIB_PREFIX="$LIB_PREFIX/" packaging/test-hypodj-headless.sh "$STAGE/bin"
+          FORBID_LIB_PREFIX="$(brew --prefix)/" PORT=16603 packaging/test-hypodj-headless.sh "$STAGE/bin"
       - name: Sign and notarise (manual runs of master, when the Apple secrets exist)
         # Secrets reach this one step only, never the build, and never a PR run.
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
@@ -177,6 +191,8 @@ jobs:
         run: packaging/scripts/macos-sign-notarize.sh "$STAGE"
       - name: Test what ships (after any signing; dyld logging is off under hardened runtime)
         run: PORT=16601 packaging/test-hypodj-headless.sh "$STAGE/bin"
+      - name: Relinking test (hardened runtime with the entitlements, libmpv replaced by an ad hoc signed build)
+        run: PORT=16602 packaging/macos/relink-test.sh tarball "$STAGE"
       - name: Tarball
         run: |
           tarball=$(packaging/scripts/make-tarball.sh "$STAGE" artefacts)
@@ -219,6 +235,29 @@ jobs:
         run: QMAKE="$(brew --prefix qtbase)/bin/qmake" MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --locked --release --bin djq
       - name: HypoDJ.app
         run: PATH="$(brew --prefix qttools)/bin:$(brew --prefix)/bin:$PATH" packaging/macos/make-djq-app.sh target/release/djq dist-app
+      - name: Third-party source archive (while Homebrew's Qt is installed)
+        # The upstream archives of the LGPL libmpv and FFmpeg build and its
+        # dependencies, the LGPL crates, and Homebrew's formula, source and
+        # patches for every Qt keg and every library the app's dylib notice
+        # names, at the installed versions. Attached to each release.
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          version=$(packaging/scripts/workspace-version.sh Cargo.toml)
+          args=()
+          for f in $(brew list --formula | grep -E '^qt'); do args+=(--homebrew "$f"); done
+          mkdir -p source-artefacts
+          python3 packaging/macos/third-party-source.py \
+            "source-artefacts/HypoDJ-$version-third-party-source.tar" "$RUNNER_TEMP/source-dl" \
+            --crate libmpv2 --crate libmpv2-sys \
+            --homebrew-from-notice dist-app/HypoDJ.app/Contents/Resources/THIRD-PARTY-NOTICES.txt \
+            "${args[@]}"
+          cd source-artefacts && shasum -a 256 ./*.tar > "$(ls ./*.tar).sha256" && cat ./*.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: HypoDJ-third-party-source
+          path: source-artefacts/*
+          if-no-files-found: error
       - name: Launch test without Homebrew's Qt (no daemon, silent)
         # The runner's own window server; djq carries no audio (no libmpv) and
         # points at a port nothing listens on. Qt is uninstalled first and dyld
@@ -253,6 +292,8 @@ jobs:
           sleep 8
           if ! kill -0 "$pid" 2>/dev/null; then echo "djq exited early"; cat djq2.log; exit 1; fi
           kill "$pid"; wait "$pid" 2>/dev/null || true
+      - name: Relinking test (hardened runtime with the entitlements, QtCore replaced by an ad hoc signed build)
+        run: packaging/macos/relink-test.sh app dist-app/HypoDJ.app
       - name: dmg
         run: |
           version=$(packaging/scripts/workspace-version.sh Cargo.toml)
