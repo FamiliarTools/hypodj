@@ -571,8 +571,14 @@ source is needed (LGPL-2.1 section 6(a) and 6(c), LGPL-3.0 section 4 by way
 of GPL-3.0 section 6(a)).
 
 **Limits.** The swap test re-signs ad hoc on both sides, because a pull
-request run has no Developer ID; it proves the entitlement and the steps,
-and the same entitlements go on the Developer ID signature. The Homebrew
+request run has no Developer ID. It proves the steps the notices give and
+that the shipped entitlements allow the swap, but not that the entitlement
+is what makes it work: the control run (hardened runtime, no entitlements)
+also loads the replaced library, because an ad hoc signed process has no
+team identifier for library validation to compare. Under a Developer ID
+signature the hardened runtime refuses a library from another team unless
+the entitlement is present (Apple's documented behaviour), which is why it
+is set; that case is first exercised by a signed run of `master`. The Homebrew
 part of the archive depends on Homebrew's repository keeping the formula
 revision and the upstream URLs online when the release is cut; a fetch that
 fails fails the job instead of producing a partial archive.

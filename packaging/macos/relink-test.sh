@@ -11,7 +11,8 @@
 #      (test-hypodj-headless.sh), or djq stays up for 8 seconds.
 # A control run signs the executable with the hardened runtime but without
 # the entitlements and reports whether the replaced library still loads; it
-# is printed, not judged.
+# is printed, not judged (ad hoc, it loads either way: an ad hoc process has
+# no team identifier for library validation to compare).
 #
 #   relink-test.sh tarball <stage-dir>     replaces lib/libmpv.2.dylib, runs hypodj
 #   relink-test.sh app <HypoDJ.app>        replaces QtCore, runs djq
