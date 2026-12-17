@@ -112,7 +112,18 @@ def formula_sources(rb):
     patches; bottles have no url), and every url without one."""
     pairs, unpinned = [], []
     lines = rb.splitlines()
+    skip = None
     for i, line in enumerate(lines):
+        # livecheck and head blocks name where to look for updates or a git
+        # head, not a source of the installed version.
+        b = re.match(r'^(\s*)(livecheck|head) do\b', line)
+        if b and skip is None:
+            skip = b.group(1)
+            continue
+        if skip is not None:
+            if re.match(rf'^{skip}end\b', line):
+                skip = None
+            continue
         m = re.match(r'^\s*url "([^"]+)"', line)
         if not m:
             continue
