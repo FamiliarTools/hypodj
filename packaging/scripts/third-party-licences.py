@@ -1444,13 +1444,16 @@ def judge_deps(exceptions, rep):
                     rep.pending_runtime_ids.add(pend[0])
                     rep.pending.append((pend[0], pend[1], f"{name} (optional dependency, {via}; "
                                                           f"{problem[1]})"))
+                elif problem[0] != "unjudgeable":
+                    # Readable and judgeable: neither an acceptance nor an allow entry
+                    # overrides it; both excuse only missing or unreadable data.
+                    rep.runtime.append(f"optional dependency {name} via {via}: {problem[1]}; an "
+                                       "allow or acceptance entry excuses only missing or "
+                                       "unreadable licence data")
                 elif acc:
                     rep.optional.append(f"{name}: optional, installed by the user, not shipped "
                                         f"({via}); {problem[1]}; reviewed never-shipped "
                                         f"acceptance [{acc[0]}] ({acc[1]})")
-                elif problem[0] != "unjudgeable":
-                    rep.runtime.append(f"optional dependency {name} via {via}: {problem[1]}; an "
-                                       "allow entry excuses only missing or unreadable licence data")
                 elif hit and hit[1] != OS_PROVIDED_MARKER:
                     rep.optional.append(f"{name}: optional, installed by the user, not shipped "
                                         f"({via}); {problem[1]}; allowlisted as "

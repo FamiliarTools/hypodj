@@ -320,6 +320,20 @@ mod tests {
     }
 
     #[test]
+    fn the_plain_listing_shows_claudes_terms_under_its_row() {
+        let f = tmp("terms");
+        let (_, out) = drive(&f, &[]);
+        let lines: Vec<&str> = out.lines().collect();
+        let at = lines.iter().position(|l| l.starts_with("claude ")).expect("a claude row");
+        assert_eq!(lines[at + 1].trim(), egress::CLAUDE_TERMS, "{out}");
+        // Already on, it still shows them.
+        let (code, _) = drive(&f, &["enable", "claude", "--yes"]);
+        assert_eq!(code, 0);
+        let (_, out) = drive(&f, &[]);
+        assert!(out.contains(egress::CLAUDE_TERMS), "{out}");
+    }
+
+    #[test]
     fn enable_without_yes_echoes_and_changes_nothing() {
         let f = tmp("noyes");
         let (code, out) = drive(&f, &["enable", "listenbrainz"]);

@@ -2232,21 +2232,20 @@ impl TuiState {
         if !lines.is_empty() {
             lines.push(String::new());
         }
-        let all = status.lines();
+        lines.extend(status.head_lines());
         let mut targets = Vec::new();
-        // lines() is: headline, [error], one line per row, hint. Number the gated rows.
-        let first_row = all.len() - 1 - status.rows.len();
-        for (i, l) in all.iter().enumerate() {
-            let row = i.checked_sub(first_row).and_then(|r| status.rows.get(r)).filter(|_| i < all.len() - 1);
-            match row {
-                Some(r) if r.gated => {
+        // Number the gated rows; a row's further lines (its terms) sit under it.
+        for r in &status.rows {
+            for (i, l) in hypodj_setup::egress::row_lines(r).iter().enumerate() {
+                if i == 0 && r.gated {
                     targets.push((r.id.clone(), r.on));
                     lines.push(format!("{}  {l}", targets.len()));
+                } else {
+                    lines.push(format!("   {l}"));
                 }
-                Some(_) => lines.push(format!("   {l}")),
-                None => lines.push(l.clone()),
             }
         }
+        lines.push(hypodj_setup::egress::HINT.to_string());
         lines.push(EGRESS_KEYS.to_string());
         self.egress_ask = None;
         self.open_panel(Panel::Egress, lines);

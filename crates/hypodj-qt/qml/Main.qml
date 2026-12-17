@@ -703,7 +703,7 @@ ApplicationWindow {
                 Layout.fillWidth: true
             }
             Label {
-                text: win.egressv && win.egressv.lines.length ? win.egressv.lines[0] : ""
+                text: win.egressv ? win.egressv.head.join("\n") : ""
                 wrapMode: Text.Wrap
                 textFormat: Text.PlainText
                 Layout.fillWidth: true
@@ -713,12 +713,25 @@ ApplicationWindow {
                 RowLayout {
                     required property var modelData
                     Layout.fillWidth: true
-                    Label {
-                        text: modelData.line
-                        font.family: "monospace"
-                        elide: Text.ElideRight
-                        textFormat: Text.PlainText
+                    ColumnLayout {
                         Layout.fillWidth: true
+                        spacing: 2
+                        Label {
+                            text: modelData.line
+                            font.family: "monospace"
+                            elide: Text.ElideRight
+                            textFormat: Text.PlainText
+                            Layout.fillWidth: true
+                        }
+                        // Whose terms the path runs under, shown whether it is on or off.
+                        Label {
+                            visible: !!modelData.terms
+                            text: modelData.terms || ""
+                            opacity: 0.8
+                            wrapMode: Text.Wrap
+                            textFormat: Text.PlainText
+                            Layout.fillWidth: true
+                        }
                     }
                     Switch {
                         visible: modelData.switchable
@@ -1008,11 +1021,12 @@ ApplicationWindow {
             // DJQ_ANSWER=cancel|go: answer the newest live announcement the way its
             // Cancel or Go now button does, DJQ_ANSWER_AT seconds in (default 2).
             if (backend.env("DJQ_ANSWER") !== "") answerLater.start()
-            // DJQ_OPEN: support | feedback | about (DJQ_FEEDBACK_BODY prefills,
+            // DJQ_OPEN: support | feedback | about | egress (DJQ_FEEDBACK_BODY prefills,
             // DJQ_FEEDBACK_JOURNAL ticks the box, DJQ_FEEDBACK_SEND presses a send).
             const o = backend.env("DJQ_OPEN")
             if (o === "support") supportDialog.open()
             else if (o === "about") aboutDialog.open()
+            else if (o === "egress") { backend.egressOpen(); egressDialog.open() }
             else if (o === "feedback") win.openFeedback()
             if (o === "feedback") fillDraft.start()
             if (page === "album") openFirst.start()

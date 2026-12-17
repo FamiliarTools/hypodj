@@ -928,6 +928,23 @@ class ReviewFindings(Fixture):
                 self.assertIn("OPEN DECISION [macos-gpl-dylibs]: 1 GPL libraries ship in this artefact", r.stdout)
                 self.assertIn(f"  GPL: libavcodec.61.dylib ({lic})", r.stdout)
 
+    def test_an_acceptance_never_overrides_a_readable_optdepend_licence(self):
+        # Review of #52: an optional claude-code with a READABLE licence that
+        # would need an allow entry passed on its accepted-runtime entry alone.
+        exc = "accepted-runtime\tclaude-code-user-installed\tclaude claude-code\treviewed\n"
+        for lic in ("Prosperity-3.0.0", "PolyForm-Small-Business-1.0.0", "EPL-2.0"):
+            with self.subTest(lic=lic):
+                r = self.check("--deps", self.deps(("claude-code", lic, ".PKGINFO optdepend")),
+                               "--exceptions", self.exc(exc))
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("optional dependency claude-code via .PKGINFO optdepend:", r.stdout)
+                self.assertIn("excuses only missing or unreadable licence data", r.stdout)
+        # Missing licence data is still what the acceptance excuses.
+        r = self.check("--deps", self.deps(("claude-code", "", ".PKGINFO optdepend")),
+                       "--exceptions", self.exc(exc))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("reviewed never-shipped acceptance [claude-code-user-installed]", r.stdout)
+
     def test_an_allow_entry_never_overrides_readable_judgeable_licence_data(self):
         # Review of 7edfb6b: allow entries recording MIT excused readable
         # Prosperity and PolyForm data.

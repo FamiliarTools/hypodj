@@ -61,13 +61,14 @@ fn present(ui: &Rc<App>, page: Rc<RefCell<Page>>) {
     }
     // The headline (and an unreadable-file line, when there is one): every status
     // line above the per-row lines, which the list below shows as rows.
-    let head = lines.len().saturating_sub(rows.len() + 1);
-    col.append(&label(&lines[..head].join("\n"), &[]));
+    let head = page.borrow().head_lines();
+    col.append(&label(&head.join("\n"), &[]));
     let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).build();
     list.add_css_class("boxed-list");
     let d = dialog(egress::TITLE, &col, 560);
     for r in &rows {
-        let row = adw::ActionRow::builder().title(&r.id).subtitle(&r.line).build();
+        let sub = std::iter::once(r.line.as_str()).chain(r.terms.as_deref()).collect::<Vec<_>>().join("\n");
+        let row = adw::ActionRow::builder().title(&r.id).subtitle(gtk::glib::markup_escape_text(&sub).as_str()).build();
         if r.switchable {
             let sw = gtk::Switch::builder().active(r.on).valign(gtk::Align::Center).build();
             sw.update_property(&[gtk::accessible::Property::Label(&r.name)]);

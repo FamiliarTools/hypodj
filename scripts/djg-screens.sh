@@ -149,6 +149,7 @@ shot ask-action playing "DJG_ASK=play something calmer" DJG_SETTLE=15
 KEYS="type lov" shot type-to-search playing DJG_SETTLE=7
 KEYS="type lov;key Escape" shot type-to-search-escape playing DJG_SETTLE=7
 shot about playing DJG_ACTION=app.about DJG_SETTLE=5
+shot egress playing DJG_ACTION=app.egress DJG_SETTLE=6
 ROOT=1 KEYS="key ctrl+question" shot shortcuts playing DJG_SETTLE=6
 shot playing-light playing ADW_DEBUG_COLOR_SCHEME=prefer-light
 shot playing-dark playing ADW_DEBUG_COLOR_SCHEME=prefer-dark

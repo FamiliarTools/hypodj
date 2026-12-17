@@ -288,7 +288,7 @@ would leave, to whom and when before it turns anything on:
 |---|---|---|---|
 | `listenbrainz` | similar picks when your library has none | labs.api.listenbrainz.org | MusicBrainz ids of the seed song and artist |
 | `identify` | names what a stream plays (on an ask, and every 5 minutes on a stream with no title) | Shazam, through `songrec` | an audio fingerprint of 12 seconds |
-| `claude` | the Claude Code planner, for plain words the built-in rules do not know | Anthropic, through the `claude` command | your words and up to 20 matching library names |
+| `claude` | the Claude Code planner, for plain words the built-in rules do not know | Anthropic, through the `claude` command | your words and up to 20 matching library names. Optional. It uses your own unmodified Claude Code install and your own account, billed by Anthropic under its terms (https://code.claude.com/docs/en/legal-and-compliance); an API key is the recommended route. HypoDJ is not affiliated with Anthropic. |
 | `stations` | `stations suggest` | Radio Browser, NTS, MusicBrainz, the suggested stations | genre words, an artist name |
 | `station-identity` | names and pictures for a radio stream | NTS, the saved station's homepage | which NTS channel plays |
 
