@@ -1882,7 +1882,6 @@ class ContentSniffing(Fixture):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
-@unittest.skipUnless(shutil.which("cargo"), "needs cargo")
 class ThirdPartySource(unittest.TestCase):
     """packaging/macos/third-party-source.py reads every source form a
     Homebrew formula names (interrogation of #54: in-repo patch files were
@@ -1955,6 +1954,7 @@ __END__
         self.assertEqual(self.load().formula_sources(rb)[3], ["https://e/x.git"])
 
 
+@unittest.skipUnless(shutil.which("cargo"), "needs cargo")
 class Generate(unittest.TestCase):
     """A throwaway workspace whose binary links two path crates: one MIT with a
     licence file, one planted AGPL. generate must list both, carry the MIT
