@@ -1198,6 +1198,24 @@ class ReviewFindings(Fixture):
                       "libglib-2.0.0.dylib", r.stdout)
         self.assertFails("GPL bundled library with no pending exception naming it: libmpv.2.dylib")
 
+    def test_an_entry_reason_stating_another_version_than_the_row_fails(self):
+        # Interrogation of #54: libdbus-1.3.dylib's reason said dbus 1.16.4
+        # while the dmg shipped 1.16.6.
+        self.write_bin("lib/libdbus-1.3.dylib", "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00")
+        lic = "AFL-2.1 OR GPL-2.0-or-later"
+        self.write("THIRD-PARTY-NOTICES.txt", f"libdbus-1.3.dylib  dbus 1.16.6  {lic}\n")
+        r = self.check("--exceptions", self.REPO_EXC)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        stale = self.exc(f"allow\tlibdbus-1.3.dylib\t{lic}\tmay-ship\tdbus 1.16.4, as Homebrew built it\n")
+        self.assertFails("may-ship entry libdbus-1.3.dylib states dbus 1.16.4, but the notice row ships "
+                         "dbus 1.16.6", "--exceptions", stale)
+        # A reason naming no version of the package states nothing to compare.
+        r = self.check("--exceptions", self.exc(f"allow\tlibdbus-1.3.dylib\t{lic}\tmay-ship\tD-Bus\n"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIsNone(tpl.reason_version_mismatch("FFmpeg 9.1, built LGPL-only", "ffmpeg 9.1"))
+        self.assertEqual(tpl.reason_version_mismatch("mpv 0.41.0, libmpv", "mpv 0.42.0"), "mpv 0.41.0")
+        self.assertIsNone(tpl.reason_version_mismatch("for libmpv 0.41.0", "mpv 0.42.0"))
+
     def test_real_shipped_rows_pass_only_through_their_own_exact_entries(self):
         for lib, lic in (("libfreetype.6.dylib", "FTL"), ("libpng16.16.dylib", "libpng-2.0"),
                          ("libjpeg.8.dylib", "IJG AND Zlib AND BSD-3-Clause"),
@@ -1865,6 +1883,78 @@ class ContentSniffing(Fixture):
 
 
 @unittest.skipUnless(shutil.which("cargo"), "needs cargo")
+class ThirdPartySource(unittest.TestCase):
+    """packaging/macos/third-party-source.py reads every source form a
+    Homebrew formula names (interrogation of #54: in-repo patch files were
+    neither fetched nor listed)."""
+    FORMULA = """class Fixture < Formula
+  url "https://example.org/fixture-1.0.tar.xz"
+  sha256 "%s"
+
+  livecheck do
+    url "https://example.org/releases/"
+  end
+
+  head do
+    url "https://example.org/fixture.git", branch: "main"
+  end
+
+  resource "extra" do
+    url "https://example.org/extra-2.0.tar.gz"
+    sha256 "%s"
+  end
+
+  patch do
+    url "https://example.org/fix.diff"
+    sha256 "%s"
+  end
+
+  patch do
+    file "Patches/glib/hardcoded-paths.diff"
+  end
+
+  patch :p0, :DATA
+
+  def install
+  end
+end
+
+__END__
+--- a/x
++++ b/x
+  url "https://example.org/not-a-source.tar.gz"
+""" % ("a" * 64, "b" * 64, "c" * 64)
+
+    def load(self):
+        path = os.path.join(HERE, "..", "macos", "third-party-source.py")
+        sp = importlib.util.spec_from_file_location("tps", path)
+        mod = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(mod)
+        return mod
+
+    def test_every_patch_form(self):
+        pairs, files, inline, unpinned = self.load().formula_sources(self.FORMULA)
+        self.assertEqual(pairs, [("https://example.org/fixture-1.0.tar.xz", "a" * 64),
+                                 ("https://example.org/extra-2.0.tar.gz", "b" * 64),
+                                 ("https://example.org/fix.diff", "c" * 64)])
+        self.assertEqual(files, ["Patches/glib/hardcoded-paths.diff"])
+        self.assertTrue(inline)
+        self.assertEqual(unpinned, [])
+
+    def test_bare_data_and_heredoc_patches_are_inline(self):
+        mod = self.load()
+        for form in ("  patch :DATA\n", "  patch <<~EOS\n    diff\n  EOS\n"):
+            with self.subTest(form=form):
+                rb = 'class F < Formula\n  url "https://e/x.tgz"\n  sha256 "%s"\n%send\n' % ("d" * 64, form)
+                self.assertTrue(mod.formula_sources(rb)[2])
+        rb = 'class F < Formula\n  url "https://e/x.tgz"\n  sha256 "%s"\nend\n' % ("d" * 64)
+        self.assertEqual(mod.formula_sources(rb), ([("https://e/x.tgz", "d" * 64)], [], False, []))
+
+    def test_a_source_with_no_sha256_is_reported(self):
+        rb = 'class F < Formula\n  url "https://e/x.git", tag: "v1"\nend\n'
+        self.assertEqual(self.load().formula_sources(rb)[3], ["https://e/x.git"])
+
+
 class Generate(unittest.TestCase):
     """A throwaway workspace whose binary links two path crates: one MIT with a
     licence file, one planted AGPL. generate must list both, carry the MIT

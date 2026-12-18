@@ -64,8 +64,11 @@ def fetch(url, dest, want=None):
     """Download url to dest unless a file with the wanted sha256 is there."""
     if not (want and os.path.isfile(dest) and sha256(dest) == want):
         req = urllib.request.Request(url, headers={"User-Agent": "hypodj-third-party-source"})
-        with urllib.request.urlopen(req, timeout=300) as r, open(dest + ".part", "wb") as f:
-            shutil.copyfileobj(r, f)
+        try:
+            with urllib.request.urlopen(req, timeout=300) as r, open(dest + ".part", "wb") as f:
+                shutil.copyfileobj(r, f)
+        except (OSError, ValueError) as e:
+            sys.exit(f"cannot fetch {url}: {e}")
         os.replace(dest + ".part", dest)
     got = sha256(dest)
     if want and got != want:
@@ -108,14 +111,20 @@ def brew_json(formula):
 
 
 def formula_sources(rb):
-    """Every url with a sha256 in a formula file (the source, resources and
-    patches; bottles have no url), and every url without one."""
-    pairs, unpinned = [], []
-    lines = rb.splitlines()
+    """What a formula file builds from, as (pairs, files, inline, unpinned):
+    every url with its sha256 (the source, resources and remote patches;
+    bottles have no url), every in-repo patch file (`file "Patches/..."`,
+    a path in homebrew-core), whether it carries an inline patch (`patch
+    :DATA` or `patch :p0, :DATA`, whose text follows `__END__` in the formula
+    file itself, or a `patch <<~` heredoc), and every url with no sha256.
+    livecheck and head blocks are skipped: they name where to look for
+    updates or a git head, not a source of the installed version."""
+    pairs, files, unpinned = [], [], []
+    inline = False
+    body = rb.split("\n__END__\n", 1)[0]
+    lines = body.splitlines()
     skip = None
     for i, line in enumerate(lines):
-        # livecheck and head blocks name where to look for updates or a git
-        # head, not a source of the installed version.
         b = re.match(r'^(\s*)(livecheck|head) do\b', line)
         if b and skip is None:
             skip = b.group(1)
@@ -124,6 +133,13 @@ def formula_sources(rb):
             if re.match(rf'^{skip}end\b', line):
                 skip = None
             continue
+        if re.match(r'^\s*patch\b.*(:DATA\b|<<[~-]?[A-Z])', line):
+            inline = True
+            continue
+        f = re.match(r'^\s*file "([^"]+)"', line)
+        if f:
+            files.append(f.group(1))
+            continue
         m = re.match(r'^\s*url "([^"]+)"', line)
         if not m:
             continue
@@ -131,12 +147,17 @@ def formula_sources(rb):
         for nxt in lines[i + 1:i + 6]:
             if re.match(r'^\s*url ', nxt):
                 break
-            s = re.match(r'^\s*sha256 "([0-9a-f]{64})"', nxt)
-            if s:
-                sha = s.group(1)
+            sm = re.match(r'^\s*sha256 "([0-9a-f]{64})"', nxt)
+            if sm:
+                sha = sm.group(1)
                 break
-        (pairs if sha else unpinned).append((m.group(1), sha) if sha else m.group(1))
-    return pairs, unpinned
+        if sha:
+            pairs.append((m.group(1), sha))
+        else:
+            unpinned.append(m.group(1))
+    if "\n__END__\n" in rb and not inline:
+        inline = True
+    return pairs, files, inline, unpinned
 
 
 def main():
@@ -231,7 +252,10 @@ def main():
             fetch(RAW.format(rev=rev, path=path), rb_path)
             with open(rb_path, encoding="utf-8") as f:
                 rb = f.read()
-            pairs, unpinned = formula_sources(rb)
+            pairs, files, inline, unpinned = formula_sources(rb)
+            if unpinned:
+                sys.exit(f"{formula}: source with no sha256 in the formula, cannot be checked: "
+                         + ", ".join(unpinned))
             main = (info.get("urls", {}).get("stable") or {})
             if main.get("checksum") and main["checksum"] not in [s for _, s in pairs]:
                 sys.exit(f"{formula}: the formula file does not name the source brew info records")
@@ -243,8 +267,17 @@ def main():
                 fetch(url, dest, sha)
                 shutil.copy2(dest, os.path.join(fdir, name))
                 readme.append(f"    {name}  from {url}")
-            for url in unpinned:
-                readme.append(f"    (not fetched: no sha256 in the formula) {url}")
+            for rel in files:
+                # In-repo patches live in homebrew-core at the same commit
+                # as the formula; a fetch that fails ends the run.
+                if ".." in rel.split("/") or rel.startswith("/"):
+                    sys.exit(f"{formula}: patch path outside the repository: {rel}")
+                dest = os.path.join(fdir, "patches", *rel.split("/"))
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                fetch(RAW.format(rev=rev, path=rel), dest)
+                readme.append(f"    patches/{rel}  from homebrew-core {rev}")
+            if inline:
+                readme.append(f"    (inline patch: in {os.path.basename(path)} itself)")
         sums = []
         for dirpath, _, files in os.walk(base):
             for n in sorted(files):
