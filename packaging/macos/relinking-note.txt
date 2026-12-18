@@ -1,0 +1,30 @@
+Replacing a library
+
+Each library named here is a separate dynamic library, loaded at run time
+from @LIBDIR@, so you may replace any of them with your own build (for
+example of libmpv, FFmpeg or Qt, from the source below with your changes) of
+the same or a compatible version: put your file in its place under the same
+name, then sign it ad hoc so that macOS will load it:
+
+  codesign --force -s - @LIBDIR@<library>
+
+Nothing else needs re-signing. A Developer ID build of HypoDJ is signed with
+the hardened runtime entitlement com.apple.security.cs.disable-library-validation
+on the executables that load these libraries, which lets them load a library
+you signed yourself; an ad hoc signed build loads it anyway. If macOS then
+refuses to open the changed application from the Finder, sign the whole of
+it ad hoc again (codesign --force --deep -s - HypoDJ.app). The HypoDJ
+licence (FSL-1.1-MIT, in LICENSE.md) permits all of this: it grants the
+right to modify the software for any purpose other than a Competing Use,
+and replacing a library for your own use is not one.
+
+Source
+
+The complete corresponding source of these libraries is in
+HypoDJ-@VERSION@-third-party-source.tar, published with this release at
+https://github.com/FamiliarTools/hypodj/releases/tag/v@VERSION@ next to the
+packages: the upstream release archives exactly as published, the script and
+flags that built libmpv, FFmpeg and their dependencies for macOS, and, for
+the libraries Homebrew built (Qt and the libraries it loads), Homebrew's
+formula and patches at the exact version. HypoDJ's own source is at
+https://github.com/FamiliarTools/hypodj.

@@ -9,7 +9,8 @@ tests artefacts, people decide what ships. How to install each artefact:
 
 | Platform | Artefact | Contents |
 | --- | --- | --- |
-| macOS arm64, x86_64 | `hypodj-<ver>-<target>.tar.gz`, Homebrew formula | `hypodj`, `djc`, `dj`, `dj-gui`, `dj-mcp`; libmpv bundled in the tarball; launchd agent |
+| macOS arm64, x86_64 | `hypodj-<ver>-<target>.tar.gz`, Homebrew formula | `hypodj`, `djc`, `dj`, `dj-gui`, `dj-mcp`; an LGPL libmpv and FFmpeg, built from source, bundled in the tarball; launchd agent |
+| macOS (both) | `HypoDJ-<ver>-third-party-source.tar` | the source of the bundled LGPL libraries (see "macOS: the LGPL build, relinking and source") |
 | macOS arm64 | `HypoDJ-<ver>-aarch64-apple-darwin.dmg` | `HypoDJ.app` (`djq`, Qt bundled); talks to a daemon from the tarball or Homebrew |
 | Arch / Omarchy | AUR `hypodj-git` | the same five plus `dj-search-provider`; systemd user unit; desktop entry |
 | Linux x86_64 | `hypodj-<ver>-x86_64-unknown-linux-gnu.tar.gz` | the same five; systemd user unit; needs system libmpv |
@@ -35,6 +36,12 @@ Left out on purpose:
 - `scripts/`: product-agnostic and the part to copy: `workspace-version.sh`,
   `third-party-licences.py` (crate licences and the paid-bundle check),
   `make-tarball.sh`, `macos-bundle-dylibs.sh`, `macos-sign-notarize.sh`.
+- `macos/build-lgpl-mpv.sh`, `macos/lgpl-mpv-sources.tsv`: the LGPL libmpv
+  and FFmpeg the macOS tarballs bundle, from pinned upstream sources;
+  `macos/check-lgpl-bundle.sh` and `macos/lgpl-gate.c`: their CI gate;
+  `macos/relink-test.sh`: the relinking test; `macos/third-party-source.py`:
+  the source archive; `macos/relinking-note.txt`: the notices' text on
+  replacing a library and on where the source is.
 - `linux/hypodj.service`, `macos/*`: the daemon as a user service. Both set
   `HYPODJ_AUDIO=device`, because an installed player is meant to be heard; the
   daemon's own default stays silent.
@@ -51,8 +58,8 @@ publishes (identical texts printed once).
 
 | Artefact | Where |
 | --- | --- |
-| macOS tarball | `THIRD-PARTY-CRATES.txt` and `THIRD-PARTY-NOTICES.txt` (the bundled dylibs) at the top |
-| macOS dmg | `HypoDJ.app/Contents/Resources/THIRD-PARTY-CRATES.txt` (the crates in `djq`) and `QT-NOTICE.txt` (Qt) |
+| macOS tarball | `THIRD-PARTY-CRATES.txt` and `THIRD-PARTY-NOTICES.txt` (the bundled dylibs, how to replace one, where the source is) at the top |
+| macOS dmg | `HypoDJ.app/Contents/Resources/THIRD-PARTY-CRATES.txt` (the crates in `djq`), `THIRD-PARTY-NOTICES.txt` (the non-Qt dylibs) and `QT-NOTICE.txt` (Qt); both notices say how to replace a library and where the source is |
 | Linux tarball | `THIRD-PARTY-CRATES.txt` at the top |
 | AUR | `/usr/share/licenses/hypodj-git/`, beside `LICENSE.md` |
 | Homebrew | the keg root, beside `LICENSE.md` |
@@ -172,7 +179,7 @@ runtime name gets the same rule: pacman, `brew info`, nixpkgs metadata, a
 | What | Rule |
 | --- | --- |
 | Crates compiled into the binaries | the crate rule, `allowed()`: `ALLOWED` (permissive licences, MPL-2.0, `publicDomain`), plus the `crate` exceptions |
-| Anything SHIPPED inside a paid tarball, dmg or Homebrew/AUR payload: every bundled `.so`, `.dylib`, framework or helper executable | the crate rule, plus named exceptions only: a `may-ship` entry whose name equals that ONE file name exactly (a glob never covers a shipped file) and, for a library with a notice row, records exactly the row's licence; `pending macos-gpl-dylibs` for GPL-only files (the only way they pass, printed as an open decision every run); the Qt notice. Never `RUNTIME_ACCEPTED`. A shipped non-crate licence with none of these fails |
+| Anything SHIPPED inside a paid tarball, dmg or Homebrew/AUR payload: every bundled `.so`, `.dylib`, framework or helper executable | the crate rule, plus named exceptions only: a `may-ship` entry whose name equals that ONE file name exactly (a glob never covers a shipped file) and, for a library with a notice row, records exactly the row's licence; a `pending` entry for GPL-only files (the only way they could pass, printed as an open decision every run; none exists); the Qt notice. Never `RUNTIME_ACCEPTED`. A shipped non-crate licence with none of these fails |
 | Reached but NOT shipped: system libraries, user-installed programs, package dependencies, Nix closure members outside the download | `RUNTIME_ACCEPTED`: the crate list plus the copyleft licences fine at that distance (GPL, LGPL, MPL-1.x, CECILL-C, Sleepycat, GFDL for documentation) and the permissive and data licences found in the real closures, reviewed id by id; anything else needs an `allow` entry recording its licence |
 
 In every case these always fail: AGPL, non-commercial, nonfree or unfree,
@@ -287,14 +294,15 @@ read. It has five kinds of entry:
   libmpv.so.2`; `@executable_path/../lib/libmpv.2.dylib` on macOS), and the
   bindings are compiled in like every crate. HypoDJ's whole source is public,
   so a user can change those crates and relink.
-- `pending`: an open decision, not an approval. `macos-gpl-dylibs` names the
-  GPL libraries the macOS tarballs bundle today: mpv and FFmpeg (GPL builds),
-  x264, x265, rubberband and lzo. Its text is
-  "pending Guilherme's open macOS licence decision". CI stays green on it, but
-  every run prints an `OPEN DECISION [macos-gpl-dylibs]` block listing each
-  GPL library that ships, plus a GitHub warning annotation. A GPL library
-  that its globs do not name still fails, and deleting the entry fails all
-  of them.
+- `pending`: an open decision, not an approval. None is open: the
+  `macos-gpl-dylibs` entry was deleted when the macOS tarballs moved to the
+  LGPL build (part B, 17 Dec 2026), so a GPL-only library in any paid
+  artefact now fails. While it existed it named the
+  GPL libraries the macOS tarballs bundled: mpv and FFmpeg (GPL builds),
+  x264, x265, rubberband and lzo. The kind stays in the check: an entry
+  would print an `OPEN DECISION [id]` block listing each GPL library that
+  ships, plus a GitHub warning annotation, on every run, and a GPL library
+  its globs do not name would still fail.
 - `dep`: `dep<TAB>name<TAB>recorded SPDX licence<TAB>reason`, for a
   required runtime dependency whose licence the check cannot read because it
   is not in the distribution's repositories. The licence a reviewer found is
@@ -432,8 +440,9 @@ changed for this; whoever merges runs them on the final head.
 ## Licence decisions (17 Dec 2026)
 
 Decided by adversarial review on the D5 open questions (PR #44). The macOS
-LGPL mpv and FFmpeg build, its entitlement and the source tarball are a
-follow-up PR; until it lands, `pending macos-gpl-dylibs` stays.
+LGPL mpv and FFmpeg build, the relinking entitlement and the source archive
+landed in part B (below, "macOS: the LGPL build, relinking and source"),
+which deleted `pending macos-gpl-dylibs`.
 
 **The MIR tools and the Essentia models.** `tools/mir/mir_tf.py` and its
 test are `AGPL-3.0-or-later` (SPDX header in each file), because the helper
@@ -449,10 +458,10 @@ fetches them for the non-paid `hypodj-mir` (docs/mir.md).
 LGPL-2.1-or-later, and needs no GPL-only feature of mpv or FFmpeg. On Linux,
 Arch and Homebrew the binaries link the user's system libmpv dynamically; if
 that build is GPL, the combination is the user's own, made on their machine.
-We carry GPL obligations only where we ship a GPL build ourselves: the macOS
-tarballs (which bundle Homebrew's and conda-forge's GPL mpv and FFmpeg until
-the follow-up PR replaces them with an LGPL build) and a binary cache. No
-PAID Nix closure is ever published to a binary cache. The arm64 fribidi,
+We would carry GPL obligations only where we ship a GPL build ourselves: a
+binary cache (no PAID Nix closure is ever published to one) and, before part
+B, the macOS tarballs, which bundled Homebrew's and conda-forge's GPL mpv and
+FFmpeg. They now bundle our own LGPL build. The arm64 fribidi,
 gettext (libintl) and xz (liblzma) libraries no longer ride the pending GPL
 exception: Homebrew's formula metadata (formulae.brew.sh, read 17 Dec 2026)
 declares fribidi 1.0.18 `GPL-2.0-or-later AND LGPL-2.1-or-later`, gettext
@@ -487,6 +496,92 @@ are loaded by the user's pipewire server, not by the client library mpv's
 `ao=pipewire` uses, so output to a Bluetooth device is unaffected. Neither
 closure contains fdk-aac, and the check has no entry for it: a closure that
 reached it again would fail.
+
+## macOS: the LGPL build, relinking and source
+
+**The build.** `macos/build-lgpl-mpv.sh` builds libmpv, FFmpeg and the
+libraries libmpv needs (fribidi, FreeType, HarfBuzz, libass, libplacebo) from
+the upstream releases pinned with their sha256 in `macos/lgpl-mpv-sources.tsv`,
+as shared libraries, into a prefix the macOS jobs cache (the key hashes the
+script and the pin file, so a change rebuilds and nothing else does). Both
+tarballs use it; the x86_64 one no longer takes conda-forge's libmpv, and
+neither ships anything from Homebrew or conda-forge, which supply only build
+tools and the test-only ffmpeg and tmux:
+
+- FFmpeg: no `--enable-gpl`, `--enable-version3` or `--enable-nonfree`, and
+  `--disable-autodetect`, so no external codec library (x264, x265 and the
+  like) can join; postproc is GPL-only and stays off. It keeps FFmpeg's own
+  decoders, demuxers, parsers, encoders, muxers, filters and protocols, all
+  LGPL, including what HypoDJ reaches: the audio decoders and demuxers,
+  `pcm_s16le` and `pcm_f32le` with the `wav` muxer (file output),
+  `volume`, `astats`, `asetnsamples` and `aresample`, and `http`/`https`
+  (TLS through macOS's own Secure Transport, part of the OS, not shipped).
+  Hardware video and device input are off. The build refuses a `config.h`
+  with `CONFIG_GPL`, `CONFIG_VERSION3` or `CONFIG_NONFREE` set.
+- mpv: `-Dgpl=false` (mpv's own switch: its GPL-only sources are left out
+  and a GPL-only option is refused), libmpv only, every optional feature off
+  except the CoreAudio output and zlib: no Lua, rubberband, lzo, libarchive,
+  Blu-ray, DVD or cplayer. The build refuses `HAVE_GPL 1`.
+
+**The gate.** After bundling, `macos/check-lgpl-bundle.sh` compiles
+`macos/lgpl-gate.c` against the libraries in the bundle's `lib/` and runs it
+beside them with dyld logging (a load from the build prefix fails it). It
+fails unless every FFmpeg library reports "LGPL version 2.1 or later" and a
+configuration without `--enable-gpl`, `--enable-version3` or
+`--enable-nonfree`; the encoders, muxer, filters, decoders, demuxers and
+protocols above exist; libmpv's own build record ("List of enabled
+features") holds no `gpl` and holds `coreaudio`, and its
+configuration holds `-Dgpl=false`; an encode of a generated tone with
+`o=`, `of=wav`, `oac=pcm_s16le` (HypoDJ's file output) writes the PCM; and
+the labelled `@viz:astats` node HypoDJ's level meter reads reports
+`lavfi.astats.Overall.RMS_level`. Then the dylib notice is written from the
+manifest the build records (package, version, licence and source archive of
+every library), the paid-bundle check judges each row with no pending
+exception, and the headless test and the journeys run as before.
+
+**Relinking.** The LGPL (2.1 for libmpv and FFmpeg, 3 for Qt) lets a user
+replace these libraries with their own build. Each one is a separate dylib
+(`lib/` in the tarball, `Contents/Frameworks/` in the app). The executables
+that load them, `hypodj` and `djq`, are signed for Developer ID with the
+hardened runtime and `macos/entitlements.plist`, which carries
+`com.apple.security.cs.disable-library-validation`, so they load a library
+the user signed ad hoc. The notices (`THIRD-PARTY-NOTICES.txt` in the tarball
+and the app, `QT-NOTICE.txt`, both from `macos/relinking-note.txt`) say how:
+put the file in place, `codesign --force -s - <library>`, and that HypoDJ's
+FSL-1.1-MIT permits it (modifying the software is a Permitted Purpose for
+anything but a Competing Use). `macos/relink-test.sh` proves it in CI on
+both: it signs `hypodj` (and `djq`) ad hoc with the hardened runtime and
+those entitlements, replaces `libmpv.2.dylib` (and `QtCore`) with a changed
+copy signed `codesign --force -s -`, and starts the daemon (MPD ping) and
+the app. A control run without the entitlements is printed, not judged.
+
+**Source.** The macOS app job writes `HypoDJ-<ver>-third-party-source.tar`
+(`macos/third-party-source.py`), uploaded as the `HypoDJ-third-party-source`
+artefact and attached to every release (docs/releasing.md;
+`scripts/release-cut` lists the step). It holds the upstream archives of the
+LGPL build exactly as published (checked against the pins), the build
+script, pin file and bundling script, the `libmpv2` and `libmpv2-sys` crates
+(checked against Cargo.lock), and, for every Qt keg and every Homebrew
+library in the app's dylib notice, Homebrew's formula file at the revision
+that built the installed version with each archive and patch it names
+(checked against the formula's sha256). The notices point at the archive on
+the release page. Because the complete corresponding source accompanies the
+release, from the same place as the binaries, no written offer for the
+source is needed (LGPL-2.1 section 6(a) and 6(c), LGPL-3.0 section 4 by way
+of GPL-3.0 section 6(a)).
+
+**Limits.** The swap test re-signs ad hoc on both sides, because a pull
+request run has no Developer ID. It proves the steps the notices give and
+that the shipped entitlements allow the swap, but not that the entitlement
+is what makes it work: the control run (hardened runtime, no entitlements)
+also loads the replaced library, because an ad hoc signed process has no
+team identifier for library validation to compare. Under a Developer ID
+signature the hardened runtime refuses a library from another team unless
+the entitlement is present (Apple's documented behaviour), which is why it
+is set; that case is first exercised by a signed run of `master`. The Homebrew
+part of the archive depends on Homebrew's repository keeping the formula
+revision and the upstream URLs online when the release is cut; a fetch that
+fails fails the job instead of producing a partial archive.
 
 ## Conventions for Familiar Tools products
 
@@ -573,8 +668,9 @@ can still be edited by anyone with write access, so the recommended setup is a
 protected GitHub environment (for example `apple-signing`, limited to
 `master`, with a required reviewer) holding the six secrets, with the signing
 steps moved into a job that names that environment. Do that when the account
-exists. Only `hypodj` and `djq` get `macos/entitlements.plist` (JIT for LuaJIT and
-QML; `ENTITLED_BINS` changes the list). Run it only on single-user macOS machines.
+exists. Only `hypodj` and `djq` get `macos/entitlements.plist` (JIT for QML, and
+`disable-library-validation` so a user can replace an LGPL library, see
+above; `ENTITLED_BINS` changes the list). Run it only on single-user macOS machines.
 
 The script imports the certificate into a throwaway keychain, signs every
 dylib then every executable with the hardened runtime and a timestamp,

@@ -755,7 +755,8 @@ class Check(Fixture):
             self.assertIsNone(tpl.allow_entry_refusal(g, lic, "x"), g)
         self.assertEqual(sorted(g for g, lic, _, _ in exc.allow if lic == tpl.OS_PROVIDED_MARKER),
                          ["launchctl", "plutil"])
-        self.assertEqual([p[0] for p in exc.pending], ["macos-gpl-dylibs"])
+        # Part B: the macOS tarballs bundle an LGPL build, so no pending entry.
+        self.assertEqual(exc.pending, [])
         # Shipped non-GPL libraries outside the crate rule: one exact name each.
         shipped = [(g, lic) for g, lic, scope, _ in exc.allow if scope == "may-ship" and ".dylib" in g]
         self.assertTrue(shipped)
@@ -763,23 +764,37 @@ class Check(Fixture):
             self.assertIsNone(tpl.GLOB_CHARS.search(g), g)
             self.assertFalse(tpl.gpl_forced(lic), g)
         self.assertIn(("libglib-2.0.0.dylib", "LGPL-2.1-or-later"), shipped)
-        self.assertIn("pending Guilherme's open macOS licence decision", exc.pending[0][2])
+        self.assertIn(("libmpv.2.dylib", "LGPL-2.1-or-later"), shipped)
 
-    def test_repo_pending_entry_covers_every_gpl_dylib_shipped_today(self):
-        # The GPL-only dylibs the macOS jobs bundled on master (run 49653604642).
-        exc = tpl.read_exceptions(os.path.join(HERE, "..", "licence-exceptions.txt"))
-        globs = exc.pending[0][1]
-        import fnmatch
-        for lib in ("libmpv.2.dylib", "libavcodec.63.24.100.dylib", "libavdevice.63.5.100.dylib",
-                    "libavfilter.12.8.100.dylib", "libavformat.63.16.100.dylib",
-                    "libavutil.61.19.100.dylib", "libswresample.7.6.100.dylib",
-                    "libswscale.10.5.100.dylib", "libx264.165.dylib", "libx265.217.dylib",
-                    "librubberband.3.dylib", "liblzo2.2.0.0.dylib"):
-            self.assertTrue(any(fnmatch.fnmatchcase(lib, g) for g in globs), lib)
-        # fribidi, libintl and liblzma no longer ride it: their library files
-        # are LGPL-2.1-or-later and 0BSD (KNOWN_LIBRARY_LICENCE).
-        for lib in ("libfribidi.0.dylib", "libintl.8.dylib", "liblzma.5.dylib"):
-            self.assertFalse(any(fnmatch.fnmatchcase(lib, g) for g in globs), lib)
+    def test_repo_fails_every_gpl_dylib_the_tarballs_once_shipped(self):
+        # The GPL-only dylibs the macOS jobs bundled before part B (run
+        # 49653604642), as GPL rows: with no pending entry each one fails.
+        for lib, lic in (("libmpv.2.dylib", "GPL-2.0-or-later AND LGPL-2.1-or-later"),
+                         ("libavcodec.63.24.100.dylib", "GPL-3.0-or-later"),
+                         ("libx264.165.dylib", "GPL-2.0-or-later"),
+                         ("libx265.217.dylib", "GPL-2.0-only"),
+                         ("librubberband.3.dylib", "GPL-2.0-or-later"),
+                         ("liblzo2.2.0.0.dylib", "GPL-2.0-or-later")):
+            with self.subTest(lib=lib):
+                self.write_bin(f"lib/{lib}", "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00")
+                self.write("THIRD-PARTY-NOTICES.txt", f"{lib}  x 1  {lic}\n")
+                self.assertFails(f"GPL bundled library with no pending exception naming it: {lib}",
+                                 "--exceptions", self.REPO_EXC)
+                os.remove(os.path.join(self.stage, f"lib/{lib}"))
+
+    def test_repo_lgpl_build_rows_pass(self):
+        # The LGPL build's libmpv passes only through its exact entry, and a
+        # GPL libmpv under the same name still fails.
+        self.write_bin("lib/libmpv.2.dylib", "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00")
+        self.write("THIRD-PARTY-NOTICES.txt", "libmpv.2.dylib  mpv 0.42.0  LGPL-2.1-or-later\n")
+        r = self.check("--exceptions", self.REPO_EXC)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("libmpv.2.dylib (LGPL-2.1-or-later): named exception, may-ship entry libmpv.2.dylib",
+                      r.stdout)
+        self.assertNotIn("OPEN DECISION", r.stdout)
+        self.write("THIRD-PARTY-NOTICES.txt", "libmpv.2.dylib  mpv 0.42.0  GPL-2.0-or-later\n")
+        self.assertFails("GPL bundled library with no pending exception naming it: libmpv.2.dylib",
+                         "--exceptions", self.REPO_EXC)
 
     def test_homebrew_gpl_and_rows_pass_by_the_library_licence(self):
         # The arm64 Homebrew rows declare the package licence (GPL for the
@@ -902,7 +917,7 @@ class ReviewFindings(Fixture):
         # the row's own licence. The real per-library entries all pass.
         exc = tpl.read_exceptions(self.REPO_EXC)
         shipped = [(g, lic) for g, lic, scope, _ in exc.allow if scope == "may-ship" and ".dylib" in g]
-        self.assertEqual(len(shipped), 34)
+        self.assertEqual(len(shipped), 20)
         for g, lic in shipped:
             self.assertIsNone(tpl.runtime_licence_problem(lic), (g, lic))
             self.assertFalse(tpl.gpl_forced(lic), g)
@@ -920,10 +935,14 @@ class ReviewFindings(Fixture):
                 self.assertIn(f"bundled library libavcodec.61.dylib: {lic} is not accepted by the crate rule",
                               r.stdout)
                 self.assertNotIn("OPEN DECISION [macos-gpl-dylibs]", r.stdout)
+        # A pending entry (none is open in the repo since part B) planted
+        # beside the real file.
+        with open(self.REPO_EXC) as f:
+            planted = self.exc(f.read() + "pending\tmacos-gpl-dylibs\tlibavcodec.*.dylib\topen\n")
         for lic in ("GPL-3.0-or-later", "GPL-2.0-or-later AND LGPL-2.1-or-later"):
             with self.subTest(lic=lic):
                 self.write("THIRD-PARTY-NOTICES.txt", f"libavcodec.61.dylib  ffmpeg 9  {lic}\n")
-                r = self.check("--exceptions", self.REPO_EXC)
+                r = self.check("--exceptions", planted)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn("OPEN DECISION [macos-gpl-dylibs]: 1 GPL libraries ship in this artefact", r.stdout)
                 self.assertIn(f"  GPL: libavcodec.61.dylib ({lic})", r.stdout)
@@ -1186,13 +1205,33 @@ class ReviewFindings(Fixture):
         self.write_bin("lib/libglib-2.0.0.dylib", "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00")
         self.write("THIRD-PARTY-NOTICES.txt", "libmpv.2.dylib      mpv 0.42.0    GPL-2.0-or-later AND LGPL-2.1-or-later\n"
                    "libglib-2.0.0.dylib  glib 2.90.2  LGPL-2.1-or-later\n")
-        r = self.check("--exceptions", self.REPO_EXC)
+        with open(self.REPO_EXC) as f:
+            planted = self.exc(f.read() + "pending\tmacos-gpl-dylibs\tlibmpv.*.dylib\topen\n")
+        r = self.check("--exceptions", planted)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("OPEN DECISION [macos-gpl-dylibs]: 1 GPL libraries ship in this artefact", r.stdout)
         self.assertIn("  GPL: libmpv.2.dylib (GPL-2.0-or-later AND LGPL-2.1-or-later)", r.stdout)
         self.assertIn("libglib-2.0.0.dylib (LGPL-2.1-or-later): named exception, may-ship entry "
                       "libglib-2.0.0.dylib", r.stdout)
         self.assertFails("GPL bundled library with no pending exception naming it: libmpv.2.dylib")
+
+    def test_an_entry_reason_stating_another_version_than_the_row_fails(self):
+        # Interrogation of #54: libdbus-1.3.dylib's reason said dbus 1.16.4
+        # while the dmg shipped 1.16.6.
+        self.write_bin("lib/libdbus-1.3.dylib", "\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x06\x00\x00\x00")
+        lic = "AFL-2.1 OR GPL-2.0-or-later"
+        self.write("THIRD-PARTY-NOTICES.txt", f"libdbus-1.3.dylib  dbus 1.16.6  {lic}\n")
+        r = self.check("--exceptions", self.REPO_EXC)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        stale = self.exc(f"allow\tlibdbus-1.3.dylib\t{lic}\tmay-ship\tdbus 1.16.4, as Homebrew built it\n")
+        self.assertFails("may-ship entry libdbus-1.3.dylib states dbus 1.16.4, but the notice row ships "
+                         "dbus 1.16.6", "--exceptions", stale)
+        # A reason naming no version of the package states nothing to compare.
+        r = self.check("--exceptions", self.exc(f"allow\tlibdbus-1.3.dylib\t{lic}\tmay-ship\tD-Bus\n"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIsNone(tpl.reason_version_mismatch("FFmpeg 9.1, built LGPL-only", "ffmpeg 9.1"))
+        self.assertEqual(tpl.reason_version_mismatch("mpv 0.41.0, libmpv", "mpv 0.42.0"), "mpv 0.41.0")
+        self.assertIsNone(tpl.reason_version_mismatch("for libmpv 0.41.0", "mpv 0.42.0"))
 
     def test_real_shipped_rows_pass_only_through_their_own_exact_entries(self):
         for lib, lic in (("libfreetype.6.dylib", "FTL"), ("libpng16.16.dylib", "libpng-2.0"),
@@ -1858,6 +1897,78 @@ class ContentSniffing(Fixture):
             z.writestr("README.txt", "hi")
         r = self.check()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
+class ThirdPartySource(unittest.TestCase):
+    """packaging/macos/third-party-source.py reads every source form a
+    Homebrew formula names (interrogation of #54: in-repo patch files were
+    neither fetched nor listed)."""
+    FORMULA = """class Fixture < Formula
+  url "https://example.org/fixture-1.0.tar.xz"
+  sha256 "%s"
+
+  livecheck do
+    url "https://example.org/releases/"
+  end
+
+  head do
+    url "https://example.org/fixture.git", branch: "main"
+  end
+
+  resource "extra" do
+    url "https://example.org/extra-2.0.tar.gz"
+    sha256 "%s"
+  end
+
+  patch do
+    url "https://example.org/fix.diff"
+    sha256 "%s"
+  end
+
+  patch do
+    file "Patches/glib/hardcoded-paths.diff"
+  end
+
+  patch :p0, :DATA
+
+  def install
+  end
+end
+
+__END__
+--- a/x
++++ b/x
+  url "https://example.org/not-a-source.tar.gz"
+""" % ("a" * 64, "b" * 64, "c" * 64)
+
+    def load(self):
+        path = os.path.join(HERE, "..", "macos", "third-party-source.py")
+        sp = importlib.util.spec_from_file_location("tps", path)
+        mod = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(mod)
+        return mod
+
+    def test_every_patch_form(self):
+        pairs, files, inline, unpinned = self.load().formula_sources(self.FORMULA)
+        self.assertEqual(pairs, [("https://example.org/fixture-1.0.tar.xz", "a" * 64),
+                                 ("https://example.org/extra-2.0.tar.gz", "b" * 64),
+                                 ("https://example.org/fix.diff", "c" * 64)])
+        self.assertEqual(files, ["Patches/glib/hardcoded-paths.diff"])
+        self.assertTrue(inline)
+        self.assertEqual(unpinned, [])
+
+    def test_bare_data_and_heredoc_patches_are_inline(self):
+        mod = self.load()
+        for form in ("  patch :DATA\n", "  patch <<~EOS\n    diff\n  EOS\n"):
+            with self.subTest(form=form):
+                rb = 'class F < Formula\n  url "https://e/x.tgz"\n  sha256 "%s"\n%send\n' % ("d" * 64, form)
+                self.assertTrue(mod.formula_sources(rb)[2])
+        rb = 'class F < Formula\n  url "https://e/x.tgz"\n  sha256 "%s"\nend\n' % ("d" * 64)
+        self.assertEqual(mod.formula_sources(rb), ([("https://e/x.tgz", "d" * 64)], [], False, []))
+
+    def test_a_source_with_no_sha256_is_reported(self):
+        rb = 'class F < Formula\n  url "https://e/x.git", tag: "v1"\nend\n'
+        self.assertEqual(self.load().formula_sources(rb)[3], ["https://e/x.git"])
 
 
 @unittest.skipUnless(shutil.which("cargo"), "needs cargo")

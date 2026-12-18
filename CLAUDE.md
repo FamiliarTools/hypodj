@@ -128,11 +128,14 @@ nix develop --command cargo test  -j4 --workspace
   questions for Guilherme are listed in `docs/STATUS.md`.
 - libmpv: HypoDJ uses only libmpv's LGPL client API and no GPL-only mpv or
   FFmpeg feature. A user's system GPL libmpv is the user's own combination;
-  we carry GPL obligations only where we ship a GPL build ourselves (the macOS
-  tarballs until their LGPL build lands, or a binary cache). No PAID Nix
-  closure is ever published to a binary cache. Details and the other
-  17 Dec 2026 decisions (mir_tf AGPL, Claude Code, fdk-aac):
-  `packaging/README.md`, "Licence decisions".
+  we would carry GPL obligations only where we ship a GPL build ourselves (a
+  binary cache). The macOS tarballs bundle our own LGPL libmpv and FFmpeg
+  (`packaging/macos/build-lgpl-mpv.sh`, gated in CI), the app and daemon
+  carry `disable-library-validation` for relinking, and every release
+  attaches `HypoDJ-<ver>-third-party-source.tar`. No PAID Nix closure is
+  ever published to a binary cache. Details and the other 17 Dec 2026
+  decisions (mir_tf AGPL, Claude Code, fdk-aac): `packaging/README.md`,
+  "Licence decisions" and "macOS: the LGPL build, relinking and source".
 
 ## Deploy (an agent CAN finish it on the dev workstation)
 

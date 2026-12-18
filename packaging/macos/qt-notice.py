@@ -2,7 +2,7 @@
 """Write the Qt licence notice into a macdeployqt'd app bundle.
 
     qt-notice.py <App.app> [<qt-version>] [--homebrew] [--qt-prefix <keg> ...]
-        [--non-qt-out <file>]
+        [--non-qt-out <file>] [--note <file> --app-version <ver>]
 
 Lists the Qt frameworks, plugins and QML modules macdeployqt copied into the
 bundle, states the terms they are used under (LGPL-3.0, linked dynamically,
@@ -15,7 +15,9 @@ supplements) from packaging/licences/. Writes
 read from QtCore.framework's Info.plist in the bundle; if that holds only
 x.y, the version the build's qmake reports (the argument) is used when it
 agrees with it. The source archive URL is built from that version with the
-pattern ARCHIVE_URL. Exits 1 if the bundle holds no Qt or no exact version
+pattern ARCHIVE_URL. --note appends a text file (how to replace a library, where the source is)
+before the licence text, with @VERSION@ set to --app-version and @LIBDIR@ to
+"Contents/Frameworks/". Exits 1 if the bundle holds no Qt or no exact version
 can be established.
 Python 3 standard library.
 """
@@ -105,6 +107,7 @@ def qt_version(frameworks):
 
 def main():
     argv, args, prefixes, non_qt_out, homebrew = sys.argv[1:], [], [], None, False
+    note, app_version = None, None
     while argv:
         a = argv.pop(0)
         if a == "--homebrew":
@@ -113,11 +116,15 @@ def main():
             prefixes.append(argv.pop(0))
         elif a == "--non-qt-out" and argv:
             non_qt_out = argv.pop(0)
+        elif a == "--note" and argv:
+            note = argv.pop(0)
+        elif a == "--app-version" and argv:
+            app_version = argv.pop(0)
         else:
             args.append(a)
-    if len(args) not in (1, 2):
+    if len(args) not in (1, 2) or (note is None) != (app_version is None):
         sys.exit("usage: qt-notice.py <App.app> [<qt-version>] [--homebrew] "
-                 "[--qt-prefix <keg> ...] [--non-qt-out <file>]")
+                 "[--qt-prefix <keg> ...] [--non-qt-out <file>] [--note <file> --app-version <ver>]")
     app = args[0]
     contents = os.path.join(app, "Contents")
     frameworks_dir = os.path.join(contents, "Frameworks")
@@ -199,6 +206,10 @@ def main():
     if non_qt_out:
         with open(non_qt_out, "w", encoding="utf-8") as f:
             f.write("".join(n + "\n" for n in non_qt))
+    if note:
+        with open(note, encoding="utf-8") as f:
+            text = f.read().replace("@VERSION@", app_version).replace("@LIBDIR@", "Contents/Frameworks/")
+        out += ["", text.rstrip("\n")]
     out += ["", "=" * 72, "", lgpl, ""]
     path = os.path.join(contents, "Resources", "QT-NOTICE.txt")
     os.makedirs(os.path.dirname(path), exist_ok=True)

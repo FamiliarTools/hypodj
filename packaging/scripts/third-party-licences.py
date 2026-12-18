@@ -1223,6 +1223,21 @@ def is_binary_exe(head):
     return head[:4] in (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
 
 
+def reason_version_mismatch(reason, package):
+    """The "<package> <version>" an entry's reason states for the notice
+    row's package (row column "<package> <version>[ (build)]") when none of
+    the versions it states for that package is the row's, else None. A reason
+    that names no version of the package states nothing to compare."""
+    parts = package.split()
+    if len(parts) < 2:
+        return None
+    name, version = parts[0], parts[1]
+    stated = re.findall(rf"(?<![\w@.-]){re.escape(name)} (\d[\w.+-]*\w)", reason, re.I)
+    if stated and version not in stated:
+        return f"{name} {stated[0]}"
+    return None
+
+
 def scan_dylib_notice(path, rel, exceptions, rep):
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -1248,6 +1263,11 @@ def scan_dylib_notice(path, rel, exceptions, rep):
             else:
                 named = None if gpl_forced(licence) else exceptions.shipped_allow(lib, licence)
             if named:
+                stale = reason_version_mismatch(named[2], cols[1] if len(cols) >= 3 else "")
+                if stale:
+                    rep.problems.append(f"{rel}: may-ship entry {named[0]} states {stale}, but the "
+                                        f"notice row ships {cols[1]}: correct the entry's reason")
+                    continue
                 rep.notes.append(f"{rel}: {lib} ({licence}): named exception, may-ship entry "
                                  f"{named[0]} ({named[2]})")
                 continue
