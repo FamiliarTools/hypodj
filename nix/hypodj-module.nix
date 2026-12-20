@@ -168,6 +168,22 @@ let
     install -m 0600 ${egressFile} /var/lib/hypodj/egress/egress.toml
   ''}";
 
+  # Keep playback uninterrupted under host CPU, IO and memory pressure (a big
+  # link pushing the machine into swap): a 10x CPU and IO share, the top
+  # best-effort IO priority, and memory the kernel reclaims last (MemoryLow) or
+  # never (MemoryMin). Nice=-10 is harmless for an unprivileged user service
+  # (RLIMIT_NICE=0 leaves it at 0) and applies to the system service.
+  # Shared by both unit schemas: these keys are spelled the same in each.
+  audioPriority = {
+    Nice = -10;
+    CPUWeight = 1000;
+    IOWeight = 1000;
+    IOSchedulingClass = "best-effort";
+    IOSchedulingPriority = 0;
+    MemoryLow = "512M";
+    MemoryMin = "256M";
+  };
+
   # ---- NixOS systemd.services.hypodj ----
   nixosService = {
     description = "hypodj MPD-to-OpenSubsonic daemon";
@@ -180,7 +196,7 @@ let
       RUNTIME_CONFIG = "/run/hypodj/config.toml";
     };
 
-    serviceConfig = {
+    serviceConfig = audioPriority // {
       # Foreground long-running process; no sd_notify -> Type=simple (default).
       Environment = [ audioEnv ] ++ similarEnv ++ egressEnv;
       ExecStartPre = [ execStartPre ] ++ lib.optional isNixos egressInstall;
@@ -244,7 +260,7 @@ let
       # `ping().await?` exit meant a sleeping server crash-looped the unit every
       # RestartSec without ever serving a client).
     };
-    Service = {
+    Service = audioPriority // {
       # Type=simple (default): foreground process, no sd_notify.
       Environment = [ audioEnv "RUNTIME_CONFIG=%t/hypodj/config.toml" ] ++ similarEnv;
       ExecStartPre = execStartPre;
