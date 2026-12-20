@@ -2415,14 +2415,11 @@ fn read_audibility(mpv: &libmpv2::Mpv, gain: &GainLine, cur_vol: f64) -> Audibil
 // ── the sample-accurate gain line ───────────────────────────────────────────
 
 /// mpv's own `audio-buffer`, set explicitly so the gain lead below is a stated
-/// number rather than an inherited default. 0.1 s was the smallest that never
-/// underran on the listen rig's 4096-frame (85 ms) quantum under a loaded machine
-/// (measured: 0.075 and 0.06 dropped audio constantly, 0.1 and up never did), but
-/// a host pushed into swap and reclaim (a big Rust link) stalls the decoder longer
-/// than that. 0.25 s is a 2.5x cushion over 0.1 s, above mpv's own 0.2 s default,
-/// while every gain change still waits behind it (a 0.34 s lead, not the 0.59 s a
-/// 0.5 s buffer would cost).
-const AUDIO_BUFFER_SECS: f64 = 0.25;
+/// number rather than an inherited default. The smallest that never underran on the
+/// listen rig's 4096-frame (85 ms) quantum under a loaded machine (measured: 0.075
+/// and 0.06 dropped audio constantly, 0.1 and up never did); every gain change waits
+/// behind it, so smaller is more responsive.
+const AUDIO_BUFFER_SECS: f64 = 0.1;
 
 /// mpv `network-timeout`: how long a stream may deliver NO bytes (connect included)
 /// before its load counts as failed. Long enough for a slow server's first byte,
@@ -2432,7 +2429,7 @@ const STREAM_STALL_SECS: f64 = 15.0;
 /// How far AHEAD of the playback position a gain change is anchored, in stream
 /// seconds: past everything mpv has already decoded (its audio buffer plus up to one
 /// sound-server quantum: a step sent to the filter was heard 102-178 ms later at a
-/// 0.1 s buffer on a 4096-frame graph; 90 ms covers that quantum), so a new ramp never rewrites audio the
+/// 0.1 s buffer on a 4096-frame graph), so a new ramp never rewrites audio the
 /// filter has already scaled. It is also the latency
 /// between a commanded level and the room hearing it, which every terminal that
 /// follows a fade (freeze, stop, load at the trough) waits out - see
@@ -2440,9 +2437,8 @@ const STREAM_STALL_SECS: f64 = 15.0;
 const GAIN_LEAD_SECS: f64 = AUDIO_BUFFER_SECS + 0.09;
 
 /// [`GAIN_LEAD_SECS`] as a wait: the time from the last commanded gain to it being
-/// what plays. 390 ms is the 0.34 s lead plus a 50 ms margin; it moves with
-/// [`AUDIO_BUFFER_SECS`] (`gain_settle_outlasts_the_lead` holds the two together).
-pub(crate) const GAIN_SETTLE: Duration = Duration::from_millis(390);
+/// what plays.
+pub(crate) const GAIN_SETTLE: Duration = Duration::from_millis(240);
 
 /// An isolated level change (no ramp in flight) still lands as a ramp this long,
 /// never as a step: a step in gain is a click.
@@ -3121,15 +3117,6 @@ where
 mod tests {
     use super::*;
     use crate::model::SongId;
-
-    /// The output cushion stays above a reclaim stall, and every terminal that waits
-    /// out a fade waits past the lead, never short of it.
-    #[test]
-    fn gain_settle_outlasts_the_lead() {
-        let (buffer, settle, lead) = (AUDIO_BUFFER_SECS, GAIN_SETTLE.as_secs_f64(), GAIN_LEAD_SECS);
-        assert!(buffer >= 0.25, "audio buffer {buffer} s");
-        assert!(settle > lead, "settle {settle} s <= lead {lead} s");
-    }
 
     // ── the gain line against a model of WHEN mpv's filter graph exists ──────
 

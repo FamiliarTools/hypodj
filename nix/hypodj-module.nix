@@ -168,11 +168,12 @@ let
     install -m 0600 ${egressFile} /var/lib/hypodj/egress/egress.toml
   ''}";
 
-  # Keep playback uninterrupted under host CPU, IO and memory pressure (a big
-  # link pushing the machine into swap): a 10x CPU and IO share, the top
-  # best-effort IO priority, and memory the kernel reclaims last (MemoryLow) or
-  # never (MemoryMin). Nice=-10 is harmless for an unprivileged user service
-  # (RLIMIT_NICE=0 leaves it at 0) and applies to the system service.
+  # Playback priority under host contention. CPUWeight, IOWeight and
+  # IOScheduling* favour the daemon and its children (offline-mirror writes,
+  # ffmpeg, songrec). MemoryLow/MemoryMin take effect on the system service, and
+  # on a user service only where its ancestors (user.slice, the user manager unit)
+  # also carry memory protection. Nice=-10 is harmless when unprivileged
+  # (RLIMIT_NICE=0 leaves it at 0) and applies where granted.
   # Shared by both unit schemas: these keys are spelled the same in each.
   audioPriority = {
     Nice = -10;

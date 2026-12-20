@@ -225,11 +225,12 @@ TimeoutStopSec=15
 KillSignal=SIGTERM
 Restart=on-failure
 RestartSec=5
-# Keep playback uninterrupted under host CPU, IO and memory pressure (a big
-# link pushing the machine into swap): a 10x CPU and IO share, the top
-# best-effort IO priority, and memory the kernel reclaims last (MemoryLow) or
-# never (MemoryMin). Nice=-10 is harmless where the user may not raise
-# priority (RLIMIT_NICE=0 leaves it at 0) and applies where it is granted.
+# Playback priority under host contention. CPUWeight, IOWeight and
+# IOScheduling* favour the daemon and its children (offline-mirror writes,
+# ffmpeg, songrec). MemoryLow/MemoryMin take effect on the system service, and
+# on a user service only where its ancestors (user.slice, the user manager unit)
+# also carry memory protection. Nice=-10 is harmless when unprivileged
+# (RLIMIT_NICE=0 leaves it at 0) and applies where granted.
 Nice=-10
 CPUWeight=1000
 IOWeight=1000
