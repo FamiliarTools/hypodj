@@ -899,14 +899,19 @@ fn apply_inbound(tx: &Sender<Req>, state: &mut TuiState, msg: Inbound) {
             // wants it: the now-playing pane, or the open info card. A reply nobody
             // wants any more is dropped rather than cancelled - a superseded fetch
             // completes, costs nothing, and is discarded here.
+            //
+            // Each subject is checked on its own, never `else if`: when the card is
+            // open on the PLAYING song both want the same key, and an `else` let the
+            // pane take the reply while the card drew no cover.
+            if state.card_art_key.as_ref() == Some(&key.0) {
+                // The card's own cover. Keyed so a reply for a card that has since
+                // closed or moved to another row is dropped rather than drawn.
+                state.card_art = art.clone();
+            }
             if art_want(&state.now) == Some(key.clone()) {
                 state.art_album = art.as_ref().map(|_| state.album_identity());
                 state.art_retry = art_retry_after(art.is_some(), state.art_retry, Instant::now());
                 state.art = art;
-            } else if state.card_art_key.as_ref() == Some(&key.0) {
-                // The card's own cover. Keyed so a reply for a card that has since
-                // closed or moved to another row is dropped rather than drawn.
-                state.card_art = art;
             }
         }
         Inbound::GridArt { uri, art } => {
@@ -2669,6 +2674,24 @@ mod tests {
             Inbound::Art { key: cur, art: Some(crate::art::AlbumArt::for_test(pal())) },
         );
         assert!(state.art.is_some(), "the current-key art is adopted");
+    }
+
+    #[test]
+    fn the_info_card_on_the_playing_song_gets_its_cover_too() {
+        let (tx, _rx) = mpsc::channel::<Req>();
+        let mut state = TuiState::new();
+        state.now.file = Some("song/7".to_string());
+        state.card_art_key = Some("song/7".to_string());
+        apply_inbound(
+            &tx,
+            &mut state,
+            Inbound::Art {
+                key: ("song/7".to_string(), None),
+                art: Some(crate::art::AlbumArt::for_test(pal())),
+            },
+        );
+        assert!(state.art.is_some(), "the now-playing pane adopts the cover");
+        assert!(state.card_art.is_some(), "the card on the same song adopts it as well");
     }
 
     /// Approach A headless key pump (see docs/product/agent-driven-surface-tests):

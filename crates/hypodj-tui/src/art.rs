@@ -72,6 +72,19 @@ pub struct AlbumArt {
     pub palette: crate::album_color::Palette,
 }
 
+/// A copy for a second subject (the info card beside the now-playing pane). The
+/// pixels and palette are shared truth; the sixel cache is NOT copied, because it is
+/// keyed by the geometry one subject draws at and the other draws at its own.
+impl Clone for AlbumArt {
+    fn clone(&self) -> Self {
+        AlbumArt {
+            img: self.img.clone(),
+            sixel: std::cell::RefCell::new(None),
+            palette: self.palette.clone(),
+        }
+    }
+}
+
 impl AlbumArt {
     /// Fetch + decode the cover for `uri`; `None` when there is no art or anything
     /// fails (a missing cover must never break the UI).
