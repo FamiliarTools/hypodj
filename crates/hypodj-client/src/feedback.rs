@@ -406,7 +406,7 @@ mod tests {
         for (u, t) in [(mailto_url(&long), &long), (issue_url(&long), &long)] {
             assert!(is_cut(&u, t));
         }
-        for t in ["short", "", "a line\nand (cut, paste the rest)"] {
+        for t in ["short", "", "a line\nand (cut here, paste the rest)"] {
             assert!(!is_cut(&mailto_url(t), t), "{t}");
             assert!(!is_cut(&issue_url(t), t), "{t}");
         }

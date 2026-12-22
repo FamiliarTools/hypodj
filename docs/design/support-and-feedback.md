@@ -52,7 +52,7 @@ Three moments, in the order a person meets them.
    music has stopped, one line appears where the status line already lives:
 
    ```
-   Liking HypoDJ?  f tell me   s support it   any key: never ask again
+   Liking HypoDJ?  f tell me   s support it   (asked once, never again)
    ```
 
    It does not move anything else on screen, it makes no sound, it does not take
@@ -69,33 +69,56 @@ Three moments, in the order a person meets them.
 pulse asks the person to grade their own listening, which is exactly the
 interruption the product exists to remove.
 
-## Copy (draft, Guilherme approves the exact text)
+## Copy (approved)
 
-Support page, any front end:
+Approved 2026-12-22, decided by adversarial review on Guilherme's delegation.
+The source of truth is `hypodj_client::support::copy`; these blocks match it.
+
+Support page (`djc support`; the window front ends lay out the same words):
 
 ```
-HypoDJ is built by one person, in the open.
-The source is yours to run. Paying keeps the work going:
-the updates, the research, the next idea.
+I build HypoDJ in the open.
+Every feature works whether you pay or not.
+Paying funds the work: updates, research, the next idea.
 
-  pay once, what you want     hypodj.familiartools.tech/#get
-  EUR 4 a month               hypodj.familiartools.tech/#support
-  send feedback               f
+  pay once, what you want       hypodj.familiartools.tech/#get
+  EUR 4 a month, stop any time  hypodj.familiartools.tech/#support
+  send feedback                 djc feedback
+  already support it            djc support done
 
-(Familiar Tools sells it through Polar, which handles VAT and invoices.)
+(Made by Familiar Tools and Abicoca Labs. Polar handles VAT and invoices.)
 ```
 
 Supporter variant:
 
 ```
-You support HypoDJ. Thank you.
-  send feedback               f
-  manage your support         polar.sh customer portal
+Thank you for supporting HypoDJ.
+  send feedback                 djc feedback
+  change or stop monthly        Polar customer portal (sign in with your email)
+  forget that I support it      djc support undo
 ```
 
-The one unasked line is the one in "How it feels". Guilherme writes the final
-lines; the drafts above follow his style (short, first person, the reader's
-gain first, the vendor in a closing parenthesis).
+`djc support done` prints `Thank you. HypoDJ will not ask again.`; `djc support
+undo` prints `Forgotten. HypoDJ still will not ask again.`
+
+The one unasked line is the one in "How it feels".
+
+Feedback hand-off lines: the chooser `m mail   g GitHub issue (public)
+anything else: discard`; a cut link ends in `(cut here, paste the rest)`; the
+copy offer `c copy the full text (the link had to cut it)`; djc says `The link
+cuts the text short. The full text is above: paste the rest from there.`;
+after a copy, `Full text copied. Paste the rest where the link cut off.`, or in
+a terminal `Full text offered to your terminal's clipboard (not every terminal
+accepts it). Paste the rest where the link cut off.`
+
+Window dialogs (djg, djq): the draft note `Change anything. HypoDJ sends
+nothing: it opens your mail app or browser, and you send it there.`, the
+context heading `Included with your note`, `No DJ actions to attach yet.`, the
+buttons `Open in Mail` and `Open GitHub Issue`, the confirm `Open this draft as
+a public GitHub issue in your browser?`, then `Handed over. Send it from
+there.` or `No mail app or browser opened it. Open this yourself:`, and on a
+cut link `The link is too long for some apps, so it is cut. Copy the full text
+and paste the rest.`
 
 ## Alternatives considered (exhaust the design space)
 
@@ -165,11 +188,12 @@ the verb `support`. It opens as the lower sheet, like Info and the journal.
  Fixture Band - Held Harbour        track 1 of 3   0:04 / 2:00
  ▄▃▃▂▂▂▃▃▄▅▆▆▇▇▇▇▇▆▆▅▄▄▃▃▃▃▄▄▄▅▅▅▅▅▅▄▄▃▂▂▂▂▂▃▄▅▅▆▆▇▇▇▇▆▆▅▄▄▃▃▃
  ─ Support HypoDJ ──────────────────────────────────────────────
- HypoDJ is built by one person, in the open.
- The source is yours to run. Paying keeps the work going.
+ I build HypoDJ in the open.
+ Every feature works whether you pay or not.
+ Paying funds the work: updates, research, the next idea.
 
    o  pay once, what you want       opens the browser
-   m  EUR 4 a month                 opens the browser
+   m  EUR 4 a month, stop any time  opens the browser
    f  send feedback                 opens a draft
    d  I already support it
 
@@ -183,23 +207,23 @@ The one mention, only when stopped, in the status line slot:
 
 
 
- Liking HypoDJ?  f tell me   s support it   any key: never ask again
+ Liking HypoDJ?  f tell me   s support it   (asked once, never again)
  > _                       type to play, ask, or find   ? help
 ```
 
 Feedback draft: `f` suspends the TUI and opens `$EDITOR` on a temp file (the
 same way `git commit` does), falling back to the input line (`feedback> `) as
-the text area when no editor is set. On save, a two-line chooser: `m mail  g GitHub issue  Esc
+the text area when no editor is set. On save, a two-line chooser: `m mail   g GitHub issue (public)   anything else:
 discard`. The temp file is deleted after hand-off.
 
 ```
-# Lines starting with # are removed. Edit anything. Nothing is sent
-# until you choose mail or GitHub below, and then your own app sends it.
+# Lines starting with # are left out. Change or delete anything.
+# HypoDJ sends nothing. It opens your mail app or browser; you send it there.
 #
 hypodj 0.31.0+12 · dj-gui · daemon 0.31.0 · NixOS · 120x40
 #
 # [ ] attach the DJ's last 5 actions (what it did and why)
-#     put an x between the brackets to include them
+#     put an x in the brackets to include them
 
 What happened, or what you'd like:
 
@@ -221,7 +245,7 @@ issue URL in the standard fields, so GNOME's own About carries them.
  ├ Support HypoDJ        -> AdwDialog: copy + "Pay once" "Monthly" buttons
  ├ Send Feedback         -> AdwDialog: context (read-only, expandable),
  │                          TextView, [x] attach DJ actions,
- │                          [Send by Mail] [Open GitHub Issue]
+ │                          [Open in Mail] [Open GitHub Issue]
  └ About HypoDJ
 ```
 
@@ -239,7 +263,7 @@ banner. Copy from the same Rust source through the bridge.
 
 ```
 djc support          prints the support page, links included
-djc support done     "Thank you." and records it
+djc support done     "Thank you. HypoDJ will not ask again." and records it
 djc support undo     forgets it
 djc feedback         $EDITOR draft, then: mail or issue?  (prints the URL
                      when no browser or mail handler is available)
@@ -320,7 +344,7 @@ journal: Option<Vec<String>>, body: String }` and renders it two ways:
 
 Both URL-encoded and capped at a safe length (about 6 KB; mail clients and
 GitHub both truncate long URLs). Over the cap, the body is shortened with a
-visible "(cut, paste the rest)" line and the full text is put on the clipboard
+visible "(cut here, paste the rest)" line and the full text is put on the clipboard
 only if the person presses `c`, never silently. Opening goes through
 `xdg-open` / `gio::AppInfo::launch_default_for_uri` / `QDesktopServices`.
 
@@ -383,8 +407,6 @@ page is not done.
 
 ## Open questions
 
-- Exact copy for the Support page, the one-line mention and the `/thanks/`
-  line (Guilherme writes or approves).
 - Threshold: 14 listening days over at least 21 days, or something else.
 - Whether feedback mail goes to hello@familiartools.tech or a hypodj-specific
   address, and whether GitHub issues are welcome for non-bug feedback.

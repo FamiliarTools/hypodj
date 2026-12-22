@@ -1666,15 +1666,15 @@ impl TuiState {
         if self.supporter {
             lines.push(gui::SUPPORTER_INTRO.to_string());
             lines.push(String::new());
-            lines.push(row("f", "send feedback", "opens a draft"));
+            lines.push(row("f", gui::FEEDBACK, gui::OPENS_DRAFT));
             lines.push(row(" ", gui::PORTAL, gui::PORTAL_WHERE));
             lines.push(row("d", gui::FORGET, ""));
         } else {
             lines.extend(gui::PAGE_INTRO.lines().map(str::to_string));
             lines.push(String::new());
-            lines.push(row("o", gui::PAY_ONCE, "opens the browser"));
-            lines.push(row("m", gui::MONTHLY, "opens the browser"));
-            lines.push(row("f", "send feedback", "opens a draft"));
+            lines.push(row("o", gui::PAY_ONCE, gui::OPENS_BROWSER));
+            lines.push(row("m", gui::MONTHLY, gui::OPENS_BROWSER));
+            lines.push(row("f", gui::FEEDBACK, gui::OPENS_DRAFT));
             lines.push(row("d", gui::I_SUPPORT, ""));
             lines.push(String::new());
             lines.push(gui::VENDOR_NOTE.to_string());

@@ -259,6 +259,25 @@ mod tests {
     }
 
     #[test]
+    fn every_support_line_fits_its_renderer() {
+        // The status-line slot is one unwrapped row: the mention and the choosers
+        // must fit an 80-column terminal. The Support page panel wraps, but at the
+        // proof's 100 columns (inner width 96) every row is one row.
+        use hypodj_client::support::copy;
+        for l in [copy::MENTION, copy::SEND_CHOOSER, copy::COPY_CHOOSER] {
+            assert!(l.chars().count() <= 80, "{l}");
+        }
+        for supporter in [false, true] {
+            let mut s = deck("stop", 0);
+            s.supporter = supporter;
+            s.open_support();
+            for l in &s.heard_lines {
+                assert!(l.chars().count() <= 96, "{l}");
+            }
+        }
+    }
+
+    #[test]
     fn a_supporter_is_never_asked_and_sees_thanks() {
         let (path, today) = due("supporter");
         let mut ui = SupportUi::open(Some(path.clone()), today);
