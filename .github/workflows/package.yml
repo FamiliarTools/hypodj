@@ -161,7 +161,7 @@ jobs:
         # forever on an empty stdin; answer "quit" so that fails instead.
         timeout-minutes: 15
         run: packaging/scripts/macos-bundle-dylibs.sh "$STAGE" < <(yes quit)
-      - name: LGPL gate (the bundled FFmpeg and libmpv licences, a WAV encode, the astats viz node)
+      - name: LGPL gate (the bundled FFmpeg and libmpv licences, a WAV encode, the astats viz node, ogg/opus/m4a decodes, https through Secure Transport)
         # Compiled against the bundle's own lib/ and run beside it, with dyld
         # logging: any library loaded from the build prefix fails it.
         run: FORBID_LIB_PREFIX="$LIB_PREFIX/" packaging/macos/check-lgpl-bundle.sh "$STAGE" "$LIB_PREFIX/include"
@@ -194,7 +194,7 @@ jobs:
         run: packaging/scripts/macos-sign-notarize.sh "$STAGE"
       - name: Test what ships (after any signing; dyld logging is off under hardened runtime)
         run: PORT=16601 packaging/test-hypodj-headless.sh "$STAGE/bin"
-      - name: Relinking test (hardened runtime with the entitlements, libmpv replaced by an ad hoc signed build)
+      - name: Relinking test (libmpv replaced by an ad hoc signed build; runs with the entitlements, refused under library validation without them)
         run: PORT=16602 packaging/macos/relink-test.sh tarball "$STAGE"
       - name: Tarball
         run: |
@@ -295,7 +295,7 @@ jobs:
           sleep 8
           if ! kill -0 "$pid" 2>/dev/null; then echo "djq exited early"; cat djq2.log; exit 1; fi
           kill "$pid"; wait "$pid" 2>/dev/null || true
-      - name: Relinking test (hardened runtime with the entitlements, QtCore replaced by an ad hoc signed build)
+      - name: Relinking test (QtCore replaced by an ad hoc signed build; runs with the entitlements, refused under library validation without them)
         run: packaging/macos/relink-test.sh app dist-app/HypoDJ.app
       - name: dmg
         run: |
