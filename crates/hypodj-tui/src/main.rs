@@ -1395,6 +1395,11 @@ fn run_local(
             let _ = io::Write::write_all(terminal.backend_mut(), seq.as_bytes());
             let _ = io::Write::flush(terminal.backend_mut());
             state.set_status(copy::SENT_TO_TERMINAL);
+            // The draft panel covers the status bar, so the offer line in the panel
+            // itself becomes the answer.
+            if let Some(l) = state.heard_lines.iter_mut().find(|l| l.as_str() == copy::COPY_CHOOSER) {
+                *l = copy::SENT_TO_TERMINAL.to_string();
+            }
         }
         _ => {}
     }

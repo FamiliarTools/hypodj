@@ -17,60 +17,63 @@ use crate::config::Env;
 
 /// Every user-facing string of support and feedback, in ONE place.
 ///
-/// PENDING GUILHERME'S APPROVAL (Memoria task 01m8q6mz): these are the drafts from
-/// the design doc. The final copy swaps in by editing this module only.
+/// Approved 2026-12-22 (decided by adversarial review on Guilherme's delegation).
+/// Any later change edits this module only.
 pub mod copy {
     /// The Support page, for a person who has not said they support.
     pub const PAGE: &str = "\
-HypoDJ is built by one person, in the open.
-The source is yours to run. Paying keeps the work going:
-the updates, the research, the next idea.
+I build HypoDJ in the open.
+Every feature works whether you pay or not.
+Paying funds the work: updates, research, the next idea.
 
-  pay once, what you want     hypodj.familiartools.tech/#get
-  EUR 4 a month               hypodj.familiartools.tech/#support
-  send feedback               djc feedback
+  pay once, what you want       hypodj.familiartools.tech/#get
+  EUR 4 a month, stop any time  hypodj.familiartools.tech/#support
+  send feedback                 djc feedback
+  already support it            djc support done
 
-(Familiar Tools sells it through Polar, which handles VAT and invoices.)";
+(Made by Familiar Tools and Abicoca Labs. Polar handles VAT and invoices.)";
 
     /// The Support page, for a supporter.
     pub const PAGE_SUPPORTER: &str = "\
-You support HypoDJ. Thank you.
-  send feedback               djc feedback
-  manage your support         polar.sh customer portal";
+Thank you for supporting HypoDJ.
+  send feedback                 djc feedback
+  change or stop monthly        Polar customer portal (sign in with your email)
+  forget that I support it      djc support undo";
 
     /// The single unasked line (front ends with a resting moment only, never djc).
-    pub const MENTION: &str = "Liking HypoDJ?  f tell me   s support it   any key: never ask again";
+    pub const MENTION: &str = "Liking HypoDJ?  f tell me   s support it   (asked once, never again)";
 
     /// `support done`.
-    pub const THANKS: &str = "Thank you.";
+    pub const THANKS: &str = "Thank you. HypoDJ will not ask again.";
     /// `support undo`.
-    pub const FORGOTTEN: &str = "Forgotten. HypoDJ will not ask again either way.";
+    pub const FORGOTTEN: &str = "Forgotten. HypoDJ still will not ask again.";
 
     /// The draft header the person edits (lines starting with # are removed).
     pub const DRAFT_HEADER: &str = "\
-# Lines starting with # are removed. Edit anything. Nothing is sent
-# until you choose mail or GitHub below, and then your own app sends it.
+# Lines starting with # are left out. Change or delete anything.
+# HypoDJ sends nothing. It opens your mail app or browser; you send it there.
 #";
     pub const DRAFT_JOURNAL_BOX: &str = "\
 #
 # [ ] attach the DJ's last 5 actions (what it did and why)
-#     put an x between the brackets to include them
+#     put an x in the brackets to include them
 ";
     pub const DRAFT_PROMPT: &str = "What happened, or what you'd like:";
     /// The send chooser after the editor closes.
-    pub const SEND_CHOOSER: &str = "m mail   g GitHub issue   anything else: discard";
+    pub const SEND_CHOOSER: &str = "m mail   g GitHub issue (public)   anything else: discard";
     /// Over-cap marker appended to a shortened URL body.
-    pub const CUT: &str = "(cut, paste the rest)";
+    pub const CUT: &str = "(cut here, paste the rest)";
     /// Offered only when a hand-off URL had to cut the text: the full text goes
     /// to the clipboard on this key, never silently.
-    pub const COPY_CHOOSER: &str = "c copy the full text (the link is cut)";
+    pub const COPY_CHOOSER: &str = "c copy the full text (the link had to cut it)";
     /// djc: the link had to cut the text; the full draft is printed above it.
-    pub const CUT_IN_TERMINAL: &str = "The link is cut; the full text is printed above, paste the rest from there.";
-    pub const COPIED: &str = "Full text copied; paste the rest after the cut.";
+    pub const CUT_IN_TERMINAL: &str =
+        "The link cuts the text short. The full text is above: paste the rest from there.";
+    pub const COPIED: &str = "Full text copied. Paste the rest where the link cut off.";
     /// The terminal's word for the same moment: OSC 52 is write-and-forget, so the
     /// copy is offered to the terminal, never known to have landed.
-    pub const SENT_TO_TERMINAL: &str =
-        "Full text sent to your terminal's clipboard (if it allows OSC 52); paste the rest after the cut.";
+    pub const SENT_TO_TERMINAL: &str = "Full text offered to your terminal's clipboard \
+(not every terminal accepts it). Paste the rest where the link cut off.";
     /// dj-gui with no `$EDITOR`: the draft is typed on the input line instead.
     pub const LINE_PROMPT: &str = "feedback> ";
     pub const MAIL_TO: &str = "hello@familiartools.tech";
@@ -85,44 +88,48 @@ You support HypoDJ. Thank you.
         pub const MENU_SUPPORT: &str = "Support HypoDJ";
         pub const MENU_FEEDBACK: &str = "Send Feedback";
         pub const PAGE_INTRO: &str = "\
-HypoDJ is built by one person, in the open.
-The source is yours to run. Paying keeps the work going:
-the updates, the research, the next idea.";
+I build HypoDJ in the open.
+Every feature works whether you pay or not.
+Paying funds the work: updates, research, the next idea.";
         pub const PAY_ONCE: &str = "pay once, what you want";
         pub const PAY_ONCE_URL: &str = "https://hypodj.familiartools.tech/#get";
-        pub const MONTHLY: &str = "EUR 4 a month";
+        pub const MONTHLY: &str = "EUR 4 a month, stop any time";
         pub const MONTHLY_URL: &str = "https://hypodj.familiartools.tech/#support";
         pub const VENDOR_NOTE: &str =
-            "(Familiar Tools sells it through Polar, which handles VAT and invoices.)";
-        pub const SUPPORTER_INTRO: &str = "You support HypoDJ. Thank you.";
-        pub const PORTAL: &str = "manage your support";
-        pub const PORTAL_WHERE: &str = "polar.sh customer portal";
+            "(Made by Familiar Tools and Abicoca Labs. Polar handles VAT and invoices.)";
+        pub const SUPPORTER_INTRO: &str = "Thank you for supporting HypoDJ.";
+        pub const PORTAL: &str = "change or stop monthly";
+        pub const PORTAL_WHERE: &str = "Polar customer portal (sign in with your email)";
         /// The honour-system button (`djc support done`).
         pub const I_SUPPORT: &str = "I already support it";
         /// Its undo (`djc support undo`).
-        pub const FORGET: &str = "Forget that";
+        pub const FORGET: &str = "Forget that I support it";
+        /// dj-gui's Support page rows: the feedback row and what each key does.
+        pub const FEEDBACK: &str = "send feedback";
+        pub const OPENS_DRAFT: &str = "opens a draft";
+        pub const OPENS_BROWSER: &str = "opens the browser";
         /// The one unasked mention, as a banner title and its two actions.
         pub const MENTION_TITLE: &str = "Liking HypoDJ?";
         pub const MENTION_TELL: &str = "Tell me";
         pub const MENTION_SUPPORT: &str = "Support it";
         /// The feedback dialog.
-        pub const DRAFT_NOTE: &str = "Edit anything. Nothing is sent until you choose mail or GitHub, \
-and then your own app sends it.";
-        pub const CONTEXT_LABEL: &str = "Included";
+        pub const DRAFT_NOTE: &str = "Change anything. HypoDJ sends nothing: it opens your mail app \
+or browser, and you send it there.";
+        pub const CONTEXT_LABEL: &str = "Included with your note";
         pub const JOURNAL_BOX: &str = "Attach the DJ's last 5 actions (what it did and why)";
-        pub const JOURNAL_NONE: &str = "The player gave no actions to attach.";
-        pub const SEND_MAIL: &str = "Send by Mail";
+        pub const JOURNAL_NONE: &str = "No DJ actions to attach yet.";
+        pub const SEND_MAIL: &str = "Open in Mail";
         pub const SEND_ISSUE: &str = "Open GitHub Issue";
         /// The explicit confirm before the hand-off.
         pub const CONFIRM_MAIL: &str = "Open this draft in your mail app?";
-        pub const CONFIRM_ISSUE: &str = "Open this draft as a GitHub issue in your browser?";
+        pub const CONFIRM_ISSUE: &str = "Open this draft as a public GitHub issue in your browser?";
         pub const CONFIRM_BODY: &str = "Nothing is sent until you send it from there.";
-        pub const HANDED: &str = "Handed over; send it from there.";
-        pub const NO_HANDLER: &str = "No mail app or browser took it. Open this yourself:";
+        pub const HANDED: &str = "Handed over. Send it from there.";
+        pub const NO_HANDLER: &str = "No mail app or browser opened it. Open this yourself:";
         pub const OPEN: &str = "Open";
         /// Shown beside Open only when the link had to cut the text.
         pub const COPY_FULL: &str = "Copy Full Text";
-        pub const CUT_NOTE: &str = "The link is too long for some apps, so it is cut. Copy the full text to paste the rest.";
+        pub const CUT_NOTE: &str = "The link is too long for some apps, so it is cut. Copy the full text and paste the rest.";
         pub const CANCEL: &str = "Cancel";
         pub const CLOSE: &str = "Close";
     }

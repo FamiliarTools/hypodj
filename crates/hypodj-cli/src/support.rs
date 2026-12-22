@@ -148,7 +148,7 @@ pub fn feedback(mut conn: Option<MpdConn>, words: &[String]) -> bool {
         _ => Vec::new(),
     };
     if edited.attach_journal && journal.is_empty() {
-        println!("(the daemon gave no journal to attach)");
+        println!("{}", hypodj_client::support::copy::gui::JOURNAL_NONE);
     }
     let text = feedback::final_text(&edited, &journal);
     println!("{text}\n");

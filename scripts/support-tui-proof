@@ -97,7 +97,7 @@ start_gui() { # extra env...
 }
 say() { printf '\n== %s\n' "$*"; }
 has() { cap | grep -qF -e "$1"; }
-MENTION="Liking HypoDJ?  f tell me   s support it   any key: never ask again"
+MENTION="Liking HypoDJ?  f tell me   s support it   (asked once, never again)"
 
 say "dj-gui, due person, stopped empty deck: no mention before 60 s"
 start_gui EDITOR="$TMP/bin/fake-editor"
@@ -164,7 +164,8 @@ if [ "$(tm list-buffers 2>/dev/null | wc -l)" != 0 ]; then echo "FAIL: copied be
 tm send-keys -t proof c
 sleep 1
 echo "tmux buffer after c: $(tm show-buffer 2>/dev/null | wc -c) bytes, starts: $(tm show-buffer | head -c 60)"
-cap | grep -F "Full text sent" || true
+sleep 1
+cap | grep -F "Full text offered" || { cap; echo "FAIL: no copy status"; exit 1; }
 tm send-keys -t proof Escape
 
 say "djc support / support done / support undo / feedback"
