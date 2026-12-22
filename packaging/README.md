@@ -530,26 +530,28 @@ beside them with dyld logging (a load from the build prefix fails it). It
 fails unless every FFmpeg library reports "LGPL version 2.1 or later" and a
 configuration without `--enable-gpl`, `--enable-version3` or
 `--enable-nonfree`; the encoders, muxer, filters, decoders, demuxers and
-protocols above exist; libmpv's own build record ("List of enabled
-features") holds no `gpl` and holds `coreaudio`, and its
-configuration holds `-Dgpl=false`; an encode of a generated tone with
-`o=`, `of=wav`, `oac=pcm_s16le` (HypoDJ's file output) writes the PCM; and
-the labelled `@viz:astats` node HypoDJ's level meter reads reports
+protocols above exist; libmpv's own build record ("List of enabled features")
+holds no `gpl` and holds `coreaudio`, and its configuration holds
+`-Dgpl=false`; an encode of a generated tone with `o=`, `of=wav`,
+`oac=pcm_s16le` (HypoDJ's file output) writes the PCM; and the labelled
+`@viz:astats` node HypoDJ's level meter reads reports
 `lavfi.astats.Overall.RMS_level`. Then the formats a music server streams
 besides mp3 and flac (which the journeys play): the gate encodes the tone with
 the bundled FFmpeg's own encoders to Ogg Vorbis, Opus and AAC in M4A, and each
 file must play to its end through libmpv with `ao=null`, decoded by `vorbis`,
 `opus` and `aac`, with a finite level. Then https through Secure Transport:
 libavformat must be configured with `--enable-securetransport`, and the script
-makes a throwaway CA and a certificate for `127.0.0.1` (openssl) and serves the
-gate's files over TLS on loopback (`macos/tls-serve.py`). The Ogg file must
-play over https as HypoDJ opens it (mpv's default, `tls-verify=no`), and with
-`tls-verify=yes` and the test CA as `tls-ca-file`; with `tls-verify=yes` and no
-CA the connection must be refused, which shows Secure Transport evaluates the
-chain rather than accepting anything. Nothing leaves the machine. Then the dylib notice is written from the
-manifest the build records (package, version, licence and source archive of
-every library), the paid-bundle check judges each row with no pending
-exception, and the headless test and the journeys run as before.
+makes a throwaway CA and a certificate for `127.0.0.1` (openssl) and serves
+the gate's files over TLS on loopback (`macos/tls-serve.py`). The Ogg file
+must play over https as HypoDJ opens it (mpv's default, `tls-verify=no`), and
+with `tls-verify=yes` and the test CA as `tls-ca-file`; with `tls-verify=yes`
+and no CA the load must end in an error and then play again with the CA, so
+the server was alive and the refusal was the chain's: Secure Transport
+evaluates the chain rather than accepting anything. Nothing leaves the
+machine. Then the dylib notice is written from the manifest the build records
+(package, version, licence and source archive of every library), the
+paid-bundle check judges each row with no pending exception, and the headless
+test and the journeys run as before.
 
 **Relinking.** The LGPL (2.1 for libmpv and FFmpeg, 3 for Qt) lets a user
 replace these libraries with their own build. Each one is a separate dylib
@@ -565,13 +567,16 @@ anything but a Competing Use). `macos/relink-test.sh` proves it in CI on
 both: it signs `hypodj` (and `djq`) ad hoc with the hardened runtime and
 those entitlements, replaces `libmpv.2.dylib` (and `QtCore`) with a changed
 copy signed `codesign --force -s -`, and starts the daemon (MPD ping) and
-the app. A control run on another copy signs the executable with the hardened
-runtime and library validation forced on (`--options runtime,library`) and no
-entitlements, and must fail to start with dyld's library validation refusal
-("not valid for use in process"): wherever library validation runs, a user's
-ad hoc signed library is refused without the entitlement. A third run, the
-hardened runtime alone without the entitlements, is printed, not judged (see
-"Limits").
+the app. Two more copies are signed ad hoc with the hardened runtime and
+library validation forced on (`--options runtime,library`), one without the
+entitlements and one with them, and neither may start: dyld must refuse with
+"not valid for use in process". These prove only that library validation,
+where it runs, refuses an ad hoc signed library, which is why a Developer ID
+build (whose hardened runtime runs it) carries the entitlement, and pin that
+the entitlement does not lift the explicit flag. They are not a control that
+tells the entitlement's effect apart: they refuse every non-platform library,
+swapped or not. A fourth run, the hardened runtime alone without the
+entitlements, is printed, not judged (see "Limits").
 
 **Source.** The macOS app job writes `HypoDJ-<ver>-third-party-source.tar`
 (`macos/third-party-source.py`), uploaded as the `HypoDJ-third-party-source`
@@ -604,13 +609,14 @@ logs "The file is adhoc signed or signed by an unknown certificate chain".
 With `--options library` or `runtime,library` every such load is refused
 ("mapping process and mapped file (non-platform) have different Team IDs"),
 and the entitlement does not lift that flag: with it the load is still
-refused. So ad hoc, the flag can show the refusal but not its lifting. Under
-a Developer ID signature the hardened runtime refuses a library from another
+refused. So ad hoc, the flag can show the refusal but not its lifting, and the
+relinking test's two forced runs are not a discriminating control. Under a
+Developer ID signature the hardened runtime refuses a library from another
 team unless the entitlement is present (Apple's documented behaviour), which
-is why it is set; that case is first exercised by a signed run of `master`. The Homebrew
-part of the archive depends on Homebrew's repository keeping the formula
-revision and the upstream URLs online when the release is cut; a fetch that
-fails fails the job instead of producing a partial archive.
+is why it is set; that case is first exercised by a signed run of `master`.
+The Homebrew part of the archive depends on Homebrew's repository keeping the
+formula revision and the upstream URLs online when the release is cut; a fetch
+that fails fails the job instead of producing a partial archive.
 
 ## Conventions for Familiar Tools products
 

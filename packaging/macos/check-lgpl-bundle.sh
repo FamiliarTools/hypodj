@@ -48,15 +48,18 @@ extendedKeyUsage = serverAuth
 subjectAltName = IP:127.0.0.1
 authorityKeyIdentifier = keyid
 EXT
-openssl req -new -newkey rsa:2048 -nodes -sha256 -subj "/CN=lgpl-gate test CA" \
-  -keyout "$t/ca.key" -out "$t/ca.csr" 2> /dev/null
-openssl x509 -req -sha256 -days 7 -in "$t/ca.csr" -signkey "$t/ca.key" \
-  -extfile "$t/ca.ext" -out "$t/ca.pem" 2> /dev/null
-openssl req -new -newkey rsa:2048 -nodes -sha256 -subj "/CN=127.0.0.1" \
-  -keyout "$t/server.key" -out "$t/server.csr" 2> /dev/null
-openssl x509 -req -sha256 -days 7 -in "$t/server.csr" -CA "$t/ca.pem" -CAkey "$t/ca.key" \
-  -set_serial "0x$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')" \
-  -extfile "$t/server.ext" -out "$t/server.pem" 2> /dev/null
+tls_fail() { echo "making the test certificates failed:" >&2; cat "$t/openssl.log" >&2; exit 1; }
+{
+  openssl req -new -newkey rsa:2048 -nodes -sha256 -subj "/CN=lgpl-gate test CA" \
+    -keyout "$t/ca.key" -out "$t/ca.csr" &&
+  openssl x509 -req -sha256 -days 7 -in "$t/ca.csr" -signkey "$t/ca.key" \
+    -extfile "$t/ca.ext" -out "$t/ca.pem" &&
+  openssl req -new -newkey rsa:2048 -nodes -sha256 -subj "/CN=127.0.0.1" \
+    -keyout "$t/server.key" -out "$t/server.csr" &&
+  openssl x509 -req -sha256 -days 7 -in "$t/server.csr" -CA "$t/ca.pem" -CAkey "$t/ca.key" \
+    -set_serial "0x$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')" \
+    -extfile "$t/server.ext" -out "$t/server.pem"
+} > "$t/openssl.log" 2>&1 || tls_fail
 python3 -I "$here/tls-serve.py" "$work/run" "$t/server.pem" "$t/server.key" "$t/port" 2> "$work/tls-serve.log" &
 server=$!
 for _ in $(seq 1 50); do [ -s "$t/port" ] && break; sleep 0.1; done

@@ -29,14 +29,17 @@
  *     server (check-lgpl-bundle.sh starts it) whose certificate is signed by
  *     the test CA in <ca-file>. The Ogg file must play over https as HypoDJ
  *     opens it (mpv's default, no certificate check), and with tls-verify=yes
- *     and that CA; with tls-verify=yes and no CA the connection must be
- *     refused, which shows Secure Transport really evaluates the chain.
+ *     and that CA; with tls-verify=yes and no CA the load must end in an
+ *     error, and then play again with the CA (so the server was alive and
+ *     the refusal was the chain's), which shows Secure Transport really
+ *     evaluates the chain.
  * No sound reaches a device: encodes write files, every playback uses ao=null.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <time.h>
 
 #include <libavcodec/avcodec.h>
 #include <libavfilter/avfilter.h>
@@ -127,19 +130,30 @@ static mpv_handle *mpv_new(const char *log_file)
     return h;
 }
 
-/* Waits for the end of the loaded file; returns its end reason, or
- * -1000 - error for an error end, or -1 on timeout. on_change sees every
- * property change and may end the wait early by returning 1. */
+static double now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+/* Waits up to <timeout> seconds (a monotonic deadline, however many events
+ * arrive) for the end of the loaded file; returns its end reason, or
+ * -1000 + error for an error end (always below -1000: mpv's errors are
+ * negative), or -1 on timeout. on_change sees every property change and
+ * may end the wait early by returning 1. */
 static int wait_end(mpv_handle *h, double timeout, int (*on_change)(mpv_event_property *))
 {
-    for (double waited = 0; waited < timeout; waited += 0.25) {
-        mpv_event *e = mpv_wait_event(h, 0.25);
+    double deadline = now() + timeout, left;
+    while ((left = deadline - now()) > 0) {
+        mpv_event *e = mpv_wait_event(h, left);
         if (e->event_id == MPV_EVENT_PROPERTY_CHANGE && on_change &&
             on_change((mpv_event_property *)e->data))
             return 0;
         if (e->event_id == MPV_EVENT_END_FILE) {
             mpv_event_end_file *ef = e->data;
-            return ef->reason == MPV_END_FILE_REASON_ERROR ? -ef->error - 1000 : (int)ef->reason;
+            return ef->reason == MPV_END_FILE_REASON_ERROR ? -1000 + (ef->error < 0 ? ef->error : -1)
+                                                       : (int)ef->reason;
         }
     }
     return -1;
@@ -407,9 +421,12 @@ int main(int argc, char **argv)
     play_ok("https, tls-verify=yes with the test CA", url, "vorbis", verify_ca);
     const char *verify[] = {"tls-verify", "yes", NULL};
     int r2 = play(url, verify);
-    printf("https, tls-verify=yes without the test CA: end reason %d (refusal expected)\n", r2);
-    if (r2 == MPV_END_FILE_REASON_EOF || codec_seen[0])
-        fail("https", "an unknown CA was accepted with tls-verify=yes");
+    printf("https, tls-verify=yes without the test CA: end reason %d (an error end expected)\n", r2);
+    if (r2 >= -1000 || codec_seen[0])
+        fail("https", "without the CA, tls-verify=yes did not end in a load error");
+    /* The refusal counts only if the server was still there: the same URL
+     * must play again with the CA right after it. */
+    play_ok("https, tls-verify=yes with the test CA, after the refusal", url, "vorbis", verify_ca);
 
     printf(failures ? "lgpl-gate: %d failure(s)\n" : "lgpl-gate: all checks passed\n", failures);
     return failures ? 1 : 0;
