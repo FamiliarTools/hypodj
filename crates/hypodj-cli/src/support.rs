@@ -171,9 +171,9 @@ pub fn feedback(mut conn: Option<MpdConn>, words: &[String]) -> bool {
         .status()
         .is_ok_and(|s| s.success());
     if opened {
-        println!("Handed to your mail client or browser; send it from there.");
+        println!("{}", hypodj_client::support::copy::gui::HANDED);
     } else {
-        println!("No mail client or browser to hand it to. Open this yourself:\n{url}");
+        println!("{}\n{url}", hypodj_client::support::copy::gui::NO_HANDLER);
     }
     if feedback::is_cut(&url, &text) {
         // The full text is already on the terminal above; djc touches no clipboard.

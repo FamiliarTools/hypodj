@@ -261,8 +261,8 @@ mod tests {
     #[test]
     fn every_support_line_fits_its_renderer() {
         // The status-line slot is one unwrapped row: the mention and the choosers
-        // must fit an 80-column terminal. The Support page panel wraps, but at the
-        // proof's 100 columns (inner width 96) every row is one row.
+        // must fit an 80-column terminal. The Support page panel wraps, so every row
+        // must fit its inner width on an 80-column terminal (76) to stay one row.
         use hypodj_client::support::copy;
         for l in [copy::MENTION, copy::SEND_CHOOSER, copy::COPY_CHOOSER] {
             assert!(l.chars().count() <= 80, "{l}");
@@ -272,7 +272,7 @@ mod tests {
             s.supporter = supporter;
             s.open_support();
             for l in &s.heard_lines {
-                assert!(l.chars().count() <= 96, "{l}");
+                assert!(l.chars().count() <= 76, "{l}");
             }
         }
     }
