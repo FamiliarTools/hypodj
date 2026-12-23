@@ -94,7 +94,7 @@ Supporter variant:
 ```
 Thank you for supporting HypoDJ.
   send feedback                 djc feedback
-  change or stop monthly        Polar customer portal (sign in with your email)
+  change or stop monthly        Polar portal (sign in with your email)
   forget that I support it      djc support undo
 ```
 

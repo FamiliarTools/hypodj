@@ -37,7 +37,7 @@ Paying funds the work: updates, research, the next idea.
     pub const PAGE_SUPPORTER: &str = "\
 Thank you for supporting HypoDJ.
   send feedback                 djc feedback
-  change or stop monthly        Polar customer portal (sign in with your email)
+  change or stop monthly        Polar portal (sign in with your email)
   forget that I support it      djc support undo";
 
     /// The single unasked line (front ends with a resting moment only, never djc).
@@ -99,7 +99,7 @@ Paying funds the work: updates, research, the next idea.";
             "(Made by Familiar Tools and Abicoca Labs. Polar handles VAT and invoices.)";
         pub const SUPPORTER_INTRO: &str = "Thank you for supporting HypoDJ.";
         pub const PORTAL: &str = "change or stop monthly";
-        pub const PORTAL_WHERE: &str = "Polar customer portal (sign in with your email)";
+        pub const PORTAL_WHERE: &str = "Polar portal (sign in with your email)";
         /// The honour-system button (`djc support done`).
         pub const I_SUPPORT: &str = "I already support it";
         /// Its undo (`djc support undo`).
