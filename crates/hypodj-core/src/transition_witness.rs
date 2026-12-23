@@ -665,12 +665,18 @@ pub(crate) const CAUSES: &[&str] = &[
     "seek-relative",
     "seek-during-fade",
     "seek-during-xf",
+    // A volume glide that settles while the music plays (the 0/9 knob): down, rest,
+    // back up, rest. Nothing about the source changes; the line coming to rest twice
+    // must leave no click (live, 2026-12-23: "after the volume stops changing the
+    // music crackles a bit").
+    "volume-glide",
     "pause",
     "stop",
     "clear",
 ];
 
-/// The seek causes, boxed out of [`run_cause`] so its future stays within the test
+/// The seek causes (and the volume glide), boxed out of [`run_cause`] so its future
+/// stays within the test
 /// thread's stack.
 async fn run_seek_cause(port: u16, cause: &str, lx: Option<Arc<Listen>>) -> Vec<Row> {
     let row = |s: &[Sample]| {
@@ -711,6 +717,15 @@ async fn run_seek_cause(port: u16, cause: &str, lx: Option<Arc<Listen>>) -> Vec<
             r.h.handle(MpdCommand::Next).await;
             tokio::time::sleep(Duration::from_millis(300)).await;
             vec![row(&r.record(async { Box::pin(r.h.handle(MpdCommand::SeekCur { secs: 2.0, relative: false })).await; }).await)]
+        }
+        "volume-glide" => {
+            let r = Rig::with(port, lx.clone(), &["A", "B", "C"]).await;
+            r.play(0).await;
+            vec![row(&r.record(async {
+                Box::pin(r.h.handle(MpdCommand::SetVol(70))).await;
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                Box::pin(r.h.handle(MpdCommand::SetVol(100))).await;
+            }).await)]
         }
         other => panic!("unknown witness cause {other}"),
     }
@@ -828,6 +843,7 @@ async fn run_cause(port: u16, cause: &str, lx: Option<Arc<Listen>>) -> Vec<Row> 
             vec![first, undo]
         }
         c if c.starts_with("seek-") => Box::pin(run_seek_cause(port, c, lx)).await,
+        "volume-glide" => Box::pin(run_seek_cause(port, cause, lx)).await,
         // Deliberate stops: the listen harness judges these as fade-outs.
         "pause" => {
             let r = Rig::with(port, lx.clone(), &["A", "B", "C"]).await;
@@ -936,6 +952,7 @@ fn expect_of(cause: &str) -> crate::handler::listen::Expect {
     use crate::handler::listen::Expect;
     match cause {
         "move-playing-row" => Expect::Steady,
+        "volume-glide" => Expect::Glide,
         "pause" | "stop" | "clear" => Expect::FadeOut,
         c if c.starts_with("seek-") => Expect::Seek,
         _ => Expect::Continue,

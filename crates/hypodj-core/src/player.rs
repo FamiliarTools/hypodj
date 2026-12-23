@@ -1716,7 +1716,7 @@ fn mpv_actor(
             Err(mpsc::error::TryRecvError::Empty) => {}
         }
 
-        gain.tick(&mpv, playing);
+        gain.tick(&mpv, playing, matches!(warm, WarmKind::Continuation { .. }));
         // 2. Pump mpv events with a short timeout so we stay responsive to
         //    commands. wait_event MUST be drained each wakeup.
         let ectx = mpv.event_context_mut();
@@ -2455,14 +2455,18 @@ const GAIN_MERGE_DB: f64 = 0.05;
 /// The dB a zero gain is drawn toward inside a ramp (the end itself is exact 0).
 const GAIN_SILENCE_DB: f64 = -120.0;
 
-/// Within this many seconds of the file's end, the filter's option string is kept
-/// in step with the live level: mpv rebuilds the filter chain for the next file of a
-/// gapless advance FROM that string (measured), so it must carry the level there.
+/// Within this many seconds of the file's end, while a gapless entry is appended
+/// behind it, the filter's option string is kept in step with the live level: mpv
+/// rebuilds the filter chain for the next file of a gapless advance FROM that string
+/// (measured), so it must carry the level there.
 const GAIN_EOF_SYNC_SECS: f64 = 1.5;
 
-/// Rewriting the option string rebuilds the filter (measured seamless, but a rebuild
-/// per 25 ms tick is a storm nothing needs): near the end it is rewritten at most this
-/// often, which bounds the staleness a fade can carry across a boundary.
+/// Rewriting the option string while audio flows is NOT seamless on a real sound
+/// server: mpv drops the audio buffered in the chain it replaces (measured on the
+/// private PipeWire graph, 2026-12-23: a phase splice every time, heard as a crackle;
+/// mpv's encode mode buffers nothing there and hides it). So a flowing deck rewrites
+/// it only where a rebuild is coming anyway (the gapless sync above), and then at most
+/// this often, which bounds the staleness a fade can carry across a boundary.
 const GAIN_OPT_MIN_INTERVAL: Duration = Duration::from_millis(250);
 
 /// mpv's lavfi wrapper FREES the graph on a seek's reset and rebuilds it from the
@@ -2512,7 +2516,8 @@ const GAIN_NEW_FILE_SECS: f64 = 0.5;
 /// the line holds its STARTING level; well before it (a backward seek, a new file)
 /// and after the last one it holds the LATEST commanded level. A filter rebuilt
 /// from the option string for a new file always starts at the level the option
-/// last recorded.
+/// last recorded, and a running graph that mpv rebuilt on its own (a format change)
+/// is detected from `audio-params` and ramped from that recorded level to the live one.
 struct GainLine {
     /// Whether the filter exists; without it the deck falls back to softvol.
     enabled: bool,
@@ -2532,6 +2537,10 @@ struct GainLine {
     /// A seek whose rebuilt graph has not yet been seen to play: (target, issued).
     /// Until it has, a sent command may have been lost (see [`GAIN_SEEK_SETTLED_SECS`]).
     seek_pending: Option<(f64, std::time::Instant)>,
+    /// The decoder's output format the running graph was last seen fed with: a change
+    /// mid-file reinitialises the lavfi graph from the option string (see
+    /// [`GainLine::tick`]). `None` until audio is seen after a load or seek.
+    params: Option<String>,
 }
 
 fn gain_lin(db: f64) -> f64 {
@@ -2556,6 +2565,7 @@ fn same_db(a: f64, b: f64) -> bool {
 trait GainMpv {
     fn f64_prop(&self, name: &str) -> Option<f64>;
     fn bool_prop(&self, name: &str) -> Option<bool>;
+    fn str_prop(&self, name: &str) -> Option<String>;
     /// Rewrite the `af` chain (the running graph is rebuilt from it). `false`: refused.
     fn set_af(&self, chain: &str) -> bool;
     /// Send the gain filter a new expression. Best-effort, as mpv's own is.
@@ -2567,6 +2577,9 @@ impl GainMpv for libmpv2::Mpv {
         self.get_property(name).ok()
     }
     fn bool_prop(&self, name: &str) -> Option<bool> {
+        self.get_property(name).ok()
+    }
+    fn str_prop(&self, name: &str) -> Option<String> {
         self.get_property(name).ok()
     }
     fn set_af(&self, chain: &str) -> bool {
@@ -2590,6 +2603,7 @@ impl GainLine {
             opt_written: None,
             last_at: None,
             seek_pending: None,
+            params: None,
         }
     }
 
@@ -2763,9 +2777,17 @@ impl GainLine {
     }
 
     /// From the actor loop (every <= 100 ms): collapse a line whose ramp has fully
-    /// played into its constant, and near the file's end keep the option string a
-    /// gapless rebuild starts from in step with the level, rate-limited.
-    fn tick(&mut self, mpv: &impl GainMpv, flowing: bool) {
+    /// played into its constant, catch a graph mpv rebuilt on its own, and, when a
+    /// gapless entry is appended behind this file (`gapless_next`), keep the option
+    /// string its rebuild starts from in step with the level near the end, rate-limited.
+    ///
+    /// AT REST the option string is NOT rewritten (it was, once per settled level
+    /// change, and that rebuild was the crackle heard after every volume change and
+    /// every track change: see [`GAIN_OPT_MIN_INTERVAL`]). The rebuilds it guarded
+    /// against are all covered where they happen: a load and a seek write the option
+    /// themselves, a pause writes it (nothing flows), the gapless advance is synced
+    /// below, and a format change mid-file is seen in `audio-params` and ramped.
+    fn tick(&mut self, mpv: &impl GainMpv, flowing: bool, gapless_next: bool) {
         if !self.enabled || !flowing {
             return;
         }
@@ -2777,6 +2799,7 @@ impl GainLine {
                 // The rebuilt graph is playing: whatever was commanded while it did not
                 // exist reaches it now.
                 self.seek_pending = None;
+                self.params = Self::audio_params(mpv);
                 // Nothing commanded since the seek: the rebuilt graph already holds
                 // the level, and touching it is a needless command.
                 if self.knots.len() >= 2 || !same_db(self.opt_level_db, self.level_db) {
@@ -2785,38 +2808,69 @@ impl GainLine {
                 }
             }
         }
+        if self.seek_pending.is_none() {
+            let now = Self::audio_params(mpv);
+            if now.is_some() && self.params.is_some() && now != self.params {
+                // The decoder's format changed under a running file: mpv reinitialised
+                // the graph from the option string, so it now plays the level that
+                // string recorded. Ramp from there to the live line.
+                tracing::debug!(from = ?self.params, to = ?now, "audio format changed mid-file; gain graph rebuilt, re-asserting the level");
+                self.reassert(mpv, pos);
+            }
+            if now.is_some() {
+                self.params = now;
+            }
+        }
         if self.knots.last().is_some_and(|k| pos > k.0 + 0.1) {
             self.knots.clear();
             self.last_at = None;
             self.send(mpv, flowing);
         }
-        // AT REST the option string holds the level. mpv rebuilds the graph from it on
-        // more than our own loads and seeks (a format change reinitialises the chain),
-        // and a command the running graph never received is invisible from here: an
-        // option string left at an old level is a deck that can fall silent, or jump,
-        // with every state above it saying "playing at the baseline". One rebuild per
-        // settled level change (seamless, measured) closes that for good.
-        let at_rest = self.knots.is_empty() && self.seek_pending.is_none();
-        let due = self.opt_written.is_none_or(|w| w.elapsed() >= GAIN_OPT_MIN_INTERVAL);
-        if at_rest && due && !same_db(self.opt_level_db, self.level_db) {
-            self.write_option(mpv);
-        }
         let dur: f64 = mpv.f64_prop("duration").unwrap_or(f64::INFINITY);
         // The rebuild happens when the DECODER reaches the end, a lead ahead of `pos`.
         let near_end = dur.is_finite() && dur - pos < GAIN_EOF_SYNC_SECS + GAIN_LEAD_SECS;
         let due = self.opt_written.is_none_or(|w| w.elapsed() >= GAIN_OPT_MIN_INTERVAL);
-        if near_end && due && !same_db(self.opt_level_db, self.level_db) {
+        if gapless_next && near_end && due && !same_db(self.opt_level_db, self.level_db) {
             self.write_option(mpv);
         }
     }
 
+    /// The decoder's output format, as one comparable string.
+    fn audio_params(mpv: &impl GainMpv) -> Option<String> {
+        let rate = mpv.f64_prop("audio-params/samplerate")?;
+        let ch = mpv.f64_prop("audio-params/channel-count")?;
+        let fmt = mpv.str_prop("audio-params/format").unwrap_or_default();
+        Some(format!("{rate}/{ch}/{fmt}"))
+    }
+
+    /// A graph rebuilt from the option string plays the level that string recorded
+    /// (`opt_level_db`); bring it to the live level as a ramp, never a step. A no-op
+    /// when the two already agree and no line is in flight.
+    fn reassert(&mut self, mpv: &impl GainMpv, pos: f64) {
+        self.live_expr.clear();
+        if self.knots.len() < 2 && !same_db(self.opt_level_db, self.level_db) {
+            let anchor = pos + GAIN_LEAD_SECS;
+            self.knots = vec![(anchor - GAIN_MIN_RAMP_SECS, self.opt_level_db), (anchor, self.level_db)];
+            self.last_at = None;
+        }
+        self.send(mpv, true);
+    }
+
     /// The stream timeline restarted (the next file of a gapless advance): the knots belong to the
     /// old one. Hold the latest level.
+    /// The new file's graph was built from the option string, so it starts at the level
+    /// that string recorded; a stale one is ramped to the live level, not stepped.
     fn rebase(&mut self, mpv: &impl GainMpv, flowing: bool) {
         self.knots.clear();
         self.last_at = None;
-        self.live_expr.clear();
-        self.send(mpv, flowing);
+        self.params = None;
+        match mpv.f64_prop("audio-pts").filter(|p| p.is_finite()) {
+            Some(pos) if flowing => self.reassert(mpv, pos),
+            _ => {
+                self.live_expr.clear();
+                self.send(mpv, flowing);
+            }
+        }
     }
 
     /// Before a load: the new file's chain is built from the option string, so it
@@ -2833,6 +2887,7 @@ impl GainLine {
     fn seek(&mut self, mpv: &impl GainMpv, secs: f64, flowing: bool) {
         self.knots.clear();
         self.last_at = None;
+        self.params = None;
         if !flowing {
             // Paused / idle: the resume path ramps from silence anyway.
             self.seek_pending = None;
@@ -2887,6 +2942,7 @@ impl GainLine {
     fn before_load(&mut self, mpv: &impl GainMpv, start: f64) {
         self.knots.clear();
         self.last_at = None;
+        self.params = None;
         self.seek_pending = Some((start, std::time::Instant::now()));
         if !same_db(self.opt_level_db, self.level_db) || self.opt_written.is_none() {
             self.write_option(mpv);
@@ -3129,6 +3185,11 @@ mod tests {
         opt: std::cell::RefCell<String>,
         graph: std::cell::RefCell<Option<String>>,
         pts: std::cell::Cell<Option<f64>>,
+        /// The decoder's output sample rate (`audio-params/samplerate`).
+        rate: std::cell::Cell<Option<f64>>,
+        /// Every `af` rewrite that reached a RUNNING graph: each is a rebuild of the
+        /// chain while audio flows, which drops its buffered audio (a splice).
+        live_rebuilds: std::cell::Cell<usize>,
     }
 
     impl GraphModel {
@@ -3145,6 +3206,14 @@ mod tests {
         fn build(&self, pos: f64) {
             *self.graph.borrow_mut() = Some(Self::gain_expr(&self.opt.borrow()));
             self.pts.set(Some(pos));
+            if self.rate.get().is_none() {
+                self.rate.set(Some(44100.0));
+            }
+        }
+        /// mpv reinitialises the running chain on its own: the decoder's format changed.
+        fn reinit(&self, pos: f64, rate: f64) {
+            self.rate.set(Some(rate));
+            self.build(pos);
         }
         /// Every constant gain the running graph can evaluate to (the expressions here
         /// are piecewise, so a settled line is all-equal constants).
@@ -3162,16 +3231,22 @@ mod tests {
             match name {
                 "audio-pts" => self.pts.get(),
                 "duration" => Some(90.0),
+                "audio-params/samplerate" => self.rate.get().filter(|_| self.graph.borrow().is_some()),
+                "audio-params/channel-count" => self.graph.borrow().as_ref().map(|_| 2.0),
                 _ => None,
             }
         }
         fn bool_prop(&self, name: &str) -> Option<bool> {
             (name == "core-idle").then(|| self.graph.borrow().is_none())
         }
+        fn str_prop(&self, name: &str) -> Option<String> {
+            (name == "audio-params/format" && self.graph.borrow().is_some()).then(|| "floatp".to_string())
+        }
         fn set_af(&self, chain: &str) -> bool {
             *self.opt.borrow_mut() = chain.to_string();
             if self.graph.borrow().is_some() {
                 *self.graph.borrow_mut() = Some(Self::gain_expr(chain));
+                self.live_rebuilds.set(self.live_rebuilds.get() + 1);
             }
             true
         }
@@ -3211,14 +3286,14 @@ mod tests {
         m.build(0.0); // the stream's first bytes, seconds late
         for pos in [0.05, 0.1, 0.2, 0.3, 0.5] {
             m.pts.set(Some(pos));
-            g.tick(&m, true);
+            g.tick(&m, true, false);
         }
         assert_unity(&m, "after a cold open");
     }
 
     // The same silence by another door: mpv rebuilds a RUNNING graph from the option
-    // string (a format change reinitialises the chain), so a level reached by commands
-    // must also be in the option string once the line is at rest.
+    // string (a format change reinitialises the chain). The line sees the format move
+    // in `audio-params` and brings the rebuilt graph back to the commanded level.
     #[test]
     fn a_rebuilt_graph_comes_back_at_the_commanded_level() {
         let m = GraphModel::default();
@@ -3227,7 +3302,7 @@ mod tests {
         g.before_load(&m, 0.0);
         m.load();
         m.build(0.0);
-        g.tick(&m, true);
+        g.tick(&m, true, false);
         for (pos, v) in [(0.1, 30.0), (0.2, 70.0), (0.3, 100.0)] {
             m.pts.set(Some(pos));
             g.set_vol(&m, v, true);
@@ -3237,9 +3312,90 @@ mod tests {
         // is a wall interval, so age it rather than sleep.
         m.pts.set(Some(2.0));
         g.opt_written = Some(std::time::Instant::now() - Duration::from_secs(1));
-        g.tick(&m, true);
-        m.build(2.1); // a reinit: rebuilt from the option string
+        g.tick(&m, true, false);
+        m.reinit(2.1, 48000.0); // a format change: rebuilt from the option string
+        for pos in [2.15, 2.6] {
+            m.pts.set(Some(pos));
+            g.tick(&m, true, false);
+        }
         assert_unity(&m, "after a mid-file rebuild");
+    }
+
+    // THE CRACKLE (live, 2026-12-23: "after the volume stops changing the music
+    // crackles a bit", and the same on a track change). Rewriting `af` under a running
+    // graph rebuilds the chain, and on a real sound server mpv drops the audio buffered
+    // in it: a splice. A glide that settles, and a long rest after it, must never
+    // rewrite the running chain.
+    #[test]
+    fn a_settled_glide_never_rebuilds_the_running_graph() {
+        let m = GraphModel::default();
+        let mut g = enabled_line();
+        g.before_load(&m, 0.0);
+        m.load();
+        m.build(0.0);
+        let mut pos = 0.0;
+        for v in [100.0, 90.0, 80.0, 70.0, 60.0] {
+            pos += 0.025;
+            m.pts.set(Some(pos));
+            g.set_vol(&m, v, true);
+        }
+        g.opt_written = Some(std::time::Instant::now() - Duration::from_secs(10));
+        for _ in 0..100 {
+            pos += 0.1;
+            m.pts.set(Some(pos));
+            g.tick(&m, true, false);
+        }
+        assert!(g.knots.is_empty(), "the line came to rest");
+        assert_eq!(m.live_rebuilds.get(), 0, "a settled level rebuilt the running chain");
+        let want = gain_lin(vol_to_gain_db(60.0));
+        let levels = m.levels();
+        assert!(levels.iter().all(|l| (l - want).abs() < 1e-6), "the running graph plays {levels:?}, not {want}");
+    }
+
+    // ...and the same holds approaching the end of a file NOTHING is appended behind
+    // (every queue track: the next one is a fresh load, which writes the option
+    // itself). Only a gapless entry needs the option in step before the end.
+    #[test]
+    fn the_end_of_file_sync_rewrites_only_ahead_of_a_gapless_entry() {
+        for gapless in [false, true] {
+            let m = GraphModel::default();
+            let mut g = enabled_line();
+            g.before_load(&m, 0.0);
+            m.load();
+            m.build(80.0);
+            g.tick(&m, true, gapless);
+            m.pts.set(Some(80.1));
+            g.set_vol(&m, 50.0, true);
+            g.opt_written = Some(std::time::Instant::now() - Duration::from_secs(10));
+            for pos in [85.0, 88.0, 89.0] {
+                m.pts.set(Some(pos));
+                g.tick(&m, true, gapless);
+            }
+            assert_eq!(m.live_rebuilds.get(), usize::from(gapless), "gapless={gapless}");
+        }
+    }
+
+    // A format change while a level is held: the rebuilt graph starts at the level the
+    // option recorded, so the line RAMPS to the live one (a step is a click) and the
+    // ramp starts exactly where the rebuilt graph is.
+    #[test]
+    fn a_format_rebuild_ramps_from_the_recorded_level() {
+        let m = GraphModel::default();
+        let mut g = enabled_line();
+        g.before_load(&m, 0.0); // option at unity
+        m.load();
+        m.build(0.0);
+        g.tick(&m, true, false);
+        m.pts.set(Some(1.0));
+        g.set_vol(&m, 50.0, true);
+        m.pts.set(Some(3.0));
+        g.tick(&m, true, false); // at rest
+        m.reinit(3.05, 48000.0);
+        g.tick(&m, true, false);
+        let first = g.knots.first().copied().expect("a ramp, not a step");
+        assert!(same_db(first.1, 0.0), "the ramp starts at the recorded unity, got {first:?}");
+        assert!(same_db(g.knots.last().unwrap().1, vol_to_gain_db(50.0)));
+        assert_eq!(m.live_rebuilds.get(), 0);
     }
 
     // A deck that is never played cold keeps exactly today's behaviour: a warm load
@@ -3254,7 +3410,7 @@ mod tests {
         g.set_vol(&m, 100.0, false);
         for pos in [0.1, 0.2, 0.3] {
             m.pts.set(Some(pos));
-            g.tick(&m, true);
+            g.tick(&m, true, false);
         }
         assert_unity(&m, "warm load");
         assert!(g.seek_pending.is_none(), "the load's pending rebuild resolved once audio flowed");
@@ -3630,6 +3786,169 @@ mod tests {
             let got: f64 = mpv.get_property("volume").expect("get volume");
             assert!((got - target).abs() < 1e-6, "vol {target} read back as {got}");
         }
+    }
+
+    /// Real libmpv as the gain line drives it, with an `arealtime` throttle in front of
+    /// the chain so mpv's encode mode runs at wall speed (the line spaces knots by wall
+    /// time, as it does live), and a log of every `af` rewrite's playhead.
+    struct ThrottledMpv<'a> {
+        mpv: &'a libmpv2::Mpv,
+        rewrites: std::cell::RefCell<Vec<f64>>,
+    }
+
+    impl GainMpv for ThrottledMpv<'_> {
+        fn f64_prop(&self, name: &str) -> Option<f64> {
+            self.mpv.f64_prop(name)
+        }
+        fn bool_prop(&self, name: &str) -> Option<bool> {
+            self.mpv.bool_prop(name)
+        }
+        fn str_prop(&self, name: &str) -> Option<String> {
+            self.mpv.str_prop(name)
+        }
+        fn set_af(&self, chain: &str) -> bool {
+            let pts = self.mpv.f64_prop("audio-pts").unwrap_or(f64::NAN);
+            let ok = self.mpv.set_af(&format!("@rt:lavfi=[arealtime],{chain}"));
+            if ok {
+                self.rewrites.borrow_mut().push(pts);
+            }
+            ok
+        }
+        fn af_command(&self, expr: &str) {
+            self.mpv.af_command(expr)
+        }
+    }
+
+    /// Mono f32 samples of a WAV written by mpv's encode mode (pcm_f32le).
+    fn read_f32_wav(path: &std::path::Path) -> (u32, u16, Vec<f32>) {
+        let b = std::fs::read(path).expect("read rendered wav");
+        let mut i = 12;
+        let (mut rate, mut ch) = (0u32, 0u16);
+        while i + 8 <= b.len() {
+            let id = &b[i..i + 4];
+            let len = u32::from_le_bytes(b[i + 4..i + 8].try_into().unwrap()) as usize;
+            let body = i + 8;
+            if id == b"fmt " {
+                ch = u16::from_le_bytes(b[body + 2..body + 4].try_into().unwrap());
+                rate = u32::from_le_bytes(b[body + 4..body + 8].try_into().unwrap());
+            }
+            if id == b"data" {
+                let end = if len == 0 || len == u32::MAX as usize || body + len > b.len() { b.len() } else { body + len };
+                let s = b[body..end].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+                return (rate, ch, s);
+            }
+            i = body + len + (len & 1);
+        }
+        panic!("no data chunk in {}", path.display());
+    }
+
+    /// Render a steady 441 Hz sine through real libmpv, glide the gain line 100 -> 40
+    /// exactly as the 0/9 knob does (`glide_fade_secs` 0.4 at the 25 ms tick), then run
+    /// the actor's tick until well after the line settles. Returns the worst
+    /// sine-predictor residual (a click / splice detector: a smooth gain on a pure sine
+    /// predicts `x[n+1] = 2cos(w)x[n] - x[n-1]` to within a hair) over the whole settled
+    /// region and around each rewrite, plus the rewrites issued after the glide.
+    fn render_glide(tag: &str) -> (f64, Vec<(f64, f64)>) {
+        let dir = std::env::temp_dir().join(format!("hypodj-crackle-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out.wav");
+        let mpv = libmpv2::Mpv::with_initializer(|init| {
+            init.set_property("vid", "no")?;
+            init.set_property("terminal", "no")?;
+            init.set_property("o", out.to_string_lossy().as_ref())?;
+            init.set_property("of", "wav")?;
+            init.set_property("oac", "pcm_f32le")?;
+            Ok(())
+        })
+        .expect("construct mpv");
+        let m = ThrottledMpv { mpv: &mpv, rewrites: Default::default() };
+        let mut g = GainLine::new();
+        g.enabled = true;
+        g.write_option(&m);
+        let _ = mpv.set_property("volume", 100.0f64);
+        // 441 Hz at 44.1 kHz: exactly 100 samples a period, amplitude 0.5.
+        mpv.command("loadfile", &["av://lavfi:sine=f=441:r=44100:d=7,volume=4"]).expect("loadfile");
+        let t0 = std::time::Instant::now();
+        while mpv.f64_prop("audio-pts").is_none_or(|p| p < 1.0) {
+            assert!(t0.elapsed() < Duration::from_secs(10), "audio never flowed");
+            std::thread::sleep(Duration::from_millis(5));
+            g.tick(&m, true, false);
+        }
+        // The format-change watch reads these on real libmpv (int properties as f64).
+        let params = GainLine::audio_params(&m);
+        assert!(params.as_deref().is_some_and(|p| p.starts_with("44100/1/")), "audio-params unreadable: {params:?}");
+        m.rewrites.borrow_mut().clear();
+        // The glide: 16 ticks of 25 ms, equal dB per tick, 100 -> 40.
+        for k in 1..=16 {
+            let v = 100.0 * (0.4f64).powf(k as f64 / 16.0);
+            g.set_vol(&m, v, true);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let glide_end = mpv.f64_prop("audio-pts").unwrap() + GAIN_LEAD_SECS;
+        let until = std::time::Instant::now() + Duration::from_millis(2500);
+        while std::time::Instant::now() < until {
+            g.tick(&m, true, false);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let rewrites = m.rewrites.borrow().clone();
+        drop(m);
+        drop(mpv); // finalises the encode
+        let (rate, ch, s) = read_f32_wav(&out);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((rate, ch), (44100, 1), "rendered format");
+        let fs = rate as f64;
+        let w = 2.0 * std::f64::consts::PI * 441.0 / fs;
+        let resid = |n: usize| (s[n + 1] as f64 - 2.0 * w.cos() * s[n] as f64 + s[n - 1] as f64).abs();
+        // The settled region: from just after the glide's audio to the end of the render.
+        let a = ((glide_end + 0.1) * fs) as usize;
+        // The render ends where the core is torn down mid-stream: its last few hundred
+        // ms are the encoder's flush, a cut by construction.
+        let b = s.len().saturating_sub((0.3 * fs) as usize);
+        assert!(b > a + rate as usize, "render too short: {} samples, settled from {a}", s.len());
+        let worst = (a..b).map(resid).fold(0.0, f64::max);
+        let near: Vec<(f64, f64)> = rewrites
+            .iter()
+            .filter(|p| p.is_finite())
+            .map(|&p| {
+                let c = (p * fs) as usize;
+                let lo = c.saturating_sub(rate as usize / 10).max(a);
+                let hi = (c + rate as usize).min(b);
+                (p, (lo..hi).map(resid).fold(0.0, f64::max))
+            })
+            .collect();
+        let mut peaks: Vec<(usize, f64)> = (a..b).map(|n| (n, resid(n))).filter(|x| x.1 > 1e-4).collect();
+        peaks.sort_by(|x, y| y.1.total_cmp(&x.1));
+        let mut shown: Vec<(usize, f64)> = Vec::new();
+        for pk in peaks {
+            if shown.len() < 12 && shown.iter().all(|q| q.0.abs_diff(pk.0) > 441) {
+                shown.push(pk);
+            }
+        }
+        shown.sort_by_key(|x| x.0);
+        let shown: Vec<String> = shown.iter().map(|(n, r)| format!("{:.4}s:{r:.5}", *n as f64 / fs)).collect();
+        eprintln!("[{tag}] glide_end~{glide_end:.3}s residual peaks > 1e-4 (stream s: value): {shown:?}");
+        eprintln!("[{tag}] samples={} settled-from={:.3}s worst-settled-residual={worst:.6} rewrites(pts, worst within 1 s)={near:?}", s.len(), a as f64 / fs);
+        (worst, near)
+    }
+
+    // THE CRACKLE AFTER A VOLUME CHANGE (live, 2026-12-23: "after the volume stops
+    // changing the music crackles a bit"). A settled glide must leave the waveform as
+    // smooth as a steady sine at the new level: no splice, gap or duplicate where the
+    // line comes to rest. Run with:
+    //   cargo test -p hypodj-core -- --ignored live_mpv_settled_glide_is_seamless
+    #[test]
+    #[ignore = "needs a real libmpv runtime (renders to a temp WAV, no device)"]
+    fn live_mpv_settled_glide_is_seamless() {
+        // The splice itself needs a real sound server to be heard (mpv's encode mode
+        // buffers nothing in the chain it replaces; the private-PipeWire measurement is
+        // `scripts/transition-listen` cause `volume-glide`). What this run proves on
+        // real libmpv is its cause is gone: no `af` rewrite once the glide has begun,
+        // and a waveform as smooth as a steady sine at the new level.
+        let (worst, rewrites) = render_glide("settle");
+        assert!(rewrites.is_empty(), "the settled glide rebuilt the running chain at {rewrites:?}");
+        // A steady sine at 0.2 amplitude after a smooth gain: residual ~1e-5 (float
+        // rounding). A splice of one 64-sample frame on a 0.2 sine is ~1e-2 or more.
+        assert!(worst < 1e-3, "settled glide carries a discontinuity: residual {worst}");
     }
 
     // LIVE empirical proof of the viz data tap (the crux of the waveform feature):

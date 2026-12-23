@@ -24,6 +24,14 @@
 //!   discontinuity, i.e. a click. Any click is FAIL. (No standard gives an audibility
 //!   floor for an arbitrary step; this one flags steps from about 22 dB under the tone
 //!   peak, all of which are plainly audible on a pure tone.)
+//! - NO SPLICE. The same bound one order finer: a pure tone's FOURTH difference is
+//!   at most `A * (2 sin(pi f / fs))^4`, while a waveform splice (audio dropped or
+//!   repeated mid-cycle, a step of `d`) leaves about `6 d`. Playback that goes on
+//!   (continue, steady, glide) is held to 3x that bound for the loudest possible
+//!   content: the 2nd-difference test above misses a splice under about a tenth of
+//!   the tone peak, and the crackle after a settled volume change (2026-12-23) was
+//!   a run of exactly those. Not applied to fades and seeks, whose deliberate fast
+//!   ramps step the gain per 64-sample frame.
 //! - LOUDNESS CONTINUITY. Momentary loudness (400 ms, K-weighted, ITU-R BS.1770-5,
 //!   EBU Tech 3341) before the trigger vs at the end of the window. EBU R128 accepts
 //!   +-1 LU around a target where exact normalisation is impractical, so a step beyond
@@ -59,6 +67,10 @@ pub(crate) const ONSET_BOUND_MS: f64 = 250.0;
 /// A fade-out at most this long is a quick transport stop the onset bound applies to.
 pub(crate) const QUICK_FADE_MS: f64 = 1000.0;
 pub(crate) const TAIL_FLOOR_DB: f64 = -60.0;
+/// The splice bound, as a multiple of the 4th-difference ceiling of the loudest
+/// content (measured on the private graph: clean playback peaks at 0.9x, the
+/// settled-glide splices at 8x to 25x).
+pub(crate) const SPLICE_FACTOR: f64 = 3.0;
 /// Longest hole a seek may leave: the duck's silent tail (the seek waits one
 /// quantum past the duck, 100 ms, because `audio-pts` runs ahead of the room) plus
 /// mpv's refill from the new position (measured 70-160 ms over the loopback stream)
@@ -200,6 +212,9 @@ pub(crate) enum Expect {
     /// (bounded by [`SEEK_GAP_BOUND_MS`]), after which the level must be the
     /// pre-seek level again - never a deck left at silence.
     Seek,
+    /// The level moves on purpose (a volume glide) within an unchanged source: no
+    /// gap, no click, no splice, but no level continuity either.
+    Glide,
 }
 
 impl Expect {
@@ -209,6 +224,7 @@ impl Expect {
             Expect::Steady => "steady",
             Expect::FadeOut => "fade-out",
             Expect::Seek => "seek",
+            Expect::Glide => "glide",
         }
     }
 }
@@ -350,6 +366,23 @@ pub(crate) fn analyse(cause: &str, expect: Expect, w: &Wav, win: &Window) -> (Au
         }
         last = None;
     }
+    // Splices: the fourth difference, for playback that is meant to go on smoothly.
+    if matches!(expect, Expect::Continue | Expect::Steady | Expect::Glide) {
+        let thr4 = SPLICE_FACTOR * peak * (2.0 * (std::f64::consts::PI * win.f_max / FS as f64).sin()).powi(4);
+        for ch in [&w.l, &w.r] {
+            for j in (start + 4).max(4)..end {
+                let x = |k: usize| ch[j - k] as f64;
+                let d4 = (x(0) - 4.0 * x(1) + 6.0 * x(2) - 4.0 * x(3) + x(4)).abs();
+                if d4 > thr4 && last.is_none_or(|l| j > l + merge) {
+                    c.clicks.push(t_of(j));
+                }
+                if d4 > thr4 {
+                    last = Some(j);
+                }
+            }
+            last = None;
+        }
+    }
     c.clicks.sort_by(f64::total_cmp);
     c.clicks.dedup_by(|a, b| (*a - *b).abs() < 10.0);
 
@@ -390,6 +423,12 @@ pub(crate) fn analyse(cause: &str, expect: Expect, w: &Wav, win: &Window) -> (Au
         row.reasons.push(format!("{} click(s) BEFORE the trigger (control window)", row.pre_clicks));
     }
     match expect {
+        Expect::Glide => {
+            row.gap_ms = after(&c.fine_t, &c.fine_rel, 0.0).iter().filter(|v| **v < GAP_FLOOR_DB).count() as f64 * GAP_WIN_MS;
+            if row.gap_ms > 0.0 {
+                row.fail(format!("gap {:.0} ms below {GAP_FLOOR_DB} dB", row.gap_ms));
+            }
+        }
         Expect::Continue | Expect::Steady => {
             row.gap_ms = after(&c.fine_t, &c.fine_rel, 0.0)
                 .iter()
@@ -679,6 +718,42 @@ mod tests {
         assert_eq!(r.verdict, "PASS", "{r:?}");
         assert_eq!(r.clicks + r.pre_clicks, 0);
         assert!(r.loud_step_lu.abs() < 0.05);
+    }
+
+    /// A steady tone with `drop` samples cut out at `at` seconds (a splice: the
+    /// waveform jumps phase, the level does not move).
+    fn spliced(at: f64, drop: usize) -> Wav {
+        let n = FS as usize * 4;
+        let cut = ((at + 1.0) * FS as f64) as usize;
+        let l: Vec<f32> = (0..n)
+            .map(|i| {
+                let k = if i < cut { i } else { i + drop };
+                (AMP * 0.3 * (2.0 * std::f64::consts::PI * 330.0 * k as f64 / FS as f64).sin()) as f32
+            })
+            .collect();
+        Wav { r: l.clone(), l }
+    }
+
+    #[test]
+    fn a_splice_too_small_for_the_click_test_is_still_caught() {
+        // ONE sample dropped from a 330 Hz tone at 0.12: a jump of about 0.003, a
+        // third of the 2nd-difference bound (0.009 here), so the click test alone
+        // passes it.
+        let (r, _) = analyse("splice", Expect::Glide, &spliced(0.8, 1), &win());
+        assert_eq!(r.verdict, "FAIL", "{r:?}");
+        assert_eq!(r.clicks, 1, "{r:?}");
+        let (r, _) = analyse("splice", Expect::Seek, &spliced(0.8, 1), &win());
+        assert_eq!(r.clicks, 0, "the 2nd-difference test alone misses it: {r:?}");
+        // The same tone, uncut, passes (the bound is not tripped by the tone itself).
+        let (r, _) = analyse("whole", Expect::Glide, &spliced(5.0, 0), &win());
+        assert_eq!(r.verdict, "PASS", "{r:?}");
+    }
+
+    #[test]
+    fn a_glide_may_move_the_level() {
+        let g = |t: f64| if t < 0.2 { 1.0 } else if t < 0.6 { 10f64.powf(-0.5 * (t - 0.2) / 0.4) } else { 10f64.powf(-0.5) };
+        let (r, _) = analyse("glide", Expect::Glide, &synth(g, |_| 0.0), &win());
+        assert_eq!(r.verdict, "PASS", "{r:?}");
     }
 
     #[test]
