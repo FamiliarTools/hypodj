@@ -38,7 +38,8 @@ Left out on purpose:
   `make-tarball.sh`, `macos-bundle-dylibs.sh`, `macos-sign-notarize.sh`.
 - `macos/build-lgpl-mpv.sh`, `macos/lgpl-mpv-sources.tsv`: the LGPL libmpv
   and FFmpeg the macOS tarballs bundle, from pinned upstream sources;
-  `macos/check-lgpl-bundle.sh` and `macos/lgpl-gate.c`: their CI gate;
+  `macos/check-lgpl-bundle.sh`, `macos/lgpl-gate.c` and
+  `macos/tls-serve.py`: their CI gate;
   `macos/relink-test.sh`: the relinking test; `macos/third-party-source.py`:
   the source archive; `macos/relinking-note.txt`: the notices' text on
   replacing a library and on where the source is.
@@ -529,15 +530,36 @@ beside them with dyld logging (a load from the build prefix fails it). It
 fails unless every FFmpeg library reports "LGPL version 2.1 or later" and a
 configuration without `--enable-gpl`, `--enable-version3` or
 `--enable-nonfree`; the encoders, muxer, filters, decoders, demuxers and
-protocols above exist; libmpv's own build record ("List of enabled
-features") holds no `gpl` and holds `coreaudio`, and its
-configuration holds `-Dgpl=false`; an encode of a generated tone with
-`o=`, `of=wav`, `oac=pcm_s16le` (HypoDJ's file output) writes the PCM; and
-the labelled `@viz:astats` node HypoDJ's level meter reads reports
-`lavfi.astats.Overall.RMS_level`. Then the dylib notice is written from the
-manifest the build records (package, version, licence and source archive of
-every library), the paid-bundle check judges each row with no pending
-exception, and the headless test and the journeys run as before.
+protocols above exist; libmpv's own build record ("List of enabled features")
+holds no `gpl` and holds `coreaudio`, and its configuration holds
+`-Dgpl=false`; an encode of a generated tone with `o=`, `of=wav`,
+`oac=pcm_s16le` (HypoDJ's file output) writes the PCM; and the labelled
+`@viz:astats` node HypoDJ's level meter reads reports
+`lavfi.astats.Overall.RMS_level`. Then the formats a music server streams
+besides mp3 and flac (which the journeys play): the gate encodes the tone with
+the bundled FFmpeg's own encoders to Ogg Vorbis, Opus and AAC in M4A, and each
+file must play to its end through libmpv with `ao=null`, decoded by `vorbis`,
+`opus` and `aac`, with a finite level. Then https through Secure Transport:
+libavformat must be configured with `--enable-securetransport`, and the script
+makes a throwaway CA and a certificate for `127.0.0.1` (openssl) and serves
+the gate's files over TLS on loopback (`macos/tls-serve.py`). HypoDJ sets
+no TLS option, so it opens https with mpv's defaults, and mpv 0.42 on
+libavformat 63 verifies the peer by default: `tls-verify` must read `yes`, and
+that default load, whose CA the system does not trust, must end in an error.
+The Ogg file must play over https with the test CA as `tls-ca-file`, by default
+and with `tls-verify=yes`; with `tls-verify=yes` and no CA the load must end in
+an error and then play again with the CA, so
+the server was alive and the refusal was the chain's: Secure Transport
+evaluates the chain rather than accepting anything. `tls-ca-file` needs the
+one patch the build makes to FFmpeg (in `build-lgpl-mpv.sh`): Secure Transport
+read the CA file through the stream's protocol whitelist, which mpv limits to
+network protocols, so `file` was refused and no CA file could load; the patch
+reads the CA, certificate and key through `file` alone, as the OpenSSL and
+GnuTLS backends read them from the file system. Nothing leaves the
+machine. Then the dylib notice is written from the manifest the build records
+(package, version, licence and source archive of every library), the
+paid-bundle check judges each row with no pending exception, and the headless
+test and the journeys run as before.
 
 **Relinking.** The LGPL (2.1 for libmpv and FFmpeg, 3 for Qt) lets a user
 replace these libraries with their own build. Each one is a separate dylib
@@ -553,7 +575,16 @@ anything but a Competing Use). `macos/relink-test.sh` proves it in CI on
 both: it signs `hypodj` (and `djq`) ad hoc with the hardened runtime and
 those entitlements, replaces `libmpv.2.dylib` (and `QtCore`) with a changed
 copy signed `codesign --force -s -`, and starts the daemon (MPD ping) and
-the app. A control run without the entitlements is printed, not judged.
+the app. Two more copies are signed ad hoc with the hardened runtime and
+library validation forced on (`--options runtime,library`), one without the
+entitlements and one with them, and neither may start: dyld must refuse with
+"not valid for use in process". These prove only that library validation,
+where it runs, refuses an ad hoc signed library, which is why a Developer ID
+build (whose hardened runtime runs it) carries the entitlement, and pin that
+the entitlement does not lift the explicit flag. They are not a control that
+tells the entitlement's effect apart: they refuse every non-platform library,
+swapped or not. A fourth run, the hardened runtime alone without the
+entitlements, is printed, not judged (see "Limits").
 
 **Source.** The macOS app job writes `HypoDJ-<ver>-third-party-source.tar`
 (`macos/third-party-source.py`), uploaded as the `HypoDJ-third-party-source`
@@ -570,18 +601,30 @@ release, from the same place as the binaries, no written offer for the
 source is needed (LGPL-2.1 section 6(a) and 6(c), LGPL-3.0 section 4 by way
 of GPL-3.0 section 6(a)).
 
-**Limits.** The swap test re-signs ad hoc on both sides, because a pull
-request run has no Developer ID. It proves the steps the notices give and
-that the shipped entitlements allow the swap, but not that the entitlement
-is what makes it work: the control run (hardened runtime, no entitlements)
-also loads the replaced library, because an ad hoc signed process has no
-team identifier for library validation to compare. Under a Developer ID
-signature the hardened runtime refuses a library from another team unless
-the entitlement is present (Apple's documented behaviour), which is why it
-is set; that case is first exercised by a signed run of `master`. The Homebrew
-part of the archive depends on Homebrew's repository keeping the formula
-revision and the upstream URLs online when the release is cut; a fetch that
-fails fails the job instead of producing a partial archive.
+**Limits.** The swap test re-signs ad hoc, because a pull request run has no
+Developer ID. It proves the steps the notices give, that the shipped
+entitlements allow the swap, and that library validation refuses the user's
+library when it runs without them. It cannot show, ad hoc, that the
+entitlement is what lifts the Developer ID check: the hardened runtime turns
+library validation on only for a process with a team identifier, and only an
+Apple-issued certificate gives one. Probed on GitHub's macOS 15.8 runners,
+arm64 and x86_64 (runs 51151724176 and 51154684836, a two-line dylib and
+executable): with `--options runtime` and no entitlements, an ad hoc
+executable, and one signed by a self-signed identity in a throwaway keychain
+(trusted for code signing or not; `TeamIdentifier=not set` either way), both
+load an ad hoc library and one signed by another self-signed identity; amfid
+logs "The file is adhoc signed or signed by an unknown certificate chain".
+With `--options library` or `runtime,library` every such load is refused
+("mapping process and mapped file (non-platform) have different Team IDs"),
+and the entitlement does not lift that flag: with it the load is still
+refused. So ad hoc, the flag can show the refusal but not its lifting, and the
+relinking test's two forced runs are not a discriminating control. Under a
+Developer ID signature the hardened runtime refuses a library from another
+team unless the entitlement is present (Apple's documented behaviour), which
+is why it is set; that case is first exercised by a signed run of `master`.
+The Homebrew part of the archive depends on Homebrew's repository keeping the
+formula revision and the upstream URLs online when the release is cut; a fetch
+that fails fails the job instead of producing a partial archive.
 
 ## Conventions for Familiar Tools products
 

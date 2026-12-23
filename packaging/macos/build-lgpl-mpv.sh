@@ -95,6 +95,34 @@ build_ffmpeg() {
   case "$(uname -m)" in x86_64|i?86) extra+=(--disable-x86asm) ;; esac
   (
     cd "$1"
+    # The one change to FFmpeg's source (LGPL-2.1 section 2: this script ships
+    # in the third-party source tar, and the patched file says so). Secure
+    # Transport read tls_ca_file through the stream's protocol whitelist,
+    # which mpv sets to network protocols only ("file" is never in it), so a
+    # CA file was always refused and tls-ca-file could not work. The CA,
+    # certificate and key are local files the caller names, as the OpenSSL
+    # and GnuTLS backends read them; the patch reads them through "file"
+    # alone. Nothing else gains access to anything.
+    patch -p1 --forward <<'PATCH'
+--- a/libavformat/tls_securetransport.c
++++ b/libavformat/tls_securetransport.c
+@@ -85,9 +85,14 @@
+         goto end;
+     }
+ 
++    /* Modified by HypoDJ, 2026-12-23, the only change to this file: the
++     * CA, certificate and key are local files the caller names (OpenSSL
++     * and GnuTLS read them from the file system), so they are read through
++     * the file protocol alone, not the stream's network whitelist, which
++     * never holds "file" and so refused every tls_ca_file. */
+     if ((ret = ffio_open_whitelist(&s, path, AVIO_FLAG_READ,
+                                    &h->interrupt_callback, NULL,
+-                                   h->protocol_whitelist, h->protocol_blacklist)) < 0)
++                                   "file", NULL)) < 0)
+         goto end;
+ 
+     if ((ret = avio_size(s)) < 0)
+PATCH
     ./configure --prefix="$prefix" --enable-shared --disable-static \
       --disable-autodetect --disable-programs --disable-doc --disable-avdevice \
       --enable-zlib ${extra[@]+"${extra[@]}"}
