@@ -225,6 +225,19 @@ TimeoutStopSec=15
 KillSignal=SIGTERM
 Restart=on-failure
 RestartSec=5
+# Playback priority under host contention. CPUWeight, IOWeight and
+# IOScheduling* favour the daemon and its children (offline-mirror writes,
+# ffmpeg, songrec). MemoryLow/MemoryMin take effect on the system service, and
+# on a user service only where its ancestors (user.slice, the user manager unit)
+# also carry memory protection. Nice=-10 is harmless when unprivileged
+# (RLIMIT_NICE=0 leaves it at 0) and applies where granted.
+Nice=-10
+CPUWeight=1000
+IOWeight=1000
+IOSchedulingClass=best-effort
+IOSchedulingPriority=0
+MemoryLow=512M
+MemoryMin=256M
 
 [Install]
 WantedBy=default.target
@@ -291,6 +304,10 @@ fn plist_golden() {
   </dict>
   <key>ProcessType</key>
   <string>Interactive</string>
+  <!-- Ignored where an unprivileged agent may not raise priority; effective
+       where permitted. -->
+  <key>Nice</key>
+  <integer>-10</integer>
   <key>StandardOutPath</key>
   <string>/Users/a/Library/Logs/hypodj.log</string>
   <key>StandardErrorPath</key>
@@ -329,6 +346,21 @@ fn templates_keep_the_packaging_contract() {
     assert!(UNIT_TEMPLATE.contains("Environment=HYPODJ_AUDIO=device"));
     assert!(UNIT_TEMPLATE.contains("ExecStart=@HYPODJ@ %E/hypodj/config.toml"));
     assert!(UNIT_TEMPLATE.contains("Restart=on-failure"));
+    // Audio priority and memory protection, shared with packaging/linux and the
+    // Nix module, so playback survives host CPU, IO and memory pressure.
+    for d in [
+        "Nice=-10",
+        "CPUWeight=1000",
+        "IOWeight=1000",
+        "IOSchedulingClass=best-effort",
+        "IOSchedulingPriority=0",
+        "MemoryLow=512M",
+        "MemoryMin=256M",
+    ] {
+        assert!(UNIT_TEMPLATE.lines().any(|l| l == d), "{d}");
+    }
+    assert!(PLIST_TEMPLATE.contains("<key>ProcessType</key>\n  <string>Interactive</string>"));
+    assert!(PLIST_TEMPLATE.contains("<key>Nice</key>\n  <integer>-10</integer>"));
     assert!(!UNIT_TEMPLATE.contains(MARKER) && !PLIST_TEMPLATE.contains(MARKER));
 }
 

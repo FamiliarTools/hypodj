@@ -56,7 +56,13 @@ let
 
   egressOn = eval (lib.recursiveUpdate daemonBase { services.hypodj.egress.stations = true; });
 
+  daemonSvc = daemonDefault.systemd.services.hypodj.serviceConfig;
+
   checks = [
+    (expect "the system daemon keeps its audio priority and memory protection"
+      (daemonSvc.Nice == -10 && daemonSvc.CPUWeight == 1000 && daemonSvc.IOWeight == 1000
+        && daemonSvc.IOSchedulingClass == "best-effort" && daemonSvc.IOSchedulingPriority == 0
+        && daemonSvc.MemoryLow == "512M" && daemonSvc.MemoryMin == "256M"))
     (expect "the system daemon reads its own consent dir in its state directory"
       (lib.elem "HYPODJ_EGRESS_DIR=/var/lib/hypodj/egress" (daemonEnv daemonDefault)))
     (expect "the system daemon installs its consent file at start"

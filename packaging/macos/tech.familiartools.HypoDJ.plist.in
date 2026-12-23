@@ -32,6 +32,10 @@
   </dict>
   <key>ProcessType</key>
   <string>Interactive</string>
+  <!-- Ignored where an unprivileged agent may not raise priority; effective
+       where permitted. -->
+  <key>Nice</key>
+  <integer>-10</integer>
   <key>StandardOutPath</key>
   <string>@HOME@/Library/Logs/hypodj.log</string>
   <key>StandardErrorPath</key>
