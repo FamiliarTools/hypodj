@@ -74,6 +74,12 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "s
 # nodes to the build graph (the same argument that pins reqwest above).
 libc = "0.2"
 
+# The CA bundle mpv's https streams verify against, resolved exactly as the API
+# client's rustls verifier resolves its own (it reaches the same crate through
+# rustls-native-certs), so both paths trust the same certificates.
+[target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies]
+openssl-probe = "0.2"
+
 [dev-dependencies]
 hypodj-client = { path = "../hypodj-client" }
 # Deserialize the exact camelCase wire JSON in the wire->model mapping tests,
@@ -85,3 +91,9 @@ tokio = { workspace = true, features = ["test-util"] }
 # A real DST zone for the recurring-trigger next-fire tests (gap + overlap), so
 # they never depend on the host's TZ. Not a runtime dep.
 chrono-tz = "0.10"
+# The https stream tests: a throwaway CA and server certificate made at test time,
+# served over loopback TLS, so certificate verification is proven against a real
+# handshake with no network and no fixture keys in the tree. rustls is the version
+# reqwest already resolves; rcgen signs with ring, also already in the lock.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }

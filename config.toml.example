@@ -14,7 +14,10 @@
 
 [server]
 # Your OpenSubsonic server (Navidrome, Gonic, Airsonic...): the address you open
-# in a browser.
+# in a browser. An https server's certificate is always checked, for the
+# library calls and for every stream, against the system's trusted
+# certificates; there is no setting that turns the check off. For a server with
+# its own certificate authority, see "HTTPS and certificates" in README.md.
 url = "https://music.example.com"
 username = "your-username"
 
