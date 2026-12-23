@@ -1023,6 +1023,20 @@ pub struct TuiState {
     /// this changes, so the common actions that never touch the queue (fav, volume,
     /// pause, seek) cost two cheap commands instead of a whole-queue round-trip.
     pub queue_version: Option<u64>,
+    /// THE one answer to "is this uri starred", for every [`Target`] (`o` on any
+    /// screen and `O`). Each row the daemon sends carries its star as of the moment it
+    /// was READ (`X-Starred` on a queue row, a browse row, a Find hit, `currentsong`),
+    /// and those copies age differently: starring changes no queue version, so a
+    /// queue row would keep the old mark while `currentsong` already had the new one,
+    /// and the two menus disagreed about the same song. So every observation is
+    /// folded in here as it lands (the latest word wins), a CONFIRMED star or unstar
+    /// overrides it the moment the daemon says OK, and the rows' own flags are only
+    /// the fallback for a uri this map has never heard of.
+    pub starred: HashMap<String, bool>,
+    /// The daemon's `X-StarVersion` as of the last status read: it moves on every
+    /// confirmed star write from ANY client, which is what tells this surface to
+    /// re-read the queue rows whose marks just went stale. `None` from an older daemon.
+    pub star_version: Option<u64>,
     /// Decoded cover art for the current track, cached by its uri (fetched on a
     /// dedicated connection when the track changes). `None` for a stream, missing
     /// art, or a fetch/decode failure - the art panel then shows a placeholder.
@@ -1326,6 +1340,8 @@ impl Default for TuiState {
             last_enqueue: None,
             connected: true,
             queue_version: None,
+            starred: HashMap::new(),
+            star_version: None,
             art: None,
             search_origin: 0,
             last_search: String::new(),
@@ -1396,6 +1412,14 @@ impl TuiState {
     /// queue shrinks so it never dangles past the end.
     pub fn apply_snapshot(&mut self, now: NowPlaying, queue: Vec<QueueItem>) {
         self.apply_now(now);
+        for it in &queue {
+            if let Some(u) = it.uri.as_deref().filter(|u| u.starts_with("song/")) {
+                let on = it.details.iter().any(|(k, _)| k == "X-Starred");
+                self.starred.insert(u.to_string(), on);
+            }
+        }
+        // `currentsong` is read in the same frame as the rows and is never staler.
+        self.learn_now_starred();
         self.queue = queue;
         if self.queue.is_empty() {
             self.selected = 0;
@@ -1409,8 +1433,32 @@ impl TuiState {
     /// Used by the fast refresh path when the queue version is unchanged.
     pub fn apply_now(&mut self, now: NowPlaying) {
         self.now = now;
+        self.learn_now_starred();
         self.now_at = Some(Instant::now());
         self.snap_cursors();
+    }
+
+    /// `currentsong`'s heart, folded into [`Self::starred`]. Library songs only: a
+    /// stream's heart is about its recognized match, which is a different uri.
+    fn learn_now_starred(&mut self) {
+        if let Some(f) = self.now.file.as_deref().filter(|f| f.starts_with("song/")) {
+            self.starred.insert(f.to_string(), self.now.starred);
+        }
+    }
+
+    /// Fold fresh song rows (a browse listing, Find hits) into [`Self::starred`].
+    pub fn learn_starred<'a>(&mut self, rows: impl IntoIterator<Item = (&'a str, bool)>) {
+        for (uri, on) in rows {
+            if uri.starts_with("song/") {
+                self.starred.insert(uri.to_string(), on);
+            }
+        }
+    }
+
+    /// Is `uri` starred, by the one truth; `seen` is the row's own (possibly stale)
+    /// mark, used only for a uri nothing has told this surface about.
+    pub fn is_starred(&self, uri: Option<&str>, seen: bool) -> bool {
+        uri.and_then(|u| self.starred.get(u).copied()).unwrap_or(seen)
     }
 
     /// The playhead as of `at`: the reported `elapsed` plus the time since it was
@@ -2842,7 +2890,7 @@ impl TuiState {
                 artist: named(row.artist.clone()),
                 artist_uri: row.artist_uri.clone(),
                 match_uri: None,
-                starred: false,
+                starred: self.is_starred(Some(&row.uri), false),
             });
         }
         match self.screen {
@@ -2862,7 +2910,10 @@ impl TuiState {
                     artist: named(it.artist.clone()),
                     artist_uri: it.artist_uri.clone(),
                     match_uri: None,
-                    starred: it.details.iter().any(|(k, _)| k == "X-Starred"),
+                    starred: self.is_starred(
+                        it.uri.as_deref(),
+                        it.details.iter().any(|(k, _)| k == "X-Starred"),
+                    ),
                 })
             }
             Screen::Albums | Screen::Playlists | Screen::Find => {
@@ -2889,7 +2940,7 @@ impl TuiState {
                     artist: named(row.artist.clone()),
                     artist_uri: row.artist_uri.clone(),
                     match_uri: None,
-                    starred: row.starred,
+                    starred: self.is_starred(Some(&row.uri), row.starred),
                 })
             }
         }
@@ -2919,7 +2970,7 @@ impl TuiState {
             artist: named(self.now.artist.clone()),
             artist_uri: self.now.artist_uri.clone(),
             match_uri: self.now.match_uri.clone(),
-            starred: self.now.starred,
+            starred: self.is_starred(self.now.file.as_deref(), self.now.starred),
         })
     }
 
@@ -4281,6 +4332,32 @@ mod tests {
         let mut s = TuiState::default();
         assert_eq!(s.favorite_current(), None);
         assert_eq!(s.status_msg.as_deref(), Some("nothing is playing to favorite"));
+    }
+
+    /// Guilherme's report: `O` offered "unstar" while `o` on the SAME song's queue row
+    /// offered "star". Starring changes no queue version, so the refresh after it
+    /// re-reads only `currentsong` and the queue row kept the mark it was fetched with.
+    /// Both menus must read the one truth, on either path (refresh or confirmed write).
+    #[test]
+    fn o_on_the_playing_queue_row_agrees_with_o_after_a_star() {
+        let mut s = TuiState::default();
+        let playing = |on: bool| NowPlaying {
+            file: Some("song/1".into()),
+            title: Some("t1".into()),
+            starred: on,
+            ..NowPlaying::default()
+        };
+        s.apply_snapshot(playing(false), vec![item(0), item(1)]);
+        s.selected = 1;
+        assert!(!s.cursor_target().unwrap().starred);
+        // The star landed; the version-gated refresh carries `currentsong` only.
+        s.apply_now(playing(true));
+        assert!(s.now_target().unwrap().starred, "O sees the fresh heart");
+        assert!(s.cursor_target().unwrap().starred, "o on the same song's queue row agrees");
+        // And back, through a confirmed unstar before any re-read.
+        s.starred.insert("song/1".into(), false);
+        assert!(!s.now_target().unwrap().starred);
+        assert!(!s.cursor_target().unwrap().starred);
     }
 
     fn item(pos: usize) -> QueueItem {

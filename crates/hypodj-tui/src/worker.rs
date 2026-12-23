@@ -175,7 +175,13 @@ pub enum RespKind {
         /// The plans the daemon holds (`plan list`), read on every refresh for the
         /// same reason as `undo`: a fired or cancelled plan bumps no queue version.
         plans: Vec<hypodj_client::model::HeldPlan>,
+        /// `status`'s `X-StarVersion`: moves on every confirmed star write from any
+        /// client (see `TuiState::star_version`). `None` from an older daemon.
+        star_version: Option<u64>,
     },
+    /// The daemon CONFIRMED a star (`true`) or unstar of `uri`: the one truth
+    /// (`TuiState::starred`) takes it at once, before any re-read.
+    Starred { uri: String, on: bool },
     /// Announcement records. `own` when they answer this surface's own request
     /// (an announce, a cancel, a go), so a record that already settled is shown.
     Announced { recs: Vec<Announcement>, own: bool },
@@ -755,6 +761,9 @@ fn handle_req(conn: &mut MpdConn, tx: &Sender<Inbound>, cc: &Sender<Req>, epoch:
         },
         Req::Command(line) => match conn.command(&line) {
             Ok(pairs) => {
+                if let Some((uri, on)) = star_write(&line) {
+                    send(RespKind::Starred { uri, on });
+                }
                 // A command that SUCCEEDED and had something to say must say it. Most
                 // MPD verbs answer with nothing and stay silent, but `mark` and `heard`
                 // exist to tell the human something, and dropping their pairs on the
@@ -1074,11 +1083,34 @@ fn do_refresh(conn: &mut MpdConn, known_version: Option<u64>) -> Result<RespKind
     // badge on the queue version would leave a dead offer on screen.
     let undo = undo_offer(conn)?;
     let plans = held_plans(conn)?;
+    let star_version = status
+        .iter()
+        .find(|(k, _)| k == "X-StarVersion")
+        .and_then(|(_, v)| v.parse::<u64>().ok());
     if version.is_some() && version == known_version {
-        return Ok(RespKind::Snapshot { now, queue: None, version, undo, plans });
+        return Ok(RespKind::Snapshot { now, queue: None, version, undo, plans, star_version });
     }
     let queue = cmd(conn, "playlistinfo")?;
-    Ok(RespKind::Snapshot { now, queue: Some(parse_queue(&queue)), version, undo, plans })
+    Ok(RespKind::Snapshot { now, queue: Some(parse_queue(&queue)), version, undo, plans, star_version })
+}
+
+/// The star write a command line IS, as `(uri, starred)`: `playlistadd Starred <uri>`
+/// or `playlistdelete Starred <uri>`, the one wire form every star path in this
+/// surface sends (the menu, `s`, `C-s` on a library song, typed fav/unfav). The uri
+/// may arrive quoted (`route::unfavorite_line`).
+pub(crate) fn star_write(line: &str) -> Option<(String, bool)> {
+    let mut it = line.splitn(3, ' ');
+    let on = match it.next()? {
+        "playlistadd" => true,
+        "playlistdelete" => false,
+        _ => return None,
+    };
+    if it.next()? != "Starred" {
+        return None;
+    }
+    let raw = it.next()?.trim();
+    let uri = raw.strip_prefix('"').and_then(|r| r.strip_suffix('"')).unwrap_or(raw);
+    (!uri.is_empty()).then(|| (uri.to_string(), on))
 }
 
 /// The footer's retraction offer, or None. An ACK is swallowed on purpose - an older
