@@ -542,12 +542,20 @@ file must play to its end through libmpv with `ao=null`, decoded by `vorbis`,
 `opus` and `aac`, with a finite level. Then https through Secure Transport:
 libavformat must be configured with `--enable-securetransport`, and the script
 makes a throwaway CA and a certificate for `127.0.0.1` (openssl) and serves
-the gate's files over TLS on loopback (`macos/tls-serve.py`). The Ogg file
-must play over https as HypoDJ opens it (mpv's default, `tls-verify=no`), and
-with `tls-verify=yes` and the test CA as `tls-ca-file`; with `tls-verify=yes`
-and no CA the load must end in an error and then play again with the CA, so
+the gate's files over TLS on loopback (`macos/tls-serve.py`). HypoDJ sets
+no TLS option, so it opens https with mpv's defaults, and mpv 0.42 on
+libavformat 63 verifies the peer by default: `tls-verify` must read `yes`, and
+that default load, whose CA the system does not trust, must end in an error.
+The Ogg file must play over https with the test CA as `tls-ca-file`, by default
+and with `tls-verify=yes`; with `tls-verify=yes` and no CA the load must end in
+an error and then play again with the CA, so
 the server was alive and the refusal was the chain's: Secure Transport
-evaluates the chain rather than accepting anything. Nothing leaves the
+evaluates the chain rather than accepting anything. `tls-ca-file` needs the
+one patch the build makes to FFmpeg (in `build-lgpl-mpv.sh`): Secure Transport
+read the CA file through the stream's protocol whitelist, which mpv limits to
+network protocols, so `file` was refused and no CA file could load; the patch
+reads the CA, certificate and key through `file` alone, as the OpenSSL and
+GnuTLS backends read them from the file system. Nothing leaves the
 machine. Then the dylib notice is written from the manifest the build records
 (package, version, licence and source archive of every library), the
 paid-bundle check judges each row with no pending exception, and the headless

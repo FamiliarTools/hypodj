@@ -27,10 +27,13 @@
  *   - (macOS) FFmpeg was not configured with --enable-securetransport, or a
  *     real https connection through it fails: <https-base-url> is a local TLS
  *     server (check-lgpl-bundle.sh starts it) whose certificate is signed by
- *     the test CA in <ca-file>. The Ogg file must play over https as HypoDJ
- *     opens it (mpv's default, no certificate check), and with tls-verify=yes
- *     and that CA; with tls-verify=yes and no CA the load must end in an
- *     error, and then play again with the CA (so the server was alive and
+ *     the test CA in <ca-file>. HypoDJ opens https with mpv's defaults,
+ *     which in the bundle verify the peer (tls-verify must read yes): that
+ *     load, with no CA, must end in an error (where mpv's default is no
+ *     check, it must play). The Ogg file must play over https with
+ *     tls-ca-file set to that CA, by default and with tls-verify=yes; with
+ *     tls-verify=yes and no CA the load must end in an error, and then play
+ *     again with the CA (so the server was alive and
  *     the refusal was the chain's), which shows Secure Transport really
  *     evaluates the chain.
  * No sound reaches a device: encodes write files, every playback uses ao=null.
@@ -424,7 +427,35 @@ int main(int argc, char **argv)
 #endif
     char url[4096];
     snprintf(url, sizeof url, "%s/tone.ogg", argv[2]);
-    play_ok("https, as HypoDJ opens it", url, "vorbis", NULL);
+    /* HypoDJ sets no TLS option, so it opens https with mpv's defaults.
+     * mpv 0.42 on libavformat 63 (the bundle's pins) verifies the peer by
+     * default, against the system trust store, so there the default load of
+     * a server whose CA the system does not trust must be refused. An older
+     * libavformat (a Linux run of this gate) defaults to no check, and then
+     * the same load must play. */
+    mpv_handle *dh = mpv_new(NULL);
+    char *dv = mpv_initialize(dh) >= 0 ? mpv_get_property_string(dh, "tls-verify") : NULL;
+    int default_verify = dv && strcmp(dv, "yes") == 0;
+    printf("mpv default tls-verify: %s\n", dv ? dv : "(unreadable)");
+    if (!dv)
+        fail("https", "mpv's tls-verify property is unreadable");
+    mpv_free(dv);
+    mpv_terminate_destroy(dh);
+#ifdef __APPLE__
+    if (!default_verify)
+        fail("https", "the bundle's mpv does not verify the peer by default");
+#endif
+    if (default_verify) {
+        int r0 = play(url, NULL);
+        printf("https, as HypoDJ opens it (default verify, a CA the system does not trust): "
+               "end reason %d (an error end expected)\n", r0);
+        if (r0 >= -1000 || codec_seen[0])
+            fail("https", "the default load accepted a certificate the system does not trust");
+    } else {
+        play_ok("https, as HypoDJ opens it (no certificate check by default)", url, "vorbis", NULL);
+    }
+    const char *ca[] = {"tls-ca-file", argv[3], NULL};
+    play_ok("https, default verify with the test CA", url, "vorbis", ca);
     const char *verify_ca[] = {"tls-verify", "yes", "tls-ca-file", argv[3], NULL};
     play_ok("https, tls-verify=yes with the test CA", url, "vorbis", verify_ca);
     const char *verify[] = {"tls-verify", "yes", NULL};
