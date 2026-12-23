@@ -3867,7 +3867,7 @@ mod tests {
         g.write_option(&m);
         let _ = mpv.set_property("volume", 100.0f64);
         // 441 Hz at 44.1 kHz: exactly 100 samples a period, amplitude 0.5.
-        mpv.command("loadfile", &["av://lavfi:sine=f=441:r=44100:d=7,volume=4"]).expect("loadfile");
+        mpv.command("loadfile", &["av://lavfi:sine=f=441:r=44100:d=12,volume=4"]).expect("loadfile");
         let t0 = std::time::Instant::now();
         while mpv.f64_prop("audio-pts").is_none_or(|p| p < 1.0) {
             assert!(t0.elapsed() < Duration::from_secs(10), "audio never flowed");
@@ -3885,8 +3885,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         let glide_end = mpv.f64_prop("audio-pts").unwrap() + GAIN_LEAD_SECS;
-        let until = std::time::Instant::now() + Duration::from_millis(2500);
-        while std::time::Instant::now() < until {
+        // Settle on the PLAYBACK clock (a loaded machine runs the throttled render
+        // late): well past the line's rest and the old rewrite's rate limit.
+        let t1 = std::time::Instant::now();
+        while mpv.f64_prop("audio-pts").is_none_or(|p| p < glide_end + 2.0) {
+            assert!(t1.elapsed() < Duration::from_secs(20), "the render stalled");
             g.tick(&m, true, false);
             std::thread::sleep(Duration::from_millis(50));
         }
