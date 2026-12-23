@@ -11,6 +11,20 @@
 name: package
 
 on:
+  # Pushes to master keep master's caches (the LGPL prefix and rust-cache) warm,
+  # so PRs and release tags restore them instead of rebuilding from scratch.
+  # Same paths as pull_request: every file a cache key hashes is among them.
+  push:
+    branches: [master]
+    paths:
+      - "packaging/**"
+      - ".github/workflows/package.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "scripts/artefact-journeys"
+      - "scripts/test-navidrome.sh"
+      - "scripts/test-library/**"
   pull_request:
     paths:
       - "packaging/**"
@@ -26,9 +40,12 @@ on:
 permissions:
   contents: read
 
+# A push and a manual run of master are separate groups, and nothing on master
+# is cancelled in flight: a push never ends a signed run, and a push run lives
+# to save its caches (a newer one queues). PRs and branches still cancel stale runs.
 concurrency:
-  group: package-${{ github.ref }}
-  cancel-in-progress: true
+  group: package-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 env:
   CARGO_TERM_COLOR: always
