@@ -147,6 +147,13 @@ static int wait_end(mpv_handle *h, double timeout, int (*on_change)(mpv_event_pr
     double deadline = now() + timeout, left;
     while ((left = deadline - now()) > 0) {
         mpv_event *e = mpv_wait_event(h, left);
+        if (e->event_id == MPV_EVENT_LOG_MESSAGE) {
+            /* What mpv and FFmpeg said went wrong (a TLS handshake error,
+             * say): printed, so a failed load says why. */
+            mpv_event_log_message *m = e->data;
+            printf("  mpv %s [%s]: %s", m->level, m->prefix, m->text);
+            continue;
+        }
         if (e->event_id == MPV_EVENT_PROPERTY_CHANGE && on_change &&
             on_change((mpv_event_property *)e->data))
             return 0;
@@ -199,6 +206,7 @@ static int play(const char *src, const char *const *opts)
         mpv_terminate_destroy(h);
         return -1;
     }
+    mpv_request_log_messages(h, "warn");
     mpv_observe_property(h, 0, "audio-codec-name", MPV_FORMAT_STRING);
     mpv_observe_property(h, 0, "af-metadata/viz", MPV_FORMAT_NODE);
     const char *cmd[] = {"loadfile", src, NULL};
