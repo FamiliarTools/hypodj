@@ -342,6 +342,11 @@ struct State {
     /// follows (an unstar that "came back"). Every Starred read folds this in for
     /// [`STAR_OVERLAY_TTL`]; past that the server is the authority again.
     star_overlay: HashMap<SongId, (bool, Instant)>,
+    /// Bumped on every CONFIRMED star write (song, album or artist, from any path),
+    /// and reported as `X-StarVersion` in `status`. A star changes no queue
+    /// version, so without it a client holding row marks (`X-Starred`) had no way to
+    /// learn they went stale; this is the signal that tells it to re-read them.
+    star_version: u64,
     /// The order each real playlist had in its last `listplaylistinfo`, keyed by
     /// playlist id: the client's VIEW a positional `playlistdelete` indexes, mapped
     /// onto a fresh fetch by [`resolve_playlist_delete`] so a concurrent edit
@@ -1457,6 +1462,7 @@ impl Default for State {
             cover_id_memo: None,
             last_starred_order: Vec::new(),
             star_overlay: HashMap::new(),
+            star_version: 0,
             last_playlist_order: HashMap::new(),
             random: false,
             repeat: false,
@@ -18050,7 +18056,9 @@ impl MpdHandler for HypodjHandler {
                     .pair("consume", flag(consume))
                     .pair("playlist", ver.to_string())
                     .pair("playlistlength", qlen.to_string())
-                    .pair("state", state_str);
+                    .pair("state", state_str)
+                    // Non-standard, like `X-Starred`: strict clients swallow it.
+                    .pair("X-StarVersion", self.state.lock().unwrap().star_version.to_string());
                 if let Some(idx) = cur {
                     let st = self.state.lock().unwrap();
                     if let Some(item) = st.queue.get(idx) {
@@ -20454,6 +20462,9 @@ impl HypodjHandler {
     /// than wait too. Full and not light because only a full pass talks to
     /// `getStarred2`, which is where the pin set comes from.
     fn bust_star_caches(&self) {
+        // Every confirmed star write funnels through here, so this is where the
+        // version moves (see `State::star_version`). The std lock is released at once.
+        self.state.lock().unwrap().star_version += 1;
         self.dir_cache.invalidate_prefix("album/");
         self.dir_cache.invalidate(&"artists".to_string());
         self.listings.invalidate_prefix("album/");

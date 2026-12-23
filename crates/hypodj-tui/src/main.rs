@@ -968,6 +968,9 @@ fn apply_resp(tx: &Sender<Req>, state: &mut TuiState, kind: RespKind) {
             }
             match result {
                 Ok(hits) => {
+                    let on: Vec<(String, bool)> =
+                        hits.rows.iter().map(|r| (r.uri.clone(), hits.starred.contains(&r.uri))).collect();
+                    state.learn_starred(on.iter().map(|(u, b)| (u.as_str(), *b)));
                     state.find.hits = hits;
                     state.find.selected = 0;
                     state.find.offset.set(0);
@@ -984,7 +987,12 @@ fn apply_resp(tx: &Sender<Req>, state: &mut TuiState, kind: RespKind) {
                 Err(reason) => state.find.phase = crate::find::Phase::Failed(reason),
             }
         }
-        RespKind::Snapshot { now, queue, version, undo, plans } => {
+        RespKind::Snapshot { now, queue, version, undo, plans, star_version } => {
+            // A star write from ANY client moved the daemon's star version: the queue
+            // rows' marks are now stale and no playlist version says so, so the next
+            // refresh re-reads the whole queue (and with it the one starred truth).
+            let stars_moved = state.star_version.is_some() && star_version != state.star_version;
+            state.star_version = star_version;
             // The footer offer rides the snapshot, so it can never be older than the
             // frame it is drawn on.
             state.undo_offer = undo;
@@ -1016,11 +1024,14 @@ fn apply_resp(tx: &Sender<Req>, state: &mut TuiState, kind: RespKind) {
             if server_back {
                 refresh_albums_root(tx, state);
             }
-            if server_moved {
+            if server_moved || stars_moved {
                 state.queue_version = None;
                 state.refresh_dirty = true;
             }
             clear_refresh_gate(tx, state);
+        }
+        RespKind::Starred { uri, on } => {
+            state.starred.insert(uri, on);
         }
         RespKind::Announced { recs, own } => {
             let acted = recs.iter().any(|a| a.too_late());
@@ -1107,6 +1118,12 @@ fn apply_resp(tx: &Sender<Req>, state: &mut TuiState, kind: RespKind) {
             if target == Screen::Find {
                 state.find.drill_loading = false;
             }
+            // Fold the fresh marks in BEFORE the (staleness-gated) apply: a drill the
+            // user backed out of is dropped as a LISTING, but its rows are still what
+            // the daemon just said about those songs.
+            let seen: Vec<(String, bool)> =
+                rows.iter().filter(|r| !r.is_dir).map(|r| (r.uri.clone(), r.starred)).collect();
+            state.learn_starred(seen.iter().map(|(u, b)| (u.as_str(), *b)));
             if let Some(b) = state.browse_for(target) {
                 b.apply(rows, path, title);
                 b.held_known = held.is_some();
@@ -2197,6 +2214,61 @@ mod tests {
         panic!("{needle:?} is not on screen:\n{text}");
     }
 
+    fn pairs(raw: &[(&str, &str)]) -> Vec<(String, String)> {
+        raw.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// A Find hit's menu said "star" for a starred song: the target hardcoded
+    /// `starred: false` and the hit's `X-Starred` was parsed and dropped.
+    #[test]
+    fn o_on_a_starred_find_hit_offers_unstar() {
+        let (tx, _rx) = mpsc::channel::<Req>();
+        let mut state = TuiState::new();
+        state.screen = state::Screen::Find;
+        state.find.phase = crate::find::Phase::Loading("sweden".into());
+        let hits = crate::find::parse_searchall_hits(&pairs(&[
+            ("file", "song/5"),
+            ("Title", "Sweden"),
+            ("X-Starred", "1"),
+            ("file", "song/6"),
+            ("Title", "Wet Hands"),
+        ]));
+        apply_resp(&tx, &mut state, RespKind::Find { query: "sweden".into(), result: Ok(hits) });
+        state.find.selected = 0;
+        assert!(state.cursor_target().unwrap().starred, "the starred hit says so");
+        state.find.selected = 1;
+        assert!(!state.cursor_target().unwrap().starred);
+    }
+
+    /// A browse row keeps the mark it was LISTED with; starring that song as it plays
+    /// (`O`) must reach `o` on the row too, not wait for the album to be listed again.
+    #[test]
+    fn o_on_a_browse_row_follows_a_star_made_after_the_listing() {
+        let (tx, _rx) = mpsc::channel::<Req>();
+        let mut state = TuiState::new();
+        state.screen = state::Screen::Albums;
+        let rows = state::parse_browse(&pairs(&[("file", "song/7"), ("Title", "Haggstrom")]));
+        apply_resp(
+            &tx,
+            &mut state,
+            RespKind::Browse {
+                target: state::Screen::Albums,
+                rows,
+                path: "album/1".into(),
+                title: "C418".into(),
+                restore_sel: None,
+                held: None,
+            },
+        );
+        assert!(!state.cursor_target().unwrap().starred);
+        state.apply_now(hypodj_client::model::NowPlaying {
+            file: Some("song/7".into()),
+            starred: true,
+            ..Default::default()
+        });
+        assert!(state.cursor_target().unwrap().starred, "the row follows the playing song's heart");
+    }
+
     /// The offline Albums fallback is replaced by the server's list the moment the
     /// daemon reports the server back, with the cursor kept on its album; a snapshot
     /// that stays offline, or the first look after connecting, asks for nothing.
@@ -2211,6 +2283,7 @@ mod tests {
             version: None,
             undo: None,
             plans: Vec::new(),
+            star_version: None,
         };
         let row = |uri: &str| state::BrowseRow {
             label: uri.into(),

@@ -114,6 +114,11 @@ pub struct FindHits {
     /// the title can state the absence: the protocol otherwise makes an empty
     /// result and an empty filter byte-identical (both a bare `OK`).
     pub tallies: Vec<(FindKind, usize, Option<usize>)>,
+    /// The song hits the daemon marked `X-Starred`, by uri. Not a `FindRow` field:
+    /// a hit's star is an OBSERVATION folded into the one client-side truth
+    /// (`TuiState::starred`) when the hits land, never read off the row itself, so
+    /// a star made after the search cannot leave the row saying otherwise.
+    pub starred: std::collections::BTreeSet<String>,
 }
 
 /// Which half of the screen owns the keyboard.
@@ -351,6 +356,7 @@ pub fn parse_searchall_hits(pairs: &[(String, String)]) -> FindHits {
     let mut stations: Vec<FindRow> = Vec::new();
     let mut songs: Vec<FindRow> = Vec::new();
     let mut cur: Option<Block> = None;
+    let mut starred = std::collections::BTreeSet::new();
 
     for (k, v) in pairs {
         match k.as_str() {
@@ -362,6 +368,12 @@ pub fn parse_searchall_hits(pairs: &[(String, String)]) -> FindHits {
             "directory" | "file" => {
                 flush_block(cur.take(), &mut artists, &mut albums, &mut stations, &mut songs);
                 cur = Block::start(v);
+            }
+            // Songs only, as the daemon emits it and as `parse_browse` reads it.
+            "X-Starred" => {
+                if let Some(b) = cur.as_ref().filter(|b| b.kind == FindKind::Song) {
+                    starred.insert(b.uri.clone());
+                }
             }
             _ => {
                 if let Some(b) = cur.as_mut() {
@@ -379,7 +391,7 @@ pub fn parse_searchall_hits(pairs: &[(String, String)]) -> FindHits {
     rows.extend(albums);
     rows.extend(stations);
     rows.extend(songs);
-    FindHits { rows, tallies }
+    FindHits { rows, tallies, starred }
 }
 
 /// `artist 3 20` -> (Artist, 3, Some(20)). A malformed line is DROPPED rather than
