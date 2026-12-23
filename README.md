@@ -284,13 +284,15 @@ and the server. A station or stream address over `https://` is checked the
 same way, so one whose certificate is broken will not play until its owner
 mends it.
 
-The streams use the same trusted certificates as the library calls, so a server
-works on both or on neither. On Linux that is the bundle `SSL_CERT_FILE` names,
-else the distribution's own (found the same way the library client finds it, for
-example `/etc/ssl/certs/ca-certificates.crt` or
-`/etc/pki/tls/certs/ca-bundle.crt`). On macOS the app and the tarballs use the
-system keychain; a Homebrew install uses whatever trust Homebrew's FFmpeg was
-built with for the streams.
+On Linux the streams trust a single bundle file: the one `SSL_CERT_FILE` names,
+else the distribution's own (for example `/etc/ssl/certs/ca-certificates.crt` or
+`/etc/pki/tls/certs/ca-bundle.crt`). They never read `SSL_CERT_DIR` or hashed
+certificate directories. The library calls can trust more: they also read
+`SSL_CERT_DIR`, and with neither variable set the distribution's certificate
+directories too. So an authority found only in a directory is trusted for the
+library calls and refused for the streams: put it in the bundle file. On macOS
+the app and the tarballs use the system keychain for both; a Homebrew install
+uses whatever trust Homebrew's FFmpeg was built with for the streams.
 
 A server whose certificate comes from your own certificate authority (a
 self-signed Navidrome on your home network) needs that authority trusted by the

@@ -1508,14 +1508,16 @@ pub(crate) fn require_verified_tls(
     Ok(())
 }
 
-/// The CA bundle https streams are checked against: the same file the API client
-/// trusts, so a server either works on both paths or on neither.
+/// The CA bundle https streams are checked against: `SSL_CERT_FILE` when it names a
+/// file, else the distribution's bundle, as `openssl-probe` finds it.
 ///
 /// reqwest's rustls verifier loads its Linux roots through `rustls-native-certs`,
-/// which takes `SSL_CERT_FILE` when it names a file and otherwise asks
-/// `openssl-probe` for the distribution's bundle. Asking `openssl-probe` here gives
-/// mpv the identical answer, including on a distribution whose bundle lives where
-/// the bundled GnuTLS does not look (Fedora's `/etc/pki/tls/certs/ca-bundle.crt`).
+/// which asks `openssl-probe` the same question, so in the common case (no
+/// variables, or `SSL_CERT_FILE` alone) both paths trust the same file. They part
+/// where mpv cannot follow: `tls-ca-file` is one file, so `SSL_CERT_DIR` and the
+/// hashed certificate directories the API client also reads are not used for
+/// streams. The probe also covers a distribution whose bundle lives where the
+/// bundled GnuTLS does not look (Fedora's `/etc/pki/tls/certs/ca-bundle.crt`).
 /// When nothing is found the library's own default stays in force, still verifying:
 /// a missing bundle fails closed, never open.
 #[cfg(all(unix, not(target_vendor = "apple")))]
@@ -4268,10 +4270,20 @@ mod tests {
         served: Arc<AtomicUsize>,
     }
 
-    /// Serve a WAV over TLS on loopback with a certificate for `127.0.0.1` signed by a
-    /// fresh CA that no trust store holds. Nothing leaves the machine; the keys live in
-    /// memory and the CA certificate (public) in a per-test temp file.
-    fn serve_wav_https(secs: f64, tag: &str) -> HttpsFake {
+    /// The per-test temp directory goes with the fake, so a failing assertion (which
+    /// unwinds through this drop) leaves nothing behind in `/tmp` either.
+    impl Drop for HttpsFake {
+        fn drop(&mut self) {
+            if let Some(dir) = self.ca_file.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    /// Serve a WAV over TLS on `127.0.0.1` with a certificate for the names in `sans`
+    /// signed by a fresh CA that no trust store holds. Nothing leaves the machine; the
+    /// keys live in memory and the CA certificate (public) in a per-test temp file.
+    fn serve_wav_https(secs: f64, tag: &str, sans: &[&str]) -> HttpsFake {
         use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
         use std::io::{BufRead, BufReader, Write};
 
@@ -4284,14 +4296,18 @@ mod tests {
         let issuer = Issuer::new(ca_params, ca_key);
 
         let leaf_key = KeyPair::generate().expect("server key");
-        let mut leaf_params = CertificateParams::new(vec!["127.0.0.1".to_string()]).expect("server params");
-        leaf_params.distinguished_name.push(DnType::CommonName, "127.0.0.1");
+        let names: Vec<String> = sans.iter().map(|n| n.to_string()).collect();
+        let mut leaf_params = CertificateParams::new(names).expect("server params");
+        leaf_params.distinguished_name.push(DnType::CommonName, sans[0]);
         let leaf = leaf_params.signed_by(&leaf_key, &issuer).expect("sign the server certificate");
 
         let dir = std::env::temp_dir().join(format!("hypodj-tls-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("tls test dir");
         let ca_file = dir.join("ca.pem");
-        std::fs::write(&ca_file, ca_cert.pem()).expect("write the test ca");
+        if let Err(e) = std::fs::write(&ca_file, ca_cert.pem()) {
+            let _ = std::fs::remove_dir_all(&dir);
+            panic!("write the test ca: {e}");
+        }
 
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into());
@@ -4391,7 +4407,7 @@ mod tests {
     #[test]
     #[ignore = "needs a real libmpv runtime; proves https certificate verification"]
     fn live_https_untrusted_certificate_is_refused_by_default() {
-        let fake = serve_wav_https(5.0, "refused");
+        let fake = serve_wav_https(5.0, "refused", &["127.0.0.1"]);
         let rt = tokio::runtime::Runtime::new().expect("tokio rt");
         rt.block_on(async {
             let (player, mut events) = MpvPlayer::spawn(AudioOut::Null);
@@ -4409,7 +4425,6 @@ mod tests {
             let outcome = plays(&trusting, &mut trusting_events, &fake.url).await;
             assert_eq!(outcome, Some(true), "the same server plays once its CA is trusted");
         });
-        let _ = std::fs::remove_dir_all(fake.ca_file.parent().unwrap());
     }
 
     // LIVE proof of the positive path on its own: a deck whose CA bundle is the one
@@ -4418,7 +4433,7 @@ mod tests {
     #[test]
     #[ignore = "needs a real libmpv runtime; proves a trusted CA bundle is honoured"]
     fn live_https_certificate_from_trusted_ca_file_plays() {
-        let fake = serve_wav_https(5.0, "trusted");
+        let fake = serve_wav_https(5.0, "trusted", &["127.0.0.1"]);
         let rt = tokio::runtime::Runtime::new().expect("tokio rt");
         rt.block_on(async {
             let (player, mut events) = MpvPlayer::spawn_trusting(AudioOut::Null, fake.ca_file.clone());
@@ -4427,7 +4442,28 @@ mod tests {
             assert!(fake.served.load(Ordering::SeqCst) >= 1, "the request crossed a verified handshake");
             assert_eq!(fake.abandoned.load(Ordering::SeqCst), 0, "no connection was abandoned");
         });
-        let _ = std::fs::remove_dir_all(fake.ca_file.parent().unwrap());
+    }
+
+    // LIVE proof that the NAME is checked, not only the chain: a certificate from the
+    // trusted CA that names `localhost` alone, served at `127.0.0.1`, must be refused by
+    // a deck trusting that CA. A chain-only check would play it, and then any
+    // certificate the CA ever issued would vouch for any server.
+    #[test]
+    #[ignore = "needs a real libmpv runtime; proves the certificate's name is checked"]
+    fn live_https_trusted_certificate_for_another_name_is_refused() {
+        let fake = serve_wav_https(5.0, "wrongname", &["localhost"]);
+        let rt = tokio::runtime::Runtime::new().expect("tokio rt");
+        rt.block_on(async {
+            let (player, mut events) = MpvPlayer::spawn_trusting(AudioOut::Null, fake.ca_file.clone());
+            let outcome = plays(&player, &mut events, &fake.url).await;
+            assert_eq!(outcome, Some(false), "a trusted certificate for another name ends the load, never plays");
+            assert_eq!(fake.served.load(Ordering::SeqCst), 0, "no request crossed a mismatched handshake");
+            let seen = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while fake.abandoned.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < seen {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(fake.abandoned.load(Ordering::SeqCst) >= 1, "the server was reached and the client hung up");
+        });
     }
 
     /// THE proof no headless test can reach, and the one the whole design is built around:
