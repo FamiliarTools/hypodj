@@ -138,4 +138,5 @@ cd "$repo"
   HYPODJ_WITNESS_ONLY="${HYPODJ_WITNESS_ONLY:-}" \
   HYPODJ_LISTEN_STRICT="${HYPODJ_LISTEN_STRICT:-}" \
   CARGO_BUILD_JOBS=2 \
+  RUST_MIN_STACK="${RUST_MIN_STACK:-67108864}" \
   nix develop "$repo" --command cargo test -j2 -p hypodj-core -- --ignored transition_listen_record --nocapture --test-threads=1
