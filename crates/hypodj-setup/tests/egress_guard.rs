@@ -225,7 +225,7 @@ const ALLOWED: &[Allowed] = &[
     a("crates/hypodj-core/src/handler.rs", "tokio::net", 1, "test", &[], "a loopback fake's listener"),
     a("crates/hypodj-core/src/executor.rs", "TcpListener::bind", 1, "test", &[], "a loopback fake"),
     a("crates/hypodj-core/src/tts.rs", "tokio::net", 3, "local", &[], "the voice line's gpud client: a Unix socket on this machine (and a fake gpud's listener in its tests)"),
-    a("crates/hypodj-core/src/player.rs", "TcpListener::bind", 2, "test", &[], "loopback stream fakes"),
+    a("crates/hypodj-core/src/player.rs", "TcpListener::bind", 3, "test", &[], "loopback stream fakes, one over TLS"),
     a("crates/hypodj-core/src/store.rs", "TcpListener::bind", 1, "test", &[], "a loopback fake server"),
     a("crates/hypodj-core/src/store.rs", "tokio::net", 1, "test", &[], "the same loopback fake"),
     a("crates/hypodj-core/src/subsonic.rs", "TcpListener::bind", 1, "test", &[], "a loopback fake server"),

@@ -33,6 +33,7 @@ use crate::event::QueueId;
 use crate::model::SongId;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Margin added to mpv's `audio-buffer` before a drained stop: the sound server's
@@ -1335,7 +1336,7 @@ impl MpvPlayer {
     /// we log and fall back to a `NullPlayer` actor so the daemon does not
     /// panic - a playback backend failure must degrade, not crash.
     pub fn spawn(out: AudioOut) -> (PlayerHandle, mpsc::Receiver<PlayerEvent>) {
-        Self::spawn_decks(out, 1)
+        Self::spawn_decks(out, 1, system_ca_file())
     }
 
     /// Spawn a PAIR of mpv actors behind one handle, so the deck can crossfade (see
@@ -1353,9 +1354,9 @@ impl MpvPlayer {
     pub fn spawn_pair(out: AudioOut) -> (PlayerHandle, mpsc::Receiver<PlayerEvent>) {
         if matches!(out, AudioOut::File(_)) {
             tracing::info!("encode output takes a single deck; crossfade is unavailable here");
-            return Self::spawn_decks(out, 1);
+            return Self::spawn_decks(out, 1, system_ca_file());
         }
-        Self::spawn_decks(out, 2)
+        Self::spawn_decks(out, 2, system_ca_file())
     }
 
     /// A standalone deck for a PROBE binary: it loads a URL directly because no
@@ -1363,17 +1364,33 @@ impl MpvPlayer {
     /// into the [`PlayerHandle`] a handler is built from, so this is not a way around
     /// the engine's single path - it is a different, handler-less use of the actor.
     pub fn spawn_probe(out: AudioOut) -> (ProbeDeck, mpsc::Receiver<PlayerEvent>) {
-        let (h, ev) = Self::spawn_decks(out, 1);
+        let (h, ev) = Self::spawn_decks(out, 1, system_ca_file());
         (ProbeDeck(h), ev)
     }
 
-    fn spawn_decks(out: AudioOut, want: usize) -> (PlayerHandle, mpsc::Receiver<PlayerEvent>) {
+    /// One deck that trusts exactly the certificates in `ca_file`, for the TLS tests:
+    /// the same build path as [`MpvPlayer::spawn`] with the CA bundle named rather
+    /// than resolved from the system.
+    #[cfg(test)]
+    fn spawn_trusting(out: AudioOut, ca_file: PathBuf) -> (PlayerHandle, mpsc::Receiver<PlayerEvent>) {
+        Self::spawn_decks(out, 1, Some(ca_file))
+    }
+
+    fn spawn_decks(
+        out: AudioOut,
+        want: usize,
+        ca_file: Option<PathBuf>,
+    ) -> (PlayerHandle, mpsc::Receiver<PlayerEvent>) {
+        match &ca_file {
+            Some(ca) => tracing::info!(ca_file = %ca.display(), "https streams verify against this CA bundle"),
+            None => tracing::info!("https streams verify against the TLS library's system trust"),
+        }
         let (evt_tx, evt_rx) = mpsc::channel::<PlayerEvent>(64);
         let mut links: Vec<DeckLink> = Vec::with_capacity(want);
         for i in 0..want {
             let (cmd_tx, cmd_rx) = mpsc::channel::<PlayerCommand>(32);
             let (state_tx, state_rx) = watch::channel(PlayState::Stopped);
-            let mpv = match Self::build_mpv(&out) {
+            let mpv = match Self::build_mpv(&out, ca_file.as_deref()) {
                 Ok(m) => m,
                 Err(e) => {
                     if i == 0 {
@@ -1402,13 +1419,15 @@ impl MpvPlayer {
         (handle, evt_rx)
     }
 
-    fn build_mpv(out: &AudioOut) -> Result<libmpv2::Mpv, libmpv2::Error> {
+    fn build_mpv(out: &AudioOut, ca_file: Option<&Path>) -> Result<libmpv2::Mpv, libmpv2::Error> {
         use libmpv2::Mpv;
         Mpv::with_initializer(|init| {
             // Audio-only, no window, no terminal control.
             init.set_property("vid", "no")?;
             init.set_property("video", "no")?;
             init.set_property("terminal", "no")?;
+            // Every https stream is authenticated (see `require_verified_tls`).
+            require_verified_tls(&init, ca_file)?;
             // WARM-SKIP PREFETCH: with prefetch-playlist=yes mpv opens + demuxes +
             // decodes an appended playlist entry in the BACKGROUND (its own demuxer
             // cache). Only the gapless CONTINUATION warm appends an entry now (the skip
@@ -1462,6 +1481,54 @@ impl MpvPlayer {
             Ok(())
         })
     }
+}
+
+/// Turn on certificate verification for every https stream this mpv handle opens.
+///
+/// mpv's own default is `tls-verify=no`, and FFmpeg's TLS backends honour it by
+/// skipping the chain check altogether. A stream URL carries the Subsonic token and
+/// salt in its query, so an unverified https stream hands both to anyone on the path
+/// and lets them serve any audio. Verification is therefore unconditional: there is
+/// no setting that turns it off.
+///
+/// `ca_file` names the PEM bundle to trust. mpv's `tls-ca-file` REPLACES the TLS
+/// library's own anchors rather than adding to them, so it is only ever the system
+/// bundle (or the bundle the person named through `SSL_CERT_FILE`), never a lone
+/// private CA, which would break every public https station. `None` leaves the
+/// library's own system trust in force: Secure Transport's anchors on macOS, GnuTLS's
+/// configured trust store on Linux.
+pub(crate) fn require_verified_tls(
+    init: &libmpv2::MpvInitializer,
+    ca_file: Option<&Path>,
+) -> Result<(), libmpv2::Error> {
+    init.set_property("tls-verify", "yes")?;
+    if let Some(ca) = ca_file {
+        init.set_property("tls-ca-file", ca.to_string_lossy().as_ref())?;
+    }
+    Ok(())
+}
+
+/// The CA bundle https streams are checked against: the same file the API client
+/// trusts, so a server either works on both paths or on neither.
+///
+/// reqwest's rustls verifier loads its Linux roots through `rustls-native-certs`,
+/// which takes `SSL_CERT_FILE` when it names a file and otherwise asks
+/// `openssl-probe` for the distribution's bundle. Asking `openssl-probe` here gives
+/// mpv the identical answer, including on a distribution whose bundle lives where
+/// the bundled GnuTLS does not look (Fedora's `/etc/pki/tls/certs/ca-bundle.crt`).
+/// When nothing is found the library's own default stays in force, still verifying:
+/// a missing bundle fails closed, never open.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+pub(crate) fn system_ca_file() -> Option<PathBuf> {
+    openssl_probe::probe().cert_file
+}
+
+/// On macOS (and elsewhere) the TLS library's own system trust is the platform's:
+/// Secure Transport evaluates against the keychain anchors when no CA file is set,
+/// which is also what the API client's verifier uses.
+#[cfg(not(all(unix, not(target_vendor = "apple"))))]
+pub(crate) fn system_ca_file() -> Option<PathBuf> {
+    None
 }
 
 /// The classified `EndFile` reason. mpv reports the raw code as a u32; we name
@@ -4134,6 +4201,35 @@ mod tests {
         hits.pop()
     }
 
+    /// A mono 16-bit 44.1 kHz WAV of a 440 Hz sine, `secs` long.
+    fn sine_wav(secs: f64) -> Vec<u8> {
+        let sr = 44100u32;
+        let n = (sr as f64 * secs) as usize;
+        let mut pcm: Vec<u8> = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let t = i as f64 / sr as f64;
+            let s = (2.0 * std::f64::consts::PI * 440.0 * t).sin() * 0.4;
+            pcm.extend_from_slice(&((s * i16::MAX as f64) as i16).to_le_bytes());
+        }
+        let data_len = pcm.len() as u32;
+        let mut body: Vec<u8> = Vec::new();
+        body.extend_from_slice(b"RIFF");
+        body.extend_from_slice(&(36 + data_len).to_le_bytes());
+        body.extend_from_slice(b"WAVE");
+        body.extend_from_slice(b"fmt ");
+        body.extend_from_slice(&16u32.to_le_bytes());
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&sr.to_le_bytes());
+        body.extend_from_slice(&(sr * 2).to_le_bytes());
+        body.extend_from_slice(&2u16.to_le_bytes());
+        body.extend_from_slice(&16u16.to_le_bytes());
+        body.extend_from_slice(b"data");
+        body.extend_from_slice(&data_len.to_le_bytes());
+        body.extend_from_slice(&pcm);
+        body
+    }
+
     /// A minimal HTTP/1.0 server that streams one WAV body. Returns the url; the listener
     /// thread exits when the process does. Local socket only - no network anywhere.
     fn serve_wav(secs: f64) -> String {
@@ -4145,30 +4241,7 @@ mod tests {
                 let Ok(mut stream) = stream else { break };
                 let mut buf = [0u8; 1024];
                 let _ = stream.read(&mut buf);
-                let sr = 44100u32;
-                let n = (sr as f64 * secs) as usize;
-                let mut pcm: Vec<u8> = Vec::with_capacity(n * 2);
-                for i in 0..n {
-                    let t = i as f64 / sr as f64;
-                    let s = (2.0 * std::f64::consts::PI * 440.0 * t).sin() * 0.4;
-                    pcm.extend_from_slice(&((s * i16::MAX as f64) as i16).to_le_bytes());
-                }
-                let data_len = pcm.len() as u32;
-                let mut body: Vec<u8> = Vec::new();
-                body.extend_from_slice(b"RIFF");
-                body.extend_from_slice(&(36 + data_len).to_le_bytes());
-                body.extend_from_slice(b"WAVE");
-                body.extend_from_slice(b"fmt ");
-                body.extend_from_slice(&16u32.to_le_bytes());
-                body.extend_from_slice(&1u16.to_le_bytes());
-                body.extend_from_slice(&1u16.to_le_bytes());
-                body.extend_from_slice(&sr.to_le_bytes());
-                body.extend_from_slice(&(sr * 2).to_le_bytes());
-                body.extend_from_slice(&2u16.to_le_bytes());
-                body.extend_from_slice(&16u16.to_le_bytes());
-                body.extend_from_slice(b"data");
-                body.extend_from_slice(&data_len.to_le_bytes());
-                body.extend_from_slice(&pcm);
+                let body = sine_wav(secs);
                 let header = format!(
                     "HTTP/1.0 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",
                     body.len()
@@ -4179,6 +4252,182 @@ mod tests {
             }
         });
         format!("http://127.0.0.1:{port}/stream")
+    }
+
+    /// A loopback HTTPS server for the TLS tests, its certificate made at test time.
+    struct HttpsFake {
+        /// `https://127.0.0.1:<port>/stream`.
+        url: String,
+        /// The PEM of the throwaway CA that signed the server's certificate.
+        ca_file: PathBuf,
+        /// Connections that ended before any request: a handshake the client broke
+        /// off, or (GnuTLS checks the chain after the handshake) closed right after
+        /// it. Proof the server was reached and the refusal was the client's.
+        abandoned: Arc<AtomicUsize>,
+        /// Requests answered with audio over a completed handshake.
+        served: Arc<AtomicUsize>,
+    }
+
+    /// Serve a WAV over TLS on loopback with a certificate for `127.0.0.1` signed by a
+    /// fresh CA that no trust store holds. Nothing leaves the machine; the keys live in
+    /// memory and the CA certificate (public) in a per-test temp file.
+    fn serve_wav_https(secs: f64, tag: &str) -> HttpsFake {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+        use std::io::{BufRead, BufReader, Write};
+
+        let ca_key = KeyPair::generate().expect("ca key");
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("ca params");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.distinguished_name.push(DnType::CommonName, "hypodj test CA");
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let ca_cert = ca_params.self_signed(&ca_key).expect("self-sign the ca");
+        let issuer = Issuer::new(ca_params, ca_key);
+
+        let leaf_key = KeyPair::generate().expect("server key");
+        let mut leaf_params = CertificateParams::new(vec!["127.0.0.1".to_string()]).expect("server params");
+        leaf_params.distinguished_name.push(DnType::CommonName, "127.0.0.1");
+        let leaf = leaf_params.signed_by(&leaf_key, &issuer).expect("sign the server certificate");
+
+        let dir = std::env::temp_dir().join(format!("hypodj-tls-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tls test dir");
+        let ca_file = dir.join("ca.pem");
+        std::fs::write(&ca_file, ca_cert.pem()).expect("write the test ca");
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("tls versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf.der().clone()], key)
+            .expect("server tls config");
+        let config = Arc::new(config);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind https server");
+        let port = listener.local_addr().unwrap().port();
+        let abandoned = Arc::new(AtomicUsize::new(0));
+        let served = Arc::new(AtomicUsize::new(0));
+        let (abandoned_srv, served_srv) = (abandoned.clone(), served.clone());
+        let body = Arc::new(sine_wav(secs));
+        std::thread::spawn(move || {
+            for tcp in listener.incoming() {
+                let Ok(mut tcp) = tcp else { break };
+                let config = config.clone();
+                let (abandoned, served, body) = (abandoned_srv.clone(), served_srv.clone(), body.clone());
+                std::thread::spawn(move || {
+                    let mut conn = rustls::ServerConnection::new(config).expect("server conn");
+                    while conn.is_handshaking() {
+                        if conn.complete_io(&mut tcp).is_err() {
+                            abandoned.fetch_add(1, Ordering::SeqCst);
+                            return;
+                        }
+                    }
+                    let mut tls = BufReader::new(rustls::StreamOwned::new(conn, tcp));
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match tls.read_line(&mut line) {
+                            Ok(0) | Err(_) => {
+                                abandoned.fetch_add(1, Ordering::SeqCst);
+                                return;
+                            }
+                            Ok(_) if line == "\r\n" => break,
+                            Ok(_) => {}
+                        }
+                    }
+                    served.fetch_add(1, Ordering::SeqCst);
+                    let mut tls = tls.into_inner();
+                    let header = format!(
+                        "HTTP/1.0 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = tls.write_all(header.as_bytes());
+                    let _ = tls.write_all(&body);
+                    let _ = tls.flush();
+                    tls.conn.send_close_notify();
+                    let _ = tls.conn.complete_io(&mut tls.sock);
+                });
+            }
+        });
+        HttpsFake { url: format!("https://127.0.0.1:{port}/stream"), ca_file, abandoned, served }
+    }
+
+    /// Whether a deck loaded with `url` really plays it: `Some(true)` once playback is
+    /// past half a second, `Some(false)` on the honest stop (an Eof and a Stopped)
+    /// with no position ever past zero, `None` if neither arrives in time.
+    async fn plays(player: &PlayerHandle, events: &mut mpsc::Receiver<PlayerEvent>, url: &str) -> Option<bool> {
+        player
+            .play_url(crate::handler::reconcile::test_key(), None, Some(QueueId(1)), url, false)
+            .await
+            .expect("play_url returns Ok (loadfile is premature)");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let (mut eof, mut stopped, mut heard) = (false, false, 0.0f64);
+        while std::time::Instant::now() < deadline {
+            match tokio::time::timeout(std::time::Duration::from_secs(1), events.recv()).await {
+                Ok(Some(PlayerEvent::TimePos { pos, .. })) if pos > 0.5 => return Some(true),
+                Ok(Some(PlayerEvent::TimePos { pos, .. })) => heard = heard.max(pos),
+                Ok(Some(PlayerEvent::Eof { .. })) => eof = true,
+                Ok(Some(PlayerEvent::StateChanged(PlayState::Stopped, ..))) => stopped = true,
+                Ok(Some(_)) | Err(_) => {}
+                Ok(None) => return None,
+            }
+            if eof && stopped {
+                assert_eq!(heard, 0.0, "audio played ({heard}s) before the stop");
+                return Some(false);
+            }
+        }
+        None
+    }
+
+    // LIVE proof that https streams are authenticated. mpv's default is tls-verify=no,
+    // under which FFmpeg skips the chain check and a stream URL's token and salt go to
+    // whoever answers. A deck built exactly as the daemon builds it (system trust) must
+    // REFUSE a certificate signed by a CA no trust store holds, and the server must see
+    // the handshake abandoned (so the refusal was the certificate's, not a dead port).
+    // Then, on the SAME server, a deck trusting that CA must play: the server was alive
+    // and well-formed, and only trust differed. Silent: AudioOut::Null throughout.
+    // Ignored by default (needs a real libmpv runtime, absent in the Nix sandbox); run:
+    //   cargo test -p hypodj-core -- --ignored live_https
+    #[test]
+    #[ignore = "needs a real libmpv runtime; proves https certificate verification"]
+    fn live_https_untrusted_certificate_is_refused_by_default() {
+        let fake = serve_wav_https(5.0, "refused");
+        let rt = tokio::runtime::Runtime::new().expect("tokio rt");
+        rt.block_on(async {
+            let (player, mut events) = MpvPlayer::spawn(AudioOut::Null);
+            let outcome = plays(&player, &mut events, &fake.url).await;
+            assert_eq!(outcome, Some(false), "an untrusted certificate ends the load honestly, never plays");
+            assert_eq!(fake.served.load(Ordering::SeqCst), 0, "no request crossed an unverified handshake");
+            // The server thread counts the hang-up a moment after the client's stop.
+            let seen = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while fake.abandoned.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < seen {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(fake.abandoned.load(Ordering::SeqCst) >= 1, "the server was reached and the client hung up");
+
+            let (trusting, mut trusting_events) = MpvPlayer::spawn_trusting(AudioOut::Null, fake.ca_file.clone());
+            let outcome = plays(&trusting, &mut trusting_events, &fake.url).await;
+            assert_eq!(outcome, Some(true), "the same server plays once its CA is trusted");
+        });
+        let _ = std::fs::remove_dir_all(fake.ca_file.parent().unwrap());
+    }
+
+    // LIVE proof of the positive path on its own: a deck whose CA bundle is the one
+    // that signed the server's certificate (the role `SSL_CERT_FILE` or the system
+    // bundle plays in the daemon) completes the handshake and plays real audio.
+    #[test]
+    #[ignore = "needs a real libmpv runtime; proves a trusted CA bundle is honoured"]
+    fn live_https_certificate_from_trusted_ca_file_plays() {
+        let fake = serve_wav_https(5.0, "trusted");
+        let rt = tokio::runtime::Runtime::new().expect("tokio rt");
+        rt.block_on(async {
+            let (player, mut events) = MpvPlayer::spawn_trusting(AudioOut::Null, fake.ca_file.clone());
+            let outcome = plays(&player, &mut events, &fake.url).await;
+            assert_eq!(outcome, Some(true), "a certificate from the trusted CA plays");
+            assert!(fake.served.load(Ordering::SeqCst) >= 1, "the request crossed a verified handshake");
+            assert_eq!(fake.abandoned.load(Ordering::SeqCst), 0, "no connection was abandoned");
+        });
+        let _ = std::fs::remove_dir_all(fake.ca_file.parent().unwrap());
     }
 
     /// THE proof no headless test can reach, and the one the whole design is built around:

@@ -388,6 +388,9 @@ fn build(out: &AudioOut, gain_db: f64) -> Result<libmpv2::Mpv, libmpv2::Error> {
         init.set_property("gapless-audio", "yes")?;
         // Its own stream in the sound server, named so it reads as the voice.
         init.set_property("audio-client-name", "hypodj-voice")?;
+        // The voice plays local files; should it ever be handed an https URL, that is
+        // checked exactly as a music stream is.
+        crate::player::require_verified_tls(&init, crate::player::system_ca_file().as_deref())?;
         match out {
             AudioOut::Null | AudioOut::File(_) => init.set_property("ao", "null")?,
             AudioOut::Device => {}

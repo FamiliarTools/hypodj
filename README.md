@@ -273,6 +273,35 @@ reads the new config after `systemctl --user restart hypodj.service` (Linux) or
 `launchctl kickstart -k gui/$(id -u)/tech.familiartools.HypoDJ` (macOS); or run
 `hypodj` by hand.
 
+### HTTPS and certificates
+
+An `https://` server is authenticated on every path: the library calls and
+every audio stream check the server's certificate against the system's trusted
+certificates, and a certificate that does not check out is refused. There is no
+setting that turns the check off. It matters because a stream address carries
+your sign-in token, so an unchecked stream would hand it to anyone between you
+and the server. A station or stream address over `https://` is checked the
+same way, so one whose certificate is broken will not play until its owner
+mends it.
+
+The streams use the same trusted certificates as the library calls, so a server
+works on both or on neither. On Linux that is the bundle `SSL_CERT_FILE` names,
+else the distribution's own (found the same way the library client finds it, for
+example `/etc/ssl/certs/ca-certificates.crt` or
+`/etc/pki/tls/certs/ca-bundle.crt`). On macOS the app and the tarballs use the
+system keychain; a Homebrew install uses whatever trust Homebrew's FFmpeg was
+built with for the streams.
+
+A server whose certificate comes from your own certificate authority (a
+self-signed Navidrome on your home network) needs that authority trusted by the
+system: on NixOS add it to `security.pki.certificateFiles`, on other Linux
+distributions install it with `update-ca-certificates` or `update-ca-trust`, on
+macOS add it to the System keychain as trusted. To trust it for HypoDJ alone,
+point `SSL_CERT_FILE` in the daemon's environment at a PEM bundle that holds the
+system's certificates as well as yours: the file replaces the system bundle
+rather than adding to it, so a bundle with only your authority in it would stop
+public `https://` stations playing.
+
 ## What leaves your machine
 
 Nothing, except to your own servers, until you turn something on. Your music
