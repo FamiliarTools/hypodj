@@ -19537,10 +19537,16 @@ impl HypodjHandler {
                         } else {
                             Default::default()
                         };
-                        let size = crate::shelves::newest_fetch_size(100, &excluded);
-                        match self.client.album_list(list_type, Some(size as i32), None).await {
+                        // `random` is a fresh pick of 100; every ordered list is
+                        // the WHOLE library in the server's order, paged.
+                        let fetched = if name == "random" {
+                            self.client.album_list(list_type, Some(100), None).await
+                        } else {
+                            self.client.album_list_all(list_type).await
+                        };
+                        match fetched {
                             Ok(albums) => {
-                                let albums = crate::shelves::newest_without_explore(albums, &excluded, 100);
+                                let albums = crate::shelves::without_explore(albums, &excluded);
                                 let mut pairs = Vec::new();
                                 for al in &albums {
                                     pairs.push((

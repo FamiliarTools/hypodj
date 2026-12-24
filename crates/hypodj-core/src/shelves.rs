@@ -188,17 +188,9 @@ pub fn explore_album_ids(explore: Option<&Playlist>) -> HashSet<AlbumId> {
     explore.map(|pl| pl.songs.iter().filter_map(|s| s.album_id.clone()).collect()).unwrap_or_default()
 }
 
-/// How many albums to ask the server for so that `page` remain after dropping
-/// `excluded`: each excluded id removes at most one album, so this always fills
-/// the page in one call (bounded by the server's own 500 cap).
-pub fn newest_fetch_size(page: usize, excluded: &HashSet<AlbumId>) -> usize {
-    page.saturating_add(excluded.len()).min(500)
-}
-
-/// Newest without the exploration: drop every album in `excluded`, keep the
-/// server's order, cut to `page`.
-pub fn newest_without_explore(albums: Vec<Album>, excluded: &HashSet<AlbumId>, page: usize) -> Vec<Album> {
-    albums.into_iter().filter(|a| !excluded.contains(&a.id)).take(page).collect()
+/// Drop every album in `excluded`, keep the server's order.
+pub fn without_explore(albums: Vec<Album>, excluded: &HashSet<AlbumId>) -> Vec<Album> {
+    albums.into_iter().filter(|a| !excluded.contains(&a.id)).collect()
 }
 
 /// How a shelf read resolved.
@@ -675,7 +667,7 @@ mod newest_tests {
         let p = pl(vec![song_on("s1", "n2"), song_on("s2", "n2"), song_on("s3", "n4"), song("loose")]);
         let ex = explore_album_ids(Some(&p));
         assert_eq!(ex.len(), 2);
-        let got = newest_without_explore(["n1", "n2", "n3", "n4", "n5"].map(album).to_vec(), &ex, 10);
+        let got = without_explore(["n1", "n2", "n3", "n4", "n5"].map(album).to_vec(), &ex);
         assert_eq!(ids(&got), ["n1", "n3", "n5"]);
     }
 
@@ -683,21 +675,7 @@ mod newest_tests {
     fn an_absent_playlist_excludes_nothing() {
         let ex = explore_album_ids(None);
         assert!(ex.is_empty());
-        assert_eq!(newest_fetch_size(100, &ex), 100);
-        let got = newest_without_explore(["n1", "n2"].map(album).to_vec(), &ex, 100);
+        let got = without_explore(["n1", "n2"].map(album).to_vec(), &ex);
         assert_eq!(ids(&got), ["n1", "n2"]);
-    }
-
-    #[test]
-    fn the_page_stays_full_after_exclusion() {
-        let p = pl(vec![song_on("s1", "a0"), song_on("s2", "a1"), song_on("s3", "zz")]);
-        let ex = explore_album_ids(Some(&p));
-        let page = 4;
-        let n = newest_fetch_size(page, &ex);
-        assert_eq!(n, 7);
-        let server: Vec<Album> = (0..n).map(|i| album(&format!("a{i}"))).collect();
-        let got = newest_without_explore(server, &ex, page);
-        assert_eq!(ids(&got), ["a2", "a3", "a4", "a5"]);
-        assert_eq!(newest_fetch_size(499, &ex), 500);
     }
 }
