@@ -21,6 +21,11 @@ ApplicationWindow {
     readonly property var inst: backend.instrument ? JSON.parse(backend.instrument) : null
     readonly property var albumsv: backend.albums ? JSON.parse(backend.albums) : ({ "rows": [], "note": "Loading albums" })
     readonly property var albumv: backend.album ? JSON.parse(backend.album) : ({ "title": "", "uri": "", "rows": [] })
+    readonly property var artistsv: backend.artists ? JSON.parse(backend.artists) : ({ "rows": [], "note": "Loading artists" })
+    readonly property var artistv: backend.artist ? JSON.parse(backend.artist) : ({ "name": "", "uri": "", "rows": [] })
+    // The tab order; Search is looked up by name so a new tab cannot misroute it.
+    readonly property var tabNames: ["Playing", "Albums", "Artists", "Search"]
+    readonly property int searchTab: tabNames.indexOf("Search")
     readonly property var searchv: backend.search ? JSON.parse(backend.search) : null
     // Support and feedback words, all from hypodj_client's copy module.
     readonly property var words: backend.words ? JSON.parse(backend.words) : ({})
@@ -39,7 +44,17 @@ ApplicationWindow {
         id: backend
         onShowPlaying: tabs.currentIndex = 0
         onSaid: replyCard.visible = true
-        onAlbumOpened: albumsStack.depth < 2 ? albumsStack.push(albumPage) : null
+        // An opened album lands in the tab it was opened from, as its own page: each
+        // pushed page keeps the listing it was opened with.
+        onAlbumOpened: {
+            const st = tabs.currentIndex === 2 ? artistsStack : albumsStack
+            if (st.currentItem && st.currentItem.objectName === "albumPage") st.replace(albumPage, { "v": win.albumv })
+            else st.push(albumPage, { "v": win.albumv })
+        }
+        onArtistOpened: {
+            if (artistsStack.currentItem && artistsStack.currentItem.objectName === "artistPage") artistsStack.replace(artistPage, { "v": win.artistv })
+            else if (artistsStack.depth < 2) artistsStack.push(artistPage, { "v": win.artistv })
+        }
         onFeedbackReady: (context, journal) => feedbackDialog.begin(context, journal)
         onSetupConnected: { setupDialog.close(); backend.start(win); proof.begin() }
         // A new snapshot may be the resting moment the mention waits for.
@@ -102,13 +117,11 @@ ApplicationWindow {
                 visible: !win.narrow
                 Layout.alignment: Qt.AlignHCenter
                 Layout.preferredWidth: Math.min(480, win.width - 24)
-                TabButton { text: "Playing" }
-                TabButton { text: "Albums" }
-                TabButton { text: "Search" }
+                Repeater { model: win.tabNames; TabButton { text: modelData } }
             }
             Label {
                 visible: win.narrow
-                text: ["Playing", "Albums", "Search"][tabs.currentIndex]
+                text: win.tabNames[tabs.currentIndex]
                 font.bold: true
                 Layout.alignment: Qt.AlignHCenter
                 Layout.margins: 8
@@ -239,9 +252,7 @@ ApplicationWindow {
             Layout.fillWidth: true
             currentIndex: tabs.currentIndex
             onCurrentIndexChanged: tabs.currentIndex = currentIndex
-            TabButton { text: "Playing" }
-            TabButton { text: "Albums" }
-            TabButton { text: "Search" }
+            Repeater { model: win.tabNames; TabButton { text: modelData } }
         }
     }
 
@@ -252,10 +263,10 @@ ApplicationWindow {
     property int searchReturnTab: -1
     property Item searchReturnFocus: null
     function startSearch(text) {
-        if (tabs.currentIndex !== 2) {
+        if (tabs.currentIndex !== win.searchTab) {
             searchReturnTab = tabs.currentIndex
             searchReturnFocus = win.activeFocusItem
-            tabs.currentIndex = 2
+            tabs.currentIndex = win.searchTab
         }
         searchField.forceActiveFocus()
         if (text !== "") searchField.insert(searchField.length, text)
@@ -501,6 +512,37 @@ ApplicationWindow {
                 }
             }
 
+            // Artists: the index, then an artist's albums, then an album's tracks.
+            StackView {
+                id: artistsStack
+                clip: true
+                initialItem: ScrollView {
+                    id: artistsScroll
+                    contentWidth: availableWidth
+                    ColumnLayout {
+                        width: Math.min(760, artistsScroll.availableWidth - 24)
+                        x: (artistsScroll.availableWidth - width) / 2
+                        spacing: 12
+                        Item { Layout.preferredHeight: 0 }
+                        Label {
+                            visible: text !== ""
+                            text: win.artistsv.note
+                            opacity: 0.7
+                            wrapMode: Text.Wrap
+                            Layout.fillWidth: true
+                        }
+                        Rows {
+                            id: artistsList
+                            objectName: "artistsList"
+                            rows: win.artistsv.rows
+                            chevron: true
+                            onActivated: (r) => backend.openArtist(r.uri, r.title)
+                        }
+                        Item { Layout.preferredHeight: 12 }
+                    }
+                }
+            }
+
             // Search.
             ScrollView {
                 id: searchScroll
@@ -551,9 +593,56 @@ ApplicationWindow {
     }
 
     Component {
+        id: artistPage
+        ScrollView {
+            id: artistScroll
+            objectName: "artistPage"
+            property var v: win.artistv
+            contentWidth: availableWidth
+            ColumnLayout {
+                width: Math.min(760, artistScroll.availableWidth - 24)
+                x: (artistScroll.availableWidth - width) / 2
+                spacing: 18
+                Item { Layout.preferredHeight: 0 }
+                RowLayout {
+                    Layout.fillWidth: true
+                    ToolButton {
+                        text: "‹"
+                        Accessible.name: "Back to Artists"
+                        ToolTip.visible: hovered
+                        ToolTip.text: "Back to Artists"
+                        onClicked: artistsStack.pop()
+                    }
+                    Label {
+                        text: artistScroll.v.name
+                        font.pointSize: Qt.application.font.pointSize * 1.5
+                        font.bold: true
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                    }
+                }
+                Label {
+                    visible: artistScroll.v.rows.length === 0
+                    text: "No albums by this artist."
+                    opacity: 0.7
+                }
+                Rows {
+                    rows: artistScroll.v.rows
+                    chevron: true
+                    down: win.nowv.down
+                    onActivated: (r) => backend.openAlbum(r.uri, r.title)
+                }
+                Item { Layout.preferredHeight: 12 }
+            }
+        }
+    }
+
+    Component {
         id: albumPage
         ScrollView {
             id: albumScroll
+            objectName: "albumPage"
+            property var v: win.albumv
             contentWidth: availableWidth
             ColumnLayout {
                 width: Math.min(760, albumScroll.availableWidth - 24)
@@ -564,13 +653,13 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     ToolButton {
                         text: "‹"
-                        Accessible.name: "Back to Albums"
+                        Accessible.name: "Back"
                         ToolTip.visible: hovered
-                        ToolTip.text: "Back to Albums"
-                        onClicked: albumsStack.pop()
+                        ToolTip.text: "Back"
+                        onClicked: albumScroll.StackView.view.pop()
                     }
                     Label {
-                        text: win.albumv.title
+                        text: albumScroll.v.title
                         font.pointSize: Qt.application.font.pointSize * 1.5
                         font.bold: true
                         elide: Text.ElideRight
@@ -579,11 +668,11 @@ ApplicationWindow {
                     Button {
                         text: "Play Album"
                         highlighted: true
-                        onClicked: backend.playUri(win.albumv.uri)
+                        onClicked: backend.playUri(albumScroll.v.uri)
                     }
                 }
                 Rows {
-                    rows: win.albumv.rows
+                    rows: albumScroll.v.rows
                     down: win.nowv.down
                     onActivated: (r) => backend.playUri(r.uri)
                 }
@@ -1003,7 +1092,7 @@ ApplicationWindow {
     }
 
     // Headless proof hook: with DJQ_SCREENSHOT=<png> show DJQ_PAGE (playing, albums,
-    // album, search), optionally run DJQ_SEARCH or DJQ_ASK, grab the whole window
+    // album, artists, artist, artist-album, search), optionally run DJQ_SEARCH or DJQ_ASK, grab the whole window
     // after DJQ_SETTLE seconds and quit. It reads the window's own frame, never the
     // screen.
     QtObject {
@@ -1013,7 +1102,7 @@ ApplicationWindow {
         readonly property int settle: Number(backend.env("DJQ_SETTLE")) || 6
         function begin() {
             if (path === "") return
-            tabs.currentIndex = ({ "playing": 0, "albums": 1, "album": 1, "search": 2 })[page] || 0
+            tabs.currentIndex = ({ "playing": 0, "albums": 1, "album": 1, "artists": 2, "artist": 2, "artist-album": 2, "search": 3 })[page] || 0
             const s = backend.env("DJQ_SEARCH")
             if (s !== "") searchField.text = s
             const a = backend.env("DJQ_ASK")
@@ -1030,6 +1119,7 @@ ApplicationWindow {
             else if (o === "feedback") win.openFeedback()
             if (o === "feedback") fillDraft.start()
             if (page === "album") openFirst.start()
+            if (page === "artist" || page === "artist-album") openFirstArtist.start()
             shoot.start()
         }
     }
@@ -1062,6 +1152,17 @@ ApplicationWindow {
         id: openFirst
         interval: Math.max(2, proof.settle - 4) * 1000
         onTriggered: if (win.albumsv.rows.length > 0) backend.openAlbum(win.albumsv.rows[0].uri, win.albumsv.rows[0].title)
+    }
+    Timer {
+        id: openFirstArtist
+        interval: Math.max(2, proof.settle - 4) * 1000
+        onTriggered: if (win.artistsv.rows.length > 0) backend.openArtist(win.artistsv.rows[0].uri, win.artistsv.rows[0].title)
+    }
+    // artist-album: once the artist's albums land, open the first of them.
+    Connections {
+        target: backend
+        enabled: proof.page === "artist-album"
+        function onArtistOpened() { if (win.artistv.rows.length > 0) backend.openAlbum(win.artistv.rows[0].uri, win.artistv.rows[0].title) }
     }
     Timer {
         id: shoot

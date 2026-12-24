@@ -20,7 +20,16 @@ set -euo pipefail
 # Its own /tmp before anything else (scripts/private-x.sh): the Xvfb below can
 # never touch the host's /tmp/.X11-unix or take :0.
 . "$(dirname "$0")/private-x.sh"
+if [ "${HYPODJ_PRIVATE_X_TMP:-}" != 1 ] && [ -n "${TEST_NAVIDROME_ENV:-}" ]; then
+  echo "djq-screens: run with DJQ_TEST_LIBRARY=synthetic|cc instead of under test-navidrome.sh run" >&2
+  exit 2
+fi
 private_x_enter "$(realpath "$0")" "$@"
+# DJQ_TEST_LIBRARY=synthetic|cc takes the server from scripts/test-navidrome.sh,
+# started INSIDE the run's own /tmp, instead of the runtime config's server.
+if [ -n "${DJQ_TEST_LIBRARY:-}" ] && [ -z "${TEST_NAVIDROME_ENV:-}" ]; then
+  exec "$(dirname "$0")/test-navidrome.sh" run --library "${DJQ_TEST_LIBRARY}" -- "$(realpath "$0")" "$@"
+fi
 
 DJQ=${1:?djq binary}
 DAEMON=${2:?hypodj daemon binary}
@@ -48,6 +57,9 @@ trap "exit 1" INT TERM
 . "$(dirname "$0")/screens-fonts.sh"
 
 SRC=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypodj/config.toml
+if [ -n "${TEST_NAVIDROME_ENV:-}" ]; then
+  SRC=$(grep '^TEST_NAVIDROME_HYPODJ_SERVER=' "$TEST_NAVIDROME_ENV" | cut -d= -f2- | tr -d "'")
+fi
 awk '/^\[/{keep = ($0 == "[server]")} keep' "$SRC" >"$TMP/config.toml"
 cat >>"$TMP/config.toml" <<EOC
 
@@ -138,6 +150,9 @@ shot playing playing
 shot playing-narrow playing DJQ_WIDTH=360
 shot albums albums DJQ_SETTLE=20
 shot album album DJQ_SETTLE=25
+shot artists artists DJQ_SETTLE=12
+shot artist artist DJQ_SETTLE=14
+shot artist-album artist-album DJQ_SETTLE=16
 shot search search DJQ_SEARCH=love DJQ_SETTLE=10
 KEYS="type lov" shot type-to-search playing DJQ_SETTLE=7
 # Online every row is a Tab stop (the offline run below must skip the greyed ones).

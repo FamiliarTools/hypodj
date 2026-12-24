@@ -729,6 +729,17 @@ fn show_screen(tx: &Sender<Req>, state: &mut TuiState, screen: Screen) {
                 });
             }
         }
+        Screen::Artists => {
+            if !state.artists.loaded {
+                let _ = tx.send(Req::Browse {
+                    target: Screen::Artists,
+                    command: "lsinfo artists".into(),
+                    path: "artists".into(),
+                    title: "Artists".into(),
+                    restore_sel: None,
+                });
+            }
+        }
         Screen::Playlists => {
             if !state.playlists.loaded {
                 // The server exposes only the synthetic `Starred` playlist today.
@@ -827,6 +838,8 @@ fn drill_title(state: &mut TuiState, path: &str) -> String {
 fn browse_title(path: &str) -> String {
     if path == "list/newest" {
         "Albums (newest)".to_string()
+    } else if path == "artists" {
+        "Artists".to_string()
     } else if path == "albums/all" {
         // The A-Z root, reached again by backing out of an album: the same title it
         // opened with, never its path.

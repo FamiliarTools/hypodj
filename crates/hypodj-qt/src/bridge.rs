@@ -31,6 +31,10 @@ pub mod qobject {
         #[qproperty(QString, albums)]
         /// The opened album as JSON: `{uri, title, rows}`.
         #[qproperty(QString, album)]
+        /// The Artists page as JSON: `{rows, note}`.
+        #[qproperty(QString, artists)]
+        /// The opened artist as JSON: `{uri, name, rows}` (its albums).
+        #[qproperty(QString, artist)]
         /// The search page as JSON: `{query, error, hits}`.
         #[qproperty(QString, search)]
         /// The cover as a `data:` URL, or empty.
@@ -65,6 +69,9 @@ pub mod qobject {
         #[qsignal]
         #[cxx_name = "albumOpened"]
         fn album_opened(self: Pin<&mut Backend>);
+        #[qsignal]
+        #[cxx_name = "artistOpened"]
+        fn artist_opened(self: Pin<&mut Backend>);
         /// The feedback draft's context line and the journal it would attach
         /// (newline separated, newest first; empty when none).
         #[qsignal]
@@ -119,6 +126,9 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "openAlbum"]
         fn open_album(self: &Backend, uri: &QString, title: &QString);
+        #[qinvokable]
+        #[cxx_name = "openArtist"]
+        fn open_artist(self: &Backend, uri: &QString, name: &QString);
         #[qinvokable]
         #[cxx_name = "searchFor"]
         fn search_for(self: Pin<&mut Backend>, query: &QString);
@@ -206,6 +216,8 @@ pub struct BackendRust {
     now: QString,
     albums: QString,
     album: QString,
+    artists: QString,
+    artist: QString,
     search: QString,
     cover: QString,
     instrument: QString,
@@ -552,6 +564,10 @@ impl qobject::Backend {
         self.send(Req::Album { uri: uri.to_string(), title: title.to_string() });
     }
 
+    fn open_artist(&self, uri: &QString, name: &QString) {
+        self.send(Req::Artist { uri: uri.to_string(), name: name.to_string() });
+    }
+
     fn search_for(mut self: Pin<&mut Self>, query: &QString) {
         let qy = query.to_string().trim().to_string();
         self.as_mut().rust_mut().search_query = qy.clone();
@@ -776,6 +792,25 @@ impl qobject::Backend {
                     .collect();
                 self.as_mut().set_album(q(&json!({"uri": uri, "title": title, "rows": rows}).to_string()));
                 self.album_opened();
+            }
+            Msg::Artists { rows, note } => {
+                let rows: Vec<Value> = rows.iter().map(|a| json!({"title": a.name, "sub": "", "uri": a.uri})).collect();
+                self.set_artists(q(&json!({"rows": rows, "note": note.unwrap_or_default()}).to_string()));
+            }
+            Msg::Artist { uri, name, rows } => {
+                let rows: Vec<Value> = rows
+                    .iter()
+                    .map(|a| {
+                        json!({
+                            "title": a.title,
+                            "sub": a.availability().unwrap_or_default(),
+                            "uri": a.uri,
+                            "onDisk": a.on_disk(),
+                        })
+                    })
+                    .collect();
+                self.as_mut().set_artist(q(&json!({"uri": uri, "name": name, "rows": rows}).to_string()));
+                self.artist_opened();
             }
             Msg::Search { query, result } => {
                 if self.search_query != query {

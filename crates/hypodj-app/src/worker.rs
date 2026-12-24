@@ -21,7 +21,7 @@ use hypodj_client::nl::{answer_from_pairs, quote_arg};
 use hypodj_client::route::{route, Action};
 use hypodj_client::spoken;
 
-use crate::view::{self, AlbumRow, Hit, SongRow};
+use crate::view::{self, AlbumRow, ArtistRow, Hit, SongRow};
 
 /// What the UI asks for.
 #[derive(Debug)]
@@ -41,6 +41,10 @@ pub enum Req {
     AnnounceStatus,
     Albums,
     Album { uri: String, title: String },
+    /// The artist index (`lsinfo artists`).
+    Artists,
+    /// One artist's albums (`lsinfo artist/<id>`), joined with what is on disk.
+    Artist { uri: String, name: String },
     Search(String),
     Art(String),
     /// The feedback draft's two daemon facts: its greeting version and the
@@ -56,6 +60,8 @@ pub enum Msg {
     Down(String),
     Albums { rows: Vec<AlbumRow>, note: Option<String> },
     Album { uri: String, title: String, rows: Vec<SongRow> },
+    Artists { rows: Vec<ArtistRow>, note: Option<String> },
+    Artist { uri: String, name: String, rows: Vec<AlbumRow> },
     Search { query: String, result: Result<Vec<Hit>, String> },
     Art { file: String, bytes: Option<Vec<u8>> },
     /// One sentence for a toast.
@@ -90,6 +96,7 @@ pub fn spawn(host: String, port: u16, kind: &'static str, out: async_channel::Se
     let _ = tx.send(Req::Refresh);
     let _ = tx.send(Req::AnnounceStatus);
     let _ = tx.send(Req::Albums);
+    let _ = tx.send(Req::Artists);
     Handles { cmd: tx }
 }
 
@@ -191,6 +198,29 @@ fn command_thread(host: &str, port: u16, kind: &str, rx: Receiver<Req>, out: asy
                         .unwrap_or_else(|e| Msg::Albums {
                             rows: Vec::new(),
                             note: Some(format!("Could not list albums - {e}")),
+                        });
+                    let _ = out.send_blocking(msg);
+                });
+                continue;
+            }
+            Req::Artists => {
+                let (h, out) = (host.to_string(), out.clone());
+                thread::spawn(move || {
+                    let msg = MpdConn::connect(&h, port)
+                        .and_then(|mut c| {
+                            // The first listing walks the whole artist index.
+                            let _ = c.set_read_timeout(Some(Duration::from_secs(60)));
+                            c.command("lsinfo artists")
+                        })
+                        .map(|p| Msg::Artists { rows: view::artists(&p), note: None })
+                        .unwrap_or_else(|e| Msg::Artists {
+                            rows: Vec::new(),
+                            note: Some(match e {
+                                MpdError::Ack(m) => {
+                                    format!("Could not list artists: {}", hypodj_client::nl::map_ack_reason(&m))
+                                }
+                                e => format!("Could not list artists - {e}"),
+                            }),
                         });
                     let _ = out.send_blocking(msg);
                 });
@@ -328,7 +358,18 @@ fn handle(c: &mut MpdConn, kind: &str, req: Req, msgs: &mut Vec<Msg>) -> Result<
             msgs.push(Msg::Album { uri, title, rows });
             Ok(())
         }
-        Req::Art(_) | Req::Search(_) | Req::Albums | Req::Feedback => Ok(()),
+        Req::Artist { uri, name } => {
+            let listed = c.command(&format!("lsinfo {}", quote_arg(&uri)))?;
+            let held = match c.command("store albums") {
+                Ok(p) => Some(p),
+                Err(MpdError::Ack(_)) => None,
+                Err(e) => return Err(e),
+            };
+            let rows = view::albums(Some(&listed), held.as_deref());
+            msgs.push(Msg::Artist { uri, name, rows });
+            Ok(())
+        }
+        Req::Art(_) | Req::Search(_) | Req::Albums | Req::Artists | Req::Feedback => Ok(()),
     }
 }
 

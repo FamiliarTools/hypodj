@@ -150,7 +150,10 @@ pub fn parse_browse(pairs: &[(String, String)]) -> Vec<BrowseRow> {
             // would find nothing, so "go to artist" needs the name on its own.
             "Artist" => {
                 if let Some(last) = rows.last_mut() {
-                    if !last.is_dir {
+                    // An artist directory (`lsinfo artists`) is named by its Artist.
+                    if last.is_dir && last.uri.starts_with("artist/") {
+                        last.label = v.clone();
+                    } else if !last.is_dir {
                         last.label = format!("{} - {}", last.label, v);
                         last.artist = Some(v.clone());
                     }
@@ -279,6 +282,8 @@ pub const RESTORE_PHRASE: &str = "restore the last removed song";
 pub enum Screen {
     Queue,
     Albums,
+    /// The artist index: an artist opens to its albums, an album to its songs.
+    Artists,
     Playlists,
     Dj,
     /// The library query surface. Named Find in code because every `Search`
@@ -288,8 +293,14 @@ pub enum Screen {
 
 impl Screen {
     /// The view order the view line draws and Tab walks.
-    pub const ORDER: [Screen; 5] =
-        [Screen::Queue, Screen::Albums, Screen::Playlists, Screen::Dj, Screen::Find];
+    pub const ORDER: [Screen; 6] = [
+        Screen::Queue,
+        Screen::Albums,
+        Screen::Artists,
+        Screen::Playlists,
+        Screen::Dj,
+        Screen::Find,
+    ];
 
     /// The view `step` places along [`Screen::ORDER`], wrapping.
     pub fn cycle(self, step: i32) -> Screen {
@@ -978,6 +989,8 @@ pub struct TuiState {
     pub screen: Screen,
     /// The Albums browse screen (the flat A-Z index; the shelves are a row in it).
     pub albums: Browse,
+    /// The Artists browse screen: the artist index, then an artist's albums.
+    pub artists: Browse,
     /// The Playlists browse screen (server currently exposes only `Starred`).
     pub playlists: Browse,
     /// The Find (library query) screen.
@@ -1048,7 +1061,7 @@ pub struct TuiState {
     /// cover under the new title. Within one album the cover is held, so a track
     /// change inside it never blinks.
     pub art_album: Option<(Option<String>, Option<String>)>,
-    /// Set by the first F1-F5 press, so the "Tab replaces the F-keys" note is said
+    /// Set by the first F1-F6 press, so the "Tab replaces the F-keys" note is said
     /// once per session.
     pub fkey_hinted: bool,
     /// The plans the daemon holds, from the last snapshot. The deck says each one
@@ -1324,6 +1337,7 @@ impl Default for TuiState {
             selected: 0,
             screen: Screen::Queue,
             albums: Browse::new("albums/all", "Albums"),
+            artists: Browse::new("artists", "Artists"),
             playlists: Browse::new("", "Playlists"),
             find: Find::default(),
             offset: Cell::new(0),
@@ -1835,7 +1849,7 @@ impl TuiState {
                 _ => {}
             }
         }
-        let fkey = self.mode == Mode::Normal && matches!(key.code, KeyCode::F(1..=5));
+        let fkey = self.mode == Mode::Normal && matches!(key.code, KeyCode::F(1..=6));
         let out = match self.mode {
             Mode::Normal => self.key_normal(key),
             Mode::Command => self.key_command(key),
@@ -1845,7 +1859,7 @@ impl TuiState {
         // says once what replaces them; every later press is silent.
         if fkey && !self.fkey_hinted && self.status_msg.is_none() {
             self.fkey_hinted = true;
-            self.set_status("Tab or 1-5 switch views now; F1-F5 retire next release");
+            self.set_status("Tab or 1-6 switch views now; F1-F6 retire next release");
         }
         out
     }
@@ -2015,6 +2029,7 @@ impl TuiState {
         match self.screen {
             Screen::Queue => HelpView::Queue,
             Screen::Albums => HelpView::Albums,
+            Screen::Artists => HelpView::Artists,
             Screen::Playlists => HelpView::Lists,
             Screen::Dj => HelpView::Dj,
             Screen::Find => HelpView::Find,
@@ -2072,6 +2087,7 @@ impl TuiState {
             }
             Act::ScreenQueue => self.switch_screen(Screen::Queue),
             Act::ScreenAlbums => self.switch_screen(Screen::Albums),
+            Act::ScreenArtists => self.switch_screen(Screen::Artists),
             Act::ScreenPlaylists => self.switch_screen(Screen::Playlists),
             Act::ScreenDj => self.switch_screen(Screen::Dj),
             Act::ViewNext => self.switch_screen(self.screen.cycle(1)),
@@ -2448,6 +2464,7 @@ impl TuiState {
         match target {
             Screen::Queue | Screen::Dj => None,
             Screen::Albums => Some(&mut self.albums),
+            Screen::Artists => Some(&mut self.artists),
             Screen::Playlists => Some(&mut self.playlists),
             // The drill is the ONLY browse list Find owns, and only while it is the
             // visible one. Returning it off-drill would let a drill response that
@@ -2461,6 +2478,7 @@ impl TuiState {
         match self.screen {
             Screen::Queue | Screen::Dj => None,
             Screen::Albums => Some(&mut self.albums),
+            Screen::Artists => Some(&mut self.artists),
             Screen::Playlists => Some(&mut self.playlists),
             Screen::Find => self.find.drilling.then(|| &mut self.find.drill),
         }
@@ -2574,6 +2592,15 @@ impl TuiState {
                 }
                 Some(Intent::Enqueue { uri: row.uri.clone(), play: true })
             }
+            Screen::Artists => {
+                let row = self.artists.rows.get(self.artists.selected)?;
+                // An artist is a shelf of albums: the daemon has no `add artist/<id>`,
+                // so Enter opens it, the way a shelf row does on Albums.
+                if row.uri.starts_with("artist/") {
+                    return Some(Intent::BrowseInto(row.uri.clone()));
+                }
+                Some(Intent::Enqueue { uri: row.uri.clone(), play: true })
+            }
             Screen::Playlists => {
                 let row = self.playlists.rows.get(self.playlists.selected)?;
                 Some(Intent::LoadPlaylist(row.uri.clone()))
@@ -2631,7 +2658,7 @@ impl TuiState {
                 None
             }
             // Albums, and a Find drill, are real browse lists keyed by uri.
-            Screen::Albums | Screen::Find => {
+            Screen::Albums | Screen::Artists | Screen::Find => {
                 let Some(b) = self.active_browse() else { return None };
                 let Some(row) = b.rows.get(b.selected) else {
                     self.set_status("nothing here to star");
@@ -2732,7 +2759,7 @@ impl TuiState {
                 None
             }
             // Albums, and a Find drill, are real browse lists keyed by uri.
-            Screen::Albums | Screen::Find => {
+            Screen::Albums | Screen::Artists | Screen::Find => {
                 let Some(b) = self.active_browse() else { return None };
                 let Some(row) = b.rows.get(b.selected) else {
                     self.set_status("nothing here to start a radio from");
@@ -2916,13 +2943,14 @@ impl TuiState {
                     ),
                 })
             }
-            Screen::Albums | Screen::Playlists | Screen::Find => {
+            Screen::Albums | Screen::Artists | Screen::Playlists | Screen::Find => {
                 // A Playlists row is a NAME, not a browse path (see `BrowseRow::uri`),
                 // which no uri prefix can reveal - the SCREEN is the only thing that
                 // knows, so it is the only place that can say so.
                 let playlists = self.screen == Screen::Playlists;
                 let b = match self.screen {
                     Screen::Albums => &self.albums,
+                    Screen::Artists => &self.artists,
                     Screen::Playlists => &self.playlists,
                     _ => &self.find.drill,
                 };
@@ -3265,6 +3293,7 @@ impl TuiState {
                 })
                 .collect(),
             Screen::Albums => browse_rows(&self.albums),
+            Screen::Artists => browse_rows(&self.artists),
             Screen::Playlists => browse_rows(&self.playlists),
             // The DJ pane has no navigable list to search.
             Screen::Dj => Vec::new(),
@@ -3331,6 +3360,7 @@ impl TuiState {
         match self.screen {
             Screen::Queue | Screen::Dj => self.selected,
             Screen::Albums => self.albums.selected,
+            Screen::Artists => self.artists.selected,
             Screen::Playlists => self.playlists.selected,
             // Never `self.selected` here: that is the QUEUE cursor, and returning it
             // would silently move the queue while the visible list sat still.
@@ -3344,6 +3374,7 @@ impl TuiState {
         match self.screen {
             Screen::Queue | Screen::Dj => self.selected = i,
             Screen::Albums => self.albums.selected = i,
+            Screen::Artists => self.artists.selected = i,
             Screen::Playlists => self.playlists.selected = i,
             Screen::Find if self.find.drilling => self.find.drill.selected = i,
             Screen::Find => self.find.selected = i,
@@ -3709,6 +3740,7 @@ impl TuiState {
                 // switches from here. Tab stays the query/results focus toggle.
                 Act::ScreenQueue
                 | Act::ScreenAlbums
+                | Act::ScreenArtists
                 | Act::ScreenPlaylists
                 | Act::ScreenDj
                 | Act::ScreenFind
@@ -3815,6 +3847,7 @@ impl TuiState {
                 // Shift-Tab) switches from here.
                 Act::ScreenQueue
                 | Act::ScreenAlbums
+                | Act::ScreenArtists
                 | Act::ScreenPlaylists
                 | Act::ScreenDj
                 | Act::ScreenFind
@@ -4208,6 +4241,29 @@ mod tests {
     }
 
     #[test]
+    fn artists_root_names_each_artist_and_enter_opens_it() {
+        let pairs: Vec<(String, String)> = [
+            ("directory", "artist/ar-1"),
+            ("Artist", "Kalabrese"),
+            ("directory", "artist/ar-2"),
+            ("Artist", "Tosca"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let rows = parse_browse(&pairs);
+        let labels: Vec<_> = rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, ["Kalabrese", "Tosca"], "an artist row reads as its name");
+        assert!(rows.iter().all(|r| r.is_dir));
+        let mut s = TuiState::new();
+        assert_eq!(s.handle_key(ch('3')), Some(Intent::ShowScreen(Screen::Artists)));
+        s.artists.apply(rows, "artists".into(), "Artists".into());
+        s.artists.selected = 1;
+        // No `add artist/<id>` exists, so Enter opens the artist rather than ACKing.
+        assert_eq!(s.handle_key(key(KeyCode::Enter)), Some(Intent::BrowseInto("artist/ar-2".into())));
+    }
+
+    #[test]
     fn tab_and_digits_walk_the_views_and_the_f_keys_say_once_that_they_are_going() {
         let mut s = TuiState::new();
         assert_eq!(s.screen, Screen::Queue);
@@ -4219,7 +4275,9 @@ mod tests {
         assert_eq!(s.screen, Screen::Find, "and it wraps");
         s.screen = Screen::Queue;
         s.handle_key(ch('3'));
-        assert_eq!(s.screen, Screen::Playlists, "a digit jumps");
+        assert_eq!(s.screen, Screen::Artists, "a digit jumps");
+        s.handle_key(ch('4'));
+        assert_eq!(s.screen, Screen::Playlists);
         // The old names still work, and the first one says so once.
         s.handle_key(key(KeyCode::F(2)));
         assert_eq!(s.screen, Screen::Albums);
@@ -4228,7 +4286,7 @@ mod tests {
         assert_eq!(s.screen, Screen::Queue);
         assert_eq!(s.status_msg, None, "said once, not every press");
         // On the DJ view a digit is part of the sentence, not a jump.
-        s.handle_key(key(KeyCode::F(4)));
+        s.handle_key(key(KeyCode::F(5)));
         s.handle_key(ch('3'));
         assert_eq!(s.screen, Screen::Dj);
         assert_eq!(s.dj_input, "3");
@@ -4533,14 +4591,15 @@ mod tests {
 
     #[test]
     fn dj_screen_all_f_keys_dispatch_via_match_key() {
-        // Every F1-F5 switch resolves through the SINGLE-SOURCE keymap (match_key) even
+        // Every F1-F6 switch resolves through the SINGLE-SOURCE keymap (match_key) even
         // from the DJ screen, so the Global view keys are alive on every screen and can
         // never drift from KEYMAP.
         for (fk, want) in [
             (KeyCode::F(1), Screen::Queue),
             (KeyCode::F(2), Screen::Albums),
-            (KeyCode::F(3), Screen::Playlists),
-            (KeyCode::F(5), Screen::Find),
+            (KeyCode::F(3), Screen::Artists),
+            (KeyCode::F(4), Screen::Playlists),
+            (KeyCode::F(6), Screen::Find),
         ] {
             let mut s = TuiState::new();
             s.screen = Screen::Dj;
@@ -5073,8 +5132,8 @@ mod tests {
         for (fk, screen) in [
             (KeyCode::F(1), Screen::Queue),
             (KeyCode::F(2), Screen::Albums),
-            (KeyCode::F(4), Screen::Dj),
-            (KeyCode::F(5), Screen::Find),
+            (KeyCode::F(5), Screen::Dj),
+            (KeyCode::F(6), Screen::Find),
         ] {
             let mut s = TuiState::new();
             s.screen = screen;
@@ -5984,7 +6043,7 @@ mod tests {
         let mut s = TuiState::new();
         assert_eq!(s.handle_key(key(KeyCode::F(2))), Some(Intent::ShowScreen(Screen::Albums)));
         assert_eq!(s.screen, Screen::Albums);
-        assert_eq!(s.handle_key(key(KeyCode::F(3))), Some(Intent::ShowScreen(Screen::Playlists)));
+        assert_eq!(s.handle_key(key(KeyCode::F(4))), Some(Intent::ShowScreen(Screen::Playlists)));
         assert_eq!(s.screen, Screen::Playlists);
         assert_eq!(s.handle_key(key(KeyCode::F(1))), Some(Intent::ShowScreen(Screen::Queue)));
         assert_eq!(s.screen, Screen::Queue);
@@ -6117,14 +6176,14 @@ mod tests {
     #[test]
     fn key_f4_opens_dj_view() {
         let mut s = TuiState::new();
-        assert_eq!(s.handle_key(key(KeyCode::F(4))), Some(Intent::ShowScreen(Screen::Dj)));
+        assert_eq!(s.handle_key(key(KeyCode::F(5))), Some(Intent::ShowScreen(Screen::Dj)));
         assert_eq!(s.screen, Screen::Dj);
     }
 
     #[test]
     fn dj_input_builds_and_submits_as_cc() {
         let mut s = TuiState::new();
-        s.handle_key(key(KeyCode::F(4)));
+        s.handle_key(key(KeyCode::F(5)));
         assert_eq!(s.screen, Screen::Dj);
         // Printable chars build the ask> line (never shadowed by nav/verb keys like
         // `p`/`j`/`q`, which would be transport/nav on other screens).
@@ -6144,7 +6203,7 @@ mod tests {
         assert!(s.dj_log.iter().any(|l| l.contains("> fade out")));
         // A blank Enter is a no-op (no spurious CC call).
         let mut s2 = TuiState::new();
-        s2.handle_key(key(KeyCode::F(4)));
+        s2.handle_key(key(KeyCode::F(5)));
         assert_eq!(s2.handle_key(key(KeyCode::Enter)), None);
     }
 
@@ -6155,7 +6214,7 @@ mod tests {
         // falling to the CC translator (which has no favorite capability).
         let mut s = TuiState::new();
         s.now.file = Some("song/7".into());
-        s.handle_key(key(KeyCode::F(4)));
+        s.handle_key(key(KeyCode::F(5)));
         s.dj_input = "favorite this song".into();
         assert_eq!(
             s.handle_key(key(KeyCode::Enter)),
@@ -6171,7 +6230,7 @@ mod tests {
         // A bare control verb typed in the DJ pane must run the DETERMINISTIC verb
         // path (never Claude, which cannot express clear/next and would no-op).
         let mut s = TuiState::new();
-        s.handle_key(key(KeyCode::F(4)));
+        s.handle_key(key(KeyCode::F(5)));
         s.dj_input = "next".into();
         assert_eq!(
             s.handle_key(key(KeyCode::Enter)),
@@ -6184,14 +6243,14 @@ mod tests {
 
         // `clear` ANNOUNCES (a countdown anyone can refuse), never a silent run.
         let mut s = TuiState::new();
-        s.handle_key(key(KeyCode::F(4)));
+        s.handle_key(key(KeyCode::F(5)));
         s.dj_input = "clear".into();
         assert_eq!(s.handle_key(key(KeyCode::Enter)), Some(Intent::Announce(CLEAR_LINE.into())));
         assert_eq!(s.dj_phase, None);
 
         // A fuzzy phrase still goes to CC (the translator path).
         let mut s = TuiState::new();
-        s.handle_key(key(KeyCode::F(4)));
+        s.handle_key(key(KeyCode::F(5)));
         s.dj_input = "fade out slowly".into();
         assert_eq!(
             s.handle_key(key(KeyCode::Enter)),
@@ -6204,7 +6263,7 @@ mod tests {
     fn dj_rules_pin_sends_fuzzy_phrase_to_daemon_nl() {
         let mut s = TuiState::new();
         s.nl_translator = NlTranslatorPin::Rules;
-        s.handle_key(key(KeyCode::F(4)));
+        s.handle_key(key(KeyCode::F(5)));
         s.dj_input = "play something calmer".into();
         assert_eq!(
             s.handle_key(key(KeyCode::Enter)),
@@ -6229,7 +6288,7 @@ mod tests {
     #[test]
     fn dj_esc_returns_to_queue() {
         let mut s = TuiState::new();
-        s.handle_key(key(KeyCode::F(4)));
+        s.handle_key(key(KeyCode::F(5)));
         s.dj_input = "half typed".into();
         assert_eq!(s.handle_key(key(KeyCode::Esc)), Some(Intent::ShowScreen(Screen::Queue)));
         assert_eq!(s.screen, Screen::Queue);

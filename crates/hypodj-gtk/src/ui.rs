@@ -11,7 +11,7 @@ use gtk::{gdk, gio, glib};
 use hypodj_client::config::{self, Env};
 use hypodj_client::model::{NowPlaying, QueueItem};
 
-use crate::view::{self, AlbumRow, Hit, HitKind, SongRow};
+use crate::view::{self, AlbumRow, ArtistRow, Hit, HitKind, SongRow};
 use crate::worker::{self, Msg, Req};
 
 /// Cover edge on the instrument, in logical pixels.
@@ -52,6 +52,11 @@ pub struct App {
     albums_list: gtk::ListBox,
     albums_note: gtk::Label,
     albums_status: adw::StatusPage,
+    // Artists: the index, then an artist's albums, then an album's tracks.
+    artists_nav: adw::NavigationView,
+    artists_list: gtk::ListBox,
+    artists_note: gtk::Label,
+    artists_status: adw::StatusPage,
     // Search.
     search_list: gtk::ListBox,
     search_status: adw::StatusPage,
@@ -297,6 +302,31 @@ fn build(app: &adw::Application, tx: Sender<Req>) -> App {
     let albums_nav = adw::NavigationView::new();
     albums_nav.add(&albums_root);
 
+    // Artists: the same navigation shape, one level deeper.
+    let artists_list = boxed_list();
+    let artists_note = label(&["dim-label"]);
+    artists_note.set_visible(false);
+    let artists_col = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    artists_col.set_margin_top(12);
+    artists_col.set_margin_bottom(24);
+    artists_col.set_margin_start(12);
+    artists_col.set_margin_end(12);
+    let artists_status = adw::StatusPage::builder()
+        .icon_name("avatar-default-symbolic")
+        .title("Loading Artists")
+        .vexpand(true)
+        .build();
+    artists_col.append(&artists_note);
+    artists_col.append(&artists_status);
+    artists_col.append(&artists_list);
+    let artists_root = adw::NavigationPage::builder()
+        .title("Artists")
+        .tag("artists")
+        .child(&clamp(&artists_col))
+        .build();
+    let artists_nav = adw::NavigationView::new();
+    artists_nav.add(&artists_root);
+
     // Search.
     let search_entry = gtk::SearchEntry::builder()
         .placeholder_text("Artists, albums, songs")
@@ -323,6 +353,7 @@ fn build(app: &adw::Application, tx: Sender<Req>) -> App {
     let stack = adw::ViewStack::new();
     stack.add_titled_with_icon(&playing_page, Some("playing"), "Playing", "media-playback-start-symbolic");
     stack.add_titled_with_icon(&albums_nav, Some("albums"), "Albums", "media-optical-cd-audio-symbolic");
+    stack.add_titled_with_icon(&artists_nav, Some("artists"), "Artists", "avatar-default-symbolic");
     stack.add_titled_with_icon(&search_page, Some("search"), "Search", "system-search-symbolic");
 
     let switcher = adw::ViewSwitcher::builder()
@@ -333,8 +364,8 @@ fn build(app: &adw::Application, tx: Sender<Req>) -> App {
     // Back lives at the start of the header bar (HIG), shown only on a pushed album
     // page; the primary menu only on the top level.
     let back = gtk::Button::from_icon_name("go-previous-symbolic");
-    back.set_tooltip_text(Some("Back to Albums"));
-    back.update_property(&[gtk::accessible::Property::Label("Back to Albums")]);
+    back.set_tooltip_text(Some("Back"));
+    back.update_property(&[gtk::accessible::Property::Label("Back")]);
     back.set_action_name(Some("win.back"));
     back.set_visible(false);
     header.pack_start(&back);
@@ -475,22 +506,30 @@ fn build(app: &adw::Application, tx: Sender<Req>) -> App {
     bp.add_setter(&inner_pad, "orientation", Some(&gtk::Orientation::Vertical.to_value()));
     window.add_breakpoint(bp);
     window.set_help_overlay(Some(&shortcuts_window()));
-    install_actions(app, &window, &stack, &albums_nav, &search_entry);
+    install_actions(app, &window, &stack, &albums_nav, &artists_nav, &search_entry);
     {
         // Back and the primary menu follow the page: back on a pushed album page,
         // the menu only on the top level.
         let sync = {
-            let (stack, nav, back, menu) = (stack.clone(), albums_nav.clone(), back.clone(), menu_button.clone());
+            let (stack, albums, artists, back, menu) =
+                (stack.clone(), albums_nav.clone(), artists_nav.clone(), back.clone(), menu_button.clone());
             move || {
-                let deep = stack.visible_child_name().as_deref() == Some("albums")
-                    && nav.visible_page().and_then(|p| p.tag()).as_deref() != Some("albums");
+                // Deep: the visible tab is a navigation view showing a pushed page.
+                let page = stack.visible_child_name();
+                let deep = match page.as_deref() {
+                    Some(tag @ "albums") => albums.visible_page().and_then(|p| p.tag()).as_deref() != Some(tag),
+                    Some(tag @ "artists") => artists.visible_page().and_then(|p| p.tag()).as_deref() != Some(tag),
+                    _ => false,
+                };
                 back.set_visible(deep);
                 menu.set_visible(!deep);
             }
         };
         let s2 = sync.clone();
+        let s3 = sync.clone();
         stack.connect_visible_child_notify(move |_| s2());
-        albums_nav.connect_visible_page_notify(move |_| sync());
+        albums_nav.connect_visible_page_notify(move |_| s3());
+        artists_nav.connect_visible_page_notify(move |_| sync());
     }
 
     let css = gtk::CssProvider::new();
@@ -580,6 +619,10 @@ fn build(app: &adw::Application, tx: Sender<Req>) -> App {
         albums_list,
         albums_note,
         albums_status,
+        artists_nav,
+        artists_list,
+        artists_note,
+        artists_status,
         search_list,
         search_status,
         search_entry,
@@ -600,14 +643,19 @@ fn install_actions(
     app: &adw::Application,
     window: &adw::ApplicationWindow,
     stack: &adw::ViewStack,
-    nav: &adw::NavigationView,
+    albums: &adw::NavigationView,
+    artists: &adw::NavigationView,
     search_entry: &gtk::SearchEntry,
 ) {
+    // Back pops the navigation view of the tab that is showing.
     let back = gio::ActionEntry::builder("back")
         .activate({
-            let nav = nav.clone();
+            let (stack, albums, artists) = (stack.clone(), albums.clone(), artists.clone());
             move |_: &adw::ApplicationWindow, _, _| {
-                nav.pop();
+                match stack.visible_child_name().as_deref() {
+                    Some("artists") => artists.pop(),
+                    _ => albums.pop(),
+                };
             }
         })
         .build();
@@ -683,6 +731,21 @@ fn shortcuts_window() -> gtk::ShortcutsWindow {
   </object>
 </interface>"#;
     gtk::Builder::from_string(ui).object("w").expect("static shortcuts ui")
+}
+
+/// The first activatable row under `w`, depth first (the screenshot hook's click).
+fn first_row(w: &gtk::Widget) -> Option<adw::ActionRow> {
+    if let Some(r) = w.downcast_ref::<adw::ActionRow>().filter(|r| r.is_activatable()) {
+        return Some(r.clone());
+    }
+    let mut c = w.first_child();
+    while let Some(child) = c {
+        if let Some(r) = first_row(&child) {
+            return Some(r);
+        }
+        c = child.next_sibling();
+    }
+    None
 }
 
 fn clear(list: &gtk::ListBox) {
@@ -773,6 +836,8 @@ impl App {
             }
             Msg::Albums { rows, note } => self.albums(rows, note),
             Msg::Album { uri, title, rows } => self.album_page(&uri, &title, rows),
+            Msg::Artists { rows, note } => self.artists(rows, note),
+            Msg::Artist { uri, name, rows } => self.artist_page(&uri, &name, rows),
             Msg::Search { query, result } => {
                 if self.search_entry.text().trim() == query {
                     self.search(&query, result);
@@ -1027,7 +1092,73 @@ impl App {
         col.append(&top);
         col.append(&list);
         let page = adw::NavigationPage::builder().title(title).child(&clamp(&col)).build();
-        self.albums_nav.push(&page);
+        self.visible_nav().push(&page);
+    }
+
+    /// The navigation view an opened album lands in: the tab it was opened from.
+    fn visible_nav(&self) -> &adw::NavigationView {
+        match self.stack.visible_child_name().as_deref() {
+            Some("artists") => &self.artists_nav,
+            _ => &self.albums_nav,
+        }
+    }
+
+    fn artists(self: &Rc<Self>, rows: Vec<ArtistRow>, note: Option<String>) {
+        clear(&self.artists_list);
+        self.prune_gated();
+        let empty = rows.is_empty();
+        self.artists_status.set_visible(empty);
+        self.artists_list.set_visible(!empty);
+        if empty {
+            self.artists_status.set_title(if note.is_some() { "No Artists Available" } else { "No Artists" });
+            self.artists_status.set_description(note.as_deref().map(|n| glib::markup_escape_text(n)).as_deref());
+        }
+        self.artists_note.set_text(note.as_deref().unwrap_or(""));
+        self.artists_note.set_visible(note.is_some() && !empty);
+        for a in rows {
+            let r = row(&a.name, None);
+            r.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+            r.set_activatable(true);
+            let (tx, uri, name) = (self.tx.clone(), a.uri.clone(), a.name.clone());
+            r.connect_activated(move |_| {
+                let _ = tx.send(Req::Artist { uri: uri.clone(), name: name.clone() });
+            });
+            // The index says nothing about what is on disk; an opened artist does.
+            self.artists_list.append(&r);
+        }
+    }
+
+    /// One artist's albums, pushed onto the Artists tab; each opens to its tracks.
+    fn artist_page(self: &Rc<Self>, _uri: &str, name: &str, rows: Vec<AlbumRow>) {
+        let list = boxed_list();
+        for a in &rows {
+            let r = row(&a.title, a.availability().as_deref());
+            r.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+            r.set_activatable(true);
+            let (tx, uri, title) = (self.tx.clone(), a.uri.clone(), a.title.clone());
+            r.connect_activated(move |_| {
+                let _ = tx.send(Req::Album { uri: uri.clone(), title: title.clone() });
+            });
+            self.gate(&r, a.on_disk());
+            list.append(&r);
+        }
+        let col = gtk::Box::new(gtk::Orientation::Vertical, 18);
+        col.set_margin_top(12);
+        col.set_margin_bottom(24);
+        col.set_margin_start(12);
+        col.set_margin_end(12);
+        let heading = label(&["title-2"]);
+        heading.set_text(name);
+        col.append(&heading);
+        if rows.is_empty() {
+            let none = label(&["dim-label"]);
+            none.set_text("No albums by this artist.");
+            col.append(&none);
+        } else {
+            col.append(&list);
+        }
+        let page = adw::NavigationPage::builder().title(name).child(&clamp(&col)).build();
+        self.artists_nav.push(&page);
     }
 
     fn search(&self, query: &str, result: Result<Vec<Hit>, String>) {
@@ -1097,7 +1228,8 @@ fn average(t: &gdk::Texture) -> [u8; 3] {
 }
 
 /// Headless proof hook: with `DJG_SCREENSHOT=<png>` the app shows `DJG_PAGE`
-/// (`playing` / `albums` / `search` / `album`), optionally runs `DJG_SEARCH` or
+/// (`playing` / `albums` / `artists` / `search` / `album` / `artist` /
+/// `artist-album`), optionally runs `DJG_SEARCH` or
 /// `DJG_ASK` (and answers what it announced with `DJG_ANSWER`), renders the window to the PNG after a settle delay and quits. It
 /// draws through the window's own renderer, so it needs a display but never reads
 /// the screen.
@@ -1107,7 +1239,11 @@ fn screenshot_hook(ui: &Rc<App>) {
         ui.window.set_default_size(w, 760);
     }
     let page = std::env::var("DJG_PAGE").unwrap_or_else(|_| "playing".into());
-    let stack_page = if page == "album" { "albums" } else { page.as_str() };
+    let stack_page = match page.as_str() {
+        "album" => "albums",
+        "artist" | "artist-album" => "artists",
+        p => p,
+    };
     ui.stack.set_visible_child_name(stack_page);
     if let Ok(q) = std::env::var("DJG_SEARCH") {
         ui.search_entry.set_text(&q);
@@ -1154,7 +1290,27 @@ fn screenshot_hook(ui: &Rc<App>) {
             }
         });
     }
-    if page == "album" {
+    if page == "artist" || page == "artist-album" {
+        // Open the first artist, then (for artist-album) its first album.
+        let (ui2, deeper) = (ui.clone(), page == "artist-album");
+        glib::timeout_add_seconds_local_once(settle.saturating_sub(4).max(2), move || {
+            if let Some(r) = ui2.artists_list.row_at_index(0) {
+                r.activate();
+            }
+            if deeper {
+                let ui3 = ui2.clone();
+                glib::timeout_add_seconds_local_once(1, move || {
+                    let first = ui3
+                        .artists_nav
+                        .visible_page()
+                        .and_then(|p| first_row(&p.upcast::<gtk::Widget>()));
+                    if let Some(r) = first {
+                        ActionRowExt::activate(&r);
+                    }
+                });
+            }
+        });
+    } else if page == "album" {
         let ui2 = ui.clone();
         glib::timeout_add_seconds_local_once(settle.saturating_sub(4).max(2), move || {
             if let Some(r) = ui2.albums_list.row_at_index(0) {
