@@ -150,7 +150,10 @@ shot() {
 # P puts the cursor on the playing row, so the highlight and the marker agree.
 shot dj-gui-queue "key P"
 shot dj-gui-albums "key 2"
+# The artist index, then the first artist opened to its albums.
+shot dj-gui-artists "key 3"
+shot dj-gui-artist "key 3;sleep 2;key l"
 # The ask is announced: capture mid-countdown, so the strip shows the sentence and
 # "in N s, at HH:MM:SS" (the countdown is 5 s; nothing answers it here).
-AFTER=1 shot dj-gui-dj "key 4;type play something calmer;key Return"
-shot dj-gui-find "key 5;type espranza;key Return"
+AFTER=1 shot dj-gui-dj "key 5;type play something calmer;key Return"
+shot dj-gui-find "key 6;type espranza;key Return"

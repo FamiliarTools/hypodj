@@ -35,6 +35,28 @@ impl AlbumRow {
     }
 }
 
+/// One artist row on the Artists page (`lsinfo artists`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtistRow {
+    pub name: String,
+    pub uri: String,
+}
+
+/// The Artists page from `lsinfo artists`: one row per `artist/<id>` directory,
+/// named by its `Artist`, in the server's order.
+pub fn artists(pairs: &[(String, String)]) -> Vec<ArtistRow> {
+    group_blocks_on(pairs, "directory")
+        .iter()
+        .filter_map(|b| {
+            let uri = find(b, "directory")?;
+            if !uri.starts_with("artist/") {
+                return None;
+            }
+            Some(ArtistRow { name: find(b, "Artist").unwrap_or(uri).to_string(), uri: uri.to_string() })
+        })
+        .collect()
+}
+
 /// One song row (an album's tracks, or a search hit).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SongRow {
@@ -278,6 +300,27 @@ mod tests {
 
     fn p(items: &[(&str, &str)]) -> Vec<(String, String)> {
         items.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn artists_are_named_and_only_artist_dirs_count() {
+        let p: Vec<(String, String)> = [
+            ("directory", "artist/a1"),
+            ("Artist", "Kalabrese"),
+            ("directory", "Genres"),
+            ("directory", "artist/a2"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let rows = artists(&p);
+        assert_eq!(
+            rows,
+            vec![
+                ArtistRow { name: "Kalabrese".into(), uri: "artist/a1".into() },
+                ArtistRow { name: "artist/a2".into(), uri: "artist/a2".into() },
+            ]
+        );
     }
 
     #[test]

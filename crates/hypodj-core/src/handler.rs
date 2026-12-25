@@ -19348,6 +19348,14 @@ impl HypodjHandler {
         match path {
             None | Some("") | Some("/") => self.lsinfo_root().await,
 
+            // The artist index ALONE: the same `directory: artist/<id>` + `Artist`
+            // rows the root lists, without the synthetic Genres/Radio/... dirs mixed
+            // in, so a client's Artists view is exactly the artists.
+            Some("artists") => match self.cached_artists().await {
+                Ok(artists) => MpdResponse::Pairs(artist_dir_rows(&artists)),
+                Err(e) => ack(ACK_ERROR_UNKNOWN, "lsinfo", &e.to_string()),
+            },
+
             // ── artist/album drill-down (cached) ────────────────────────────
             Some(p) if p.starts_with("artist/") => {
                 let id = p.trim_start_matches("artist/").to_string();
@@ -19808,10 +19816,7 @@ impl HypodjHandler {
         }
         match self.cached_artists().await {
             Ok(artists) => {
-                for (id, name) in artists {
-                    pairs.push(("directory".to_string(), format!("artist/{}", id.0)));
-                    pairs.push(("Artist".to_string(), name));
-                }
+                pairs.extend(artist_dir_rows(&artists));
                 MpdResponse::Pairs(pairs)
             }
             Err(e) => ack(ACK_ERROR_UNKNOWN, "lsinfo", &e.to_string()),
@@ -20575,6 +20580,20 @@ fn artist_passes_filter(name: &str, filter: &[(String, String)]) -> bool {
         "artist" | "albumartist" => name.to_lowercase() == val.to_lowercase(),
         _ => false,
     })
+}
+
+/// One `directory: artist/<id>` + `Artist: <name>` pair per artist, in order: the
+/// rows both the root listing and `lsinfo artists` serve.
+fn artist_dir_rows(artists: &[(ArtistId, String)]) -> Vec<(String, String)> {
+    artists
+        .iter()
+        .flat_map(|(id, name)| {
+            [
+                ("directory".to_string(), format!("artist/{}", id.0)),
+                ("Artist".to_string(), name.clone()),
+            ]
+        })
+        .collect()
 }
 
 /// Reconstruct `(ArtistId, name)` pairs from the cached `directory`/`Artist`
@@ -29006,6 +29025,31 @@ mod tests {
                 (ArtistId("ar-2".into()), "Tosca".to_string()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn lsinfo_artists_lists_only_the_artists() {
+        // The Artists view's root: the cached artist rows, in order, and NONE of the
+        // synthetic Genres/Radio/... dirs the root mixes in.
+        let Some((h, _events)) = handler_with_null_player() else { return };
+        let rows = vec![
+            ("directory".to_string(), "artist/ar-1".to_string()),
+            ("Artist".to_string(), "Kalabrese".to_string()),
+            ("directory".to_string(), "artist/ar-2".to_string()),
+            ("Artist".to_string(), "Tosca".to_string()),
+        ];
+        h.dir_cache.put("artists".to_string(), rows.clone());
+        match h.lsinfo(Some("artists")).await {
+            MpdResponse::Pairs(p) => assert_eq!(p, rows),
+            other => panic!("expected the artist rows, got {other:?}"),
+        }
+        match h.lsinfo(None).await {
+            MpdResponse::Pairs(p) => {
+                assert_eq!(p[0], ("directory".to_string(), "Genres".to_string()));
+                assert!(p.ends_with(&rows), "the root still lists the artists last");
+            }
+            other => panic!("expected the root rows, got {other:?}"),
+        }
     }
 
     #[tokio::test]

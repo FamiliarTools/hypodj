@@ -113,6 +113,7 @@ pub fn render(f: &mut Frame, state: &TuiState) {
             state.albums.grid_cols.set(0);
             render_browse(f, body, &state.albums, state, true)
         }
+        Screen::Artists => render_browse(f, body, &state.artists, state, false),
         Screen::Playlists => render_browse(f, body, &state.playlists, state, false),
         // The DJ view is the whole body now: the queue it used to sit beside is one
         // Tab away, and the next song is already on the deck.
@@ -962,7 +963,7 @@ fn search_summary(state: &TuiState) -> Option<String> {
 /// decides what every other surface can do.
 ///
 /// BUDGETED, never clipped. The names step down from whole words to first letters
-/// (`Q A L D F`) when the words do not fit beside the server word, and the server word
+/// (`Q A Ar L D F`) when the words do not fit beside the server word, and the server word
 /// itself is never what gives. The current view is the reversed one.
 fn render_tabs(f: &mut Frame, area: ratatui::layout::Rect, screen: Screen, server: Option<&str>) {
     let words = server.map(server_words);
@@ -989,6 +990,7 @@ fn view_spans(screen: Screen, room: usize) -> Vec<Span<'static>> {
     let name = |s: Screen| match s {
         Screen::Queue => "Queue",
         Screen::Albums => "Albums",
+        Screen::Artists => "Artists",
         Screen::Playlists => "Lists",
         Screen::Dj => "DJ",
         // The code says Find because every `Search` identifier is already the `/`
@@ -1001,7 +1003,12 @@ fn view_spans(screen: Screen, room: usize) -> Vec<Span<'static>> {
             if i > 0 {
                 spans.push(Span::raw(if short { " " } else { "  " }));
             }
-            let label = if short { name(*s)[..1].to_string() } else { name(*s).to_string() };
+            // Albums and Artists share a first letter, so Artists shortens to Ar.
+            let label = match (short, *s) {
+                (true, Screen::Artists) => "Ar".to_string(),
+                (true, _) => name(*s)[..1].to_string(),
+                _ => name(*s).to_string(),
+            };
             let style = if *s == screen { Style::default().reverse() } else { Style::default().quiet() };
             spans.push(Span::styled(label, style));
         }
@@ -2177,10 +2184,10 @@ mod tests {
         let mut s = TuiState::new();
         s.now.server = Some("unreachable".into());
         let line = |w: u16| render_to_lines_sized(&s, w, 24)[3].trim_end().to_string();
-        assert!(line(80).starts_with(" Queue  Albums  Lists  DJ  Find"), "{:?}", line(80));
+        assert!(line(80).starts_with(" Queue  Albums  Artists  Lists  DJ  Find"), "{:?}", line(80));
         assert!(line(80).ends_with("server unreachable"), "{:?}", line(80));
         assert!(line(60).ends_with("server unreachable"), "{:?}", line(60));
-        assert!(line(40).starts_with(" Q A L D F"), "letters at 40: {:?}", line(40));
+        assert!(line(40).starts_with(" Q A Ar L D F"), "letters at 40: {:?}", line(40));
         assert!(line(40).ends_with("server unreachable"), "{:?}", line(40));
         assert_eq!(line(24).trim(), "server unreachable", "names give way first: {:?}", line(24));
         for w in [24u16, 40, 60, 80] {

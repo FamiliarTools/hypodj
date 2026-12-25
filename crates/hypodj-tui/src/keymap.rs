@@ -26,11 +26,12 @@ use crate::state::Screen;
 pub enum Act {
     ScreenQueue,
     ScreenAlbums,
+    ScreenArtists,
     ScreenPlaylists,
     ScreenDj,
     ScreenFind,
     /// Cycle the body view forward / back (Tab / Shift-Tab), the Deck's way between
-    /// views; F1-F5 stay as aliases for one release.
+    /// views; F1-F6 stay as aliases for one release.
     ViewNext,
     ViewPrev,
     SectionNext,
@@ -188,15 +189,16 @@ use KeyMatch::{Char, Code, Ctrl};
 
 /// The one table. Every current normal-mode binding lives here exactly once.
 pub const KEYMAP: &[Binding] = &[
-    // View. Tab / Shift-Tab cycle, 1-5 jump; the F-keys are the old names, kept for
+    // View. Tab / Shift-Tab cycle, 1-6 jump; the F-keys are the old names, kept for
     // one release (the first press says so once).
     Binding { matchers: &[Code(KeyCode::Tab)], keys: "tab", group: View, scope: Scope::Global, act: ViewNext, help: "next view" },
     Binding { matchers: &[Code(KeyCode::BackTab)], keys: "S-tab", group: View, scope: Scope::Global, act: ViewPrev, help: "previous view" },
     Binding { matchers: &[Char('1'), Code(KeyCode::F(1))], keys: "1 / F1", group: View, scope: Scope::Global, act: ScreenQueue, help: "Queue" },
     Binding { matchers: &[Char('2'), Code(KeyCode::F(2))], keys: "2 / F2", group: View, scope: Scope::Global, act: ScreenAlbums, help: "Albums" },
-    Binding { matchers: &[Char('3'), Code(KeyCode::F(3))], keys: "3 / F3", group: View, scope: Scope::Global, act: ScreenPlaylists, help: "Lists (playlists)" },
-    Binding { matchers: &[Char('4'), Code(KeyCode::F(4))], keys: "4 / F4", group: View, scope: Scope::Global, act: ScreenDj, help: "DJ (ask in words)" },
-    Binding { matchers: &[Char('5'), Code(KeyCode::F(5))], keys: "5 / F5", group: View, scope: Scope::Global, act: ScreenFind, help: "Find (library query)" },
+    Binding { matchers: &[Char('3'), Code(KeyCode::F(3))], keys: "3 / F3", group: View, scope: Scope::Global, act: ScreenArtists, help: "Artists" },
+    Binding { matchers: &[Char('4'), Code(KeyCode::F(4))], keys: "4 / F4", group: View, scope: Scope::Global, act: ScreenPlaylists, help: "Lists (playlists)" },
+    Binding { matchers: &[Char('5'), Code(KeyCode::F(5))], keys: "5 / F5", group: View, scope: Scope::Global, act: ScreenDj, help: "DJ (ask in words)" },
+    Binding { matchers: &[Char('6'), Code(KeyCode::F(6))], keys: "6 / F6", group: View, scope: Scope::Global, act: ScreenFind, help: "Find (library query)" },
     // Navigation.
     Binding { matchers: &[Char('j'), Code(KeyCode::Down), Ctrl('n')], keys: "j / down / C-n", group: Navigation, scope: Scope::Global, act: Down, help: "move cursor down" },
     Binding { matchers: &[Char('k'), Code(KeyCode::Up), Ctrl('p')], keys: "k / up / C-p", group: Navigation, scope: Scope::Global, act: Up, help: "move cursor up" },
@@ -269,6 +271,7 @@ pub const KEYMAP: &[Binding] = &[
 pub enum HelpView {
     Queue,
     Albums,
+    Artists,
     Lists,
     Dj,
     Find,
@@ -280,6 +283,7 @@ impl HelpView {
         match self {
             HelpView::Queue => "Queue",
             HelpView::Albums => "Albums",
+            HelpView::Artists => "Artists",
             HelpView::Lists => "Lists",
             HelpView::Dj => "DJ",
             HelpView::Find => "Find",
@@ -292,7 +296,7 @@ impl HelpView {
     pub fn scope(&self) -> Option<Scope> {
         match self {
             HelpView::Queue => Some(Scope::Queue),
-            HelpView::Albums | HelpView::Lists | HelpView::Find => Some(Scope::Browse),
+            HelpView::Albums | HelpView::Artists | HelpView::Lists | HelpView::Find => Some(Scope::Browse),
             HelpView::Dj | HelpView::Info => None,
         }
     }
@@ -509,7 +513,7 @@ mod tests {
                 "missing a keymap row for {c:?}"
             );
         }
-        for f in 1..=5u8 {
+        for f in 1..=6u8 {
             assert!(
                 KEYMAP.iter().any(|b| b.matchers.iter().any(|m| matches!(m, KeyMatch::Code(KeyCode::F(n)) if *n == f))),
                 "missing F{f}"

@@ -18,7 +18,16 @@ set -euo pipefail
 # Its own /tmp before anything else (scripts/private-x.sh): the Xvfb below can
 # never touch the host's /tmp/.X11-unix or take :0.
 . "$(dirname "$0")/private-x.sh"
+if [ "${HYPODJ_PRIVATE_X_TMP:-}" != 1 ] && [ -n "${TEST_NAVIDROME_ENV:-}" ]; then
+  echo "djg-screens: run with DJG_TEST_LIBRARY=synthetic|cc instead of under test-navidrome.sh run" >&2
+  exit 2
+fi
 private_x_enter "$(realpath "$0")" "$@"
+# DJG_TEST_LIBRARY=synthetic|cc takes the server from scripts/test-navidrome.sh,
+# started INSIDE the run's own /tmp, instead of the runtime config's server.
+if [ -n "${DJG_TEST_LIBRARY:-}" ] && [ -z "${TEST_NAVIDROME_ENV:-}" ]; then
+  exec "$(dirname "$0")/test-navidrome.sh" run --library "${DJG_TEST_LIBRARY}" -- "$(realpath "$0")" "$@"
+fi
 
 DJG=${1:?djg binary}
 DAEMON=${2:?hypodj daemon binary}
@@ -44,6 +53,9 @@ trap cleanup EXIT
 . "$(dirname "$0")/screens-fonts.sh"
 
 SRC=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypodj/config.toml
+if [ -n "${TEST_NAVIDROME_ENV:-}" ]; then
+  SRC=$(grep '^TEST_NAVIDROME_HYPODJ_SERVER=' "$TEST_NAVIDROME_ENV" | cut -d= -f2- | tr -d "'")
+fi
 awk '/^\[/{keep = ($0 == "[server]")} keep' "$SRC" >"$TMP/config.toml"
 cat >>"$TMP/config.toml" <<EOF
 
@@ -143,6 +155,9 @@ shot playing playing
 shot playing-narrow playing DJG_WIDTH=360
 shot albums albums DJG_SETTLE=20
 shot album album DJG_SETTLE=25
+shot artists artists DJG_SETTLE=12
+shot artist artist DJG_SETTLE=14
+shot artist-album artist-album DJG_SETTLE=16
 shot search search DJG_SEARCH=love
 shot ask-question playing "DJG_ASK=what is downloaded" DJG_SETTLE=8
 shot ask-action playing "DJG_ASK=play something calmer" DJG_SETTLE=15

@@ -45,8 +45,8 @@ daemon's idle-push socket with worker-thread IO so the UI never blocks on networ
   wider it becomes a rail on the left with a bigger cover. Info, help, the heard
   ledger, the journal and the row menu all open in the body below it,
   so what is playing stays in sight while you dig
-- One body view at a time, switched with `Tab` / `Shift`+`Tab` or `1`-`5`: Queue /
-  Albums / Lists / DJ / Find (`F1`-`F5` still work for this release). The view line
+- One body view at a time, switched with `Tab` / `Shift`+`Tab` or `1`-`6`: Queue /
+  Albums / Artists / Lists / DJ / Find (`F1`-`F6` still work for this release). The view line
   steps down to first letters on a narrow terminal and always keeps the server word
 - The cover is drawn only for the album it was fetched for: skip into an album whose
   cover has not arrived (or cannot, the server being gone) and the deck shows the
@@ -90,7 +90,7 @@ daemon's idle-push socket with worker-thread IO so the UI never blocks on networ
 ### `djg` (GNOME) and `djq` (Qt) - the desktop apps
 
 The same HypoDJ over the same MPD/TCP client core (`hypodj-app`), no libmpv:
-`djg` is GTK4 + libadwaita, `djq` is Qt 6 / QML. Playing / Albums / Search pages,
+`djg` is GTK4 + libadwaita, `djq` is Qt 6 / QML. Playing / Albums / Artists / Search pages,
 the ask-or-tell line for natural language, type-to-search, and offline rows greyed
 and skipped when the server is unreachable.
 
