@@ -19529,20 +19529,20 @@ impl HypodjHandler {
                         if let Some(pairs) = cached {
                             return MpdResponse::Pairs(pairs);
                         }
-                        // Newest leaves out what the weekly exploration brought in
-                        // (fetching enough extra to still fill the page); an absent
-                        // or unreachable playlist excludes nothing.
+                        // Newest leaves out what the weekly exploration brought in;
+                        // an absent or unreachable playlist excludes nothing.
                         let excluded = if name == "newest" {
                             crate::shelves::explore_album_ids(self.explore_playlist().await.as_deref())
                         } else {
                             Default::default()
                         };
                         // `random` is a fresh pick of 100; every ordered list is
-                        // the WHOLE library in the server's order, paged.
-                        let fetched = if name == "random" {
-                            self.client.album_list(list_type, Some(100), None).await
+                        // the whole library in the server's order, paged under the
+                        // flat index's ceiling and saying so when it stops there.
+                        let (fetched, truncated) = if name == "random" {
+                            (self.client.album_list(list_type, Some(100), None).await, None)
                         } else {
-                            self.client.album_list_all(list_type).await
+                            self.album_list_walk(list_type).await
                         };
                         match fetched {
                             Ok(albums) => {
@@ -19557,6 +19557,13 @@ impl HypodjHandler {
                                     pairs.push((
                                         "X-SongCount".to_string(),
                                         al.song_count.to_string(),
+                                    ));
+                                }
+                                if let Some(n) = truncated {
+                                    pairs.push(("directory".to_string(), format!("list/{name}")));
+                                    pairs.push((
+                                        "Album".to_string(),
+                                        format!("... showing the first {n} albums"),
                                     ));
                                 }
                                 if name != "random" {
@@ -19803,6 +19810,33 @@ impl HypodjHandler {
             }
         }
         MpdResponse::Pairs(pairs)
+    }
+
+    /// One of the server's ordered album lists, paged by [`ALBUM_INDEX_PAGE`] under
+    /// [`ALBUM_INDEX_MAX`]. `Some(n)` when the walk stopped at the ceiling after `n`
+    /// albums. An order that shifts between pages (a play moves an album in
+    /// `recent`) could repeat a row, so an album seen once is not listed again.
+    async fn album_list_walk(
+        &self,
+        list_type: opensubsonic::AlbumListType,
+    ) -> (Result<Vec<Album>, SubsonicError>, Option<i32>) {
+        let mut seen = std::collections::HashSet::new();
+        let mut albums = Vec::new();
+        let mut offset = 0i32;
+        loop {
+            let page = match self.client.album_list(list_type.clone(), Some(ALBUM_INDEX_PAGE), Some(offset)).await {
+                Ok(p) => p,
+                Err(e) => return (Err(e), None),
+            };
+            let got = page.len() as i32;
+            albums.extend(page.into_iter().filter(|a| seen.insert(a.id.clone())));
+            offset += got;
+            match album_index_step(got, offset) {
+                PageStep::More => {}
+                PageStep::Done => return (Ok(albums), None),
+                PageStep::Truncated => return (Ok(albums), Some(offset)),
+            }
+        }
     }
 
     /// The root browse view: synthetic top-level dirs + artist dirs (cached).

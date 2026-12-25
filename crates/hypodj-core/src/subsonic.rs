@@ -375,22 +375,6 @@ impl SubsonicClient {
         Ok(albums.into_iter().map(map_album).collect())
     }
 
-    /// Every album in `list_type`'s order: [`album_list`](Self::album_list) paged
-    /// by the server's 500 cap until a short page, bounded by
-    /// [`crate::fuzzy::MAX_ENTRIES`].
-    pub async fn album_list_all(&self, list_type: AlbumListType) -> Result<Vec<Album>, SubsonicError> {
-        const PAGE: i32 = 500;
-        let mut albums = Vec::new();
-        loop {
-            let page = self.album_list(list_type.clone(), Some(PAGE), Some(albums.len() as i32)).await?;
-            let n = page.len();
-            albums.extend(page);
-            if n < PAGE as usize || albums.len() >= crate::fuzzy::MAX_ENTRIES {
-                return Ok(albums);
-            }
-        }
-    }
-
     /// List albums of a given genre. REAL: calls `get_album_list2` with
     /// `type=byGenre` and the `genre` arg (both confirmed present in
     /// opensubsonic 0.3.0). Backs `list album genre <X>`, which the generic
