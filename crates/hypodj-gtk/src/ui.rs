@@ -54,6 +54,9 @@ pub struct App {
     albums_status: adw::StatusPage,
     // Artists: the index, then an artist's albums, then an album's tracks.
     artists_nav: adw::NavigationView,
+    /// The tab the last album request came from, recorded when it is sent, so the
+    /// reply lands there even if the visible tab changed while it was in flight.
+    album_from: Rc<Cell<&'static str>>,
     artists_list: gtk::ListBox,
     artists_note: gtk::Label,
     artists_status: adw::StatusPage,
@@ -620,6 +623,7 @@ fn build(app: &adw::Application, tx: Sender<Req>) -> App {
         albums_note,
         albums_status,
         artists_nav,
+        album_from: Rc::new(Cell::new("albums")),
         artists_list,
         artists_note,
         artists_status,
@@ -1046,8 +1050,9 @@ impl App {
             let r = row(&a.title, join(a.artist.as_deref(), a.availability().as_deref()).as_deref());
             r.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
             r.set_activatable(true);
-            let (tx, uri, title) = (self.tx.clone(), a.uri.clone(), a.title.clone());
+            let (tx, uri, title, from) = (self.tx.clone(), a.uri.clone(), a.title.clone(), self.album_from.clone());
             r.connect_activated(move |_| {
+                from.set("albums");
                 let _ = tx.send(Req::Album { uri: uri.clone(), title: title.clone() });
             });
             self.gate(&r, a.on_disk());
@@ -1092,13 +1097,13 @@ impl App {
         col.append(&top);
         col.append(&list);
         let page = adw::NavigationPage::builder().title(title).child(&clamp(&col)).build();
-        self.visible_nav().push(&page);
+        self.origin_nav().push(&page);
     }
 
     /// The navigation view an opened album lands in: the tab it was opened from.
-    fn visible_nav(&self) -> &adw::NavigationView {
-        match self.stack.visible_child_name().as_deref() {
-            Some("artists") => &self.artists_nav,
+    fn origin_nav(&self) -> &adw::NavigationView {
+        match self.album_from.get() {
+            "artists" => &self.artists_nav,
             _ => &self.albums_nav,
         }
     }
@@ -1135,8 +1140,9 @@ impl App {
             let r = row(&a.title, a.availability().as_deref());
             r.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
             r.set_activatable(true);
-            let (tx, uri, title) = (self.tx.clone(), a.uri.clone(), a.title.clone());
+            let (tx, uri, title, from) = (self.tx.clone(), a.uri.clone(), a.title.clone(), self.album_from.clone());
             r.connect_activated(move |_| {
+                from.set("artists");
                 let _ = tx.send(Req::Album { uri: uri.clone(), title: title.clone() });
             });
             self.gate(&r, a.on_disk());

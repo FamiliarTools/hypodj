@@ -90,7 +90,7 @@ daemon's idle-push socket with worker-thread IO so the UI never blocks on networ
 ### `djg` (GNOME) and `djq` (Qt) - the desktop apps
 
 The same HypoDJ over the same MPD/TCP client core (`hypodj-app`), no libmpv:
-`djg` is GTK4 + libadwaita, `djq` is Qt 6 / QML. Playing / Albums / Search pages,
+`djg` is GTK4 + libadwaita, `djq` is Qt 6 / QML. Playing / Albums / Artists / Search pages,
 the ask-or-tell line for natural language, type-to-search, and offline rows greyed
 and skipped when the server is unreachable.
 

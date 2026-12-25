@@ -40,6 +40,11 @@ ApplicationWindow {
     readonly property bool roomDark: roomColor.hslLightness < 0.5
     onRoomDarkChanged: backend.setRoom(roomDark, false)
 
+    // The stack an album request came from, recorded when it is sent: the reply
+    // lands there even if the tab changed while it was in flight.
+    property var albumStack: albumsStack
+    function openAlbumIn(st, uri, title) { win.albumStack = st; backend.openAlbum(uri, title) }
+
     Backend {
         id: backend
         onShowPlaying: tabs.currentIndex = 0
@@ -47,13 +52,18 @@ ApplicationWindow {
         // An opened album lands in the tab it was opened from, as its own page: each
         // pushed page keeps the listing it was opened with.
         onAlbumOpened: {
-            const st = tabs.currentIndex === 2 ? artistsStack : albumsStack
+            const st = win.albumStack
             if (st.currentItem && st.currentItem.objectName === "albumPage") st.replace(albumPage, { "v": win.albumv })
             else st.push(albumPage, { "v": win.albumv })
         }
         onArtistOpened: {
-            if (artistsStack.currentItem && artistsStack.currentItem.objectName === "artistPage") artistsStack.replace(artistPage, { "v": win.artistv })
-            else if (artistsStack.depth < 2) artistsStack.push(artistPage, { "v": win.artistv })
+            // The artist level is depth 2: anything above it (an album opened from
+            // the previous artist) gives way, then the new artist takes its place.
+            const st = artistsStack
+            if (st.depth >= 2) {
+                st.pop(st.get(1))
+                st.replace(artistPage, { "v": win.artistv })
+            } else st.push(artistPage, { "v": win.artistv })
         }
         onFeedbackReady: (context, journal) => feedbackDialog.begin(context, journal)
         onSetupConnected: { setupDialog.close(); backend.start(win); proof.begin() }
@@ -505,7 +515,7 @@ ApplicationWindow {
                             rows: win.albumsv.rows
                             chevron: true
                             down: win.nowv.down
-                            onActivated: (r) => backend.openAlbum(r.uri, r.title)
+                            onActivated: (r) => win.openAlbumIn(albumsStack, r.uri, r.title)
                         }
                         Item { Layout.preferredHeight: 12 }
                     }
@@ -630,7 +640,7 @@ ApplicationWindow {
                     rows: artistScroll.v.rows
                     chevron: true
                     down: win.nowv.down
-                    onActivated: (r) => backend.openAlbum(r.uri, r.title)
+                    onActivated: (r) => win.openAlbumIn(artistsStack, r.uri, r.title)
                 }
                 Item { Layout.preferredHeight: 12 }
             }
@@ -1151,7 +1161,7 @@ ApplicationWindow {
     Timer {
         id: openFirst
         interval: Math.max(2, proof.settle - 4) * 1000
-        onTriggered: if (win.albumsv.rows.length > 0) backend.openAlbum(win.albumsv.rows[0].uri, win.albumsv.rows[0].title)
+        onTriggered: if (win.albumsv.rows.length > 0) win.openAlbumIn(albumsStack, win.albumsv.rows[0].uri, win.albumsv.rows[0].title)
     }
     Timer {
         id: openFirstArtist
@@ -1162,7 +1172,7 @@ ApplicationWindow {
     Connections {
         target: backend
         enabled: proof.page === "artist-album"
-        function onArtistOpened() { if (win.artistv.rows.length > 0) backend.openAlbum(win.artistv.rows[0].uri, win.artistv.rows[0].title) }
+        function onArtistOpened() { if (win.artistv.rows.length > 0) win.openAlbumIn(artistsStack, win.artistv.rows[0].uri, win.artistv.rows[0].title) }
     }
     Timer {
         id: shoot

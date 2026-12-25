@@ -6402,6 +6402,7 @@ mod tests {
             s.apply_snapshot(NowPlaying::default(), vec![it, item(1)]);
             s.albums.rows = vec![brow("Volume Alpha", "album/9", true)];
             s.playlists.rows = vec![brow("Starred", "Starred", false)];
+            s.artists.rows = vec![brow("Artist Alpha", "artist/3", true)];
             s.find.hits.rows = vec![hit_row(FindKind::Album, "Hit", "album/hit", Some("C418"))];
             s.find.drill.rows = vec![BrowseRow {
                 label: "Sweden - C418".into(),
@@ -6486,12 +6487,13 @@ mod tests {
     #[test]
     fn o_opens_the_menu_on_every_screen_and_esc_closes_it() {
         use crate::find::{FindKind, Focus};
-        let screens = [Screen::Queue, Screen::Albums, Screen::Playlists, Screen::Find];
+        let screens = [Screen::Queue, Screen::Albums, Screen::Artists, Screen::Playlists, Screen::Find];
         for screen in screens {
             let mut s = TuiState::new();
             s.apply_snapshot(NowPlaying::default(), vec![item(0)]);
             s.albums.rows = vec![brow("Volume Alpha", "album/9", true)];
             s.playlists.rows = vec![brow("Starred", "Starred", false)];
+            s.artists.rows = vec![brow("Artist Alpha", "artist/3", true)];
             s.find.hits.rows = vec![hit_row(FindKind::Song, "Sweden", "song/1", None)];
             s.find.focus = Focus::Results;
             s.screen = screen;

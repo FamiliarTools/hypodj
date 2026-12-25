@@ -513,7 +513,7 @@ mod tests {
                 "missing a keymap row for {c:?}"
             );
         }
-        for f in 1..=5u8 {
+        for f in 1..=6u8 {
             assert!(
                 KEYMAP.iter().any(|b| b.matchers.iter().any(|m| matches!(m, KeyMatch::Code(KeyCode::F(n)) if *n == f))),
                 "missing F{f}"
