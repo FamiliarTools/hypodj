@@ -19818,7 +19818,7 @@ impl HypodjHandler {
     /// `recent`) could repeat a row, so an album seen once is not listed again.
     async fn album_list_walk(
         &self,
-        list_type: opensubsonic::AlbumListType,
+        list_type: AlbumListType,
     ) -> (Result<Vec<Album>, SubsonicError>, Option<i32>) {
         let mut seen = std::collections::HashSet::new();
         let mut albums = Vec::new();
