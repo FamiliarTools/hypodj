@@ -336,6 +336,7 @@ pub fn now_json(now: &NowPlaying, queue: &[QueueItem]) -> Value {
         "artist": now.artist.clone().unwrap_or_default(),
         "album": album,
         "held": held.join(" \u{b7} "),
+        "buffering": view::buffering_line(now).unwrap_or_default(),
         "playing": playing,
         "verb": verb,
         "volume": now.volume.filter(|v| *v >= 0).unwrap_or(-1),
@@ -736,7 +737,7 @@ impl qobject::Backend {
                 self.as_mut().rust_mut().strip.fold(&Msg::Down(why.clone()), std::time::Instant::now());
                 self.as_mut().publish_announcements();
                 let v = json!({
-                    "title": "Nothing playing", "artist": "", "album": "", "held": "",
+                    "title": "Nothing playing", "artist": "", "album": "", "held": "", "buffering": "",
                     "playing": false, "verb": "play", "volume": -1, "upNext": [],
                     "status": {"label": "Not connected", "problem": true, "details": why, "icon": "network-offline-symbolic"},
                     "banner": why,
@@ -746,6 +747,8 @@ impl qobject::Backend {
                 cur["status"] = v["status"].clone();
                 cur["banner"] = v["banner"].clone();
                 cur["down"] = json!(false);
+                // Nobody is there to say when it ends.
+                cur["buffering"] = json!("");
                 self.set_now(q(&cur.to_string()));
             }
             Msg::Albums { rows, note } => {
@@ -926,5 +929,18 @@ mod tests {
         assert_eq!(v["title"], "Nothing playing");
         assert_eq!(v["verb"], "play");
         assert_eq!(v["volume"], -1);
+        assert_eq!(v["buffering"], "");
+    }
+
+    #[test]
+    fn a_buffering_track_carries_its_line_and_still_offers_pause() {
+        let status: Vec<(String, String)> =
+            [("state", "play"), ("X-Buffering", "1"), ("X-BufferingPct", "43")]
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+        let v = now_json(&now_playing(&status, &[]), &[]);
+        assert_eq!(v["buffering"], "Buffering 43%");
+        assert_eq!(v["verb"], "pause 1");
     }
 }

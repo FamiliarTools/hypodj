@@ -425,7 +425,10 @@ fn update_viz(state: &mut TuiState, workers: &Workers, dt: f64) {
             // that is not playing is the one reading this row must never produce.
             let transport_playing =
                 state.now.state.as_deref().map(|st| st == "play").unwrap_or(false);
-            let playing = s.playing && transport_playing;
+            // Starved mid-track, the daemon has no new levels to send and the last one
+            // would stay lit. (Merely connecting, the outgoing track may still sound.)
+            let starved = state.now.buffering.is_some_and(|b| b.pct.is_some());
+            let playing = s.playing && transport_playing && !starved;
             let target = state::normalize_level(s.post_gain_db());
             // Only drive up toward the target while playing; a paused/stopped daemon
             // frame (or a non-play transport) targets rest so the field settles to the

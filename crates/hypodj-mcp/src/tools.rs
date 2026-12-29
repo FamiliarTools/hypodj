@@ -573,8 +573,13 @@ fn now(dj: &mut Dj) -> Result<Value, String> {
         .read("journal")
         .map(|p| parse_journal(&p).iter().any(|e| e.undoable))
         .unwrap_or(false);
+    let buffering = hypodj_client::model::now_playing(&status, &current).buffering;
     Ok(json!({
         "state": find(&status, "state"),
+        // `state` stays "play" while a stream is short of bytes; this says no sound is
+        // coming out of it. The percentage is null until the refill can be measured.
+        "buffering": buffering.is_some(),
+        "buffering_pct": buffering.and_then(|b| b.pct),
         "artist": find(&current, "Artist"),
         "title": find(&current, "Title"),
         "album": find(&current, "Album"),

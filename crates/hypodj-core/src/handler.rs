@@ -229,6 +229,9 @@ struct State {
     deck_committed: bool,
     /// The engine's in-flight transition, if any: a two-deck overlap or a dip.
     transit: Option<reconcile::Transit>,
+    /// When the playing track runs out, set by a boundary crossfade's declaration and
+    /// consumed by its arm.
+    boundary_ends: Option<tokio::time::Instant>,
     /// The fade epoch of an in-flight one-legged fade-out the engine installed (clear,
     /// remove-last). Live only while that epoch is still the running fade.
     quiesce_epoch: Option<u64>,
@@ -1439,6 +1442,7 @@ impl Default for State {
             deck: None,
             deck_committed: false,
             transit: None,
+            boundary_ends: None,
             quiesce_epoch: None,
             stop_epoch: None,
             head_start: None,
@@ -1681,6 +1685,16 @@ impl State {
     /// continuation warm and the spent-history trim stay out of its way.
     fn in_transit(&self) -> bool {
         self.transit.is_some()
+    }
+
+    /// Whether the declared head is on the player's SECOND deck: arming there, or the
+    /// arriving leg of an overlap that has not been promoted yet.
+    fn head_on_incoming(&self) -> bool {
+        match self.transit {
+            Some(reconcile::Transit::Arming(p)) => self.declared.head == Some(p.inn.qid),
+            Some(reconcile::Transit::Overlap(o)) => !o.reversed,
+            _ => false,
+        }
     }
 
     /// The index a normal advance from `cur` would go to, honoring `single` (auto
@@ -11669,6 +11683,12 @@ impl HypodjHandler {
         // correct unchanged. A dip the engine is running is simply superseded: the
         // engine sees its duck aborted and re-plans from wherever this leaves the gain.
         if !is_voice {
+            if !installs_stop && commit_logical.is_none() && self.arming().is_some() {
+                // A long envelope (wind-down, wake) must own the deck it will finish on,
+                // or the crossfade of a head still arming would take the gain from it. A
+                // volume set is folded into that crossfade, and a fade out drops it.
+                self.finish_overlap(reconcile::SETTLE).await;
+            }
             self.settle_overlap().await;
         }
 
@@ -11854,7 +11874,7 @@ impl HypodjHandler {
     /// One source of truth shared by `status`, the MPRIS surface, and the resume
     /// checkpoint - so they can never disagree about the play state.
     pub fn reported_play_state(&self) -> PlayState {
-        let (has_current, pending, loading, stopping) = {
+        let (has_current, pending, loading, stopping, arriving) = {
             let st = self.state.lock().unwrap();
             (
                 st.current().and_then(|i| st.queue.get(i)).is_some(),
@@ -11863,6 +11883,7 @@ impl HypodjHandler {
                     r == st.declared.rev && st.declared.intent == reconcile::Intent::Play
                 }),
                 st.fading && st.stop_epoch == Some(st.fade_epoch),
+                st.head_on_incoming() && st.declared.intent == reconcile::Intent::Play,
             )
         };
         if !has_current {
@@ -11876,10 +11897,39 @@ impl HypodjHandler {
             return PlayState::Stopped;
         }
         let raw = self.player.state();
-        if raw == PlayState::Stopped && loading {
+        // The outgoing track may end while the head is still arriving on the other deck:
+        // the room was declared playing, and that deck is not stopped.
+        if raw == PlayState::Stopped && (loading || arriving) {
             return PlayState::Playing;
         }
         effective_play_state(raw, has_current)
+    }
+
+    /// Whether the DECLARED HEAD is waiting on the network, read from whichever deck
+    /// carries it. `None` unless playback is reported as playing: a paused or stopped
+    /// track is not waiting for anything.
+    pub fn buffering(&self) -> Option<crate::player::Buffering> {
+        if self.reported_play_state() != PlayState::Playing {
+            return None;
+        }
+        let incoming = self.state.lock().unwrap().head_on_incoming();
+        let flow = if incoming { self.player.incoming_flow() } else { self.player.flow() };
+        flow.buffering
+    }
+
+    /// `X-Buffering: 1`, plus `X-BufferingPct` (0..=100) once the refill is measured.
+    /// Present only while the head is buffering, like the other `X-` conditions; `state`
+    /// stays `play`, which is what a stock MPD client expects of a stalled stream.
+    fn buffering_status_pairs(&self) -> Vec<(&'static str, String)> {
+        let Some(b) = self.buffering() else { return Vec::new() };
+        let mut pairs = vec![("X-Buffering", "1".to_string())];
+        pairs.extend(b.pct.map(|p| ("X-BufferingPct", p.to_string())));
+        pairs
+    }
+
+    /// A deck started or stopped waiting on the network: wake `idle player`.
+    pub(crate) fn note_buffering(&self) {
+        self.notify_change();
     }
 
     /// The clamped clear fade-out duration (`clear_fade_secs` into `[min_slew, max_dur]`).
@@ -15671,6 +15721,7 @@ impl HypodjHandler {
     pub async fn advance_on_eof(&self, ev: EofSignal) {
         let continuation_landed = ev.continuation_landed;
         self.note_eof_playability(&ev);
+        self.settle_failed_arming(ev.queue_id).await;
         // Captured under ONE short lock scope, BEFORE plan_next mutates the queue
         // (consume removes the current entry): (a) whether the entry that just ended
         // was itself the active continuation stream - the ONE-SHOT re-entrancy guard
@@ -15684,7 +15735,15 @@ impl HypodjHandler {
             // next, and the engine owns getting there. Only the deck record learns the
             // leg is gone, so the next plan starts from silence rather than from it.
             if let Some(ended) = ev.queue_id {
-                if st.declared.head != Some(ended) {
+                // Restarting a row arms it over itself: the same id then also names the
+                // outgoing leg, whose end says nothing about the one arriving.
+                let out = match st.transit {
+                    Some(reconcile::Transit::Arming(p)) => Some(p.out.qid),
+                    Some(reconcile::Transit::Overlap(o)) if !o.reversed => Some(o.out.qid),
+                    _ => None,
+                };
+                let left = out == Some(ended) && self.player.incoming_state() != PlayState::Stopped;
+                if st.declared.head != Some(ended) || left {
                     if st.transit.is_none() && st.deck.map(|l| l.qid) == Some(ended) {
                         st.deck = None;
                     }
@@ -18127,6 +18186,9 @@ impl MpdHandler for HypodjHandler {
                     b = b.pair(k, v);
                 }
                 for (k, v) in self.server_status_pairs() {
+                    b = b.pair(k, v);
+                }
+                for (k, v) in self.buffering_status_pairs() {
                     b = b.pair(k, v);
                 }
                 // The standard MPD key for "the last play failed, and why"; ncmpcpp
@@ -22999,6 +23061,287 @@ mod tests {
         let h = HypodjHandler::with_fade_config(h.client.clone(), h.player.clone(), cfg);
         assert!(h.player.can_crossfade(), "the deck COULD crossfade");
         assert!(h.crossfade_skip_dur().is_none(), "but the knob says do not");
+    }
+
+    // ── a remote head waits for its first audio ─────────────────────────────
+
+    /// [`pair_playing`] on a slow link: every later remote load connects but stays
+    /// silent until [`first_audio`]. Arc'd, so the reconciler task runs as in the daemon.
+    async fn cold_pair(n: usize) -> Option<(Arc<HypodjHandler>, tokio::sync::mpsc::Receiver<PlayerEvent>)> {
+        let (h, ev) = pair_playing(n).await?;
+        for deck in 0..2 {
+            h.player.test_flow(deck, true, None).await;
+        }
+        let h = Arc::new(h);
+        h.set_self_ref(Arc::downgrade(&h));
+        Some((h, ev))
+    }
+
+    fn arming(h: &HypodjHandler) -> Option<u64> {
+        h.arming().map(|p| p.inn.qid.0)
+    }
+
+    /// The first audio lands on deck `deck`, and the reconciler gets to run.
+    async fn first_audio(h: &HypodjHandler, deck: usize) {
+        let flow = crate::player::DeckFlow { sounding: true, buffering: None };
+        h.player.test_flow(deck, true, Some(flow)).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    async fn status_of(h: &HypodjHandler) -> MpdResponse {
+        h.handle(MpdCommand::Status).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_remote_skip_holds_the_outgoing_track_until_the_first_audio() {
+        let Some((h, _ev)) = cold_pair(2).await else { return };
+        let level = h.live_gain_db();
+        h.handle(MpdCommand::Next).await;
+        assert_eq!(arming(&h), Some(1), "loaded, not yet heard");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        // Longer than the crossfade: on the old clock the outgoing track was gone by now.
+        assert_eq!(arming(&h), Some(1), "still waiting");
+        assert!(!overlapping(&h));
+        assert!(!h.fade_active().await, "nothing has touched the gain");
+        assert_eq!(h.live_gain_db(), level);
+        assert_eq!(deck_qid(&h), Some(0));
+        assert_eq!(h.state.lock().unwrap().current(), Some(1), "the head is reported at once");
+
+        first_audio(&h, 1).await;
+        match h.state.lock().unwrap().transit {
+            Some(reconcile::Transit::Overlap(o)) => {
+                assert!(o.started.elapsed() < Duration::from_millis(50), "the ramp starts with the audio");
+                assert_eq!(o.from_t, 0.0, "from its beginning, incoming silent");
+                assert_eq!(o.dur, h.crossfade_skip_dur().unwrap(), "at full length");
+                assert_eq!(o.out_db, level);
+            }
+            other => panic!("expected the overlap, got {other:?}"),
+        }
+        h.wait_for_fade().await;
+        assert_eq!(deck_qid(&h), Some(1));
+        assert!(h.state.lock().unwrap().deck_committed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_remote_stream_holds_the_outgoing_track_only_so_long() {
+        let Some((h, _ev)) = cold_pair(2).await else { return };
+        h.handle(MpdCommand::Next).await;
+        tokio::time::sleep(reconcile::FIRST_AUDIO_WAIT - Duration::from_millis(100)).await;
+        assert_eq!(arming(&h), Some(1));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(overlapping(&h), "the bound passed: the room moves on regardless");
+        h.wait_for_fade().await;
+        assert_eq!(deck_qid(&h), Some(1), "the pending stream keeps the connection it has");
+        assert_eq!(pair(&status_of(&h).await, "X-Buffering"), Some("1"), "and says it is waiting");
+        assert_eq!(
+            h.player.deck_states().iter().filter(|s| **s == PlayState::Playing).count(),
+            1,
+            "the outgoing deck was let go"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_head_supersedes_a_waiting_one_at_once() {
+        let Some((h, _ev)) = cold_pair(3).await else { return };
+        h.handle(MpdCommand::Next).await;
+        assert_eq!(arming(&h), Some(1));
+        let t0 = tokio::time::Instant::now();
+        h.handle(MpdCommand::Play(Some(2))).await;
+        assert_eq!(arming(&h), Some(2), "re-aimed");
+        assert_eq!(t0.elapsed(), Duration::ZERO, "without waiting anything out");
+        assert_eq!(deck_qid(&h), Some(0), "and the same outgoing track plays on");
+        // The first head's watcher expires long before the second one's bound.
+        first_audio(&h, 1).await;
+        h.wait_for_fade().await;
+        assert_eq!(deck_qid(&h), Some(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deleting_or_stopping_a_waiting_head_drops_only_that_deck() {
+        let Some((h, _ev)) = cold_pair(2).await else { return };
+        let level = h.live_gain_db();
+        h.handle(MpdCommand::Next).await;
+        h.handle(MpdCommand::Delete(Some("1".to_string()))).await;
+        assert_eq!(arming(&h), None);
+        assert!(!overlapping(&h), "there is no envelope to run back");
+        assert_eq!(h.live_gain_db(), level);
+        assert_eq!(h.player.deck_states(), [PlayState::Playing, PlayState::Stopped]);
+        assert_eq!(h.state.lock().unwrap().current(), Some(0));
+
+        let Some((h, _ev)) = cold_pair(2).await else { return };
+        h.handle(MpdCommand::Next).await;
+        h.stop_playback().await;
+        assert_eq!(h.reported_play_state(), PlayState::Stopped);
+        assert_eq!(pair(&status_of(&h).await, "X-Buffering"), None);
+        assert_eq!(h.player.deck_states()[1], PlayState::Stopped);
+        h.wait_for_fade().await;
+        assert_eq!(h.player.deck_states(), [PlayState::Stopped, PlayState::Stopped]);
+    }
+
+    // The outgoing track runs out while the next one is still connecting: there is
+    // nothing left to hold, the room is still playing, and the head rises when it lands.
+    #[tokio::test(start_paused = true)]
+    async fn the_outgoing_track_ending_mid_wait_promotes_the_head() {
+        let Some((h, _ev)) = cold_pair(2).await else { return };
+        h.handle(MpdCommand::Next).await;
+        h.player.test_emit_eof().await.unwrap();
+        h.advance_on_eof(EofSignal { queue_id: Some(QueueId(0)), ..EofSignal::default() }).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(h.reported_play_state(), PlayState::Playing, "never a phantom stop");
+        assert_eq!(h.state.lock().unwrap().current(), Some(1), "and no double advance");
+        h.wait_for_fade().await;
+        assert_eq!(deck_qid(&h), Some(1));
+        assert_eq!(pair(&status_of(&h).await, "X-Buffering"), Some("1"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_head_that_fails_mid_wait_advances_past_it() {
+        let Some((h, _ev)) = cold_pair(3).await else { return };
+        h.handle(MpdCommand::Next).await;
+        // What a failed open looks like from here: that deck stops, its entry ends errored.
+        h.player.crossfade_abort(reconcile::test_key()).await.unwrap();
+        h.advance_on_eof(EofSignal { queue_id: Some(QueueId(1)), errored: true, ..EofSignal::default() }).await;
+        assert_eq!(h.state.lock().unwrap().current(), Some(2));
+        assert_eq!(arming(&h), None);
+        assert_eq!(deck_qid(&h), Some(2));
+        assert_eq!(h.player.deck_states().iter().filter(|s| **s == PlayState::Playing).count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pausing_mid_wait_pauses_the_declared_head() {
+        let Some((h, _ev)) = cold_pair(2).await else { return };
+        h.handle(MpdCommand::Next).await;
+        let t0 = tokio::time::Instant::now();
+        h.handle(MpdCommand::Pause(Some(true))).await;
+        assert!(t0.elapsed() < Duration::from_secs(1), "a pause never waits for the network");
+        h.wait_for_fade().await;
+        assert_eq!(h.reported_play_state(), PlayState::Paused);
+        assert_eq!(deck_qid(&h), Some(1));
+        assert_eq!(h.player.deck_states().iter().filter(|s| **s == PlayState::Playing).count(), 0);
+        assert_eq!(pair(&status_of(&h).await, "X-Buffering"), None, "a paused track waits for nothing");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_volume_set_mid_wait_moves_the_outgoing_track_and_carries_over() {
+        let Some((h, _ev)) = cold_pair(2).await else { return };
+        h.handle(MpdCommand::Next).await;
+        h.handle(MpdCommand::SetVol(40)).await;
+        h.wait_for_fade().await;
+        assert_eq!(arming(&h), Some(1), "the head still arrives");
+        assert_eq!(deck_qid(&h), Some(0));
+        // A glide lands within one step of the asked level (it dithers against stairs).
+        assert!((h.live_gain_db() - mpv_volume_to_db(40.0)).abs() < 1.0, "{}", h.live_gain_db());
+        first_audio(&h, 1).await;
+        h.wait_for_fade().await;
+        assert_eq!(deck_qid(&h), Some(1));
+        assert!((h.live_gain_db() - mpv_volume_to_db(40.0)).abs() < 1.0);
+    }
+
+    // A wind-down started mid-wait must own the deck it ends on: a crossfade that began
+    // later would take the gain from it, and the night would never go quiet.
+    #[tokio::test(start_paused = true)]
+    async fn a_wind_down_mid_wait_survives_the_first_audio() {
+        let Some((h, _ev)) = cold_pair(2).await else { return };
+        h.handle(MpdCommand::Next).await;
+        let floor = h.fade_cfg.floor_level_db;
+        h.start_fade_spec(FadeRequest {
+            intent: FadeIntent::ToFloor,
+            dur: Duration::from_secs(600),
+            commit_logical: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(arming(&h), None);
+        first_audio(&h, 1).await;
+        h.wait_for_fade().await;
+        assert!((h.live_gain_db() - floor).abs() < 0.5, "{} vs {floor}", h.live_gain_db());
+    }
+
+    // A late boundary crossfade may only use what is left of the outgoing track.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_boundary_crossfade_fits_the_outgoing_tail() {
+        let Some((h, _events)) = handler_with_deck_pair() else { return };
+        let cfg = FadeConfig { crossfade_secs: 4.0, ..FadeConfig::default() };
+        let h = Arc::new(HypodjHandler::with_fade_config(h.client.clone(), h.player.clone(), cfg));
+        h.set_self_ref(Arc::downgrade(&h));
+        h.enqueue_song_for_test(playlist_test_song("s-0")).await;
+        h.enqueue_song_for_test(playlist_test_song("s-1")).await;
+        h.handle(MpdCommand::Play(Some(0))).await;
+        h.settle_fades_for_test().await;
+        h.player.test_flow(1, true, None).await;
+        h.on_position(Duration::from_secs(4)).await;
+        assert!(arming(&h).is_some());
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        first_audio(&h, 1).await;
+        let transit = h.state.lock().unwrap().transit;
+        match transit {
+            Some(reconcile::Transit::Overlap(o)) => {
+                assert!(o.attribute);
+                assert!(o.dur <= Duration::from_secs(1) && o.dur > Duration::from_millis(900), "{:?}", o.dur);
+            }
+            other => panic!("expected the overlap, got {other:?}"),
+        }
+    }
+
+    // A file off the disk has nothing to wait for: same crossfade, same instant, slow
+    // link or not.
+    #[tokio::test(start_paused = true)]
+    async fn a_local_skip_crossfades_at_once_on_a_slow_link() {
+        let Some((h, _ev)) = cold_pair(1).await else { return };
+        let dir = store_tmpdir("xf-local");
+        let store = open_store(&dir);
+        let cached = store_song("s-cached", 16);
+        commit_into(&store, &cached);
+        h.set_audio_store(store.clone());
+        h.enqueue_song_for_test(cached).await;
+        let t0 = tokio::time::Instant::now();
+        h.handle(MpdCommand::Next).await;
+        assert_eq!(arming(&h), None);
+        assert!(overlapping(&h), "started inside the gesture");
+        assert_eq!(t0.elapsed(), Duration::ZERO);
+        assert_eq!(pair(&status_of(&h).await, "X-Buffering"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── buffering on the wire ────────────────────────────────────────────────
+
+    #[tokio::test(start_paused = true)]
+    async fn status_reports_a_starved_head_and_clears_with_it() {
+        let Some((h, _ev)) = pair_playing(2).await else { return };
+        let buffering = |r: &MpdResponse| {
+            (pair(r, "X-Buffering").map(str::to_string), pair(r, "X-BufferingPct").map(str::to_string))
+        };
+        let one = |s: &str| Some(s.to_string());
+        assert_eq!(buffering(&status_of(&h).await), (None, None), "absent at rest");
+        let flow = |pct| crate::player::DeckFlow {
+            sounding: true,
+            buffering: Some(crate::player::Buffering { pct }),
+        };
+        h.player.test_flow(0, false, Some(flow(Some(43)))).await;
+        let st = status_of(&h).await;
+        assert_eq!(buffering(&st), (one("1"), one("43")));
+        assert_eq!(pair(&st, "state"), Some("play"), "stock clients see an ordinary playing deck");
+        h.player.test_flow(0, false, Some(flow(None))).await;
+        assert_eq!(buffering(&status_of(&h).await), (one("1"), None), "unmeasured: no number");
+        // The next track is not starved, and must not inherit it, during the crossfade
+        // (the head is on the other deck) or after.
+        h.handle(MpdCommand::Next).await;
+        assert!(overlapping(&h));
+        assert_eq!(buffering(&status_of(&h).await), (None, None));
+        h.wait_for_fade().await;
+        assert_eq!(buffering(&status_of(&h).await), (None, None));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_skip_to_a_connecting_stream_reads_buffering_not_playing() {
+        let Some((h, _ev)) = cold_pair(2).await else { return };
+        h.handle(MpdCommand::Next).await;
+        let st = status_of(&h).await;
+        assert_eq!(pair(&st, "song"), Some("1"));
+        assert_eq!(pair(&st, "elapsed"), Some("0.000"));
+        assert_eq!(pair(&st, "X-Buffering"), Some("1"));
+        first_audio(&h, 1).await;
+        assert_eq!(pair(&status_of(&h).await, "X-Buffering"), None);
     }
 
     /// Like [`handler_with_null_player`] but wires a NullPlayer whose LOADS always

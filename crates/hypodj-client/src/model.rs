@@ -16,6 +16,10 @@ pub struct NowPlaying {
     /// The playhead in seconds at the moment `status` was read; `None` when stopped
     /// or from an older daemon. A client extrapolates it while playing.
     pub elapsed: Option<f64>,
+    /// The track is waiting on the network, from the daemon's `X-Buffering` pair. `state`
+    /// still reads `play`, so a surface words the transport with [`Self::state_words`],
+    /// never from `state` alone.
+    pub buffering: Option<Buffering>,
     pub title: Option<String>,
     /// The station / show NAME for a raw stream, from the `currentsong` `Name` pair
     /// (real MPD radio convention: `Name:` = station, `Title:` = now-playing). Present
@@ -121,6 +125,43 @@ pub struct NowPlaying {
     /// `consume`). The daemon has always emitted them; a client that never read them
     /// could neither show nor sensibly toggle them.
     pub modes: PlaybackModes,
+}
+
+/// A stream short of bytes. `pct` is how far the refill has come (0..=100), from
+/// `X-BufferingPct`; `None` while the stream is still connecting.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Buffering {
+    pub pct: Option<u8>,
+}
+
+impl Buffering {
+    fn parse(status: &[(String, String)]) -> Option<Self> {
+        (find(status, "X-Buffering") == Some("1")).then(|| Buffering {
+            pct: find(status, "X-BufferingPct").and_then(|v| v.parse().ok()).filter(|p| *p <= 100),
+        })
+    }
+
+    /// `buffering` or `buffering 43%`: the one wording every surface shows.
+    pub fn words(&self) -> String {
+        match self.pct {
+            Some(p) => format!("buffering {p}%"),
+            None => "buffering".to_string(),
+        }
+    }
+}
+
+impl NowPlaying {
+    /// The transport in words: `playing`, `buffering 43%`, `paused`, `stopped`. An
+    /// unrecognised state is shown as sent; `None` when the daemon named none.
+    pub fn state_words(&self) -> Option<String> {
+        Some(match (self.state.as_deref()?, &self.buffering) {
+            ("play", Some(b)) => b.words(),
+            ("play", None) => "playing".to_string(),
+            ("pause", _) => "paused".to_string(),
+            ("stop", _) => "stopped".to_string(),
+            (other, _) => other.to_string(),
+        })
+    }
 }
 
 /// One MPD playback mode. The verb is the MPD command that sets it (`random 1`).
@@ -382,6 +423,7 @@ pub fn now_playing(status: &[(String, String)], current: &[(String, String)]) ->
         elapsed: find(status, "elapsed")
             .and_then(|v| v.parse::<f64>().ok())
             .filter(|e| e.is_finite() && *e >= 0.0),
+        buffering: Buffering::parse(status),
         title: find(current, "Title").map(str::to_string),
         name: find(current, "Name").map(str::to_string),
         artist: find(current, "Artist").map(str::to_string),
@@ -857,11 +899,40 @@ mod tests {
     #[test]
     fn server_reachability_is_parsed_and_worded() {
         let np = now_playing(&p(&[("X-Server", "no-network")]), &[]);
+        assert_eq!(np.buffering, None);
         assert_eq!(np.server.as_deref(), Some("no-network"));
         assert_eq!(server_words("online"), ("server online".to_string(), false));
         assert_eq!(server_words("unreachable").0, "server unreachable");
         assert!(server_words("no-network").1);
         assert_eq!(now_playing(&[], &[]).server, None);
+    }
+
+    #[test]
+    fn buffering_is_read_off_status_and_replaces_playing() {
+        let read = |extra: &[(&str, &str)]| {
+            let mut v = vec![("state", "play"), ("elapsed", "0.000")];
+            v.extend_from_slice(extra);
+            now_playing(&p(&v), &[])
+        };
+        let words = |np: &NowPlaying| np.state_words().unwrap();
+        // An older daemon, or a track that plays.
+        let np = read(&[]);
+        assert_eq!((np.buffering, words(&np).as_str()), (None, "playing"));
+        let np = read(&[("X-Buffering", "0")]);
+        assert_eq!((np.buffering, words(&np).as_str()), (None, "playing"));
+        // Connecting: nothing to measure yet.
+        let np = read(&[("X-Buffering", "1")]);
+        assert_eq!((np.buffering, words(&np).as_str()), (Some(Buffering { pct: None }), "buffering"));
+        let np = read(&[("X-Buffering", "1"), ("X-BufferingPct", "43")]);
+        assert_eq!((np.buffering, words(&np).as_str()), (Some(Buffering { pct: Some(43) }), "buffering 43%"));
+        // A torn percentage is dropped, never shown.
+        for bad in ["", "abc", "101", "-1"] {
+            assert_eq!(read(&[("X-Buffering", "1"), ("X-BufferingPct", bad)]).buffering, Some(Buffering { pct: None }));
+        }
+        // Only a playing deck waits.
+        let paused = now_playing(&p(&[("state", "pause"), ("X-Buffering", "1")]), &[]);
+        assert_eq!(words(&paused), "paused");
+        assert_eq!(now_playing(&[], &[]).state_words(), None);
     }
 
     #[test]

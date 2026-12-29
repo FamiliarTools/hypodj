@@ -605,6 +605,12 @@ async fn spine<C: Clock>(
                             handler.clear_stream_meta_except(None);
                         }
                     }
+                    PlayerEvent::Buffering { .. } => {
+                        // Level-triggered: `status` reads the decks themselves, so this
+                        // only wakes the clients. Not a play-state edge: observers still
+                        // see a playing track, one that is short of bytes.
+                        handler.note_buffering();
+                    }
                     PlayerEvent::Viz { rms_db, peak_db, gain_db, playing } => {
                         // Cosmetic level sample: republish on the DEDICATED viz
                         // broadcast ONLY (never the shared `bcast`, never the lossless
@@ -1257,6 +1263,46 @@ mod tests {
         assert!(!pubr.stops_a_stale_leg(Some(QueueId(5))), "the head's own end is real");
         assert!(!pubr.stops_a_stale_leg(None), "an unstamped stop is a transport stop");
         assert_eq!(pubr.latch, Some(QueueId(5)));
+    }
+
+    // A deck that starves mid-track tells an idling client at once, and is not mistaken
+    // for a transport edge.
+    #[tokio::test]
+    async fn a_buffering_change_wakes_an_idle_client() {
+        use crate::mpd::MpdHandler;
+        let Some((handler, rt, player)) = rig(&[("s0", Some(100), Some("A"))]).await else {
+            eprintln!("skip: no CA certs");
+            return;
+        };
+        handler.handle(crate::mpd::MpdCommand::Play(Some(0))).await;
+        handler.settle_fades_for_test().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut events = rt.events.subscribe();
+        for buffering in [Some(crate::player::Buffering { pct: Some(12) }), None] {
+            let idle = handler.idle(vec!["player".to_string()]);
+            tokio::pin!(idle);
+            // Registered before the change, as a parked client is.
+            assert!(futures_poll_once(&mut idle).await.is_none());
+            let flow = crate::player::DeckFlow { sounding: true, buffering };
+            player.test_flow(0, false, Some(flow)).await;
+            let woke = tokio::time::timeout(Duration::from_secs(5), &mut idle).await;
+            assert_eq!(woke.expect("woken without a poll"), Some("player".to_string()));
+            assert_eq!(handler.buffering(), buffering);
+        }
+        while let Ok(ev) = events.try_recv() {
+            assert!(!matches!(ev.kind, DjEventKind::StateChanged(..) | DjEventKind::TrackStart(_)), "{:?}", ev.kind);
+        }
+    }
+
+    /// Poll a future once, so it registers its wakers.
+    async fn futures_poll_once<F: std::future::Future + Unpin>(f: &mut F) -> Option<F::Output> {
+        std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(match std::pin::Pin::new(&mut *f).poll(cx) {
+                std::task::Poll::Ready(v) => Some(v),
+                std::task::Poll::Pending => None,
+            })
+        })
+        .await
     }
 
     // RESYNC CORRECTNESS (C): an OFF-spine queue mutation (not a player-event

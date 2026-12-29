@@ -42,6 +42,7 @@ pub struct App {
     artist: gtk::Label,
     album: gtk::Label,
     held: gtk::Label,
+    buffering: gtk::Label,
     play: gtk::Button,
     /// The verb the play button sends, set by each snapshot.
     play_verb: Rc<Cell<&'static str>>,
@@ -211,6 +212,8 @@ fn build(app: &adw::Application, tx: Sender<Req>) -> App {
     let album = label(&["quiet"]);
     let held = label(&["ember", "caption-heading"]);
     held.set_visible(false);
+    let buffering = label(&["quiet", "caption"]);
+    buffering.set_visible(false);
 
     let prev = gtk::Button::from_icon_name("media-skip-backward-symbolic");
     prev.set_tooltip_text(Some("Previous"));
@@ -243,6 +246,7 @@ fn build(app: &adw::Application, tx: Sender<Req>) -> App {
     words.append(&title);
     words.append(&artist);
     words.append(&album);
+    words.append(&buffering);
     words.append(&held);
     words.append(&transport);
     words.append(&vol_row);
@@ -572,6 +576,7 @@ fn build(app: &adw::Application, tx: Sender<Req>) -> App {
         artist,
         album,
         held,
+        buffering,
         play,
         play_verb,
         volume,
@@ -906,6 +911,9 @@ impl App {
         }
         self.held.set_text(&held.join(" · "));
         self.held.set_visible(!held.is_empty());
+        let buffering = view::buffering_line(now);
+        self.buffering.set_text(buffering.as_deref().unwrap_or(""));
+        self.buffering.set_visible(buffering.is_some());
 
         let playing = now.state.as_deref() == Some("play");
         self.play.set_icon_name(if playing {

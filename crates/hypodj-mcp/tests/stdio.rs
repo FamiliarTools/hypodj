@@ -511,6 +511,8 @@ fn it_starts_and_keeps_serving_with_no_daemon_and_across_a_daemon_restart() {
     assert_eq!(now["title"], "Blue in Green");
     assert_eq!(now["qid"], 11);
     assert_eq!(now["state"], "play");
+    assert_eq!(now["buffering"], false);
+    assert_eq!(now["buffering_pct"], serde_json::Value::Null);
     // hypodj's status carries no `elapsed` pair; the tool says so rather than
     // inventing a number.
     assert_eq!(now["elapsed"], serde_json::Value::Null);

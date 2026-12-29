@@ -105,14 +105,9 @@ pub fn render_card_with(np: &NowPlaying, ansi: Ansi) -> String {
         lines.push(sub.join(" - "));
     }
 
-    // Status line: [playing|paused] | vol V% | N of M | duration.
+    // Status line: [playing|buffering N%|paused] | vol V% | N of M | duration.
     let mut status_bits = Vec::new();
-    match np.state.as_deref() {
-        Some("play") => status_bits.push("playing".to_string()),
-        Some("pause") => status_bits.push("paused".to_string()),
-        Some(other) => status_bits.push(other.to_string()),
-        None => {}
-    }
+    status_bits.extend(np.state_words());
     if let Some(v) = np.volume {
         if v >= 0 {
             status_bits.push(format!("vol {v}%"));
@@ -259,6 +254,22 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn a_buffering_card_never_says_playing() {
+        let current = p(&[("Title", "Blue in Green")]);
+        let card = |extra: &[(&str, &str)]| {
+            let mut status = vec![("state", "play"), ("volume", "70")];
+            status.extend_from_slice(extra);
+            render_card(&now_playing(&p(&status), &current))
+        };
+        assert_eq!(card(&[]), "Blue in Green\nplaying | vol 70%");
+        assert_eq!(card(&[("X-Buffering", "1")]), "Blue in Green\nbuffering | vol 70%");
+        assert_eq!(
+            card(&[("X-Buffering", "1"), ("X-BufferingPct", "43")]),
+            "Blue in Green\nbuffering 43% | vol 70%"
+        );
     }
 
     #[test]

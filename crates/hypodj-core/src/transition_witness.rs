@@ -2047,6 +2047,51 @@ async fn assert_audible(r: &Rig, label: &str, settle: Duration) {
     assert!(out as f64 > -40.0 + want_db, "{label}: SILENT after the gesture (post-gain meter): {a}");
 }
 
+// A stream slower to open than a crossfade is long: the outgoing track stays at full
+// level until the incoming one has audio, and the two then overlap. On the old wall
+// clock the outgoing deck was silent a second before anything replaced it.
+//
+// Run (ao=null, silent): cargo test -j1 -p hypodj-core -- --ignored live_cold_skip_never_leaves_a_gap --nocapture
+#[test]
+#[ignore = "needs a real libmpv runtime (ao=null, silent); proves a slow stream leaves no gap"]
+fn live_cold_skip_never_leaves_a_gap() {
+    let (port, delay) = serve_tones_delayed();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    rt.block_on(async {
+        let r = Rig::new(port, &["M", "N"]).await;
+        r.h.handle(MpdCommand::Play(Some(0))).await;
+        assert_audible(&r, "play", Duration::from_millis(1500)).await;
+        // mpv asks twice before it plays (the open, then a range), so about twice this.
+        delay.store(1500, std::sync::atomic::Ordering::Relaxed);
+        r.h.handle(MpdCommand::Next).await;
+        let t0 = tokio::time::Instant::now();
+        let (mut held, mut overlapped, mut buffering) = (0, 0, 0);
+        while t0.elapsed() < Duration::from_millis(6500) {
+            let s = r.sample(t0).await;
+            // A deck counts when mpv is pushing its audio AND its commanded level is up.
+            let power: f64 = s
+                .decks
+                .iter()
+                .filter(|d| d.src.is_some())
+                .map(|d| 10f64.powf(mpv_volume_to_db(d.vol) / 10.0))
+                .sum();
+            let ms = t0.elapsed().as_millis();
+            assert!(power > 0.5, "a dip at {ms} ms: {:?}", s.decks);
+            let loud = |id: &str| s.decks.iter().any(|d| d.src.as_deref() == Some(id) && d.vol > 1.0);
+            held += (loud("M") && !loud("N")) as usize;
+            overlapped += (loud("M") && loud("N")) as usize;
+            buffering += r.h.buffering().is_some() as usize;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        eprintln!("COLD SKIP: held={held} overlapped={overlapped} buffering={buffering}");
+        assert!(held > 0 && overlapped > 0 && buffering > 0);
+        assert_eq!(r.h.buffering(), None);
+        assert_audible(&r, "after", Duration::from_millis(500)).await;
+        assert_eq!(head_of(&r.h).as_deref(), Some("N"));
+    });
+    rt.shutdown_timeout(Duration::from_secs(2));
+}
+
 // Run (ao=null, silent): cargo test -j1 -p hypodj-core -- --ignored live_skip_and_seek_stay_audible --nocapture
 #[test]
 #[ignore = "needs a real libmpv runtime (ao=null, silent); proves skip and seek end audible"]
