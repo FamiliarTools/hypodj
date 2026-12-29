@@ -2893,6 +2893,8 @@ fn fade_task(
     // `live_gain_db` so a fade STARTED during the mute window reads a finite
     // `from_db` and is not rejected as `NonFinite` (see F8).
     synth_floor_db: f64,
+    // The offline store, told when a stopping fade has emptied the deck.
+    store: Option<Arc<AudioStore>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = FadeOutcome> + Send>> {
     Box::pin(async move {
     let clock = TokioClock;
@@ -3003,6 +3005,14 @@ fn fade_task(
                         // The deck holds nothing now: what the engine put on it ended.
                         st.deck = None;
                         st.quiesce_epoch = None;
+                    }
+                    // An empty deck streams nothing. No reconcile pass follows this
+                    // terminal, so a hold or a bulk deferral not lifted here would
+                    // outlive the stop.
+                    if let Some(store) = store {
+                        if store.set_deck_stream(false, None) {
+                            store.kick_light();
+                        }
                     }
                     changed.notify_waiters();
                 }
@@ -11679,6 +11689,7 @@ impl HypodjHandler {
         let sink = self.player.clone();
         // The task holds a handle to the slot so its terminal can lock it (C3).
         let slot_for_task = self.fade.clone();
+        let store = self.audio_store();
 
         // build: read the live gain and validate the spec while the outgoing fade
         // is STILL running (so a rejected command leaves it untouched). from_db is
@@ -11779,7 +11790,7 @@ impl HypodjHandler {
                     };
                     let join = tokio::spawn(fade_task(
                         sink, spec, state_task, changed, epoch, terminal, slot_for_task,
-                        synth_floor,
+                        synth_floor, store,
                     ));
                     let abort = join.abort_handle();
                     (abort, join)
@@ -12674,7 +12685,7 @@ impl HypodjHandler {
     ///
     /// Shape deliberately mirrors [`Self::update_store_window`]: the same anchor (the
     /// REPORTED current, so a skip dip already leads from where we are going), the same
-    /// window length (`store.queue_ahead`, defaulted when no store is configured), and
+    /// window length ([`Self::store_ahead`], defaulted when no store is configured), and
     /// the same one-short-lock-then-release discipline. Entirely best-effort: every
     /// failure is a silent miss the ordinary `albumart` path will retry.
     /// The `(cache key, cover id)` pairs the prefetch would warm, in play order: the
@@ -12684,7 +12695,7 @@ impl HypodjHandler {
     fn cover_prefetch_window(&self) -> Vec<(String, String)> {
         let ahead = self
             .audio_store()
-            .map(|s| s.config().queue_ahead as usize)
+            .map(|s| self.store_ahead(&s))
             .unwrap_or(DEFAULT_COVER_PREFETCH_AHEAD);
         let st = self.state.lock().unwrap();
         let from = st.reported_current().unwrap_or(0);
@@ -13429,7 +13440,7 @@ impl HypodjHandler {
     }
 
     /// Publish the CURRENT queue window (the playing entry plus the next
-    /// `queue_ahead` upcoming library songs, in play order) to the store and kick a
+    /// [`Self::store_ahead`] upcoming library songs, in play order) to the store and kick a
     /// LIGHT reconcile pass when it actually moved.
     ///
     /// Light, not full: a track boundary must not cost a directory scan plus a
@@ -13442,7 +13453,7 @@ impl HypodjHandler {
     /// small `Vec<SongId>`, and a kick only on a real change.
     pub(crate) fn update_store_window(&self) {
         let Some(store) = self.audio_store() else { return };
-        let ahead = store.config().queue_ahead as usize;
+        let ahead = self.store_ahead(&store);
         let ids = {
             let st = self.state.lock().unwrap();
             // The reported current is the right anchor: during a skip dip the target
@@ -13462,6 +13473,12 @@ impl HypodjHandler {
         if store.set_window(ids) {
             store.kick_light();
         }
+    }
+
+    /// How many upcoming rows the store window (and the cover prefetch) covers: the
+    /// user's `store.queue_ahead`, else whatever autofill keeps ahead.
+    fn store_ahead(&self, store: &crate::store::AudioStore) -> usize {
+        store.config().effective_queue_ahead(self.lookahead.load(Ordering::Relaxed)) as usize
     }
 
     /// How many offline-restored rows still await the server's metadata.
@@ -13785,7 +13802,7 @@ impl HypodjHandler {
         );
         // Nothing is loaded any more, so the store's bulk backfill must stop deferring -
         // the same reasoning as the end-of-queue honest stop.
-        self.set_store_playback_remote(false);
+        self.set_store_deck(false, None);
         // The position is authoritative for the mirror, and the walk moved it: re-anchor
         // the store window on the entry actually held (a no-op when it did not move).
         self.update_store_window();
@@ -13840,7 +13857,7 @@ impl HypodjHandler {
     /// defers while a thin link is already busy with playback.
     ///
     /// It is a property of the deck, not of the last load, so it has TWO kinds of
-    /// call site and both are mandatory: `true`/`!play.local` wherever a track is
+    /// call site and both are mandatory: `!play.local` plus the song wherever a track is
     /// loaded, and `false` wherever playback ENDS (the MPD/MPRIS stop, a clear, the
     /// current entry deleted out from under playback, the end-of-queue honest stop).
     /// Setting it only on load would latch it true after the last stream ended and
@@ -13851,10 +13868,54 @@ impl HypodjHandler {
     /// track, mpv keeps its demuxer cache alive across the pause, and the resume must
     /// be instant - which is the design's "while the current track is a remote
     /// stream" read literally.
-    pub(crate) fn set_store_playback_remote(&self, remote: bool) {
+    ///
+    /// `song` is the id being streamed: the store holds its download back meanwhile, and
+    /// the kick here is what fetches it once the deck has moved on.
+    pub(crate) fn set_store_deck(&self, remote: bool, song: Option<SongId>) {
         if let Some(store) = self.audio_store() {
-            store.set_playback_remote(remote);
+            if store.set_deck_stream(remote, song) {
+                store.kick_light();
+            }
         }
+    }
+
+    /// Hold back the download of a declared head that will have to STREAM, before its
+    /// load runs: a declaration moves the queue window at once, while the load may wait
+    /// out a dip. Returns whether that lifted the hold on another song, which the caller
+    /// then kicks for. A head with local bytes changes nothing here; its load does.
+    pub(crate) fn hold_head_download(&self) -> bool {
+        let Some(store) = self.audio_store() else { return false };
+        let head = {
+            let st = self.state.lock().unwrap();
+            if st.declared.intent != reconcile::Intent::Play {
+                return false;
+            }
+            st.head_qid()
+        };
+        match head.and_then(|qid| self.row_stream(qid)) {
+            Some((true, Some(id))) => store.set_deck_stream(true, Some(id)),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn kick_store(&self) {
+        if let Some(store) = self.audio_store() {
+            store.kick_light();
+        }
+    }
+
+    /// What playing the row `qid` pulls off the network, as [`Self::set_store_deck`]
+    /// takes it. Unlike [`Self::resolve_play`] this is only a question: no recency bump.
+    pub(crate) fn row_stream(&self, qid: QueueId) -> Option<(bool, Option<SongId>)> {
+        let id = {
+            let st = self.state.lock().unwrap();
+            match &st.queue.iter().find(|it| it.id == qid.0)?.entry {
+                QueueEntry::Song(s) => s.id.clone(),
+                QueueEntry::Stream { .. } => return Some((true, None)),
+            }
+        };
+        let local = self.audio_store().is_some_and(|s| s.lookup(&id).is_some());
+        Some(if local { (false, None) } else { (true, Some(id)) })
     }
 
     /// The end-of-queue continuation status as X- extension pairs for `status`,
@@ -15955,7 +16016,7 @@ impl HypodjHandler {
                 // The queue drained: nothing is loaded, so the store's bulk backfill
                 // stops deferring. This is the transition into the long idle window
                 // the mirror is meant to use.
-                self.set_store_playback_remote(false);
+                self.set_store_deck(false, None);
                 if held {
                     // The walk moved the position and this put it back: re-anchor the
                     // mirror window on the entry actually held.
@@ -22817,9 +22878,20 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn deleting_the_crossfade_target_reverses_back_to_what_was_playing() {
         let Some((h, _ev)) = pair_playing(2).await else { return };
+        let dir = store_tmpdir("reverse");
+        let store = open_store(&dir);
+        h.set_audio_store(store.clone());
+        let row = |i: usize| match &h.state.lock().unwrap().queue[i].entry {
+            QueueEntry::Song(s) => Some(s.id.clone()),
+            QueueEntry::Stream { .. } => None,
+        };
+        let (kept, target) = (row(0), row(1));
         h.handle(MpdCommand::Next).await;
+        assert_eq!(store.streaming(), target, "the arriving row's download is held back");
         tokio::time::advance(Duration::from_millis(400)).await;
         h.handle(MpdCommand::Delete(Some("1".to_string()))).await;
+        assert_eq!(store.streaming(), kept, "and going back holds the row that is heard");
+        let _ = std::fs::remove_dir_all(&dir);
         match h.state.lock().unwrap().transit {
             Some(reconcile::Transit::Overlap(o)) => {
                 assert!(o.reversed, "the same overlap, running back");
@@ -35992,30 +36064,98 @@ mod tests {
         let dir = store_tmpdir("window");
         let store = open_store(&dir);
         h.set_audio_store(store.clone());
-        assert_eq!(store.config().queue_ahead, 3, "the default the window is sized from");
+        let ahead = crate::config::DEFAULT_LOOKAHEAD as usize;
 
         // Every enqueue funnels through notify_change, which is the ONE choke point
         // the window follows - no queue command has to remember to do it.
-        for i in 0..6 {
+        for i in 0..8 {
             h.enqueue_song_for_test(store_song(&format!("w{i}"), 16)).await;
         }
         assert_eq!(
             store.window().into_iter().map(|i| i.0).collect::<Vec<_>>(),
-            vec!["w0", "w1", "w2", "w3"],
-            "current plus queue_ahead upcoming, in play order"
+            vec!["w0", "w1", "w2", "w3", "w4", "w5"],
+            "current plus everything autofill keeps ahead, in play order"
         );
 
         // A raw stream carries no id and is simply skipped, never a hole.
         h.enqueue_stream_for_test(NTS).await;
-        assert_eq!(store.window().len(), 4, "a stream cannot be mirrored");
+        assert_eq!(store.window().len(), ahead + 1, "a stream cannot be mirrored");
 
         // The window leads from the CURRENT entry, so an advance moves it along.
         h.state.lock().unwrap().set_current(Some(2));
         h.update_store_window();
         assert_eq!(
             store.window().into_iter().map(|i| i.0).collect::<Vec<_>>(),
-            vec!["w2", "w3", "w4", "w5"],
+            vec!["w2", "w3", "w4", "w5", "w6", "w7"],
         );
+
+        // The window follows the lookahead actually in force, and the covers with it.
+        h.set_lookahead(4);
+        h.update_store_window();
+        assert_eq!(store.window().len(), 5);
+        assert_eq!(h.cover_prefetch_window().len(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_explicit_queue_ahead_outranks_the_lookahead() {
+        let Some((h, _rx)) = handler_with_null_player() else { return };
+        for (set, want) in [(0u32, 1usize), (2, 3)] {
+            let dir = store_tmpdir("window-explicit");
+            let cfg = crate::config::StoreConfig {
+                queue_ahead: Some(set),
+                ..crate::config::StoreConfig::default()
+            };
+            let store =
+                Arc::new(crate::store::AudioStore::open(dir.clone(), cfg).expect("open store"));
+            h.set_audio_store(store.clone());
+            for i in 0..4 {
+                h.enqueue_song_for_test(store_song(&format!("x{i}"), 16)).await;
+            }
+            assert_eq!(store.window().len(), want, "queue_ahead = {set}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_declared_head_that_must_stream_holds_its_own_download_back() {
+        let Some((h, _rx)) = handler_with_null_player() else { return };
+        let dir = store_tmpdir("hold-head");
+        let store = open_store(&dir);
+        let local = store_song("s-local", 16);
+        commit_into(&store, &local);
+        h.set_audio_store(store.clone());
+        for s in [store_song("s-r1", 16), store_song("s-r2", 16), local] {
+            h.enqueue_song_for_test(s).await;
+        }
+        assert_eq!(store.streaming(), None, "nothing plays yet, so nothing is held");
+
+        // The hold is up with the DECLARATION, before any load has run: this is the
+        // moment the queue window moves and the store is kicked.
+        h.state.lock().unwrap().declare_head_at(0, Cause::Gesture);
+        assert!(!h.hold_head_download(), "no earlier hold to lift");
+        assert_eq!(store.streaming(), Some(SongId("s-r1".into())));
+        assert!(store.playback_remote());
+
+        // The real path agrees, moves with the head, and lifts for a local head.
+        h.declare_play(0, Cause::Gesture).await.expect("play");
+        assert_eq!(store.streaming(), Some(SongId("s-r1".into())));
+        h.declare_play(1, Cause::Gesture).await.expect("play");
+        assert_eq!(store.streaming(), Some(SongId("s-r2".into())));
+        h.declare_play(2, Cause::Gesture).await.expect("play");
+        assert_eq!(store.streaming(), None, "local bytes hold nothing back");
+        assert!(!store.playback_remote());
+
+        // And so does a stop, once its fade has emptied the deck: until then the
+        // stream is still sounding.
+        h.declare_play(0, Cause::Gesture).await.expect("play");
+        assert_eq!(store.streaming(), Some(SongId("s-r1".into())));
+        h.stop_playback().await;
+        assert_eq!(store.streaming(), Some(SongId("s-r1".into())), "still fading out");
+        h.wait_for_fade().await;
+        assert_eq!(h.player.state(), PlayState::Stopped);
+        assert_eq!(store.streaming(), None, "a stopped deck streams nothing");
+        assert!(!store.playback_remote(), "and defers nothing");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
