@@ -586,6 +586,9 @@ fn now(dj: &mut Dj) -> Result<Value, String> {
         "volume": find(&status, "volume").and_then(|v| v.parse::<i64>().ok()),
         "queue_len": queue_len(&status),
         "undo_available": undo_available,
+        // Why a row was skipped or did not play, in the daemon's words; null when nothing
+        // has failed.
+        "error": find(&status, "error"),
     }))
 }
 

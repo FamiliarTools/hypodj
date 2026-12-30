@@ -272,9 +272,47 @@ pub fn status(server: Option<&str>, store: Option<&str>) -> Status {
     }
 }
 
+/// The banner over the whole window: what went wrong, and what still works. The
+/// daemon's own sentence about the last play (a row skipped or not playable, and why)
+/// says more than the bare server word, so it leads when there is one. One wording, so
+/// djg and djq cannot disagree. `None` hides the banner.
+pub fn banner(now: &hypodj_client::model::NowPlaying) -> Option<String> {
+    let server = now.server.as_deref().map(hypodj_client::model::server_words);
+    let problem = server.filter(|(_, problem)| *problem).map(|(words, _)| words);
+    let error = now.error.as_deref().map(|e| {
+        let mut c = e.chars();
+        c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+    });
+    match (error, problem) {
+        (Some(e), None) => Some(e),
+        (Some(what), Some(_)) | (None, Some(what)) => Some(format!("{what} - songs on disk still play")),
+        (None, None) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_banner_names_a_skip_over_the_bare_server_word() {
+        let now = |pairs: &[(&str, &str)]| hypodj_client::model::now_playing(&p(pairs), &[]);
+        let skip = "skipped Ridge Line: not on disk and the server is unreachable";
+        assert_eq!(banner(&now(&[("X-Server", "online")])), None);
+        assert_eq!(
+            banner(&now(&[("X-Server", "unreachable")])).as_deref(),
+            Some("server unreachable - songs on disk still play")
+        );
+        assert_eq!(
+            banner(&now(&[("X-Server", "unreachable"), ("error", skip)])).as_deref(),
+            Some("Skipped Ridge Line: not on disk and the server is unreachable - songs on disk still play")
+        );
+        // The server is back while the row it skipped to still plays: the reason stays.
+        assert_eq!(
+            banner(&now(&[("X-Server", "online"), ("error", skip)])).as_deref(),
+            Some("Skipped Ridge Line: not on disk and the server is unreachable")
+        );
+    }
 
     fn p(items: &[(&str, &str)]) -> Vec<(String, String)> {
         items.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
