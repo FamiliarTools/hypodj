@@ -102,6 +102,8 @@ pub struct NowPlaying {
     pub server: Option<String>,
     /// Why the last entry did not play, from the standard MPD `error` status key
     /// (e.g. "could not play X: not on disk and the server is unreachable").
+    /// Also names the rows stepped over because the server is away ("skipped X and 2
+    /// more: ..."), and that stands while the row it landed on plays.
     /// `None` while nothing has failed since the last sound.
     pub error: Option<String>,
     /// How many times the SERVER records this user playing the current track, from the

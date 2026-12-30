@@ -3595,6 +3595,17 @@ mod tests {
     }
 
     #[test]
+    fn a_skip_is_named_while_the_row_it_landed_on_plays() {
+        let mut s = TuiState::new();
+        s.now.state = Some("play".into());
+        s.now.title = Some("Kept Song".into());
+        s.now.error = Some("skipped Ridge Line: not on disk and the server is unreachable".into());
+        let out = render_to_lines_sized(&s, 100, 40).join("\n");
+        assert!(out.contains("Kept Song"), "{out}");
+        assert!(out.contains("skipped Ridge Line: not on disk and the server is unreachable"), "{out}");
+    }
+
+    #[test]
     fn now_playing_pane_never_duplicates_current_track_with_hint() {
         // While a track plays the Now Playing pane shows the track by title; it must
         // NOT also render a hint (which would duplicate the pane). In practice the

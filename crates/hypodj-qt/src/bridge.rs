@@ -285,12 +285,6 @@ fn q(s: &str) -> QString {
 /// The Playing page in words: the same fold as djg's `App::now_playing`.
 pub fn now_json(now: &NowPlaying, queue: &[QueueItem]) -> Value {
     let st = view::status(now.server.as_deref(), now.store.as_deref());
-    let banner = st.problem.then(|| {
-        format!(
-            "{} - songs on disk still play",
-            hypodj_client::model::server_words(now.server.as_deref().unwrap_or("")).0
-        )
-    });
     let nothing = now.title.is_none() && now.name.is_none() && now.file.is_none();
     let title = if nothing {
         "Nothing playing"
@@ -341,7 +335,7 @@ pub fn now_json(now: &NowPlaying, queue: &[QueueItem]) -> Value {
         "volume": now.volume.filter(|v| *v >= 0).unwrap_or(-1),
         "upNext": up_next,
         "status": { "label": st.label, "problem": st.problem, "details": st.details.join("\n"), "icon": st.icon },
-        "banner": banner.unwrap_or_default(),
+        "banner": view::banner(now).unwrap_or_default(),
         // The server is down: Rows keeps only on-disk rows enabled.
         "down": view::server_down(now.server.as_deref()),
     })
@@ -918,6 +912,22 @@ mod tests {
             assert!(v.as_str().is_some_and(|s| !s.is_empty()), "{k}");
         }
         assert_eq!(w["payOnceUrl"], "https://hypodj.familiartools.tech/#get");
+    }
+
+    /// A row stepped over is named in the banner, over the bare server word.
+    #[test]
+    fn a_skip_reaches_the_banner() {
+        let status = p(&[
+            ("state", "play"),
+            ("X-Server", "unreachable"),
+            ("error", "skipped Ridge Line: not on disk and the server is unreachable"),
+        ]);
+        let v = now_json(&now_playing(&status, &p(&[("Title", "Kept Song")])), &[]);
+        assert_eq!(v["title"], "Kept Song");
+        assert_eq!(
+            v["banner"],
+            "Skipped Ridge Line: not on disk and the server is unreachable - songs on disk still play"
+        );
     }
 
     #[test]

@@ -25,7 +25,7 @@ use tokio::sync::Notify;
 
 use super::{
     db_to_mpv_volume, fade_task, mpv_volume_to_db, spent_heard_row, FadeHandle, FadeSlot,
-    HypodjHandler, ResolvedPlay, State, Terminal, SKIP_DIP_DB,
+    FailureStands, HypodjHandler, PlayFailure, ResolvedPlay, State, Terminal, SKIP_DIP_DB,
 };
 use crate::clock::TokioClock;
 use crate::event::QueueId;
@@ -440,6 +440,7 @@ impl HypodjHandler {
                         // A start position belongs to the ONE declaration that names
                         // it (see `declare_play_at`); every new declaration retires it.
                         st.head_start = None;
+                        st.prior_head = st.head_qid();
                         let r = mutate(&mut st);
                         let v = st.target_volume;
                         st.logical_gain_db = mpv_volume_to_db(v as f64);
@@ -453,6 +454,7 @@ impl HypodjHandler {
         } else {
             let mut st = self.state.lock().unwrap();
             st.head_start = None;
+            st.prior_head = st.head_qid();
             mutate(&mut st)
         };
         if cause.is_gesture() {
@@ -605,7 +607,92 @@ impl HypodjHandler {
         resolved
     }
 
+    /// The declared head cannot be had (see [`HypodjHandler::out_of_reach`]): move the
+    /// declaration on to the next row that can, for the same cause, and let the planner
+    /// carry the room there as it would have to the head. Nothing is loaded and nothing
+    /// leaves the queue: the rows stepped over wait where they are for the server.
+    ///
+    /// With no such row the position is HELD on the head asked for, under the same
+    /// paused terminal a failed walk ends in ([`HypodjHandler::halt_failed_advance`]),
+    /// at once rather than after three silent network timeouts. A deck still sounding is
+    /// faded out first, never cut.
+    async fn step_over(&self, d: &Declared, head: QueueId, title: &str, frozen: bool, why: &str) -> Result<(), String> {
+        // A frozen load restores one exact paused row; it is not a search for music.
+        let next = if frozen { None } else { self.next_within_reach(head) };
+        if let Some((row, more)) = next {
+            {
+                let mut st = self.state.lock().unwrap();
+                if st.declared.rev != d.rev {
+                    return Ok(());
+                }
+                st.head_start = None;
+                st.declare_head(Some(row), d.cause);
+            }
+            let what = match more {
+                0 => title.to_string(),
+                n => format!("{title} and {n} more"),
+            };
+            tracing::info!(skipped = more + 1, reason = why, "stepped over rows that are out of reach");
+            let msg = format!("skipped {what}: {why}");
+            *self.play_failure.lock().unwrap() =
+                Some(PlayFailure { msg, stands: FailureStands::WhileHead(row) });
+            self.notify_change();
+            return Ok(());
+        }
+        if self.deck_loaded() {
+            if self.player.state() == PlayState::Playing {
+                let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                let faded = self
+                    .install_engine_fade(FadeTarget::Silence, self.pause_fade_dur(), Terminal::Trough(tx))
+                    .await;
+                if faded.is_ok() && rx.await.is_err() {
+                    // Something took the gain back: plan again from what it left.
+                    return Ok(());
+                }
+            }
+            if self.state.lock().unwrap().declared.rev != d.rev {
+                return Ok(());
+            }
+            self.halt_decks().await;
+        }
+        let prior = {
+            let st = self.state.lock().unwrap();
+            if st.declared.rev != d.rev {
+                return Ok(());
+            }
+            st.prior_head
+        };
+        self.halt_failed_advance();
+        let held = {
+            let mut st = self.state.lock().unwrap();
+            // Surfaced to the caller as this declaration's failure (see `reconcile`).
+            st.abandoned_rev = Some(st.declared.rev);
+            st.head_qid().unwrap_or(head)
+        };
+        if prior != Some(held) {
+            // The live playhead is the row's we left; the held one never started.
+            self.note_elapsed_ms(0);
+        }
+        let msg = format!("could not play {title}: {why}");
+        *self.play_failure.lock().unwrap() =
+            Some(PlayFailure { msg: msg.clone(), stands: FailureStands::UntilSoundOf(held) });
+        self.notify_change();
+        Err(msg)
+    }
+
     async fn begin(&self, shape: Shape, attribute: bool, d: &Declared) -> Result<(), String> {
+        let item = {
+            let st = self.state.lock().unwrap();
+            d.head.and_then(|q| st.queue.iter().find(|it| it.id == q.0)).map(|it| {
+                let frozen = st.head_start.as_ref().is_some_and(|h| h.qid.0 == it.id && h.paused);
+                (QueueId(it.id), it.entry.clone(), frozen)
+            })
+        };
+        if let Some((head, entry, frozen)) = item {
+            if let Some(why) = self.out_of_reach(&entry) {
+                return self.step_over(d, head, entry.title(), frozen, why).await;
+            }
+        }
         let play = self.resolve_head(d)?;
         // The target is about to be current but is not in the store's window yet: pin
         // it against eviction until its commit releases the pin.
@@ -1077,6 +1164,15 @@ impl HypodjHandler {
             }
             QueueId(st.queue[next].id)
         };
+        // Declared early, a row out of reach with nothing playable behind it would end
+        // this track a crossfade short. Its own EOF finds the same answer.
+        let entry = {
+            let st = self.state.lock().unwrap();
+            st.queue.iter().find(|it| it.id == next.0).map(|it| it.entry.clone())
+        };
+        if entry.is_some_and(|e| self.out_of_reach(&e).is_some()) && self.next_within_reach(next).is_none() {
+            return;
+        }
         let _ = self
             .declare(Cause::Natural, |st| {
                 st.declare_head(Some(next), Cause::Natural);
