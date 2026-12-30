@@ -461,7 +461,13 @@ impl HypodjHandler {
             let head = self.state.lock().unwrap().head_qid();
             self.arm_eof_fuse_at(head.map(|q| q.0));
         }
+        // Before the window moves: its kick must already find the head's own download
+        // held back, or the store would fetch the song the deck is about to stream.
+        let released = self.hold_head_download();
         self.notify_change();
+        if released {
+            self.kick_store();
+        }
         self.reconcile().await.map(|()| r)
     }
 
@@ -484,7 +490,7 @@ impl HypodjHandler {
                     if a == Audible::Silent {
                         // A deck carrying nothing carries nothing off the network: the
                         // store's bulk work stops deferring, whatever emptied it.
-                        self.set_store_playback_remote(false);
+                        self.set_store_deck(false, None);
                     }
                     break;
                 }
@@ -750,7 +756,7 @@ impl HypodjHandler {
     /// abandons this declaration (the reconciler stops retrying it) and is returned for
     /// the caller to surface.
     async fn load(&self, play: &ResolvedPlay, rev: u64) -> Result<(), String> {
-        self.set_store_playback_remote(!play.local);
+        self.set_store_deck(!play.local, play.song_id.clone());
         // A start position declared for THIS row (a restore into a saved pause) rides
         // the load itself; taken here so it can never apply to a later load.
         let (start, paused) = {
@@ -811,7 +817,7 @@ impl HypodjHandler {
             }
             return;
         }
-        self.set_store_playback_remote(!play.local);
+        self.set_store_deck(!play.local, play.song_id.clone());
         // The warm (if any) belongs to the outgoing deck, which is about to stop; a
         // parked entry there could still auto-advance during the overlap.
         self.disarm_continuation_warm().await;
@@ -937,6 +943,10 @@ impl HypodjHandler {
         // tick of the head. The returning leg is the active deck exactly when this run
         // is reversed.
         let _ = self.player.reannounce(&KEY, r.reversed).await;
+        // Nothing is loaded on the way back, so say here what the store must leave alone.
+        if let Some((remote, song)) = self.row_stream(r.inn.qid) {
+            self.set_store_deck(remote, song);
+        }
     }
 
     /// Finish the running overlap within `within` (scaled by what is left of it), land
@@ -1061,7 +1071,7 @@ impl HypodjHandler {
         let _ = self.player.stop().await;
         let _ = self.player.set_volume(v).await;
         drop(slot);
-        self.set_store_playback_remote(false);
+        self.set_store_deck(false, None);
         self.disarm_continuation_warm().await;
         self.notify_change();
     }
@@ -1101,6 +1111,7 @@ impl HypodjHandler {
             terminal,
             self.fade.clone(),
             synth_floor,
+            self.audio_store(),
         ));
         *slot = Some(FadeHandle { abort: join.abort_handle(), join: Some(join) });
         Ok(())
@@ -1132,7 +1143,7 @@ impl HypodjHandler {
         // The head is current, so no skip target needs pinning any more.
         self.set_store_skip_pin(None);
         if let Some(play) = item.as_ref().and_then(|it| self.resolve_play(it).ok()) {
-            self.set_store_playback_remote(!play.local);
+            self.set_store_deck(!play.local, play.song_id);
         }
         let _ = retired;
         self.notify_change();
