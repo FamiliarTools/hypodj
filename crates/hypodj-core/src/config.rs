@@ -735,8 +735,12 @@ pub struct StoreConfig {
     /// How many UPCOMING queue Song entries beyond the current one join the
     /// desired set, so an ordinary end-of-track advance is a disk open rather than
     /// a network fetch. `0` disables queue-ahead downloads (pins still apply).
-    #[serde(default = "d_store_queue_ahead")]
-    pub queue_ahead: u32,
+    ///
+    /// UNSET (the default) follows `continuation.lookahead`, so every row autofill
+    /// keeps ahead is mirrored before playback reaches it - see
+    /// [`StoreConfig::effective_queue_ahead`]. A value written here wins as written.
+    #[serde(default)]
+    pub queue_ahead: Option<u32>,
     /// Cadence of the FULL reconcile pass (directory scan + one `getStarred2` +
     /// fingerprint verdicts), seconds. Floored to
     /// [`STORE_MIN_SYNC_INTERVAL_SECS`] so no config typo can turn the reconciler
@@ -766,7 +770,13 @@ pub const DEFAULT_STORE_ENABLE: bool = true;
 /// free-space clamp above ([`StoreConfig::max_bytes`]) can pull the effective
 /// budget below it at any moment.
 pub const DEFAULT_STORE_MAX_BYTES: u64 = 17_179_869_184;
-pub const DEFAULT_STORE_QUEUE_AHEAD: u32 = 3;
+/// The shortest window an UNSET `store.queue_ahead` follows the lookahead down to: a
+/// hand-built queue deserves prefetching even with autofill's lookahead at 0.
+pub const STORE_QUEUE_AHEAD_FLOOR: u32 = 3;
+/// The longest window an UNSET `store.queue_ahead` follows the lookahead up to. Window
+/// downloads are not budget-gated and window rows are never evicted, so a long lookahead
+/// (a number about what the queue SHOWS) must not silently become that many originals.
+pub const STORE_QUEUE_AHEAD_CEILING: u32 = 10;
 pub const DEFAULT_STORE_SYNC_INTERVAL_SECS: u64 = 900;
 pub const DEFAULT_STORE_PIN_STARRED: bool = true;
 
@@ -788,9 +798,6 @@ fn d_store_enable() -> bool {
 fn d_store_max_bytes() -> u64 {
     DEFAULT_STORE_MAX_BYTES
 }
-fn d_store_queue_ahead() -> u32 {
-    DEFAULT_STORE_QUEUE_AHEAD
-}
 fn d_store_sync_interval_secs() -> u64 {
     DEFAULT_STORE_SYNC_INTERVAL_SECS
 }
@@ -801,7 +808,7 @@ fn d_store_pin_starred() -> bool {
 /// MANUAL (not derived) so a MISSING `[store]` section - which the top-level
 /// `#[serde(default)]` fills from `Default` - is byte-identical to an EMPTY
 /// `[store]` section. A derived `Default` would give `enable = false`,
-/// `max_bytes = 0`, `queue_ahead = 0`: the store silently off for everyone who
+/// `max_bytes = 0`: the store silently off for everyone who
 /// never wrote the section, which is the exact opposite of the intent. This is the
 /// [`ContinuationConfig`] rule; the parity test below is what keeps it true.
 impl Default for StoreConfig {
@@ -810,7 +817,7 @@ impl Default for StoreConfig {
             enable: DEFAULT_STORE_ENABLE,
             dir: None,
             max_bytes: DEFAULT_STORE_MAX_BYTES,
-            queue_ahead: DEFAULT_STORE_QUEUE_AHEAD,
+            queue_ahead: None,
             sync_interval_secs: DEFAULT_STORE_SYNC_INTERVAL_SECS,
             pin_starred: DEFAULT_STORE_PIN_STARRED,
         }
@@ -818,6 +825,14 @@ impl Default for StoreConfig {
 }
 
 impl StoreConfig {
+    /// How many upcoming rows the store window covers, given the autofill `lookahead` in
+    /// force: the configured `queue_ahead` verbatim, else the lookahead within
+    /// [`STORE_QUEUE_AHEAD_FLOOR`] and [`STORE_QUEUE_AHEAD_CEILING`].
+    pub fn effective_queue_ahead(&self, lookahead: u32) -> u32 {
+        self.queue_ahead
+            .unwrap_or_else(|| lookahead.clamp(STORE_QUEUE_AHEAD_FLOOR, STORE_QUEUE_AHEAD_CEILING))
+    }
+
     /// Floor-clamp the two knobs whose out-of-range values are pathological rather
     /// than merely odd, at LOAD time, logging any correction (the
     /// [`FadeConfig::normalize`] posture: clamp up, never reject, never panic).
@@ -2082,9 +2097,27 @@ logo = "relative/d.png"
         assert!(cfg.store.enable, "the store defaults ON");
         assert_eq!(cfg.store.dir, None, "dir defaults to <state_dir>/store");
         assert_eq!(cfg.store.max_bytes, 17_179_869_184, "16 GiB");
-        assert_eq!(cfg.store.queue_ahead, 3);
+        assert_eq!(cfg.store.queue_ahead, None, "unset follows the autofill lookahead");
+        assert_eq!(
+            cfg.store.effective_queue_ahead(cfg.continuation.lookahead),
+            DEFAULT_LOOKAHEAD,
+            "so by default everything autofill keeps ahead is mirrored"
+        );
         assert_eq!(cfg.store.sync_interval_secs, 900);
         assert!(cfg.store.pin_starred, "starred is the pin set by default");
+    }
+
+    #[test]
+    fn an_unset_queue_ahead_follows_the_lookahead_within_bounds() {
+        let unset = StoreConfig::default();
+        assert_eq!(unset.effective_queue_ahead(7), 7);
+        assert_eq!(unset.effective_queue_ahead(0), STORE_QUEUE_AHEAD_FLOOR);
+        assert_eq!(unset.effective_queue_ahead(u32::MAX), STORE_QUEUE_AHEAD_CEILING);
+        // A written value is the user's, in both directions.
+        for n in [0, 1, 40] {
+            let set = StoreConfig { queue_ahead: Some(n), ..StoreConfig::default() };
+            assert_eq!(set.effective_queue_ahead(5), n);
+        }
     }
 
     #[test]
@@ -2104,7 +2137,12 @@ logo = "relative/d.png"
         .unwrap();
         assert_eq!(cfg.store.dir.as_deref(), Some(Path::new("/srv/hypodj-audio")));
         assert_eq!(cfg.store.max_bytes, 1_073_741_824);
-        assert_eq!(cfg.store.queue_ahead, 0, "0 disables queue-ahead downloads");
+        assert_eq!(cfg.store.queue_ahead, Some(0));
+        assert_eq!(
+            cfg.store.effective_queue_ahead(cfg.continuation.lookahead),
+            0,
+            "0 disables queue-ahead downloads whatever the lookahead"
+        );
         // Untouched keys still default.
         assert!(cfg.store.enable);
         assert_eq!(cfg.store.sync_interval_secs, DEFAULT_STORE_SYNC_INTERVAL_SECS);

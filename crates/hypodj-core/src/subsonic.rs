@@ -27,6 +27,7 @@ use crate::model::{
     StationId,
 };
 use opensubsonic::{AlbumListType, data};
+use opensubsonic::Auth;
 use url::Url;
 
 /// The OpenSubsonic extension name that advertises the sonic-similarity endpoints
@@ -205,8 +206,42 @@ pub fn cache_control_allows_store(cc: &str) -> bool {
     })
 }
 
+/// The Subsonic REST protocol version (`v`) every request declares.
+const API_VERSION: &str = "1.16.1";
+
+/// What an authenticated REST URL is made of, for the one endpoint the upstream crate
+/// can call but not build a URL for (its `build_url` is private): `download`.
+struct RestBase {
+    base: Url,
+    auth: Auth,
+    client_name: String,
+}
+
+impl RestBase {
+    /// `{base}/rest/{endpoint}` with the common query and `id`. The path is APPENDED, so
+    /// a base with a prefix (`https://host/music`) keeps it.
+    fn url(&self, endpoint: &str, id: &str) -> Url {
+        let mut url = self.base.clone();
+        url.set_path(&format!("{}/rest/{endpoint}", self.base.path().trim_end_matches('/')));
+        {
+            let mut q = url.query_pairs_mut();
+            if let Some(user) = self.auth.username() {
+                q.append_pair("u", user);
+            }
+            // A fresh salt and token per call.
+            q.extend_pairs(self.auth.params());
+            q.append_pair("v", API_VERSION);
+            q.append_pair("c", &self.client_name);
+            q.append_pair("f", "json");
+            q.append_pair("id", id);
+        }
+        url
+    }
+}
+
 pub struct SubsonicClient {
     inner: opensubsonic::Client,
+    rest: RestBase,
     /// The same bounded client `inner` rides, kept so [`Self::cover_art_fetch`] can
     /// read the response HEADERS, which the upstream `get_cover_art` discards.
     http: reqwest::Client,
@@ -235,7 +270,7 @@ impl SubsonicClient {
     /// The first network contact is the daemon's startup greet, which warns and
     /// continues (offline-tolerant startup).
     pub fn connect(cfg: &ServerConfig) -> Result<Self, SubsonicError> {
-        let auth = opensubsonic::Auth::token(&cfg.username, &cfg.password);
+        let auth = Auth::token(&cfg.username, &cfg.password);
         // Build the bounded client BEFORE handing off to the upstream constructor:
         // `Client::new` internally unwraps this same reqwest builder, so building
         // ours first turns a TLS-backend init failure (the certless build sandbox)
@@ -247,12 +282,19 @@ impl SubsonicClient {
         //
         // `with_http_client` replaces the upstream's UNBOUNDED default client with
         // the timeout-bounded one above; every metadata call in the daemon rides it.
-        let inner = opensubsonic::Client::new(&cfg.url, auth)
+        let inner = opensubsonic::Client::new(&cfg.url, auth.clone())
             .map_err(|e| SubsonicError::Init(e.to_string()))?
             .with_client_name(&cfg.client_name)
+            .with_api_version(API_VERSION)
             .with_http_client(http.clone());
+        let rest = RestBase {
+            base: Url::parse(&cfg.url).map_err(|e| SubsonicError::Init(e.to_string()))?,
+            auth,
+            client_name: cfg.client_name.clone(),
+        };
         Ok(Self {
             inner,
+            rest,
             http,
             supported_exts: HashSet::new(),
         })
@@ -462,36 +504,18 @@ impl SubsonicClient {
     /// construction - server-side transcoding changes what `stream` returns, never
     /// what `download` returns.
     ///
-    /// DERIVED from [`stream_url`](Self::stream_url) by swapping the last path
-    /// segment, rather than built independently: the two endpoints take the same
-    /// single `id` parameter and the same auth query, so deriving means the auth
-    /// scheme, the base path (`https://host/music/rest/...` included), the api
-    /// version, and the client name can never drift between what plays and what is
-    /// stored. Sync, like `stream_url` - it only builds a URL.
+    /// Built on its own, NOT from [`stream_url`](Self::stream_url): whatever that URL
+    /// ever carries for playback (`maxBitRate`, `format`) must not be able to reach a
+    /// file the store keeps as an original. The two share the server, the credentials,
+    /// the api version and the client name, and nothing else. Sync - it only builds a
+    /// URL, so it cannot fail once the client exists; the `Result` is the shape callers
+    /// share with `stream_url`.
     ///
     /// NOT the crate's own `download()`: that buffers the WHOLE file into memory
     /// before returning it, which for a 60 MB original is a 60 MB spike per
     /// download. The store streams this URL through a bounded chunk loop instead.
     pub fn download_url(&self, id: &SongId) -> Result<Url, SubsonicError> {
-        let mut url = self.stream_url(id)?;
-        // Refuse to guess if the shape is not the one we derived from: better an
-        // honest error the reconciler backs off on than a silently wrong URL that
-        // would store transcoded bytes as originals.
-        let last = url
-            .path_segments()
-            .and_then(|mut s| s.next_back())
-            .map(str::to_owned);
-        if last.as_deref() != Some("stream") {
-            return Err(SubsonicError::Request(format!(
-                "unexpected stream url shape ({}); cannot derive a download url",
-                url.path()
-            )));
-        }
-        url.path_segments_mut()
-            .map_err(|()| SubsonicError::Request("stream url cannot be a base".to_string()))?
-            .pop()
-            .push("download");
-        Ok(url)
+        Ok(self.rest.url("download", &id.0))
     }
 
     // ── scrobbling (feature 1) ─────────────────────────────────────────────
@@ -1869,54 +1893,51 @@ mod tests {
     }
 
     #[test]
-    fn download_url_swaps_only_the_endpoint_segment_and_keeps_the_auth_query() {
-        // The offline store stores ORIGINALS ONLY, so `download` must be derived
-        // from the very URL that plays: same base path, same auth, same id, one
-        // segment different. A base URL with a PATH PREFIX is the case that would
-        // break a naively rebuilt URL (`/music/rest/stream` must become
-        // `/music/rest/download`, not `/rest/download`).
-        let cfg = ServerConfig {
-            url: "https://music.example.com/music".into(),
-            username: "alice".into(),
-            password: "s3cr3t".into(),
-            client_name: "hypodj".into(),
-        };
-        let client = match std::panic::catch_unwind(|| SubsonicClient::connect(&cfg)) {
-            Ok(Ok(c)) => c,
-            _ => {
-                eprintln!("skipping: no CA certs (sandbox); connect() not exercisable here");
-                return;
-            }
-        };
-        let id = SongId("so-1".into());
-        let stream = client.stream_url(&id).expect("stream url");
-        let download = client.download_url(&id).expect("download url");
-        assert_eq!(stream.path(), "/music/rest/stream");
-        assert_eq!(download.path(), "/music/rest/download");
-        assert_eq!(stream.host_str(), download.host_str());
-        // The whole point of deriving: everything but the per-call auth salt is
-        // identical between the URL that plays and the URL that is stored. The
-        // token+salt pair IS expected to differ - it is re-minted on every call,
-        // which is exactly why a URL is never a store key.
-        let q = |u: &Url| {
-            let mut v: Vec<(String, String)> = u
-                .query_pairs()
-                .filter(|(k, _)| k != "s" && k != "t")
-                .map(|(k, val)| (k.into_owned(), val.into_owned()))
-                .collect();
-            v.sort();
-            v
-        };
-        assert_eq!(q(&stream), q(&download), "id, version, and client carry over");
-        assert!(
-            q(&download).iter().any(|(k, v)| k == "id" && v == "so-1"),
-            "the id must survive the swap"
-        );
-        for key in ["s", "t"] {
-            assert!(
-                download.query_pairs().any(|(k, v)| k == key && !v.is_empty()),
-                "the derived URL is fully authenticated ({key} present)"
+    fn download_url_is_built_on_its_own_and_carries_no_stream_parameter() {
+        // The offline store keeps ORIGINALS ONLY. A base URL with a PATH PREFIX is the
+        // case a naively built URL breaks (`/music/rest/download`, not `/rest/download`).
+        for base in ["https://music.example.com/music", "https://music.example.com/music/"] {
+            let cfg = ServerConfig {
+                url: base.into(),
+                username: "alice".into(),
+                password: "s3cr3t".into(),
+                client_name: "hypodj".into(),
+            };
+            let client = match std::panic::catch_unwind(|| SubsonicClient::connect(&cfg)) {
+                Ok(Ok(c)) => c,
+                _ => {
+                    eprintln!("skipping: no CA certs (sandbox); connect() not exercisable here");
+                    return;
+                }
+            };
+            let q = |u: &Url| -> std::collections::BTreeMap<String, String> {
+                u.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect()
+            };
+            let id = SongId("so-1".into());
+            let download = client.download_url(&id).expect("download url");
+            assert_eq!(download.host_str(), Some("music.example.com"));
+            assert_eq!(download.path(), "/music/rest/download");
+            let mut d = q(&download);
+            assert_eq!(
+                d.keys().map(String::as_str).collect::<Vec<_>>(),
+                ["c", "f", "id", "s", "t", "u", "v"],
+                "exactly the auth and identity query"
             );
+            assert_eq!(d["id"], "so-1");
+
+            // What `stream_url` would build if playback asked for a transcode: its extra
+            // parameters are real, and they are the ONLY difference from the download.
+            // The salt and token are re-minted per call, so they never compare equal.
+            let transcoded =
+                client.inner.stream_url(&id.0, Some(192), Some("opus")).expect("stream url");
+            let mut t = q(&transcoded);
+            assert_eq!(t.remove("maxBitRate").as_deref(), Some("192"));
+            assert_eq!(t.remove("format").as_deref(), Some("opus"));
+            for k in ["s", "t"] {
+                assert!(!d.remove(k).unwrap_or_default().is_empty(), "{k} authenticates it");
+                t.remove(k);
+            }
+            assert_eq!(d, t, "same user, version, client and id as what plays");
         }
     }
 

@@ -83,7 +83,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 use tokio::time::Instant;
 
 use crate::clock::Clock;
@@ -159,6 +159,12 @@ pub const MAX_SUFFIX_LEN: usize = 8;
 /// while work remains, so a large backlog (a fresh mirror, a full re-import) drains
 /// incrementally instead of pinning the task or saturating the link in one burst.
 pub const DOWNLOAD_BATCH: usize = 4;
+
+/// How many held-back originals (see [`AudioStore::set_deck_stream`]) are remembered
+/// for download once their stream is over, newest first. A burst of skips across
+/// uncached rows owes one per row; past this the oldest is forgotten, and it is
+/// fetched like any other id the next time the queue window reaches it.
+const MAX_OWED_DOWNLOADS: usize = 8;
 
 /// How long a download may go WITHOUT RECEIVING A CHUNK before it is abandoned.
 /// Deliberately a per-chunk inactivity budget, not a total-request timeout: a
@@ -771,10 +777,20 @@ pub enum DownloadReason {
     /// An id in the current queue window with nothing cached. Second, because it
     /// gates the next audible advance.
     Window,
+    /// The deck streamed this id, so its download was held back until the stream was
+    /// over. Below `Window`: it is for the NEXT play, not the next track.
+    Streamed,
     /// The fingerprint drifted; the old bytes keep serving until this lands.
     Stale,
     /// A pin with nothing cached yet, newest-starred-first.
     Backfill,
+}
+
+impl DownloadReason {
+    /// Mirror upkeep nobody is waiting to hear, as opposed to what is about to play.
+    fn is_bulk(self) -> bool {
+        matches!(self, DownloadReason::Stale | DownloadReason::Backfill)
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1558,6 +1574,12 @@ pub struct PassInput {
     /// Current song plus the next `queue_ahead` upcoming Song ids, in play order.
     /// Protected from eviction and the source of `Window` downloads.
     pub window: Vec<SongId>,
+    /// The song the deck is pulling off the network right now. Never downloaded in
+    /// any category: a second transfer of the same bytes competes with the one he is
+    /// listening to.
+    pub streaming: Option<SongId>,
+    /// Ids whose download was held back while they streamed, newest first.
+    pub owed: Vec<SongId>,
     /// Extra ids the handler explicitly protects - concretely the pending-skip
     /// target, which is about to be current but is not in the window yet.
     pub protected: HashSet<SongId>,
@@ -1623,6 +1645,8 @@ impl PassInput {
             mode,
             pins: None,
             window: Vec::new(),
+            streaming: None,
+            owed: Vec::new(),
             protected: HashSet::new(),
             entries: Vec::new(),
             orphan_audio: Vec::new(),
@@ -2427,10 +2451,10 @@ pub fn plan_pass_with_status(input: &PassInput) -> (Vec<StoreAction>, Option<Sto
     // priority reason.
     //
     // Budget admission applies to the BULK categories (`Stale`, `Backfill`).
-    // `Suspect` and `Window` are not budget-gated in the ordinary regime: they are
-    // bounded in count (the suspect set; queue_ahead + 1), they are precisely what
-    // the user is about to hear, and refusing them because the store is full of
-    // pins would defeat the feature. Their bytes are reclaimed by the next pass's
+    // `Suspect`, `Window` and `Streamed` are not budget-gated in the ordinary regime:
+    // they are bounded in count (the suspect set; the queue window; MAX_OWED_DOWNLOADS),
+    // they are what the user is about to hear or just heard, and refusing them because
+    // the store is full of pins would defeat the feature. Their bytes are reclaimed by the next pass's
     // eviction like any others. The ONE exception is a breached free-space reserve
     // (`max_bytes == 0`), where nothing at all is written.
     let writes_allowed = input.max_bytes > 0;
@@ -2536,18 +2560,28 @@ pub fn plan_pass_with_status(input: &PassInput) -> (Vec<StoreAction>, Option<Sto
     }
 
     let batch = input.download_batch;
+    // The streaming id joins the ids this pass will not attempt, whatever the reason.
+    let mut skip = input.skip.clone();
+    skip.extend(input.streaming.clone());
     if writes_allowed {
         // (a) Suspect replacements. A de-offered song is silent until this lands.
         for e in &input.entries {
             if e.suspect {
-                push(&mut downloads, &mut seen, &input.skip, batch, &e.id, DownloadReason::Suspect);
+                push(&mut downloads, &mut seen, &skip, batch, &e.id, DownloadReason::Suspect);
             }
         }
         // (b) Window ids with nothing cached at all. An id whose entry exists but is
         // stale keeps serving, so it is bulk work, not window work.
         for id in &input.window {
             if !by_id.contains_key(id.0.as_str()) {
-                push(&mut downloads, &mut seen, &input.skip, batch, id, DownloadReason::Window);
+                push(&mut downloads, &mut seen, &skip, batch, id, DownloadReason::Window);
+            }
+        }
+        // (b2) What streamed while its download was held back, so the next play of it
+        // is local. After the window: nobody is about to hear it.
+        for id in &input.owed {
+            if !by_id.contains_key(id.0.as_str()) {
+                push(&mut downloads, &mut seen, &skip, batch, id, DownloadReason::Streamed);
             }
         }
     }
@@ -2566,7 +2600,7 @@ pub fn plan_pass_with_status(input: &PassInput) -> (Vec<StoreAction>, Option<Sto
             if grow > headroom {
                 continue;
             }
-            if push(&mut downloads, &mut seen, &input.skip, batch, &e.id, DownloadReason::Stale) {
+            if push(&mut downloads, &mut seen, &skip, batch, &e.id, DownloadReason::Stale) {
                 headroom = headroom.saturating_sub(grow);
             }
         }
@@ -2635,7 +2669,7 @@ pub fn plan_pass_with_status(input: &PassInput) -> (Vec<StoreAction>, Option<Sto
                 }
                 let mut admitted = false;
                 for s in missing {
-                    if push(&mut downloads, &mut seen, &input.skip, batch, &s.id, DownloadReason::Backfill) {
+                    if push(&mut downloads, &mut seen, &skip, batch, &s.id, DownloadReason::Backfill) {
                         admitted = true;
                     }
                 }
@@ -2789,6 +2823,29 @@ pub fn plan_pass_with_status(input: &PassInput) -> (Vec<StoreAction>, Option<Sto
 // The store
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// What the deck is pulling off the network. Default: nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct DeckStream {
+    remote: bool,
+    /// The song, when it is one: a raw stream has no id. Always `None` off the network.
+    song: Option<SongId>,
+    /// The song of the outgoing deck, still sounding while `song` arrives on the other.
+    leaving: Option<SongId>,
+}
+
+impl DeckStream {
+    fn streams(&self, id: &SongId) -> bool {
+        self.song.as_ref() == Some(id) || self.leaving.as_ref() == Some(id)
+    }
+
+    /// Whether playback needs the link more than a download of `id` for `reason` does:
+    /// always for a song that is streaming, and for bulk work whenever anything
+    /// is.
+    fn outranks(&self, id: &SongId, reason: DownloadReason) -> bool {
+        self.streams(id) || (self.remote && reason.is_bulk())
+    }
+}
+
 /// The on-disk audio store: a flat directory of `<id>.<suffix>` + `<id>.toml`
 /// pairs, plus the in-memory index playback probes.
 ///
@@ -2816,18 +2873,24 @@ pub struct AudioStore {
     /// must be a FULL pass (scan + `getStarred2` verdicts), not a light one. Sticky,
     /// so a full kick landing during a light pass is still honored afterwards.
     full_requested: AtomicBool,
-    /// Whether what is loaded on the deck comes off the NETWORK (a raw stream, or a
-    /// song that resolved to a stream URL). Bulk work - stale replacements and
-    /// starred backfill - waits while this is true, so an initial sync cannot starve
-    /// live playback on a thin link. Window and suspect downloads NEVER wait: they
-    /// are precisely what the user is about to hear.
+    /// What the deck is pulling off the NETWORK: whether it is (a raw stream, or a
+    /// song that resolved to a stream URL), and which song. Bulk work - stale
+    /// replacements and starred backfill - waits while this is true, so an initial sync cannot starve
+    /// live playback on a thin link. Window and suspect downloads never wait for
+    /// remote playback as such - they are precisely what the user is about to hear -
+    /// but NO category downloads the very song that is streaming. A watch, so a
+    /// transfer already in flight learns of the change too.
     ///
     /// It tracks the DECK, not the last load: a stopped or drained deck plays
     /// nothing, so the handler clears it wherever playback ends (see
-    /// `set_store_playback_remote`). Latching it on the last remote load and never
+    /// `set_store_deck`). Latching it on the last remote load and never
     /// clearing it would suspend the pin mirror for the rest of the process - the
     /// idle hours are exactly when it is supposed to fill.
-    playback_remote: AtomicBool,
+    deck: watch::Sender<DeckStream>,
+    /// Songs whose download was held back while they streamed, newest first, bounded
+    /// by [`MAX_OWED_DOWNLOADS`]. The window has usually moved past them by the time
+    /// the hold lifts, so without this list nothing would ever ask for them again.
+    owed: Mutex<Vec<SongId>>,
     /// `store pause`: bulk work suspended BY HAND. Read once per pass exactly like
     /// [`playback_remote`](Self::playback_remote), and deliberately not persisted -
     /// a restart resumes mirroring, so the safe state is the default and a pause
@@ -2932,7 +2995,8 @@ impl AudioStore {
             full_requested: AtomicBool::new(false),
             // Nothing is loaded yet, so nothing is streaming: the first pass is free
             // to backfill.
-            playback_remote: AtomicBool::new(false),
+            deck: watch::Sender::new(DeckStream::default()),
+            owed: Mutex::new(Vec::new()),
             paused: AtomicBool::new(false),
             // READ AT OPEN, and a malformed or missing file is simply "unset" rather
             // than an error that refuses to start: the store's whole posture is to run
@@ -3443,17 +3507,71 @@ impl AudioStore {
         self.take_full_request()
     }
 
-    /// Record whether the deck is playing off the NETWORK. `false` is not only "a
-    /// local file is loaded" but also "nothing is loaded": a stopped deck defers
-    /// nothing. See [`playback_remote`](Self::playback_remote).
+    /// Record what the deck is pulling off the NETWORK: whether it is, and which song
+    /// (`None` for a raw stream). `remote == false` is not only "a local file is
+    /// loaded" but also "nothing is loaded": a stopped deck defers nothing.
+    ///
+    /// While a song streams, its own download is HELD BACK. When this call lifts such a
+    /// hold on a song that is still not mirrored, the song is remembered as owed and
+    /// `true` is returned: the caller must kick, or nothing would fetch it.
+    #[must_use = "a lifted hold needs a kick, or the held download never runs"]
+    pub fn set_deck_stream(&self, remote: bool, song: Option<SongId>) -> bool {
+        self.set_deck_streams(remote, song, None)
+    }
+
+    /// [`set_deck_stream`](Self::set_deck_stream) with two decks: `leaving` is still
+    /// being streamed while `song` arrives, and is held back just the same.
+    #[must_use = "a lifted hold needs a kick, or the held download never runs"]
+    pub fn set_deck_streams(&self, remote: bool, song: Option<SongId>, leaving: Option<SongId>) -> bool {
+        let next = DeckStream { remote, song: song.filter(|_| remote), leaving: leaving.filter(|_| remote) };
+        let prev = self.deck.send_replace(next.clone());
+        let mut lifted = false;
+        for done in [prev.leaving, prev.song].into_iter().flatten() {
+            if next.streams(&done) || self.resident(&done) {
+                continue;
+            }
+            let mut owed = self.owed.lock().expect("store owed lock");
+            owed.retain(|i| *i != done);
+            owed.insert(0, done);
+            owed.truncate(MAX_OWED_DOWNLOADS);
+            lifted = true;
+        }
+        lifted
+    }
+
+    /// The song the deck is streaming, whose download is therefore held back.
+    pub fn streaming(&self) -> Option<SongId> {
+        self.deck.borrow().song.clone()
+    }
+
+    /// The song the outgoing deck still streams while another arrives, held back too.
+    pub fn leaving(&self) -> Option<SongId> {
+        self.deck.borrow().leaving.clone()
+    }
+
+    /// The held-back ids still owed a download, dropping any that has landed.
+    fn owed_downloads(&self) -> Vec<SongId> {
+        let mut owed = self.owed.lock().expect("store owed lock");
+        owed.retain(|i| !self.resident(i));
+        owed.clone()
+    }
+
+    /// Resolves once the deck's own traffic outranks this download (possibly at once).
+    async fn outranked(&self, id: &SongId, reason: DownloadReason) {
+        let mut deck = self.deck.subscribe();
+        // Err means the sender is gone, and `self` owns the sender.
+        let _ = deck.wait_for(|d| d.outranks(id, reason)).await;
+    }
+
+    #[cfg(test)]
     pub fn set_playback_remote(&self, remote: bool) {
-        self.playback_remote.store(remote, Ordering::Relaxed);
+        let _ = self.set_deck_stream(remote, None);
     }
 
     /// Whether the deck is currently playing off the network, i.e. whether bulk
     /// store work should defer this pass.
     pub fn playback_remote(&self) -> bool {
-        self.playback_remote.load(Ordering::Relaxed)
+        self.deck.borrow().remote
     }
 
     /// The cap a pass budgets against BEFORE the free-space clamp: the user's own
@@ -3741,6 +3859,8 @@ pub enum DownloadError {
     /// running cap and was abandoned before its end was seen.
     SizeDisagreement { indexed: u64, served: Option<u64> },
     Transient(String),
+    /// Abandoned on purpose: the deck's own stream needs the link more.
+    Yielded,
 }
 
 impl std::fmt::Display for DownloadError {
@@ -3755,6 +3875,7 @@ impl std::fmt::Display for DownloadError {
                 "download: server index says {indexed} bytes, it serves more than that"
             ),
             DownloadError::Transient(e) => f.write_str(e),
+            DownloadError::Yielded => f.write_str("download: yielded to playback"),
         }
     }
 }
@@ -4604,11 +4725,14 @@ async fn run_pass<C: Clock, P: PinSource>(
 
     input.entries = store.entries();
     input.window = store.window();
+    input.streaming = store.streaming();
+    input.owed = store.owed_downloads();
     input.protected = store.protected_ids();
     if let Some(pins) = input.pins.as_ref() {
         backoff.revisit_disagreements(pins);
     }
     input.skip = backoff.not_attempting();
+    input.skip.extend(store.leaving());
 
     let (actions, status) = plan_pass_with_status(&input);
     let mut report = execute(store, source, &input, actions, clock, backoff).await;
@@ -4734,15 +4858,28 @@ async fn execute<C: Clock, P: PinSource>(
                 }
             }
             StoreAction::Download { id, reason } => {
-                // PLAYBACK STARTED MID-BATCH. `defer_bulk` is sampled once per pass,
-                // so without this re-check the rest of a four-deep backfill batch
-                // keeps pulling originals while he is listening on a thin link -
-                // which is precisely what the deferral exists to prevent. Suspect
-                // and Window continue: those ARE what he is about to hear.
-                if matches!(reason, DownloadReason::Backfill | DownloadReason::Stale)
-                    && (store.playback_remote() || store.paused())
+                // PLAYBACK STARTED MID-BATCH. The deck is sampled once per pass, so
+                // without this re-check the rest of a four-deep backfill batch keeps
+                // pulling originals while he is listening on a thin link - which is
+                // precisely what the deferral exists to prevent. Suspect and Window
+                // continue: those ARE what he is about to hear - except the one song
+                // that is now streaming.
+                if store.deck.borrow().outranks(&id, reason) || (reason.is_bulk() && store.paused())
                 {
-                    tracing::debug!(id = %id.0, ?reason, "store: bulk work yielding mid-pass");
+                    tracing::debug!(id = %id.0, ?reason, "store: download yielding mid-pass");
+                    continue;
+                }
+                // THE QUEUE MOVED MID-BATCH (a burst of skips, a fresh continuation).
+                // Rows that left the window are no longer about to be heard, and an
+                // owed download must not run ahead of rows that just entered it. The
+                // kick that came with the move replans both at once.
+                let moved_on = match reason {
+                    DownloadReason::Window => !store.window().contains(&id),
+                    DownloadReason::Streamed => store.window() != input.window,
+                    _ => false,
+                };
+                if moved_on {
+                    tracing::debug!(id = %id.0, ?reason, "store: the queue moved on; replanning");
                     continue;
                 }
                 report.scheduled += 1;
@@ -4782,7 +4919,7 @@ async fn execute<C: Clock, P: PinSource>(
                 } else {
                     existing_pinned.contains(id.0.as_str())
                 };
-                match download_and_commit(store, source, &song, pinned).await {
+                match download_and_commit(store, source, &song, pinned, reason).await {
                     Ok(path) => {
                         backoff.succeed(&id);
                         report.committed += 1;
@@ -4796,6 +4933,11 @@ async fn execute<C: Clock, P: PinSource>(
                         } else {
                             tracing::info!(id = %id.0, ?reason, path = %path.display(), "store: committed");
                         }
+                    }
+                    // Not a failure, so no backoff: a song that is streaming is owed
+                    // when the stream ends, and bulk work is replanned by a full pass.
+                    Err(DownloadError::Yielded) => {
+                        tracing::debug!(id = %id.0, ?reason, "store: download abandoned to the deck's own stream");
                     }
                     Err(DownloadError::SizeDisagreement { indexed, served }) => {
                         // NOT a transient: the server disagrees with itself, and no
@@ -4872,14 +5014,24 @@ async fn execute<C: Clock, P: PinSource>(
 /// sidecar rename lands, the download is an orphan the next scan removes and
 /// playback can never be offered it. A failed fetch removes its own temp, so a
 /// dead link leaves nothing behind either.
+///
+/// The FETCH (never the commit) is abandoned the moment the deck's own stream outranks
+/// it. The partial bytes are lost, which is the price: a download competing with the
+/// stream he is listening to is an audible stall, a repeated one is only traffic.
 async fn download_and_commit<P: PinSource>(
     store: &Arc<AudioStore>,
     source: &P,
     song: &Song,
     pinned: bool,
+    reason: DownloadReason,
 ) -> Result<PathBuf, DownloadError> {
     let tmp = store.tmp_path();
-    let served = match source.fetch(song, &tmp).await {
+    let fetched = tokio::select! {
+        biased;
+        _ = store.outranked(&song.id, reason) => Err(DownloadError::Yielded),
+        r = source.fetch(song, &tmp) => r,
+    };
+    let served = match fetched {
         Ok(n) => n,
         Err(e) => {
             let doomed = tmp.clone();
@@ -8769,6 +8921,8 @@ content_type = "audio/flac"
         fetch_ok: AtomicBool,
         /// When set, every fetch answers a SIZE DISAGREEMENT serving this many bytes.
         serves: Mutex<Option<u64>>,
+        /// The id whose fetch writes a partial temp and then never finishes.
+        hangs: Mutex<Option<String>>,
         /// Fired at the START of every fetch. A test uses it to change the world
         /// MID-PASS - the deck goes remote, the user pauses - which is the only way
         /// to exercise the executor's re-check rather than the planner's once-per-pass
@@ -8800,6 +8954,7 @@ content_type = "audio/flac"
                 catalog: Mutex::new(catalog),
                 fetch_ok: AtomicBool::new(true),
                 serves: Mutex::new(None),
+                hangs: Mutex::new(None),
                 on_fetch: Mutex::new(None),
             }))
         }
@@ -8828,6 +8983,10 @@ content_type = "audio/flac"
 
         fn set_serves(&self, n: Option<u64>) {
             *self.0.serves.lock().unwrap() = n;
+        }
+
+        fn set_hangs(&self, id: Option<&str>) {
+            *self.0.hangs.lock().unwrap() = id.map(str::to_string);
         }
 
         fn pins_calls(&self) -> usize {
@@ -8879,6 +9038,11 @@ content_type = "audio/flac"
             if !ok {
                 return Err("scripted fetch failure".into());
             }
+            let hangs = self.0.hangs.lock().unwrap().as_deref() == Some(song.id.0.as_str());
+            if hangs {
+                std::fs::write(tmp, b"partial").map_err(|e| e.to_string())?;
+                std::future::pending::<()>().await;
+            }
             let serves = *self.0.serves.lock().unwrap();
             if let Some(n) = serves {
                 return Err(DownloadError::SizeDisagreement {
@@ -8912,7 +9076,7 @@ content_type = "audio/flac"
         let mut cfg = StoreConfig::default();
         cfg.max_bytes = max_bytes;
         cfg.sync_interval_secs = interval;
-        cfg.queue_ahead = 3;
+        cfg.queue_ahead = Some(3);
         let store = Arc::new(AudioStore::open(dir.to_path_buf(), cfg).expect("open store"));
         store.set_space_for_test(LOOP_FS_AVAIL, LOOP_FS_TOTAL);
         store
@@ -9192,6 +9356,16 @@ content_type = "audio/flac"
             "a successful COMMIT is what clears suspect - there is no clear_suspect"
         );
         assert!(store.lookup(&sid("sus")).is_some(), "and the entry is offerable again");
+
+        // Bad again, and this time the deck is streaming THIS song in its place: the
+        // repair waits for the stream, then runs.
+        assert!(store.mark_suspect(&sid("sus")));
+        assert!(!store.set_deck_stream(true, Some(sid("sus"))));
+        run_pass(&store, source.as_ref(), PassMode::Light, &TokioClockForTest, &mut backoff, DOWNLOAD_BATCH).await;
+        assert_eq!(source.fetches().len(), 1, "held while it streams");
+        assert!(store.set_deck_stream(false, None), "and the lifted hold asks for a kick");
+        run_pass(&store, source.as_ref(), PassMode::Light, &TokioClockForTest, &mut backoff, DOWNLOAD_BATCH).await;
+        assert!(store.lookup(&sid("sus")).is_some(), "repaired once the stream is over");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9420,6 +9594,187 @@ content_type = "audio/flac"
         run_pass(&store, source.as_ref(), PassMode::Full, &TokioClockForTest, &mut backoff, 8)
             .await;
         assert_eq!(store.entries().len(), 5, "a quiet deck mirrors everything");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_pass_never_downloads_the_streaming_id_in_any_category() {
+        let mut suspect = entry("s", 100, 0);
+        suspect.suspect = true;
+        let mut input = PassInput::new(PassMode::Light, 1 << 30);
+        input.entries = vec![suspect];
+        input.window = vec![sid("now"), sid("next"), sid("s")];
+        input.owed = vec![sid("before"), sid("next")];
+        input.streaming = Some(sid("now"));
+        assert_eq!(
+            dls(&plan_pass(&input)),
+            vec![
+                ("s".to_string(), DownloadReason::Suspect),
+                ("next".to_string(), DownloadReason::Window),
+                ("before".to_string(), DownloadReason::Streamed),
+            ],
+            "only the streaming id waits, and owed work comes after the window"
+        );
+        // The one suspect repair that waits is the song actually on the deck.
+        input.streaming = Some(sid("s"));
+        assert_eq!(
+            dls(&plan_pass(&input)),
+            vec![
+                ("now".to_string(), DownloadReason::Window),
+                ("next".to_string(), DownloadReason::Window),
+                ("before".to_string(), DownloadReason::Streamed),
+            ]
+        );
+        // A breached reserve writes nothing, owed or not.
+        input.max_bytes = 0;
+        assert_eq!(dls(&plan_pass(&input)), Vec::new());
+    }
+
+    #[test]
+    fn plan_pass_protects_every_row_of_a_widened_window_over_budget() {
+        // Six window rows plus two cold ones, a budget four rows wide: only what is
+        // outside the window may go, and nothing in it is fetched again.
+        let mut input = PassInput::new(PassMode::Full, 400);
+        input.configured_max = 400;
+        input.entries = (0..6)
+            .map(|i| entry(&format!("w{i}"), 100, i))
+            .chain([entry("cold1", 100, 50), entry("cold2", 100, 60)])
+            .collect();
+        input.window = (0..6).map(|i| sid(&format!("w{i}"))).collect();
+        let mut evicted: Vec<String> = plan_pass(&input)
+            .into_iter()
+            .filter_map(|a| match a {
+                StoreAction::Evict(id) => Some(id.0),
+                _ => None,
+            })
+            .collect();
+        evicted.sort();
+        assert_eq!(evicted, vec!["cold1", "cold2"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_streaming_song_is_held_back_and_fetched_when_the_deck_moves_on() {
+        let dir = tmpdir("loop-hold");
+        let store = loop_store(&dir, 1_000_000, 3600);
+        let source = Arc::new(FakeSource::new(Some(Vec::new())));
+        let ids = ["now", "n1", "n2", "n3", "n4", "n5"];
+        for id in ids {
+            source.add_to_catalog(song(id, 12, "flac", Some("2024-05-01T12:00:00Z")));
+        }
+        assert!(!store.set_deck_stream(true, Some(sid("now"))));
+        store.set_window(ids.iter().map(|i| sid(i)).collect());
+        let task = tokio::spawn(run(store.clone(), source.clone(), TokioClockForTest));
+        // Five upcoming rows is more than one batch: the loop must carry on by itself.
+        settle_until("every upcoming row committed", || store.entries().len() == 5).await;
+        settle().await;
+        assert!(!source.fetches().contains(&"now".to_string()), "held: {:?}", source.fetches());
+
+        // The deck moves on to local bytes and the window leaves "now" behind. The lifted
+        // hold alone wakes the loop, and the song is mirrored for its next play.
+        store.set_window(ids[1..].iter().map(|i| sid(i)).collect());
+        assert!(store.set_deck_stream(false, None), "the caller is told to kick");
+        store.kick_light();
+        settle_until("the held song committed", || store.lookup(&sid("now")).is_some()).await;
+        assert_eq!(source.fetches().iter().filter(|f| *f == "now").count(), 1);
+        assert!(store.owed_downloads().is_empty(), "the debt is settled");
+
+        // Two decks: the outgoing song is held as firmly as the one arriving.
+        source.add_to_catalog(song("out", 12, "flac", Some("2024-05-01T12:00:00Z")));
+        source.add_to_catalog(song("in", 12, "flac", Some("2024-05-01T12:00:00Z")));
+        assert!(!store.set_deck_stream(true, Some(sid("out"))));
+        assert!(!store.set_deck_streams(true, Some(sid("in")), Some(sid("out"))), "nothing lifted");
+        store.set_window(vec![sid("out"), sid("in")]);
+        store.kick_light();
+        settle().await;
+        assert!(!source.fetches().iter().any(|f| f == "out" || f == "in"), "{:?}", source.fetches());
+        assert!(store.set_deck_stream(true, Some(sid("in"))), "landed: the outgoing one is owed");
+        store.kick_light();
+        settle_until("the outgoing song committed", || store.lookup(&sid("out")).is_some()).await;
+        assert!(!source.fetches().contains(&"in".to_string()));
+        assert!(store.set_deck_stream(false, None));
+
+        // Streaming a song that is already mirrored owes nothing when it ends.
+        assert!(!store.set_deck_stream(true, Some(sid("n1"))));
+        assert!(!store.set_deck_stream(false, None));
+        task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_download_in_flight_yields_when_the_deck_starts_streaming() {
+        // Both halves: the very song that starts streaming, and bulk work of any song.
+        for (tag, bulk) in [("same", false), ("bulk", true)] {
+            let dir = tmpdir(&format!("loop-inflight-{tag}"));
+            let store = loop_store(&dir, 1_000_000, 3600);
+            let x = song("x", 12, "flac", Some("2024-05-01T12:00:00Z"));
+            let pins = if bulk { vec![x.clone()] } else { Vec::new() };
+            let source = Arc::new(FakeSource::new(Some(pins)));
+            source.add_to_catalog(x);
+            source.add_to_catalog(song("other", 12, "flac", Some("2024-05-01T12:00:00Z")));
+            source.set_hangs(Some("x"));
+            if !bulk {
+                store.set_window(vec![sid("x")]);
+            }
+            let task = tokio::spawn(run(store.clone(), source.clone(), TokioClockForTest));
+            settle_until("the fetch is in flight", || source.fetches() == ["x"]).await;
+
+            let playing = if bulk { "radio-song" } else { "x" };
+            let _ = store.set_deck_stream(true, Some(sid(playing)));
+            // The loop is free again: other window work runs while the stream plays.
+            store.set_window(vec![sid(playing), sid("other")]);
+            store.kick_light();
+            settle_until("the window went on", || store.lookup(&sid("other")).is_some()).await;
+            assert_eq!(store.lookup(&sid("x")), None);
+            assert!(
+                !names(&dir).iter().any(|n| n.starts_with("tmp.")),
+                "the partial temp is gone: {:?}",
+                names(&dir)
+            );
+
+            // No failure was recorded, so the retry waits out no backoff.
+            source.set_hangs(None);
+            let _ = store.set_deck_stream(false, None);
+            store.kick_full();
+            settle_until("x committed", || store.lookup(&sid("x")).is_some()).await;
+            task.abort();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_skip_mid_pass_drops_the_rows_it_left_behind() {
+        let dir = tmpdir("loop-moved-on");
+        let store = loop_store(&dir, 1_000_000, 3600);
+        let source = Arc::new(FakeSource::new(Some(Vec::new())));
+        for id in ["a", "b", "c", "d", "e"] {
+            source.add_to_catalog(song(id, 12, "flac", Some("2024-05-01T12:00:00Z")));
+        }
+        store.set_window(vec![sid("a"), sid("b"), sid("c")]);
+        // While "a" downloads he skips past "b", onto a fresh continuation.
+        let deck = store.clone();
+        source.on_fetch(move |id| {
+            if id == "a" {
+                deck.set_window(vec![sid("c"), sid("d"), sid("e")]);
+                deck.kick_light();
+            }
+        });
+        let task = tokio::spawn(run(store.clone(), source.clone(), TokioClockForTest));
+        settle_until("the new window committed", || store.lookup(&sid("e")).is_some()).await;
+        assert_eq!(source.fetches(), ["a", "c", "d", "e"], "no time spent on a row left behind");
+        task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_skip_burst_owes_a_bounded_number_of_downloads() {
+        let dir = tmpdir("owed-bound");
+        let store = AudioStore::open(dir.clone(), StoreConfig::default()).expect("open");
+        for i in 0..20 {
+            let _ = store.set_deck_stream(true, Some(sid(&format!("s{i}"))));
+        }
+        let owed = store.owed_downloads();
+        assert_eq!(owed.len(), MAX_OWED_DOWNLOADS);
+        assert_eq!(owed[0], sid("s18"), "newest first, the one still streaming excluded");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
