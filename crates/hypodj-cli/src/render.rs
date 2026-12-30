@@ -64,6 +64,8 @@ pub fn render_card_with(np: &NowPlaying, ansi: Ansi) -> String {
         // them so the machine's hold stays visible even with nothing playing. Field,
         // then the ambient hint, are the last, quietest lines.
         let mut lines = vec!["nothing playing".to_string()];
+        // Why, when it should be playing: the daemon's own sentence.
+        lines.extend(np.error.clone());
         // The modes still decide what the next `play` does, so a stopped deck says them.
         lines.extend(np.modes.label().map(|m| format!("modes: {m}")));
         lines.extend(armed.clone());
@@ -125,6 +127,9 @@ pub fn render_card_with(np: &NowPlaying, ansi: Ansi) -> String {
     if !status_bits.is_empty() {
         lines.push(status_bits.join(" | "));
     }
+    // A row skipped or not playable, and why: the daemon's own sentence, the same one
+    // dj-gui and the desktop apps show.
+    lines.extend(np.error.clone());
     // The server's own listening history for this track, when it has one. A quiet
     // line, and absent rather than zeroed when the server records nothing - "never
     // played" is a claim the daemon makes by staying silent, and inventing "0 plays"
@@ -248,6 +253,17 @@ mod tests {
 
     use super::*;
     use hypodj_client::model::now_playing;
+
+    #[test]
+    fn the_card_says_what_was_skipped_and_why() {
+        let skip = "skipped Ridge Line: not on disk and the server is unreachable";
+        let status = p(&[("state", "play"), ("volume", "50"), ("error", skip)]);
+        let card = render_card(&now_playing(&status, &p(&[("Title", "Kept Song")])));
+        assert_eq!(card, format!("Kept Song\nplaying | vol 50%\n{skip}"));
+        let why = "could not play Ridge Line: not on disk and there is no network";
+        let card = render_card(&now_playing(&p(&[("state", "stop"), ("error", why)]), &[]));
+        assert_eq!(card, format!("nothing playing\n{why}"));
+    }
 
     fn p(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs

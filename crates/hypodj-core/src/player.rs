@@ -1959,6 +1959,9 @@ fn mpv_actor(
     let _ = mpv.set_property("audio-buffer", AUDIO_BUFFER_SECS);
     let mut gain = GainLine::new();
     gain.install(&mpv);
+    // The stall guard's own filter stage was installed in that same chain (see
+    // [`StallGuard`]); this drives it.
+    let mut guard = StallGuard::new();
 
     // Observe time-pos so we can push TimePos events (drives scrobble + UI).
     let ectx = mpv.event_context_mut();
@@ -2001,7 +2004,7 @@ fn mpv_actor(
         // 1. Drain any pending commands without blocking.
         match cmd_rx.try_recv() {
             Ok(cmd) => {
-                if handle_cmd(&mpv, &state_tx, &evt_tx, &mut current, &mut current_qid, &mut current_local, &mut cur_vol, &mut playing, &mut warm, &mut gain, &mut feed, cmd) {
+                if handle_cmd(&mpv, &state_tx, &evt_tx, &mut current, &mut current_qid, &mut current_local, &mut cur_vol, &mut playing, &mut warm, &mut gain, &mut feed, &mut guard, cmd) {
                     // Stop requested with shutdown intent is not modeled;
                     // channel close is the only exit. Continue.
                 }
@@ -2012,6 +2015,13 @@ fn mpv_actor(
         }
 
         gain.tick(&mpv, playing, matches!(warm, WarmKind::Continuation { .. }));
+        if !holds_entry(&current, &current_qid) {
+            guard.reset(&mpv);
+        } else if gain.enabled && gain.seek_pending.is_none() {
+            // Not while a load or a seek is still opening: `audio-pts` then belongs to
+            // the old position and the cache to the new one.
+            guard.tick(&mpv);
+        }
         // 2. Pump mpv events with a short timeout so we stay responsive to
         //    commands. wait_event MUST be drained each wakeup.
         let ectx = mpv.event_context_mut();
@@ -2194,6 +2204,9 @@ fn mpv_actor(
                             // The new file runs on a fresh timeline.
                             gain.rebase(&mpv, true);
                             feed.handoff();
+                            let remote = is_remote_stream(&station_url, warm_local);
+                            set_cache_pause_wait(&mpv, remote);
+                            guard.load(&mpv, remote);
                             // playing stays true: mpv never stopped across the gapless
                             // advance. The Eof rides the guaranteed blocking_send.
                             // `errored: false` ALWAYS: this arm is reached only on a
@@ -2389,6 +2402,7 @@ fn handle_cmd(
     warm: &mut WarmKind,
     gain: &mut GainLine,
     feed: &mut FeedTracker,
+    guard: &mut StallGuard,
     cmd: PlayerCommand,
 ) -> bool {
     match cmd {
@@ -2402,6 +2416,8 @@ fn handle_cmd(
             if gain.enabled {
                 gain.before_load(mpv, start.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(0.0));
             }
+            let remote = is_remote_stream(&url, local);
+            set_cache_pause_wait(mpv, remote);
             let start_opt = start.filter(|s| s.is_finite() && *s > 0.0).map(|s| format!("start={s:.3}"));
             // A FROZEN load pauses BEFORE the file opens (mpv's `pause` persists across
             // `loadfile`), so not one buffer plays and the file cannot run to an EOF
@@ -2417,6 +2433,9 @@ fn handle_cmd(
                 .and_then(|_| mpv.set_property("pause", paused))
                 .map_err(|e| PlayerError::Backend(e.to_string()));
             *warm = WarmKind::None;
+            // After the load: the old file's audio is gone, so opening its guard is heard
+            // by nobody, and the new file starts at unity whatever the last one did.
+            guard.load(mpv, remote);
             match &res {
                 Ok(()) => {
                     *current = song.clone();
@@ -2597,12 +2616,13 @@ fn handle_cmd(
                 .unwrap_or(Duration::from_millis(400));
             std::thread::sleep(drain);
             let (tx, _rx) = oneshot::channel();
-            return handle_cmd(mpv, state_tx, evt_tx, current, current_qid, current_local, cur_vol, playing, warm, gain, feed, PlayerCommand::Stop(tx));
+            return handle_cmd(mpv, state_tx, evt_tx, current, current_qid, current_local, cur_vol, playing, warm, gain, feed, guard, PlayerCommand::Stop(tx));
         }
         PlayerCommand::Stop(reply) => {
             let res = mpv
                 .command("stop", &[])
                 .map_err(|e| PlayerError::Backend(e.to_string()));
+            guard.load(mpv, false);
             // Restore keep-open=no (a live warm may have flipped it to always) so a
             // later play is never wedged paused at its own EOF. Best-effort.
             let _ = mpv.set_property("keep-open", "no");
@@ -2632,6 +2652,8 @@ fn handle_cmd(
             let res = mpv
                 .command("seek", &[&secs.to_string(), "absolute"])
                 .map_err(|e| PlayerError::Backend(e.to_string()));
+            // The seek rebuilds every filter from its option string: unity, here.
+            guard.reset(mpv);
             if res.is_ok() {
                 let _ = evt_tx.blocking_send(PlayerEvent::TimePos {
                     pos: secs,
@@ -2755,10 +2777,23 @@ fn handle_cmd(
             let path: Option<String> = mpv.get_property::<String>("path").ok();
             let core_idle: bool = mpv.get_property("core-idle").unwrap_or(true);
             let volume: f64 = if gain.enabled { *cur_vol } else { mpv.get_property("volume").unwrap_or(0.0) };
-            let _ = reply.send(DeckProbe { path, core_idle, volume });
+            let _ = reply.send(DeckProbe {
+                path,
+                core_idle,
+                volume,
+                pts: mpv.f64_prop("audio-pts"),
+                cache: mpv
+                    .get_property::<libmpv2::mpv_node::MpvNode>("demuxer-cache-state")
+                    .map(parse_cache_state)
+                    .unwrap_or_default(),
+                buffering: mpv.bool_prop("paused-for-cache").unwrap_or(false),
+                pause_wait: mpv.f64_prop("cache-pause-wait"),
+                af: mpv.str_prop("af").unwrap_or_default(),
+                heard: read_audibility(mpv, gain, guard, *cur_vol),
+            });
         }
         PlayerCommand::Audibility(reply) => {
-            let _ = reply.send(read_audibility(mpv, gain, *cur_vol));
+            let _ = reply.send(read_audibility(mpv, gain, guard, *cur_vol));
         }
     }
     false
@@ -2773,6 +2808,15 @@ pub(crate) struct DeckProbe {
     pub path: Option<String>,
     pub core_idle: bool,
     pub volume: f64,
+    pub pts: Option<f64>,
+    pub cache: CacheState,
+    /// `paused-for-cache`: mpv is waiting out an underrun.
+    pub buffering: bool,
+    /// `cache-pause-wait` as this deck holds it now.
+    pub pause_wait: Option<f64>,
+    /// The `af` option string, whole.
+    pub af: String,
+    pub heard: Audibility,
 }
 
 /// What one deck is AUDIBLY doing, read from mpv and the gain line at one instant: the
@@ -2793,6 +2837,9 @@ pub(crate) struct Audibility {
     /// Pre-gain and post-gain RMS of the last frame, dBFS; `None` with no reading.
     pub in_db: Option<f32>,
     pub out_db: Option<f32>,
+    /// The stall guard's level at the playhead, linear (1 = open, 0 = holding a
+    /// predicted stall silent on purpose, see [`StallGuard`]).
+    pub guard: f64,
 }
 
 impl std::fmt::Display for Audibility {
@@ -2800,7 +2847,7 @@ impl std::fmt::Display for Audibility {
         let db = |v: Option<f32>| v.map_or("-".to_string(), |v| format!("{v:.1}"));
         write!(
             f,
-            "pause={} idle={} mute={} volume={:.1} gain_db={:.1} opt_db={:.1} in_db={} out_db={}",
+            "pause={} idle={} mute={} volume={:.1} gain_db={:.1} opt_db={:.1} in_db={} out_db={} guard={:.2}",
             self.pause,
             self.core_idle,
             self.mute,
@@ -2808,12 +2855,13 @@ impl std::fmt::Display for Audibility {
             self.gain_db,
             self.opt_db,
             db(self.in_db),
-            db(self.out_db)
+            db(self.out_db),
+            self.guard
         )
     }
 }
 
-fn read_audibility(mpv: &libmpv2::Mpv, gain: &GainLine, cur_vol: f64) -> Audibility {
+fn read_audibility(mpv: &libmpv2::Mpv, gain: &GainLine, guard: &StallGuard, cur_vol: f64) -> Audibility {
     let rms = |label: &str| {
         mpv.get_property::<libmpv2::mpv_node::MpvNode>(&format!("af-metadata/{label}"))
             .ok()
@@ -2829,6 +2877,7 @@ fn read_audibility(mpv: &libmpv2::Mpv, gain: &GainLine, cur_vol: f64) -> Audibil
         opt_db: if gain.enabled { gain.opt_level_db } else { vol_to_gain_db(cur_vol) },
         in_db: rms("viz"),
         out_db: rms("out"),
+        guard: mpv.f64_prop("audio-pts").map_or(1.0, |p| guard.level_at(p)),
     }
 }
 
@@ -2844,7 +2893,32 @@ const AUDIO_BUFFER_SECS: f64 = 0.1;
 /// mpv `network-timeout`: how long a stream may deliver NO bytes (connect included)
 /// before its load counts as failed. Long enough for a slow server's first byte,
 /// short enough that a blocked one is named within a quarter minute, not a minute.
-const STREAM_STALL_SECS: f64 = 15.0;
+pub(crate) const STREAM_STALL_SECS: f64 = 15.0;
+
+/// mpv `cache-pause-wait` for a REMOTE stream: how much must be buffered before audio
+/// resumes after an underrun. mpv's own 1 s is spent again almost at once on a link
+/// slower than the stream, so a thin link cycled play / stall every second or two;
+/// fewer, longer waits are the kinder shape.
+const REMOTE_CACHE_PAUSE_WAIT_SECS: f64 = 2.5;
+
+/// mpv's own `cache-pause-wait`, put back for anything read off disk.
+const LOCAL_CACHE_PAUSE_WAIT_SECS: f64 = 1.0;
+
+/// Whether an entry's bytes come over HTTP(S) while it plays. A file on disk (the
+/// offline store, or any other path) never waits on a network.
+fn is_remote_stream(url: &str, local: bool) -> bool {
+    let has = |scheme: &str| url.get(..scheme.len()).is_some_and(|p| p.eq_ignore_ascii_case(scheme));
+    !local && (has("http://") || has("https://"))
+}
+
+/// Set `cache-pause-wait` for the entry this deck is about to play (or just advanced
+/// into). Best-effort: a refusal leaves mpv's own wait, which still plays.
+fn set_cache_pause_wait(mpv: &libmpv2::Mpv, remote: bool) {
+    let secs = if remote { REMOTE_CACHE_PAUSE_WAIT_SECS } else { LOCAL_CACHE_PAUSE_WAIT_SECS };
+    if let Err(e) = mpv.set_property("cache-pause-wait", secs) {
+        tracing::warn!(error = %e, secs, "cache-pause-wait refused; keeping mpv's own");
+    }
+}
 
 /// How far AHEAD of the playback position a gain change is anchored, in stream
 /// seconds: past everything mpv has already decoded (its audio buffer plus up to one
@@ -3079,13 +3153,14 @@ impl GainLine {
     }
 
     /// The whole `af` chain around a gain expression, richest first: the viz tap
-    /// (pre-gain, the HUD meter), the gain, and the OUTPUT meter (post-gain, what the
-    /// deck actually sends on - the one place a lost gain command is visible). Each
-    /// fallback drops a meter, never the gain.
+    /// (pre-gain, the HUD meter), the gain, the stall guard's own stage (its option
+    /// string never changes, see [`StallGuard`]), and the OUTPUT meter (post-gain, what
+    /// the deck actually sends on - the one place a lost gain command is visible). Each
+    /// fallback drops a meter, never the gain or the guard.
     fn chains(expr: &str) -> [String; 3] {
         let viz = "@viz:astats=metadata=1:reset=1";
         let out = "@out:astats=metadata=1:reset=1";
-        let g = gain_filter_string(expr);
+        let g = format!("{},{GUARD_FILTER}", gain_filter_string(expr));
         [format!("{viz},{g},{out}"), format!("{viz},{g}"), g]
     }
 
@@ -3401,6 +3476,213 @@ impl GainLine {
     }
 }
 
+// ── the stall guard ─────────────────────────────────────────────────────────
+
+/// Buffered audio ahead of the playhead below which a stall is close enough to fade for.
+/// It has to cover the lead every filter command is anchored at ([`GAIN_LEAD_SECS`]) and
+/// one actor tick, and still leave a ramp worth calling smooth.
+const GUARD_LOW_SECS: f64 = 0.6;
+
+/// Buffered audio ahead of the playhead at which a predicted stall is called off, and
+/// which a stream must have shown at least once before a drop below [`GUARD_LOW_SECS`]
+/// means anything. Well apart from the low mark, so a trickle cannot flutter the level.
+const GUARD_OPEN_SECS: f64 = 1.0;
+
+/// The rise back to unity, seconds.
+const GUARD_RISE_SECS: f64 = 0.3;
+
+/// The shortest fall: a stall seen too late for the whole ramp still never steps.
+const GUARD_MIN_FALL_SECS: f64 = 0.03;
+
+/// How far `cache-end` must move before a fall in flight is re-aimed at it.
+const GUARD_REAIM_SECS: f64 = 0.05;
+
+/// How long the stream must play on below the open mark, with data arriving at least as
+/// fast as it is spent, before it is taken for a stream that simply runs close to live.
+const GUARD_STEADY_SECS: f64 = 1.0;
+
+/// The guard's stage in the `af` chain. A CONSTANT: it is installed when the deck starts
+/// and its option string is never rewritten, so whatever rebuilds the chain (a load, a
+/// seek, a format change, the gain line's own rewrites) rebuilds this stage at unity.
+/// It evaluates per frame, and the gain stage before it already cuts 64-sample frames.
+const GUARD_FILTER: &str = "@guard:lavfi=[volume=volume='1':eval=frame:precision=float]";
+
+/// Fades a remote stream out BEFORE it runs dry and back in after it, on a filter of its
+/// own.
+///
+/// mpv reports `paused-for-cache` only once the demuxer has already underrun and the
+/// device has run out, so an observer of it is always late: the audio is cut mid-wave.
+/// The moment of the cut is known earlier, though. It is `cache-end`, in the same stream
+/// time the filters run on, so the fall is drawn to END there while there is still audio
+/// left to draw it on.
+///
+/// It shares nothing with [`GainLine`]: a pause, a skip or a wind-down keeps its own
+/// knots while the playhead is frozen in a stall, and this stage multiplies on top.
+///
+/// Everything here is in STREAM time, never wall time: a stall freezes the playhead, and
+/// the line freezes with it.
+struct StallGuard {
+    /// Whether the entry streams over HTTP(S). Nothing else can stall on a network.
+    remote: bool,
+    /// The buffer was seen healthy, so a low reading is a drop and not a stream that
+    /// has only just opened or always runs close to live.
+    armed: bool,
+    /// Falling, or silent, ahead of a predicted stall.
+    shut: bool,
+    /// (stream t, linear level) knots, strictly increasing in t; the level holds before
+    /// the first and after the last. Empty: unity.
+    knots: Vec<(f64, f64)>,
+    /// Where the current [`GUARD_STEADY_SECS`] window began: (playhead, `cache-end`).
+    mark: (f64, f64),
+}
+
+impl StallGuard {
+    fn new() -> Self {
+        StallGuard { remote: false, armed: false, shut: false, knots: Vec::new(), mark: (0.0, 0.0) }
+    }
+
+    /// The level at stream time `t`.
+    fn level_at(&self, t: f64) -> f64 {
+        let (Some(first), Some(last)) = (self.knots.first(), self.knots.last()) else { return 1.0 };
+        if t <= first.0 {
+            return first.1;
+        }
+        self.knots
+            .windows(2)
+            .find(|w| t < w[1].0)
+            .map_or(last.1, |w| w[0].1 + (w[1].1 - w[0].1) * (t - w[0].0) / (w[1].0 - w[0].0))
+    }
+
+    /// The same line as a filter expression.
+    fn expr(&self) -> String {
+        let Some(last) = self.knots.last() else { return "1".to_string() };
+        let mut e = format!("{:.6}", last.1);
+        for w in self.knots.windows(2).rev() {
+            let ((ta, a), (tb, b)) = (w[0], w[1]);
+            e = format!("if(lt(t,{tb:.4}),{a:.6}+({:.6})*(t-{ta:.4})/{:.4},{e})", b - a, tb - ta);
+        }
+        let first = self.knots[0];
+        format!("if(lt(t,{:.4}),{:.6},{e})", first.0, first.1)
+    }
+
+    /// Re-aim the line from what is not yet decoded: up to the anchor it stays exactly
+    /// as it is (that audio is scaled already), then it runs to `level` at `at`.
+    fn aim(&mut self, anchor: f64, at: f64, level: f64) {
+        let from = self.level_at(anchor);
+        self.knots.retain(|k| k.0 < anchor - 1e-3);
+        self.knots.push((anchor, from));
+        self.knots.push((at, level));
+    }
+
+    /// Fall to silence at `end`, or as soon after the anchor as a ramp allows.
+    fn fall(&mut self, pts: f64, end: f64) {
+        let anchor = pts + GAIN_LEAD_SECS;
+        self.aim(anchor, end.max(anchor + GUARD_MIN_FALL_SECS), 0.0);
+    }
+
+    /// One look at the buffer. PURE bookkeeping in stream time: no clock, no mpv.
+    fn step(&mut self, pts: f64, cache: &CacheState) {
+        if !self.remote || !pts.is_finite() {
+            return;
+        }
+        // A line that has wholly played and rests at unity is no line at all.
+        if !self.shut && self.knots.last().is_some_and(|k| pts > k.0 + 0.1) {
+            self.knots.clear();
+        }
+        // Segments wholly behind the playhead are spent.
+        while self.knots.len() > 2 && self.knots[1].0 < pts - 0.1 {
+            self.knots.remove(0);
+        }
+        // Everything to the end of the entry is here: a low reading is the END of the
+        // track, which plays out in full (and gapless) at unity.
+        let complete = cache.eof || cache.eof_cached;
+        let Some(end) = cache.end else {
+            if complete {
+                self.open(pts);
+            }
+            return;
+        };
+        let headroom = end - pts;
+        if complete || headroom >= GUARD_OPEN_SECS {
+            self.armed = !complete;
+            self.open(pts);
+        } else if !self.shut {
+            if self.armed && headroom < GUARD_LOW_SECS {
+                self.shut = true;
+                self.mark = (pts, end);
+                self.fall(pts, end);
+            }
+        } else if pts - self.mark.0 >= GUARD_STEADY_SECS {
+            // It played on for a whole window with the stall always just ahead. Data
+            // arriving as fast as it is spent is a stream that runs close to live, not
+            // one running dry: let it sound, and do not judge it by the low mark again
+            // until it has shown a healthy buffer.
+            if end - self.mark.1 >= pts - self.mark.0 {
+                self.armed = false;
+                self.open(pts);
+            } else {
+                self.mark = (pts, end);
+            }
+        } else if self.knots.last().is_some_and(|k| end > k.0 + GUARD_REAIM_SECS)
+            && self.level_at(pts + GAIN_LEAD_SECS) > 0.0
+        {
+            // A little more arrived: the stall moved out, and the fall's end with it.
+            self.fall(pts, end);
+        }
+    }
+
+    /// Rise back to unity from wherever the line stands. The rise is anchored in stream
+    /// time, so one drawn while the playhead is frozen is heard when the audio resumes.
+    fn open(&mut self, pts: f64) {
+        if !std::mem::replace(&mut self.shut, false) {
+            return;
+        }
+        let anchor = pts + GAIN_LEAD_SECS;
+        self.aim(anchor, anchor + GUARD_RISE_SECS, 1.0);
+    }
+
+    /// From the actor loop, for the entry this deck holds.
+    fn tick(&mut self, mpv: &libmpv2::Mpv) {
+        if !self.remote {
+            return;
+        }
+        let Some(pts) = mpv.f64_prop("audio-pts") else { return };
+        let Ok(node) = mpv.get_property::<libmpv2::mpv_node::MpvNode>("demuxer-cache-state") else { return };
+        let was = (self.shut, !self.knots.is_empty());
+        self.step(pts, &parse_cache_state(node));
+        if was.0 != self.shut {
+            tracing::debug!(pts, shut = self.shut, "stall guard");
+        }
+        // While a line stands it is sent on every tick: anything that rebuilt the chain
+        // since put this stage back at unity, and the expression is a pure function of
+        // stream time, so saying it again changes nothing.
+        if was.1 || !self.knots.is_empty() {
+            self.send(mpv);
+        }
+    }
+
+    fn send(&self, mpv: &libmpv2::Mpv) {
+        let _ = mpv.command("af-command", &["guard", "volume", &quote(&self.expr())]);
+    }
+
+    /// Back to unity at once: a load, a stop or a seek threw the guarded audio away. A
+    /// graph not built yet misses the command and is built at unity anyway.
+    fn reset(&mut self, mpv: &libmpv2::Mpv) {
+        self.armed = false;
+        self.shut = false;
+        if !self.knots.is_empty() {
+            self.knots.clear();
+            self.send(mpv);
+        }
+    }
+
+    /// A new entry on this deck (or none): start open, and watch it only if it streams.
+    fn load(&mut self, mpv: &libmpv2::Mpv, remote: bool) {
+        self.remote = remote;
+        self.reset(mpv);
+    }
+}
+
 /// mpv's `command`/`loadfile` treats spaces as argument separators, so a URL
 /// with special chars must be wrapped in `%N%<bytes>` percent-length quoting or
 /// double quotes. We use double-quotes (URLs never contain a literal `"`).
@@ -3472,6 +3754,13 @@ pub(crate) struct CacheState {
     pub ranges: Vec<(f64, f64)>,
     /// Whether mpv still holds the beginning of the entry.
     pub bof_cached: bool,
+    /// Whether mpv holds everything from the playhead's range to the END of the entry:
+    /// nothing more has to arrive, so it cannot stall.
+    pub eof_cached: bool,
+    /// Whether the demuxer has read to the end of the entry.
+    pub eof: bool,
+    /// The stream time up to which the entry is buffered (`cache-end`).
+    pub end: Option<f64>,
 }
 
 /// One decoded field of a `demuxer-cache-state` map, flattened so the pure selector below
@@ -3484,9 +3773,15 @@ pub(crate) enum CacheField {
     Range(Option<f64>, Option<f64>),
     /// `bof-cached`.
     BofCached(bool),
+    /// `eof-cached`.
+    EofCached(bool),
+    /// `eof`.
+    Eof(bool),
+    /// `cache-end`.
+    End(Option<f64>),
 }
 
-/// Read the seekable ranges + `bof-cached` off a `demuxer-cache-state` node.
+/// Read the seekable ranges, the end flags and `cache-end` off a `demuxer-cache-state` node.
 pub(crate) fn parse_cache_state(node: libmpv2::mpv_node::MpvNode) -> CacheState {
     let Some(map) = node.map() else {
         return CacheState::default();
@@ -3511,6 +3806,9 @@ pub(crate) fn parse_cache_state(node: libmpv2::mpv_node::MpvNode) -> CacheState 
                 }
             }
             "bof-cached" => fields.push(CacheField::BofCached(value.bool().unwrap_or(false))),
+            "eof-cached" => fields.push(CacheField::EofCached(value.bool().unwrap_or(false))),
+            "eof" => fields.push(CacheField::Eof(value.bool().unwrap_or(false))),
+            "cache-end" => fields.push(CacheField::End(node_f64(&value))),
             _ => {}
         }
     }
@@ -3543,6 +3841,9 @@ where
             }
             CacheField::Range(..) => {}
             CacheField::BofCached(b) => out.bof_cached = b,
+            CacheField::EofCached(b) => out.eof_cached = b,
+            CacheField::Eof(b) => out.eof = b,
+            CacheField::End(e) => out.end = e.filter(|e| e.is_finite()),
         }
     }
     out
@@ -4151,6 +4452,195 @@ mod tests {
         ]);
         assert_eq!(state.ranges, vec![(-0.025_057, 97.31)]);
         assert!(state.bof_cached);
+        assert!(!state.eof_cached && !state.eof && state.end.is_none(), "absent keys claim nothing");
+    }
+
+    #[test]
+    fn select_cache_state_reads_the_end_of_the_buffer() {
+        let state = select_cache_state(vec![
+            CacheField::End(Some(12.5)),
+            CacheField::EofCached(true),
+            CacheField::Eof(true),
+        ]);
+        assert_eq!(state.end, Some(12.5));
+        assert!(state.eof_cached && state.eof);
+        assert_eq!(select_cache_state([CacheField::End(Some(f64::NAN))]).end, None);
+    }
+
+    // ── the stall guard, in stream time (no clock anywhere) ──────────────────
+
+    fn buffered(end: f64) -> CacheState {
+        CacheState { end: Some(end), ..CacheState::default() }
+    }
+
+    fn held_to_the_end(end: f64) -> CacheState {
+        CacheState { eof_cached: true, ..buffered(end) }
+    }
+
+    /// A guard on a remote stream whose buffer has been seen healthy.
+    fn armed_guard() -> StallGuard {
+        let mut g = StallGuard::new();
+        g.remote = true;
+        g.step(1.0, &buffered(10.0));
+        assert!(g.armed && g.knots.is_empty());
+        g
+    }
+
+    /// Play from `from` to `to` against a buffer that ends at `end`, ticking as the
+    /// actor does; every tick checks the line never rewrites audio already decoded.
+    fn play(g: &mut StallGuard, from: f64, to: f64, cache: &CacheState) {
+        let mut pts = from;
+        while pts < to {
+            let decoded: Vec<(f64, f64)> =
+                (0..10).map(|k| pts + GAIN_LEAD_SECS * f64::from(k) / 10.0).map(|t| (t, g.level_at(t))).collect();
+            g.step(pts, cache);
+            for (t, was) in decoded {
+                assert!((g.level_at(t) - was).abs() < 1e-9, "pts {pts}: the level at {t} moved under decoded audio");
+            }
+            assert!(g.knots.windows(2).all(|w| w[1].0 > w[0].0), "knots strictly increase: {:?}", g.knots);
+            assert!(g.knots.len() < 8, "the line stays short: {:?}", g.knots);
+            pts += 0.05;
+        }
+    }
+
+    #[test]
+    fn a_draining_buffer_fades_to_silence_exactly_where_it_ends() {
+        let mut g = armed_guard();
+        play(&mut g, 1.0, 9.35, &buffered(10.0));
+        assert!(!g.shut && g.level_at(9.9) == 1.0, "0.65 s ahead is not a stall yet");
+        play(&mut g, 9.42, 9.45, &buffered(10.0));
+        assert!(g.shut);
+        assert_eq!(g.level_at(10.0), 0.0, "silent at the end of the buffer");
+        assert!(g.level_at(9.95) > 0.0, "and not before it");
+        // Smooth: monotone, and no 1.3 ms frame moves it by more than one percent.
+        let line: Vec<f64> = (0..460).map(|k| g.level_at(9.42 + f64::from(k) * 0.00133)).collect();
+        assert!(line.windows(2).all(|w| w[1] <= w[0] && w[0] - w[1] < 0.01));
+        // Late to the very edge, it is still a ramp.
+        let mut late = armed_guard();
+        late.step(9.95, &buffered(10.0));
+        assert!(late.shut && late.level_at(9.95 + GAIN_LEAD_SECS) == 1.0);
+        assert_eq!(late.level_at(9.95 + GAIN_LEAD_SECS + GUARD_MIN_FALL_SECS), 0.0);
+    }
+
+    #[test]
+    fn data_arriving_before_the_underrun_retracts_the_fall() {
+        let mut g = armed_guard();
+        play(&mut g, 9.42, 9.6, &buffered(10.0));
+        // A trickle re-aims the fall but does not open it: the hysteresis band.
+        play(&mut g, 9.6, 9.65, &buffered(10.3));
+        assert!(g.shut && g.level_at(10.0) > 0.0, "the fall follows the buffer's end");
+        assert_eq!(g.level_at(10.3), 0.0);
+        // The buffer is healthy again: back up from wherever the line stood.
+        play(&mut g, 9.65, 9.7, &buffered(14.0));
+        assert!(!g.shut);
+        let dip = (0..200).map(|k| g.level_at(9.6 + f64::from(k) * 0.01)).fold(1.0, f64::min);
+        assert!(dip > 0.0, "it never reached silence: {dip}");
+        assert_eq!(g.level_at(9.65 + GAIN_LEAD_SECS + GUARD_RISE_SECS + 0.01), 1.0);
+        play(&mut g, 9.7, 10.6, &buffered(14.0));
+        assert!(g.knots.is_empty(), "a line that has played out is dropped");
+    }
+
+    #[test]
+    fn a_stall_stays_silent_until_the_refill_then_rises_when_audio_resumes() {
+        let mut g = armed_guard();
+        play(&mut g, 9.42, 10.0, &buffered(10.0));
+        // Frozen at the end of the buffer for as long as it takes; a little data is not
+        // a recovery.
+        for _ in 0..500 {
+            g.step(10.0, &buffered(10.4));
+        }
+        assert!(g.shut && g.level_at(10.0) == 0.0);
+        g.step(10.0, &buffered(12.5));
+        assert!(!g.shut);
+        assert_eq!(g.level_at(10.0 + GAIN_LEAD_SECS), 0.0, "what is decoded already stays silent");
+        let mid = g.level_at(10.0 + GAIN_LEAD_SECS + GUARD_RISE_SECS / 2.0);
+        assert!((mid - 0.5).abs() < 1e-6, "a rise, not a step: {mid}");
+        assert_eq!(g.level_at(10.0 + GAIN_LEAD_SECS + GUARD_RISE_SECS), 1.0);
+        // The playhead does not move while mpv refills, so neither does the rise.
+        g.step(10.0, &buffered(13.0));
+        assert_eq!(g.level_at(10.0 + GAIN_LEAD_SECS + GUARD_RISE_SECS), 1.0);
+        // And it is armed for the next one.
+        play(&mut g, 10.0, 12.5, &buffered(13.0));
+        assert!(g.shut);
+    }
+
+    #[test]
+    fn a_track_held_to_its_end_and_a_local_file_never_dip() {
+        // Every reading of a normal track end: the buffer runs to nothing because the
+        // TRACK does. The gapless handoff follows at unity.
+        for cache in [held_to_the_end(10.0), CacheState { eof: true, ..buffered(10.0) }] {
+            let mut g = armed_guard();
+            play(&mut g, 1.0, 10.0, &cache);
+            assert!(!g.shut && g.knots.is_empty(), "{cache:?}");
+        }
+        // The last bytes land after a fall began: retracted, not held to the end.
+        let mut g = armed_guard();
+        g.step(9.45, &buffered(10.0));
+        assert!(g.shut);
+        g.step(9.5, &held_to_the_end(10.0));
+        assert!(!g.shut && g.level_at(10.0) == 1.0);
+        // A file on disk is not watched at all, whatever its demuxer reports.
+        let mut g = StallGuard::new();
+        play(&mut g, 1.0, 10.0, &buffered(10.0));
+        assert!(!g.armed && g.knots.is_empty());
+    }
+
+    #[test]
+    fn a_stream_that_runs_close_to_live_is_not_a_stall() {
+        // Never healthy, never armed: 0.4 s ahead for good is how this station sends.
+        let mut g = StallGuard::new();
+        g.remote = true;
+        for k in 0..200 {
+            let pts = f64::from(k) * 0.05;
+            g.step(pts, &buffered(pts + 0.4));
+        }
+        assert!(!g.shut && g.knots.is_empty());
+        // One that fell to that from a healthy buffer dips once, then sounds again.
+        let mut g = armed_guard();
+        for k in 0..60 {
+            let pts = 9.6 + f64::from(k) * 0.05;
+            g.step(pts, &buffered(pts + 0.4));
+        }
+        assert!(!g.shut && g.level_at(12.6) == 1.0, "it must not stay muted: {:?}", g.knots);
+    }
+
+    #[test]
+    fn a_new_load_or_a_stop_never_inherits_a_muted_guard() {
+        let mpv = libmpv2::Mpv::with_initializer(|init| {
+            init.set_property("vid", "no")?;
+            init.set_property("ao", "null")
+        });
+        let Ok(mpv) = mpv else { return };
+        for remote in [true, false] {
+            let mut g = armed_guard();
+            play(&mut g, 9.42, 10.0, &buffered(10.0));
+            assert_eq!(g.level_at(10.0), 0.0);
+            g.load(&mpv, remote);
+            assert_eq!(g.level_at(0.0), 1.0);
+            assert!(!g.shut && !g.armed && g.knots.is_empty() && g.remote == remote);
+            assert_eq!(g.expr(), "1");
+        }
+    }
+
+    #[test]
+    fn only_http_streams_are_remote() {
+        assert!(is_remote_stream("http://127.0.0.1/stream", false));
+        assert!(is_remote_stream("HTTPS://music.example/rest/stream.view?id=1", false));
+        assert!(!is_remote_stream("/var/lib/hypodj/store/a.flac", true));
+        assert!(!is_remote_stream("/home/x/http://odd.flac", false));
+        assert!(!is_remote_stream("http", false));
+    }
+
+    // The guard's stage is a constant of every chain, whatever level the gain line
+    // writes, so no gain rewrite ever carries or disturbs a guard line.
+    #[test]
+    fn every_chain_carries_the_guard_stage_unchanged() {
+        for expr in ["1.000000000", "if(lt(t,1.0),0.5,1)"] {
+            for c in GainLine::chains(expr) {
+                assert!(c.contains(GUARD_FILTER), "{c}");
+                assert!(c.find("@gain:").unwrap() < c.find("@guard:").unwrap(), "{c}");
+            }
+        }
     }
 
     #[test]
@@ -4623,6 +5113,200 @@ mod tests {
         // A steady sine at 0.2 amplitude after a smooth gain: residual ~1e-5 (float
         // rounding). A splice of one 64-sample frame on a 0.2 sine is ~1e-2 or more.
         assert!(worst < 1e-3, "settled glide carries a discontinuity: residual {worst}");
+    }
+
+    // The guard's line on the real filter: a fall and a rise on a steady sine must leave
+    // the waveform as smooth as the sine. Same measure as the settled glide above.
+    //   cargo test -p hypodj-core -- --ignored live_mpv_guard_line_is_seamless
+    #[test]
+    #[ignore = "needs a real libmpv runtime (renders to a temp WAV, no device)"]
+    fn live_mpv_guard_line_is_seamless() {
+        let dir = std::env::temp_dir().join(format!("hypodj-guard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out.wav");
+        let mpv = libmpv2::Mpv::with_initializer(|init| {
+            init.set_property("vid", "no")?;
+            init.set_property("terminal", "no")?;
+            init.set_property("o", out.to_string_lossy().as_ref())?;
+            init.set_property("of", "wav")?;
+            init.set_property("oac", "pcm_f32le")?;
+            Ok(())
+        })
+        .expect("construct mpv");
+        let m = ThrottledMpv { mpv: &mpv, rewrites: Default::default() };
+        let mut gain = GainLine::new();
+        gain.enabled = true;
+        gain.write_option(&m);
+        let mut g = StallGuard::new();
+        g.remote = true;
+        mpv.command("loadfile", &["av://lavfi:sine=f=441:r=44100:d=8,volume=4"]).expect("loadfile");
+        let t0 = std::time::Instant::now();
+        let pts = || mpv.f64_prop("audio-pts").unwrap_or(0.0);
+        // Healthy, then a buffer that ends at 2.0, then (at 1.9) data again.
+        while pts() < 4.0 {
+            assert!(t0.elapsed() < Duration::from_secs(20), "the render stalled");
+            let p = pts();
+            g.step(p, &buffered(if (1.0..2.6).contains(&p) { 2.0 } else { p + 5.0 }));
+            g.send(&mpv);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(m.rewrites.borrow().len(), 1, "the chain was written once, before the load");
+        drop(m);
+        drop(mpv); // finalises the encode
+        let (rate, ch, s) = read_f32_wav(&out);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((rate, ch), (44100, 1), "rendered format");
+        let fs = f64::from(rate);
+        let peak = |a: f64, b: f64| s[(a * fs) as usize..(b * fs) as usize].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak(1.0, 1.3) > 0.4, "full level before the fall");
+        assert!(peak(2.05, 2.5) < 1e-4, "silent from the end of the buffer: {}", peak(2.05, 2.5));
+        assert!(peak(3.3, 3.6) > 0.4, "and back after the rise: {}", peak(3.3, 3.6));
+        let w = 2.0 * std::f64::consts::PI * 441.0 / fs;
+        let worst = ((1.0 * fs) as usize..(3.6 * fs) as usize)
+            .map(|n| (f64::from(s[n + 1]) - 2.0 * w.cos() * f64::from(s[n]) + f64::from(s[n - 1])).abs())
+            .fold(0.0, f64::max);
+        eprintln!("guard line worst residual {worst:.6}");
+        // The level moves once per 64-sample frame, so the steepest line steps by this much.
+        let step = 0.5 * 64.0 / (fs * GUARD_RISE_SECS);
+        assert!(worst < 2.2 * step, "the guard line carries a discontinuity: residual {worst}");
+    }
+
+    /// A loopback HTTP server that sends `burst` seconds of a tone, goes quiet for
+    /// `hold`, then sends the rest: one stall, at a known stream time.
+    fn serve_stalling_wav(secs: f64, burst: f64, hold: Duration) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stalling server");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let body = sine_wav(secs);
+                    let cut = (44 + (burst * 44100.0) as usize * 2).min(body.len());
+                    let header = format!(
+                        "HTTP/1.0 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&body[..cut]);
+                    std::thread::sleep(hold);
+                    let _ = stream.write_all(&body[cut..]);
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}/stream")
+    }
+
+    // THE STALL, on real libmpv through the real actor: a stream that goes quiet
+    // mid-track is silent BEFORE mpv runs dry, waits for 2.5 s of audio, comes back at
+    // level, and plays its own end undipped; the filter chain is never rewritten for any
+    // of it. A file on disk keeps mpv's own wait and never moves the guard. Both decks.
+    //   cargo test -p hypodj-core -- --ignored live_mpv_a_stalling_stream
+    #[test]
+    #[ignore = "needs a real libmpv runtime + a loopback socket; run from the devshell"]
+    fn live_mpv_a_stalling_stream_fades_out_before_it_runs_dry() {
+        let key = crate::handler::reconcile::test_key();
+        let file = std::env::temp_dir().join(format!("hypodj-guard-local-{}.wav", std::process::id()));
+        write_tone_wav(&file, 440.0, 2.5);
+        let rt = tokio::runtime::Runtime::new().expect("tokio rt");
+        rt.block_on(async {
+            let (player, mut events) = MpvPlayer::spawn_pair(AudioOut::Null);
+            tokio::spawn(async move { while events.recv().await.is_some() {} });
+            assert!(player.can_crossfade(), "both decks are needed here");
+            let idle_af = player.witness_probe().await.0[0].af.clone();
+            assert!(idle_af.contains("@guard"), "installed at startup: {idle_af}");
+
+            // One stalling stream per deck, together: the burst outlasts mpv's own probe
+            // of the file (about 5 s of audio), the hold outlasts the burst.
+            let url = |burst, hold| serve_stalling_wav(10.0, burst, Duration::from_secs(hold));
+            player.play_url(key, None, Some(QueueId(1)), &url(6.0, 8), false).await.expect("play");
+            player.crossfade_arm(key, None, Some(QueueId(2)), &url(6.0, 8), false, None).await.expect("arm");
+            player.set_deck_pair_db(key, 0.0, 0.0).await.expect("both at level");
+            let mut decks: [Vec<(f64, DeckProbe)>; 2] = Default::default();
+            let t0 = std::time::Instant::now();
+            while t0.elapsed() < Duration::from_secs(25) {
+                let on = player.deck_states();
+                if on.iter().all(|s| *s == PlayState::Stopped) {
+                    break;
+                }
+                for (deck, p) in player.witness_probe().await.0.into_iter().enumerate() {
+                    if on[deck] != PlayState::Stopped && p.pts.is_some() {
+                        decks[deck].push((t0.elapsed().as_secs_f64(), p));
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            for (deck, seen) in decks.iter().enumerate() {
+                let mut last = -1.0;
+                for (t, p) in seen {
+                    if t - last > 0.1 {
+                        last = *t;
+                        eprintln!(
+                            "deck {deck} t={t:.2} pts={:.3} end={:?} eof={}/{} buffering={} {}",
+                            p.pts.unwrap(), p.cache.end, p.cache.eof, p.cache.eof_cached, p.buffering, p.heard
+                        );
+                    }
+                }
+            }
+            for seen in &decks {
+                assert!(seen.iter().all(|(_, p)| p.pause_wait == Some(REMOTE_CACHE_PAUSE_WAIT_SECS)));
+                // From the first sound to the last, the option string never moves.
+                let sounding = seen.iter().position(|(_, p)| p.pts.unwrap() > 0.3).expect("it played");
+                let af = &seen[sounding].1.af;
+                assert!(af.contains("@guard"));
+                assert!(seen[sounding..].iter().all(|(_, p)| &p.af == af), "the chain was rewritten mid-play");
+
+                let dry = seen.iter().position(|(_, p)| p.buffering).expect("the stream stalled");
+                assert!(seen[..dry].iter().filter(|(_, p)| p.heard.guard == 1.0).count() > 20, "at level first");
+                let (_, at_dry) = &seen[dry];
+                assert!(at_dry.heard.guard < 0.05, "silent by the time mpv noticed: {}", at_dry.heard);
+                assert!(at_dry.heard.out_db.is_some_and(|d| d < -35.0), "at the output meter: {}", at_dry.heard);
+                assert!(at_dry.heard.in_db.is_some_and(|d| d > -20.0), "while the source was at level");
+                let mid = seen[..dry].iter().filter(|(_, p)| p.heard.guard > 0.05 && p.heard.guard < 0.95);
+                assert!(mid.count() >= 3, "a ramp, not a cut");
+
+                let back = dry + seen[dry..].iter().position(|(_, p)| !p.buffering).expect("it came back");
+                let ahead = seen[back].1.cache.end.unwrap() - seen[back].1.pts.unwrap();
+                assert!(ahead >= REMOTE_CACHE_PAUSE_WAIT_SECS - 0.1, "it waited for {ahead:.2} s");
+                assert!(!seen[back..].iter().any(|(_, p)| p.buffering), "one stall, one wait");
+                let level = seen[back..].iter().position(|(_, p)| p.heard.guard == 1.0).expect("back at unity") + back;
+                assert!(seen[level].0 - seen[back].0 < 1.5, "promptly");
+                assert!(seen[level..].iter().all(|(_, p)| p.heard.guard == 1.0), "a track's end is not a stall");
+                assert!(seen.last().unwrap().1.pts.unwrap() > 9.0, "it was watched to its end");
+                let loud = seen[level + 5..].iter().find_map(|(_, p)| p.heard.out_db.zip(p.heard.in_db));
+                // The output meter reads single 64-sample frames of the tone: it wobbles.
+                assert!(loud.is_some_and(|(o, i)| (o - i).abs() < 2.0), "at the source's level: {loud:?}");
+            }
+
+            // A file on disk, straight after a stall on the same deck.
+            player.play_url(key, None, Some(QueueId(3)), file.to_str().unwrap(), true).await.expect("local");
+            let t0 = std::time::Instant::now();
+            let mut played = false;
+            while t0.elapsed() < Duration::from_secs(6) && player.state() != PlayState::Stopped {
+                let p = player.witness_probe().await.0.swap_remove(0);
+                assert_eq!(p.pause_wait, Some(LOCAL_CACHE_PAUSE_WAIT_SECS));
+                assert!(p.heard.guard == 1.0 && !p.buffering, "{}", p.heard);
+                played |= p.pts.is_some_and(|t| t > 1.5);
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(played, "the file played");
+
+            // Loaded over a stall still in force, the deck starts open.
+            player.play_url(key, None, Some(QueueId(4)), &url(6.0, 30), false).await.expect("play");
+            let t0 = std::time::Instant::now();
+            while !player.witness_probe().await.0[0].buffering {
+                assert!(t0.elapsed() < Duration::from_secs(10), "it never stalled");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            player.play_url(key, None, Some(QueueId(5)), file.to_str().unwrap(), true).await.expect("local");
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            let p = player.witness_probe().await.0.swap_remove(0);
+            assert_eq!(p.heard.guard, 1.0);
+            assert!(p.heard.out_db.is_some_and(|d| d > -20.0), "a stall never mutes the next track: {}", p.heard);
+        });
+        let _ = std::fs::remove_file(&file);
     }
 
     // LIVE empirical proof of the viz data tap (the crux of the waveform feature):

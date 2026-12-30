@@ -875,17 +875,14 @@ impl App {
         self.server.set_text(&st.label);
         self.server_icon.set_icon_name(Some(st.icon));
         self.server_details.set_text(&st.details.join("\n"));
-        let problem = st.problem;
         let down = view::server_down(now.server.as_deref());
         if down != self.down.replace(down) {
             self.regate();
         }
-        self.banner.set_revealed(problem);
-        if problem {
-            self.banner.set_title(&glib::markup_escape_text(&format!(
-                "{} - songs on disk still play",
-                hypodj_client::model::server_words(now.server.as_deref().unwrap_or("")).0
-            )));
+        let banner = view::banner(now);
+        self.banner.set_revealed(banner.is_some());
+        if let Some(text) = banner {
+            self.banner.set_title(&glib::markup_escape_text(&text));
         }
 
         let nothing = now.title.is_none() && now.name.is_none() && now.file.is_none();

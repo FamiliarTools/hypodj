@@ -249,6 +249,9 @@ struct State {
     xf_failed_rev: Option<u64>,
     /// The declaration rev that failed at the bottom of the ladder: nothing retries it.
     abandoned_rev: Option<u64>,
+    /// The head before the last [`HypodjHandler::declare`]: whether the live playhead
+    /// belongs to the head a halt is about to hold, or to a row being left.
+    prior_head: Option<QueueId>,
     /// The declaration rev whose head the engine is loading onto a STOPPED deck right
     /// now (a natural advance after a track ended, a play from stop). The deck reads
     /// Stopped until the load lands, but the room was declared playing: status reports
@@ -1448,6 +1451,7 @@ impl Default for State {
             head_start: None,
             xf_failed_rev: None,
             abandoned_rev: None,
+            prior_head: None,
             loading_rev: None,
             target_volume: 100,
             // 100 -> 0 dB (see mpv_volume_to_db); the two start in sync.
@@ -1724,6 +1728,28 @@ impl State {
         } else {
             None
         }
+    }
+
+    /// Every row an auto-advance from `from` would visit, in order: the whole walk [`Self::peek_next_from`] takes one step
+    /// of. `single` stops after the current row, so it has none; `random` visits the
+    /// other rows in a drawn order.
+    fn walk_order(&mut self, from: QueueId) -> Vec<(QueueId, QueueEntry)> {
+        let len = self.queue.len();
+        let Some(at) = self.queue.iter().position(|it| it.id == from.0) else { return Vec::new() };
+        if self.single {
+            return Vec::new();
+        }
+        let mut rows: Vec<usize> = (at + 1..len).collect();
+        if self.repeat || self.random {
+            rows.extend(0..at);
+        }
+        if self.random {
+            for i in (1..rows.len()).rev() {
+                let j = (self.next_rand() % (i as u64 + 1)) as usize;
+                rows.swap(i, j);
+            }
+        }
+        rows.into_iter().map(|i| (QueueId(self.queue[i].id), self.queue[i].entry.clone())).collect()
     }
 
     /// Remove the entry with `qid` from the queue and bump the playlist version, as a
@@ -3678,8 +3704,10 @@ pub struct HypodjHandler {
     /// or one that stalled past the player's network timeout), cleared by the first
     /// frame of sound from anything ([`Self::note_playback_progress`]). Without it a
     /// song the server could not deliver read as "just finished", which is the one
-    /// thing it did not do. A short std lock, never held across an await.
-    play_failure: Mutex<Option<String>>,
+    /// thing it did not do. Also carries the notice that rows were stepped over because
+    /// the server is away, which outlives the sound of the row it landed on (see
+    /// [`FailureStands`]). A short std lock, never held across an await.
+    play_failure: Mutex<Option<PlayFailure>>,
     /// SERIALISES the whole `station add` read-verdict-write (task 4i3s3ry). A
     /// `tokio::sync::Mutex` - not `std` - because it is HELD ACROSS `.await`, which is
     /// exactly what a std mutex may never be and exactly what this needs: the
@@ -4065,6 +4093,35 @@ const AUTOFILL_MIN_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Bound on [`State::session_skips`]: a long session cannot grow it without limit.
 const SESSION_SKIPS_CAP: usize = 512;
+
+/// Why nothing can be streamed while the server is KNOWN to be away; `None` for every
+/// verdict under which a load is still worth trying.
+fn away_reason(reach: crate::reach::Reach) -> Option<&'static str> {
+    match reach {
+        crate::reach::Reach::Unreachable => Some("not on disk and the server is unreachable"),
+        crate::reach::Reach::NoNetwork => Some("not on disk and there is no network"),
+        _ => None,
+    }
+}
+
+/// A standing play failure: the `error` sentence, and what retires it.
+struct PlayFailure {
+    msg: String,
+    stands: FailureStands,
+}
+
+/// How long a [`PlayFailure`] stands. `clearerror` always dismisses it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailureStands {
+    /// Until anything sounds: the entry's own load failed.
+    UntilSound,
+    /// While this row is the head: rows before it were stepped over, and the music that
+    /// plays instead is exactly when a listener wonders why.
+    WhileHead(QueueId),
+    /// Until this row itself sounds: it is held, nothing in reach could play. The track
+    /// being faded out behind the halt still ticks, and must not retire it.
+    UntilSoundOf(QueueId),
+}
 
 /// The EOF auto-advance FUSE: a run of this many CONSECUTIVE errored EOFs WITH NO AUDIO
 /// IN BETWEEN stops the walk instead of grinding the queue down to no current entry
@@ -12001,6 +12058,8 @@ impl HypodjHandler {
                 && !pending_pause
                 && !fading
                 && a.gain_db > -60.0
+                // A stall held silent on purpose is not a lost gain command.
+                && a.guard > 0.5
                 && heard(a.in_db)
                 && !heard(a.out_db);
             if silent_while_playing || (a.pause && raw == PlayState::Playing) || a.mute {
@@ -13628,33 +13687,55 @@ impl HypodjHandler {
         }
     }
 
+    /// The server's reachability as last observed, without touching the network.
+    fn server_reach_now(&self) -> crate::reach::Reach {
+        let slot = self.server_reach.lock().unwrap().clone();
+        slot.map_or(crate::reach::Reach::Unknown, |r| r.snapshot().0)
+    }
+
     /// Record why a REMOTE entry did not play, in words a listener can act on: the
     /// reason is read off the server's reachability, because that is what decides
     /// whether trying again later can help. Shown through the MPD `error` status key.
     fn note_play_failure(&self, title: Option<&str>) {
-        let reach = self
-            .server_reach
-            .lock()
-            .unwrap()
-            .clone()
-            .map(|r| r.snapshot().0)
-            .unwrap_or(crate::reach::Reach::Unknown);
-        let why = match reach {
-            crate::reach::Reach::Unreachable => "not on disk and the server is unreachable",
-            crate::reach::Reach::NoNetwork => "not on disk and there is no network",
+        let reach = self.server_reach_now();
+        let why = away_reason(reach).unwrap_or(match reach {
             crate::reach::Reach::Error => "the server answered with an error",
             _ => "the stream failed",
-        };
+        });
         let msg = match title {
             Some(t) => format!("could not play {t}: {why}"),
             None => format!("could not play: {why}"),
         };
-        *self.play_failure.lock().unwrap() = Some(msg);
+        *self.play_failure.lock().unwrap() = Some(PlayFailure { msg, stands: FailureStands::UntilSound });
+    }
+
+    /// Why loading this row could only wait out the network timeout in silence, if so:
+    /// it is a library song the mirror does not hold, and the server is ALREADY known to
+    /// be away. Any other verdict (online, unknown, an error answer) lets the load try
+    /// and keeps its full timeout, because a ping can succeed while a transfer stalls
+    /// and only the load can tell. A raw stream names its own host, about which the
+    /// music server's reachability says nothing.
+    fn out_of_reach(&self, entry: &QueueEntry) -> Option<&'static str> {
+        let QueueEntry::Song(song) = entry else { return None };
+        let why = away_reason(self.server_reach_now())?;
+        self.audio_store().is_none_or(|s| s.lookup(&song.id).is_none()).then_some(why)
+    }
+
+    /// The first row a walk from `from` would reach that is not [`Self::out_of_reach`],
+    /// in the order an auto-advance visits them (`single` never walks, `repeat` wraps,
+    /// `random` draws), and how many rows after `from` it steps over. Nothing is
+    /// consumed or moved. The store is asked outside the state lock.
+    fn next_within_reach(&self, from: QueueId) -> Option<(QueueId, usize)> {
+        let order = self.state.lock().unwrap().walk_order(from);
+        order
+            .iter()
+            .position(|(_, entry)| self.out_of_reach(entry).is_none())
+            .map(|n| (order[n].0, n))
     }
 
     /// The `error` status pair while a play failure stands (see [`Self::play_failure`]).
     fn play_failure_pairs(&self) -> Option<(&'static str, String)> {
-        self.play_failure.lock().unwrap().clone().map(|m| ("error", m))
+        self.play_failure.lock().unwrap().as_ref().map(|f| ("error", f.msg.clone()))
     }
 
     /// Fold this EOF into the consecutive-failure run and return the run's new length.
@@ -13709,7 +13790,14 @@ impl HypodjHandler {
     /// swap turns the per-sample stream into a single edge, and only that edge takes the
     /// short `State` lock. `None` (a position with no identity) stamps nothing.
     pub fn note_playback_progress(&self, qid: Option<QueueId>) {
-        if self.play_failure.lock().unwrap().is_some() {
+        let stands = self.play_failure.lock().unwrap().as_ref().map(|f| f.stands);
+        let heard = match stands {
+            None => false,
+            Some(FailureStands::UntilSound) => true,
+            Some(FailureStands::UntilSoundOf(held)) => qid == Some(held),
+            Some(FailureStands::WhileHead(row)) => self.state.lock().unwrap().head_qid() != Some(row),
+        };
+        if heard {
             *self.play_failure.lock().unwrap() = None;
         }
         if self.consecutive_eof_failures.load(Ordering::Relaxed) != 0 {
@@ -13829,9 +13917,9 @@ impl HypodjHandler {
             held
         };
         tracing::warn!(
-            failures = MAX_CONSECUTIVE_EOF_FAILURES,
+            failures = self.consecutive_eof_failures.load(Ordering::Relaxed),
             held,
-            "eof advance stopped after consecutive failed loads; holding the queue position (server unreachable?)"
+            "the advance stopped with nothing playable; holding the queue position (server unreachable?)"
         );
         // Nothing is loaded any more, so the store's bulk backfill must stop deferring -
         // the same reasoning as the end-of-queue honest stop.
@@ -15363,7 +15451,18 @@ impl HypodjHandler {
                 // pretending to be one. Nothing audible escapes - the load runs at mpv
                 // volume 0 and the pause lands before any ramp is installed.
                 let seek_to = snap.elapsed_ms as f64 / 1000.0;
-                self.declare_play_at(idx, Cause::FromSilence, (seek_to > 0.0).then_some(seek_to), true).await?;
+                let loaded =
+                    self.declare_play_at(idx, Cause::FromSilence, (seek_to > 0.0).then_some(seek_to), true).await;
+                if let Err(e) = loaded {
+                    // Out of reach, the row is held paused with nothing loaded, which is
+                    // the state asked for; it only needs its playhead back.
+                    if self.reported_play_state() != PlayState::Paused {
+                        return Err(e);
+                    }
+                    self.note_elapsed_ms(snap.elapsed_ms);
+                    self.notify_change();
+                    return Ok(());
+                }
                 if let Err(e) = self.player.pause().await {
                     return Err(e.to_string());
                 }
@@ -16740,6 +16839,12 @@ impl HypodjHandler {
                     self.disarm_continuation_warm().await;
                     return;
                 };
+                // Out of reach, a parked entry would only hang at the boundary. Without
+                // a warm the EOF takes the cold advance, which steps over it.
+                if self.out_of_reach(&item.entry).is_some() {
+                    self.disarm_continuation_warm().await;
+                    return;
+                }
                 // Same resolution the cold advance performs, so the warmed URL and the
                 // one declare_play would have loaded cannot diverge.
                 let Ok(play) = self.resolve_play(&item) else {
@@ -23301,6 +23406,88 @@ mod tests {
         assert_eq!(t0.elapsed(), Duration::ZERO);
         assert_eq!(pair(&status_of(&h).await, "X-Buffering"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── a waiting head and rows out of reach ─────────────────────────────────
+
+    /// The server is last known to be away: library songs off the disk are out of reach.
+    fn server_away(h: &HypodjHandler) {
+        let slot = Arc::new(crate::reach::ServerReach::new(tokio::time::Instant::now()));
+        slot.record(crate::reach::Reach::Unreachable, tokio::time::Instant::now());
+        h.set_server_reach(slot);
+    }
+
+    // Nothing in reach replaces the waiting head: it is dropped BEFORE the outgoing track
+    // fades, so a wind-down landing in that fade cannot bring it in.
+    #[tokio::test(start_paused = true)]
+    async fn an_unreachable_row_drops_a_waiting_head_before_it_holds() {
+        let Some((h, _ev)) = cold_pair(2).await else { return };
+        h.enqueue_song_for_test(playlist_test_song("s-away")).await;
+        server_away(&h);
+        h.handle(MpdCommand::Next).await;
+        assert_eq!(arming(&h), Some(1));
+        let asked = {
+            let h = h.clone();
+            tokio::spawn(async move { h.handle(MpdCommand::Play(Some(2))).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(arming(&h), None);
+        assert_eq!(h.player.deck_states(), [PlayState::Playing, PlayState::Stopped], "faded, not cut");
+        let resp = asked.await.unwrap();
+        assert!(matches!(resp, MpdResponse::Ack { .. }), "{resp:?}");
+        assert_eq!(h.player.deck_states(), [PlayState::Stopped, PlayState::Stopped]);
+        assert_eq!(h.reported_play_state(), PlayState::Paused);
+        let st = status_of(&h).await;
+        assert_eq!(pair(&st, "song"), Some("2"), "held on the row asked for");
+        assert_eq!(pair(&st, "X-Buffering"), None, "a held row waits for nothing");
+        assert!(pair(&st, "error").is_some_and(|e| e.contains("the server is unreachable")));
+    }
+
+    // Stepping over a row while another head waits re-arms over it: the outgoing track
+    // holds its level until the row landed on is heard.
+    #[tokio::test(start_paused = true)]
+    async fn stepping_over_a_row_re_arms_a_waiting_head() {
+        let Some((h, _ev)) = cold_pair(2).await else { return };
+        let level = h.live_gain_db();
+        h.enqueue_song_for_test(playlist_test_song("s-away")).await;
+        h.handle(MpdCommand::Add(NTS.to_string())).await;
+        server_away(&h);
+        h.handle(MpdCommand::Next).await;
+        h.handle(MpdCommand::Play(Some(2))).await;
+        assert_eq!(arming(&h), Some(3), "the station's own host may answer, so it is awaited");
+        assert_eq!((deck_qid(&h), h.live_gain_db()), (Some(0), level));
+        let st = status_of(&h).await;
+        assert_eq!(pair(&st, "X-Buffering"), Some("1"));
+        assert!(pair(&st, "error").is_some_and(|e| e.starts_with("skipped ")));
+        first_audio(&h, 1).await;
+        h.wait_for_fade().await;
+        assert_eq!(deck_qid(&h), Some(3));
+    }
+
+    // The end of the outgoing track still bounds a boundary crossfade that stepped over
+    // its first successor.
+    #[tokio::test(start_paused = true)]
+    async fn a_boundary_that_steps_over_a_row_still_fits_the_outgoing_tail() {
+        let Some((h, _events)) = handler_with_deck_pair() else { return };
+        let cfg = FadeConfig { crossfade_secs: 4.0, ..FadeConfig::default() };
+        let h = Arc::new(HypodjHandler::with_fade_config(h.client.clone(), h.player.clone(), cfg));
+        h.set_self_ref(Arc::downgrade(&h));
+        h.enqueue_song_for_test(playlist_test_song("s-0")).await;
+        h.enqueue_song_for_test(playlist_test_song("s-away")).await;
+        h.handle(MpdCommand::Add(NTS.to_string())).await;
+        h.handle(MpdCommand::Play(Some(0))).await;
+        h.settle_fades_for_test().await;
+        h.player.test_flow(1, true, None).await;
+        server_away(&h);
+        h.on_position(Duration::from_secs(4)).await;
+        assert_eq!(arming(&h), Some(2));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        first_audio(&h, 1).await;
+        let transit = h.state.lock().unwrap().transit;
+        match transit {
+            Some(reconcile::Transit::Overlap(o)) => assert!(o.dur <= Duration::from_secs(1), "{:?}", o.dur),
+            other => panic!("expected the overlap, got {other:?}"),
+        }
     }
 
     // ── buffering on the wire ────────────────────────────────────────────────
@@ -37134,6 +37321,245 @@ mod tests {
         h.note_playback_progress(None);
         let status = h.handle(MpdCommand::Status).await;
         assert_eq!(pair(&status, "error"), None, "sound clears it");
+    }
+
+    // ── stepping over rows that are out of reach ─────────────────────────────
+
+    /// A queue of `rows` songs of which `on_disk` are in the mirror, and a server last
+    /// seen as `reach`. The probe counts every load the player is handed.
+    struct Offline {
+        h: HypodjHandler,
+        _events: tokio::sync::mpsc::Receiver<PlayerEvent>,
+        loads: std::sync::Arc<crate::player::WarmProbe>,
+        reach: Arc<crate::reach::ServerReach>,
+        dir: PathBuf,
+    }
+
+    impl Offline {
+        async fn new(rows: usize, on_disk: &[usize], reach: crate::reach::Reach) -> Option<Self> {
+            let (h, _events, loads) = handler_with_probe_player()?;
+            let dir = store_tmpdir("out-of-reach");
+            let store = open_store(&dir);
+            h.set_audio_store(store.clone());
+            for i in 0..rows {
+                let song = store_song(&format!("r-{i}"), 16);
+                if on_disk.contains(&i) {
+                    commit_into(&store, &song);
+                }
+                h.enqueue_song_for_test(song).await;
+            }
+            let slot = Arc::new(crate::reach::ServerReach::new(tokio::time::Instant::now()));
+            slot.record(reach, tokio::time::Instant::now());
+            h.set_server_reach(slot.clone());
+            Some(Offline { h, _events, loads, reach: slot, dir })
+        }
+        fn now(&self, reach: crate::reach::Reach) {
+            self.reach.record(reach, tokio::time::Instant::now());
+        }
+        fn loads(&self) -> usize {
+            self.loads.load.load(Ordering::Relaxed)
+        }
+        fn at(&self) -> Option<usize> {
+            self.h.state.lock().unwrap().current()
+        }
+        fn rows(&self) -> usize {
+            self.h.state.lock().unwrap().queue.len()
+        }
+        async fn error(&self) -> Option<String> {
+            pair(&self.h.handle(MpdCommand::Status).await, "error").map(str::to_string)
+        }
+        /// The playing track ends naturally, as the player reports it.
+        async fn track_ends(&self) {
+            self.h.note_playback_progress(cur_qid(&self.h));
+            let _ = self.h.player.stop().await;
+            self.h.advance_on_eof(EofSignal::default()).await;
+        }
+    }
+
+    impl Drop for Offline {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    use crate::reach::Reach;
+
+    #[tokio::test(start_paused = true)]
+    async fn play_steps_over_rows_out_of_reach_to_the_next_one_on_disk() {
+        for (reach, why) in [
+            (Reach::Unreachable, "not on disk and the server is unreachable"),
+            (Reach::NoNetwork, "not on disk and there is no network"),
+        ] {
+            let Some(o) = Offline::new(5, &[3], reach).await else { return };
+            o.h.state.lock().unwrap().consume = true;
+            let resp = o.h.handle(MpdCommand::Play(Some(1))).await;
+            assert!(matches!(resp, MpdResponse::Pairs(_)), "music plays, so the gesture worked: {resp:?}");
+            assert_eq!(o.at(), Some(3));
+            assert_eq!(o.h.reported_play_state(), PlayState::Playing);
+            assert_eq!(o.loads(), 1, "only the row on disk ever reached the player");
+            assert_eq!(o.rows(), 5, "the rows stepped over wait where they are");
+            let notice = format!("skipped Song r-1 and 1 more: {why}");
+            assert_eq!(o.error().await.as_deref(), Some(&*notice));
+
+            // Its own sound does not wipe the reason it is what plays...
+            o.h.note_playback_progress(cur_qid(&o.h));
+            assert_eq!(o.error().await.as_deref(), Some(&*notice));
+            // ...and the next head does.
+            o.now(Reach::Online);
+            o.h.handle(MpdCommand::Play(Some(4))).await;
+            o.h.note_playback_progress(cur_qid(&o.h));
+            assert_eq!(o.error().await, None);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_natural_advance_steps_over_and_consumes_only_what_played() {
+        let Some(o) = Offline::new(4, &[0, 2], Reach::Unreachable).await else { return };
+        o.h.state.lock().unwrap().consume = true;
+        o.h.handle(MpdCommand::Play(Some(0))).await;
+        assert_eq!(o.error().await, None, "nothing was skipped yet");
+        o.track_ends().await;
+        // r-0 played and is consumed; r-1 was stepped over and is still queued first.
+        assert_eq!((o.at(), o.rows(), o.loads()), (Some(1), 3, 2));
+        assert_eq!(
+            o.error().await.as_deref(),
+            Some("skipped Song r-1: not on disk and the server is unreachable")
+        );
+        // The server returns: the skipped row plays like any other.
+        o.now(Reach::Online);
+        o.h.handle(MpdCommand::Play(Some(0))).await;
+        assert_eq!((o.at(), o.loads()), (Some(0), 3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_on_disk_ahead_holds_the_row_paused_at_once() {
+        let Some(o) = Offline::new(5, &[0], Reach::Unreachable).await else { return };
+        o.h.handle(MpdCommand::Play(Some(0))).await;
+        o.h.settle_fades_for_test().await;
+        o.h.note_elapsed_ms(90_000);
+        let vol = o.h.state.lock().unwrap().target_volume;
+        let t0 = tokio::time::Instant::now();
+        let resp = o.h.handle(MpdCommand::Next).await;
+        assert!(t0.elapsed() < Duration::from_secs(2), "no silent timeouts: {:?}", t0.elapsed());
+        assert!(matches!(resp, MpdResponse::Ack { .. }), "and the gesture says so: {resp:?}");
+        assert_eq!(o.loads(), 1, "nothing out of reach was loaded");
+        assert_eq!((o.at(), o.rows()), (Some(1), 5), "held on the row asked for");
+        assert_eq!(o.h.reported_play_state(), PlayState::Paused);
+        assert_eq!(o.h.player.state(), PlayState::Stopped, "the track left behind is not still playing");
+        assert_eq!(o.h.last_elapsed_secs(), 0.0, "its playhead is not the held row's");
+        assert_eq!(o.h.state.lock().unwrap().target_volume, vol);
+        let why = "could not play Song r-1: not on disk and the server is unreachable";
+        assert_eq!(o.error().await.as_deref(), Some(why));
+        // A straggling tick of the track that was fading out is not the held row's sound.
+        o.h.note_playback_progress(Some(QueueId(0)));
+        assert_eq!(o.error().await.as_deref(), Some(why));
+        // Still away: pressing play again holds the same row, still at once.
+        let _ = o.h.set_pause(Some(false)).await;
+        assert_eq!((o.at(), o.loads()), (Some(1), 1));
+        assert_eq!(o.h.reported_play_state(), PlayState::Paused);
+        // The server is back: the same gesture plays it.
+        o.now(Reach::Online);
+        o.h.set_pause(Some(false)).await.expect("resume");
+        assert_eq!((o.at(), o.loads()), (Some(1), 2));
+        assert_eq!(o.h.reported_play_state(), PlayState::Playing);
+        o.h.note_playback_progress(cur_qid(&o.h));
+        assert_eq!(o.error().await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_track_that_ends_before_an_unreachable_tail_holds_the_first_of_it() {
+        let Some(o) = Offline::new(4, &[0], Reach::NoNetwork).await else { return };
+        o.h.handle(MpdCommand::Play(Some(0))).await;
+        o.track_ends().await;
+        assert_eq!((o.at(), o.rows(), o.loads()), (Some(1), 4, 1));
+        assert_eq!(o.h.reported_play_state(), PlayState::Paused);
+        assert_eq!(
+            o.error().await.as_deref(),
+            Some("could not play Song r-1: not on disk and there is no network")
+        );
+    }
+
+    /// A ping can succeed while transfers stall, so any verdict short of "away" still
+    /// loads the row and leaves the player's own network timeout to decide.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_not_known_to_be_away_is_still_asked() {
+        for reach in [Reach::Online, Reach::Unknown, Reach::Error] {
+            let Some(o) = Offline::new(3, &[2], reach).await else { return };
+            o.h.handle(MpdCommand::Play(Some(0))).await;
+            assert_eq!((o.at(), o.loads()), (Some(0), 1), "{reach:?}");
+            assert_eq!(o.error().await, None);
+        }
+        assert_eq!(crate::player::STREAM_STALL_SECS, 15.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_step_over_follows_the_playback_modes() {
+        // `single` stops after the row, so there is nothing to walk to.
+        let Some(o) = Offline::new(3, &[2], Reach::Unreachable).await else { return };
+        o.h.state.lock().unwrap().single = true;
+        let _ = o.h.handle(MpdCommand::Play(Some(0))).await;
+        assert_eq!((o.at(), o.loads()), (Some(0), 0));
+        assert_eq!(o.h.reported_play_state(), PlayState::Paused);
+        // `repeat` wraps to a row before it; without it the walk ends with the queue.
+        for (repeat, want) in [(true, (Some(0), 1)), (false, (Some(2), 0))] {
+            let Some(o) = Offline::new(3, &[0], Reach::Unreachable).await else { return };
+            o.h.state.lock().unwrap().repeat = repeat;
+            let _ = o.h.handle(MpdCommand::Play(Some(2))).await;
+            assert_eq!((o.at(), o.loads()), want, "repeat {repeat}");
+        }
+        // `random` finds the one playable row wherever it is.
+        let Some(o) = Offline::new(9, &[4], Reach::Unreachable).await else { return };
+        o.h.state.lock().unwrap().random = true;
+        let _ = o.h.handle(MpdCommand::Play(Some(7))).await;
+        assert_eq!((o.at(), o.loads()), (Some(4), 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_raw_stream_is_not_the_music_servers_to_lose() {
+        let Some(o) = Offline::new(2, &[], Reach::Unreachable).await else { return };
+        o.h.handle(MpdCommand::Add(NTS.to_string())).await;
+        o.h.handle(MpdCommand::Play(Some(0))).await;
+        assert_eq!((o.at(), o.loads()), (Some(2), 1), "the station's own host may well answer");
+    }
+
+    /// An undo or a restore of one exact paused row is not a search for music, and its
+    /// playhead survives the row being out of reach.
+    #[tokio::test(start_paused = true)]
+    async fn a_paused_row_out_of_reach_is_held_not_walked_from() {
+        let Some(o) = Offline::new(3, &[2], Reach::Unreachable).await else { return };
+        let r = o.h.declare_play_at(0, Cause::FromSilence, Some(42.0), true).await;
+        assert!(r.is_err(), "the caller learns nothing was loaded");
+        assert_eq!((o.at(), o.loads()), (Some(0), 0));
+        assert_eq!(o.h.reported_play_state(), PlayState::Paused);
+    }
+
+    /// With the boundary crossfade on, a successor is declared before the track ends. One
+    /// that nothing can stand in for must not cost the track its last seconds.
+    #[tokio::test(start_paused = true)]
+    async fn an_unreachable_tail_never_cuts_the_playing_track_short() {
+        for on_disk in [&[0usize][..], &[0, 2]] {
+            let Some(o) = Offline::new(3, on_disk, Reach::Unreachable).await else { return };
+            let Some((pair, _ev)) = handler_with_deck_pair() else { return };
+            let cfg = FadeConfig { crossfade_secs: 2.0, ..FadeConfig::default() };
+            let h = HypodjHandler::with_fade_config(pair.client.clone(), pair.player.clone(), cfg);
+            h.set_audio_store(open_store(&o.dir));
+            h.set_server_reach(o.reach.clone());
+            for i in 0..3 {
+                h.enqueue_song_for_test(store_song(&format!("r-{i}"), 16)).await;
+            }
+            h.handle(MpdCommand::Play(Some(0))).await;
+            h.settle_fades_for_test().await;
+            h.on_position(Duration::from_millis(1500)).await;
+            let at = h.state.lock().unwrap().current();
+            if on_disk.len() == 1 {
+                assert_eq!(at, Some(0), "it plays to its own end");
+                assert_eq!(h.reported_play_state(), PlayState::Playing);
+                assert!(!overlapping(&h));
+            } else {
+                assert_eq!(at, Some(2), "and still crossfades into what is on disk");
+                assert!(overlapping(&h));
+            }
+        }
     }
 
     /// `clearerror` is the MPD verb for dismissing the `error` key: it must answer OK
