@@ -148,6 +148,26 @@ impl std::fmt::Display for DumpFailure {
 
 impl std::error::Error for DumpFailure {}
 
+/// A deck waiting on the network: sound was asked for and none can come until more
+/// bytes arrive. Either the stream has not produced its first audio yet, or mpv paused
+/// itself on an empty cache (`paused-for-cache`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Buffering {
+    /// mpv's `cache-buffering-state` (0..=100): how far the refill has come. `None`
+    /// while the stream is still connecting, when there is nothing to measure.
+    pub pct: Option<u8>,
+}
+
+/// What one deck's current load is delivering, published by its actor. Reset by every
+/// load, stop and end, so it never describes a track that is no longer there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DeckFlow {
+    /// The current load's first audio has arrived. `loadfile` returning Ok says only
+    /// that the load was queued; this is the signal that there is something to hear.
+    pub sounding: bool,
+    pub buffering: Option<Buffering>,
+}
+
 /// Events pushed OUT of the player actor. In the mpv impl these originate from
 /// mpv's `time-pos` / `end-file` observations. The MPD server + a scrobble
 /// driver subscribe to this stream.
@@ -207,6 +227,9 @@ pub enum PlayerEvent {
     /// now-playing on a NEW Playing id and attribute later `TimePos` to that
     /// latched id. `song`/`queue_id` are `None` on Stop (no current entry).
     StateChanged(PlayState, Option<SongId>, Option<QueueId>),
+    /// A deck started or stopped waiting on the network, or its refill moved on by a
+    /// visible step ([`BUFFERING_STEP_PCT`]). Low-rate, so clients can be woken on it.
+    Buffering { queue_id: Option<QueueId>, buffering: Option<Buffering> },
     /// A post-decode audio LEVEL sample for the cosmetic HUD visualizer, read from
     /// the labelled `@viz` lavfi `astats` node at mpv's af-metadata cadence (~20 Hz).
     /// `rms_db`/`peak_db` are the RAW (pre-softvol) levels in dBFS; `gain_db` is the
@@ -393,6 +416,10 @@ enum PlayerCommand {
     /// boundary headlessly without a real mpv end-of-stream.
     #[cfg(test)]
     TestEof,
+    /// TEST-ONLY: script the null actor's network. `cold` makes every later remote load
+    /// wait for its first audio; `flow` publishes a feed state now.
+    #[cfg(test)]
+    TestFlow { cold: bool, flow: Option<DeckFlow>, reply: oneshot::Sender<Result<(), PlayerError>> },
     /// TEST-ONLY: read what this deck is ACTUALLY doing, from mpv itself (the
     /// transition witness samples it). Read-only: no property is written.
     #[cfg(test)]
@@ -476,6 +503,7 @@ fn resting_viz(cur_vol: f64) -> PlayerEvent {
 struct DeckLink {
     cmd_tx: mpsc::Sender<PlayerCommand>,
     state_rx: watch::Receiver<PlayState>,
+    flow_rx: watch::Receiver<DeckFlow>,
     /// Interrupts the actor's blocking `wait_event` so a command is served NOW rather
     /// than at mpv's next event. `None` for actors that do not block (the null player).
     waker: Option<MpvWaker>,
@@ -582,6 +610,54 @@ impl PlayerHandle {
     #[cfg(test)]
     pub(crate) fn deck_states(&self) -> Vec<PlayState> {
         self.decks.iter().map(|d| *d.state_rx.borrow()).collect()
+    }
+
+    /// What the ACTIVE deck's load is delivering.
+    pub(crate) fn flow(&self) -> DeckFlow {
+        *self.deck().flow_rx.borrow()
+    }
+
+    /// What the INCOMING deck's load is delivering (the default with one deck).
+    pub(crate) fn incoming_flow(&self) -> DeckFlow {
+        self.spare().map(|d| *d.flow_rx.borrow()).unwrap_or_default()
+    }
+
+    /// The INCOMING deck's play state: Stopped once its load has failed.
+    pub(crate) fn incoming_state(&self) -> PlayState {
+        self.spare().map(|d| *d.state_rx.borrow()).unwrap_or(PlayState::Stopped)
+    }
+
+    /// Resolves once a crossfade armed on the incoming deck has a reason to start: that
+    /// deck's first audio arrived, or the outgoing one ended and there is nothing left to
+    /// hold. Bound to the two decks as they stand now, and owns its receivers, so a task
+    /// can await it without holding the handle.
+    pub(crate) fn incoming_ready(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut out = self.deck().state_rx.clone();
+        let inn = self.spare().map(|d| d.flow_rx.clone());
+        async move {
+            let sounding = async {
+                let heard = match inn {
+                    Some(mut rx) => rx.wait_for(|f| f.sounding).await.is_ok(),
+                    None => false,
+                };
+                // An actor that went away never sounds; the caller's bound decides.
+                if !heard {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                _ = sounding => {}
+                _ = out.wait_for(|s| *s == PlayState::Stopped) => {}
+            }
+        }
+    }
+
+    /// TEST-ONLY: script deck `i`'s network (see [`PlayerCommand::TestFlow`]).
+    #[cfg(test)]
+    pub(crate) async fn test_flow(&self, i: usize, cold: bool, flow: Option<DeckFlow>) {
+        Self::request_on(&self.decks[i], |reply| PlayerCommand::TestFlow { cold, flow, reply })
+            .await
+            .expect("the null actor answers");
     }
 
     /// Whether this handle can actually overlap two sources - i.e. whether a
@@ -696,9 +772,13 @@ impl PlayerHandle {
     }
 
     /// A one-deck handle: no crossfade, every command to the one actor.
-    fn single(cmd_tx: mpsc::Sender<PlayerCommand>, state_rx: watch::Receiver<PlayState>) -> Self {
+    fn single(
+        cmd_tx: mpsc::Sender<PlayerCommand>,
+        state_rx: watch::Receiver<PlayState>,
+        flow_rx: watch::Receiver<DeckFlow>,
+    ) -> Self {
         PlayerHandle {
-            decks: Arc::new(vec![DeckLink { cmd_tx, state_rx, waker: None }]),
+            decks: Arc::new(vec![DeckLink { cmd_tx, state_rx, flow_rx, waker: None }]),
             active: Arc::new(AtomicUsize::new(0)),
             settle: Duration::ZERO,
         }
@@ -1064,6 +1144,7 @@ impl NullPlayer {
     ) -> (PlayerHandle, mpsc::Receiver<PlayerEvent>) {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<PlayerCommand>(32);
         let (state_tx, state_rx) = watch::channel(PlayState::Stopped);
+        let (flow_tx, flow_rx) = watch::channel(DeckFlow::default());
         let (evt_tx, evt_rx) = mpsc::channel::<PlayerEvent>(64);
 
         tokio::spawn(async move {
@@ -1075,6 +1156,11 @@ impl NullPlayer {
             // came off the offline store, so a synthesized Eof reports `was_local`
             // exactly like the real backend.
             let mut current_local = false;
+            // Headless audio "arrives" with the load, unless a test scripts a slow link.
+            #[cfg(test)]
+            let mut cold = false;
+            #[cfg(not(test))]
+            let cold = false;
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
                     PlayerCommand::PlayUrl { song, queue_id, url: _, local, start, paused, reply } => {
@@ -1096,6 +1182,11 @@ impl NullPlayer {
                         current_qid = queue_id;
                         current_local = local;
                         let loaded_state = if paused { PlayState::Paused } else { PlayState::Playing };
+                        let connecting = cold && !local;
+                        let _ = flow_tx.send(DeckFlow {
+                            sounding: !connecting,
+                            buffering: connecting.then(Buffering::default),
+                        });
                         let _ = state_tx.send(loaded_state);
                         // A load into the file reports its playhead, as the mpv actor
                         // does (and as a seek does): before the reply, never blocking.
@@ -1210,6 +1301,7 @@ impl NullPlayer {
                         current = None;
                         current_qid = None;
                         current_local = false;
+                        let _ = flow_tx.send(DeckFlow::default());
                         let _ = state_tx.send(PlayState::Stopped);
                         let _ = reply.send(Ok(()));
                         let _ = evt_tx
@@ -1258,6 +1350,19 @@ impl NullPlayer {
                         let _ = reply.send(Audibility::default());
                     }
                     #[cfg(test)]
+                    PlayerCommand::TestFlow { cold: c, flow, reply } => {
+                        cold = c;
+                        if let Some(f) = flow {
+                            let _ = flow_tx.send(f);
+                        }
+                        let _ = reply.send(Ok(()));
+                        if let Some(f) = flow {
+                            let _ = evt_tx
+                                .send(PlayerEvent::Buffering { queue_id: current_qid, buffering: f.buffering })
+                                .await;
+                        }
+                    }
+                    #[cfg(test)]
                     PlayerCommand::TestEof => {
                         // Mirror the mpv EndFile(Eof) shape: emit Eof for the
                         // latched entry, then the trailing Stopped. `song` is None
@@ -1265,6 +1370,7 @@ impl NullPlayer {
                         let song = current.take();
                         let qid = current_qid.take();
                         let was_local = std::mem::take(&mut current_local);
+                        let _ = flow_tx.send(DeckFlow::default());
                         let _ = state_tx.send(PlayState::Stopped);
                         if qid.is_some() {
                             let _ = evt_tx
@@ -1292,7 +1398,7 @@ impl NullPlayer {
             let _ = current_local;
         });
 
-        (PlayerHandle::single(cmd_tx, state_rx), evt_rx)
+        (PlayerHandle::single(cmd_tx, state_rx, flow_rx), evt_rx)
     }
 }
 
@@ -1390,6 +1496,7 @@ impl MpvPlayer {
         for i in 0..want {
             let (cmd_tx, cmd_rx) = mpsc::channel::<PlayerCommand>(32);
             let (state_tx, state_rx) = watch::channel(PlayState::Stopped);
+            let (flow_tx, flow_rx) = watch::channel(DeckFlow::default());
             let mpv = match Self::build_mpv(&out, ca_file.as_deref()) {
                 Ok(m) => m,
                 Err(e) => {
@@ -1407,9 +1514,9 @@ impl MpvPlayer {
             let actor_waker = waker.clone();
             std::thread::Builder::new()
                 .name(format!("mpv-player-{i}"))
-                .spawn(move || mpv_actor(mpv, cmd_rx, state_tx, evt_tx, actor_waker))
+                .spawn(move || mpv_actor(mpv, cmd_rx, state_tx, evt_tx, actor_waker, FeedTracker::new(i, flow_tx)))
                 .expect("spawn mpv thread");
-            links.push(DeckLink { cmd_tx, state_rx, waker: Some(waker) });
+            links.push(DeckLink { cmd_tx, state_rx, flow_rx, waker: Some(waker) });
         }
         // The template sender is dropped here so the receiver closes when the last
         // ACTOR goes, not merely when this function returns.
@@ -1560,6 +1667,121 @@ const MPV_END_FILE_REASON_STOP: u32 = 2;
 const MPV_END_FILE_REASON_QUIT: u32 = 3;
 const MPV_END_FILE_REASON_ERROR: u32 = 4;
 const MPV_END_FILE_REASON_REDIRECT: u32 = 5;
+
+/// How far (percentage points) a refill must move before clients are told again: enough
+/// to see it progress, rare enough that a stall never becomes a stream of wake-ups.
+const BUFFERING_STEP_PCT: u8 = 10;
+
+/// One deck's network feed as its actor follows it: whether the current load has
+/// sounded, whether mpv is paused on an empty cache, and where the playhead last was.
+/// Free of mpv itself, so the rules are testable without one. Each step returns whether
+/// clients should be told ([`PlayerEvent::Buffering`]).
+///
+/// mpv's property events are queued, so one raised by the OUTGOING file can be read after
+/// the next load was issued. Everything is therefore ignored until the new file's own
+/// `StartFile` and first playback restart have been seen.
+struct FeedTracker {
+    deck: usize,
+    tx: watch::Sender<DeckFlow>,
+    /// The current load's `StartFile` was seen: a playback restart is now its own.
+    opened: bool,
+    /// When the cache pause in progress began.
+    stalled_at: Option<std::time::Instant>,
+    /// The percentage clients were last told.
+    told_pct: Option<u8>,
+    /// Last playhead and duration of the current load, for the end-of-file log line:
+    /// mpv has already dropped both properties by the time the end is reported.
+    pos: f64,
+    duration: Option<f64>,
+}
+
+impl FeedTracker {
+    fn new(deck: usize, tx: watch::Sender<DeckFlow>) -> Self {
+        FeedTracker { deck, tx, opened: false, stalled_at: None, told_pct: None, pos: 0.0, duration: None }
+    }
+
+    fn get(&self) -> DeckFlow {
+        *self.tx.borrow()
+    }
+
+    fn set(&mut self, f: DeckFlow) -> bool {
+        self.told_pct = f.buffering.and_then(|b| b.pct);
+        self.tx.send_if_modified(|cur| std::mem::replace(cur, f) != f)
+    }
+
+    /// A load was queued. A remote one waits for its first audio; a local one has no
+    /// network to wait for.
+    fn load(&mut self, remote: bool, start: f64) {
+        self.opened = false;
+        self.stalled_at = None;
+        self.pos = start;
+        self.duration = None;
+        self.set(DeckFlow { sounding: false, buffering: remote.then(Buffering::default) });
+    }
+
+    /// The deck holds nothing (a stop, an end).
+    fn idle(&mut self) {
+        self.opened = false;
+        self.stalled_at = None;
+        self.set(DeckFlow::default());
+    }
+
+    /// mpv advanced by itself into an entry it had already opened (the gapless handoff).
+    fn handoff(&mut self) {
+        self.load(false, 0.0);
+        self.opened = true;
+        self.set(DeckFlow { sounding: true, buffering: None });
+    }
+
+    fn start_file(&mut self) {
+        self.opened = true;
+    }
+
+    /// mpv's playback (re)start: the first audio of a load, or of a seek within it.
+    fn restarted(&mut self) -> bool {
+        if !self.opened || self.stalled_at.is_some() {
+            return false;
+        }
+        self.set(DeckFlow { sounding: true, buffering: None })
+    }
+
+    fn position(&mut self, pos: f64) {
+        if self.get().sounding {
+            self.pos = pos;
+        }
+    }
+
+    /// `paused-for-cache` moved. `pct` is the refill at that moment, when known.
+    fn cache_paused(&mut self, paused: bool, pct: Option<u8>) -> bool {
+        if !self.get().sounding || paused == self.stalled_at.is_some() {
+            return false;
+        }
+        self.stalled_at = paused.then(std::time::Instant::now);
+        self.set(DeckFlow { sounding: true, buffering: paused.then_some(Buffering { pct }) })
+    }
+
+    /// `cache-buffering-state` moved. The published value is always current; the return
+    /// is rate-limited to [`BUFFERING_STEP_PCT`].
+    fn cache_pct(&mut self, pct: Option<u8>) -> bool {
+        if self.stalled_at.is_none() || pct.is_none() {
+            return false;
+        }
+        let told = self.told_pct;
+        self.set(DeckFlow { sounding: true, buffering: Some(Buffering { pct }) });
+        let due = match (told, pct) {
+            (Some(a), Some(b)) => a.abs_diff(b) >= BUFFERING_STEP_PCT,
+            _ => true,
+        };
+        if !due {
+            self.told_pct = told;
+        }
+        due
+    }
+}
+
+fn clamp_pct(v: i64) -> Option<u8> {
+    u8::try_from(v).ok().filter(|p| *p <= 100)
+}
 
 /// Classify a raw mpv `EndFile` reason code. `Eof` (natural end) and `Error` (a
 /// track that failed AFTER a successful loadfile - expired token, 404, dropped
@@ -1723,6 +1945,7 @@ fn mpv_actor(
     state_tx: watch::Sender<PlayState>,
     evt_tx: mpsc::Sender<PlayerEvent>,
     waker: MpvWaker,
+    mut feed: FeedTracker,
 ) {
     use libmpv2::{Format, events::Event};
 
@@ -1754,6 +1977,9 @@ fn mpv_actor(
     // Read as a Node map exactly like af-metadata/viz above; a non-ICY source simply
     // carries no icy-* keys and decodes to nothing.
     let _ = ectx.observe_property("metadata", Format::Node, 3);
+    // A deck starved of bytes: mpv pauses itself and reports the refill as a percentage.
+    let _ = ectx.observe_property("paused-for-cache", Format::Flag, 4);
+    let _ = ectx.observe_property("cache-buffering-state", Format::Int64, 5);
 
     let mut current: Option<SongId> = None;
     let mut current_qid: Option<QueueId> = None;
@@ -1778,7 +2004,7 @@ fn mpv_actor(
         // 1. Drain any pending commands without blocking.
         match cmd_rx.try_recv() {
             Ok(cmd) => {
-                if handle_cmd(&mpv, &state_tx, &evt_tx, &mut current, &mut current_qid, &mut current_local, &mut cur_vol, &mut playing, &mut warm, &mut gain, &mut guard, cmd) {
+                if handle_cmd(&mpv, &state_tx, &evt_tx, &mut current, &mut current_qid, &mut current_local, &mut cur_vol, &mut playing, &mut warm, &mut gain, &mut feed, &mut guard, cmd) {
                     // Stop requested with shutdown intent is not modeled;
                     // channel close is the only exit. Continue.
                 }
@@ -1802,6 +2028,7 @@ fn mpv_actor(
         match ectx.wait_event(0.1) {
             Some(Ok(Event::PropertyChange { name: "time-pos", change, .. })) => {
                 if let libmpv2::events::PropertyData::Double(t) = change {
+                    feed.position(t);
                     // try_send (drop-on-Full): a stale position is harmless to
                     // lose, and blocking here on a full event ring would wedge the
                     // actor (and thus advance) while the spine is busy. Eof /
@@ -1853,7 +2080,57 @@ fn mpv_actor(
                     }
                 }
             }
+            Some(Ok(Event::PropertyChange {
+                name: "paused-for-cache",
+                change: libmpv2::events::PropertyData::Flag(paused),
+                ..
+            })) => follow_cache_pause(&mpv, &evt_tx, &mut feed, &current, current_qid, paused),
+            Some(Ok(Event::PropertyChange {
+                name: "cache-buffering-state",
+                change: libmpv2::events::PropertyData::Int64(v),
+                ..
+            })) => follow_cache_pct(&evt_tx, &mut feed, current_qid, v),
+            Some(Ok(Event::StartFile)) => feed.start_file(),
+            Some(Ok(Event::PlaybackRestart)) => {
+                let first = !feed.get().sounding;
+                if feed.restarted() {
+                    tracing::debug!(deck = feed.deck, song = ?current.as_ref().map(|s| &s.0), qid = ?current_qid, "first audio");
+                    let _ = evt_tx.blocking_send(PlayerEvent::Buffering {
+                        queue_id: current_qid,
+                        buffering: None,
+                    });
+                }
+                if feed.duration.is_none() {
+                    feed.duration = mpv.get_property::<f64>("duration").ok().filter(|d| d.is_finite());
+                }
+                if first && feed.get().sounding {
+                    // A cache pause raised before the first audio was ignored above, and
+                    // its event will not repeat: ask.
+                    let paused = mpv.get_property("paused-for-cache").unwrap_or(false);
+                    follow_cache_pause(&mpv, &evt_tx, &mut feed, &current, current_qid, paused);
+                }
+            }
             Some(Ok(Event::EndFile(reason))) => {
+                let why = end_reason(reason);
+                if matches!(why, EndReason::Eof | EndReason::Error) {
+                    // `remaining` tells a truncated stream (cut short of its duration)
+                    // from a track that played out; `buffering`, whether it was starved.
+                    tracing::info!(
+                        deck = feed.deck,
+                        song = ?current.as_ref().map(|s| &s.0),
+                        qid = ?current_qid,
+                        reason = ?why,
+                        pos = feed.pos,
+                        duration = ?feed.duration,
+                        remaining = ?feed.duration.map(|d| d - feed.pos),
+                        buffering = feed.stalled_at.is_some(),
+                        "end of file"
+                    );
+                    feed.idle();
+                } else {
+                    // A replaced or stopped entry: the latches may already name the next.
+                    tracing::debug!(deck = feed.deck, reason = ?why, "end of file");
+                }
                 // Only a NATURAL end-of-file advances the queue / scrobbles. mpv
                 // also fires EndFile with reason `Stop` when our own `loadfile`
                 // REPLACES the current track (next/prev/play) and on an explicit
@@ -1926,6 +2203,7 @@ fn mpv_actor(
                             current_qid = Some(station_qid);
                             // The new file runs on a fresh timeline.
                             gain.rebase(&mpv, true);
+                            feed.handoff();
                             let remote = is_remote_stream(&station_url, warm_local);
                             set_cache_pause_wait(&mpv, remote);
                             guard.load(&mpv, remote);
@@ -2023,7 +2301,18 @@ fn mpv_actor(
                 // premature that failure never becomes an EndFile(Error). So the Eof it
                 // emits carries `errored: true` - the offline store's suspect signal.
                 if matches!(warm, WarmKind::None) && current_qid.is_some() && is_active_load_failure(&e) {
-                    tracing::warn!(error = %e, cause = load_failure_cause(&e), "mpv load/open failed for the active entry; stopping honestly");
+                    tracing::warn!(
+                        error = %e,
+                        cause = load_failure_cause(&e),
+                        deck = feed.deck,
+                        song = ?current.as_ref().map(|s| &s.0),
+                        qid = ?current_qid,
+                        reason = ?EndReason::Error,
+                        pos = feed.pos,
+                        sounded = feed.get().sounding,
+                        "mpv load/open failed for the active entry; stopping honestly"
+                    );
+                    feed.idle();
                     emit_honest_stop(
                         &state_tx,
                         &evt_tx,
@@ -2035,7 +2324,7 @@ fn mpv_actor(
                         true,
                     );
                 } else {
-                    tracing::warn!(error = %e, "mpv event error");
+                    tracing::warn!(error = %e, deck = feed.deck, qid = ?current_qid, pos = feed.pos, "mpv event error");
                 }
             }
             None => {}
@@ -2043,6 +2332,51 @@ fn mpv_actor(
     }
     waker.retire();
     tracing::debug!("mpv actor exiting (command channel closed)");
+}
+
+/// Follow mpv into or out of a cache pause: publish it, wake the clients and log it, so
+/// a journal can tell a starved stream from a truncated or failed one.
+fn follow_cache_pause(
+    mpv: &libmpv2::Mpv,
+    evt_tx: &mpsc::Sender<PlayerEvent>,
+    feed: &mut FeedTracker,
+    current: &Option<SongId>,
+    current_qid: Option<QueueId>,
+    paused: bool,
+) {
+    let pct = mpv.get_property::<i64>("cache-buffering-state").ok().and_then(clamp_pct);
+    let since = feed.stalled_at;
+    if !feed.cache_paused(paused, pct) {
+        return;
+    }
+    let song = current.as_ref().map(|s| &s.0);
+    if paused {
+        tracing::info!(deck = feed.deck, ?song, qid = ?current_qid, ?pct, pos = feed.pos, "cache pause: buffering");
+    } else {
+        let waited_ms = since.map(|t| t.elapsed().as_millis() as u64);
+        tracing::info!(deck = feed.deck, ?song, qid = ?current_qid, ?waited_ms, pos = feed.pos, "cache pause over: playing");
+    }
+    let _ = evt_tx.blocking_send(PlayerEvent::Buffering {
+        queue_id: current_qid,
+        buffering: feed.get().buffering,
+    });
+}
+
+/// mpv's `cache-buffering-state` moved: publish it when it says something new.
+fn follow_cache_pct(
+    evt_tx: &mpsc::Sender<PlayerEvent>,
+    feed: &mut FeedTracker,
+    current_qid: Option<QueueId>,
+    pct: i64,
+) {
+    if !feed.cache_pct(clamp_pct(pct)) {
+        return;
+    }
+    tracing::debug!(deck = feed.deck, qid = ?current_qid, pct, "buffering");
+    let _ = evt_tx.blocking_send(PlayerEvent::Buffering {
+        queue_id: current_qid,
+        buffering: feed.get().buffering,
+    });
 }
 
 /// Apply one command to the mpv handle. Errors are logged (never panic): a
@@ -2067,6 +2401,7 @@ fn handle_cmd(
     // EndFile arm picks the right path.
     warm: &mut WarmKind,
     gain: &mut GainLine,
+    feed: &mut FeedTracker,
     guard: &mut StallGuard,
     cmd: PlayerCommand,
 ) -> bool {
@@ -2107,6 +2442,8 @@ fn handle_cmd(
                     *current_qid = queue_id;
                     *current_local = local;
                     *playing = !paused;
+                    // Before the reply: whoever armed this deck reads it straight after.
+                    feed.load(!local, start.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(0.0));
                     let loaded_state = if paused { PlayState::Paused } else { PlayState::Playing };
                     let _ = state_tx.send(loaded_state);
                     // A load that starts INTO the file reports where its playhead is,
@@ -2184,6 +2521,15 @@ fn handle_cmd(
             let qid = current_qid.take();
             let was_local = std::mem::take(current_local);
             if qid.is_some() {
+                tracing::info!(
+                    deck = feed.deck,
+                    song = ?song.as_ref().map(|s| &s.0),
+                    ?qid,
+                    reason = "crossfaded",
+                    pos = feed.pos,
+                    duration = ?feed.duration,
+                    "end of file"
+                );
                 let _ = evt_tx.blocking_send(PlayerEvent::Eof {
                     song,
                     queue_id: qid,
@@ -2270,7 +2616,7 @@ fn handle_cmd(
                 .unwrap_or(Duration::from_millis(400));
             std::thread::sleep(drain);
             let (tx, _rx) = oneshot::channel();
-            return handle_cmd(mpv, state_tx, evt_tx, current, current_qid, current_local, cur_vol, playing, warm, gain, guard, PlayerCommand::Stop(tx));
+            return handle_cmd(mpv, state_tx, evt_tx, current, current_qid, current_local, cur_vol, playing, warm, gain, feed, guard, PlayerCommand::Stop(tx));
         }
         PlayerCommand::Stop(reply) => {
             let res = mpv
@@ -2284,6 +2630,7 @@ fn handle_cmd(
             let stopped_qid = current_qid.take();
             *current_local = false;
             *playing = false;
+            feed.idle();
             // mpv `stop` empties the playlist, so any warmed entry is gone too.
             *warm = WarmKind::None;
             // Resting frame so the level field settles instead of freezing at the
@@ -2421,6 +2768,10 @@ fn handle_cmd(
         // command enum carries it in test builds so this arm keeps the match total.
         #[cfg(test)]
         PlayerCommand::TestEof => {}
+        #[cfg(test)]
+        PlayerCommand::TestFlow { reply, .. } => {
+            let _ = reply.send(Ok(()));
+        }
         #[cfg(test)]
         PlayerCommand::WitnessProbe(reply) => {
             let path: Option<String> = mpv.get_property::<String>("path").ok();
@@ -2586,6 +2937,11 @@ pub(crate) const GAIN_SETTLE: Duration = Duration::from_millis(240);
 /// An isolated level change (no ramp in flight) still lands as a ramp this long,
 /// never as a step: a step in gain is a click.
 const GAIN_MIN_RAMP_SECS: f64 = 0.02;
+
+/// A deck commanded up BEFORE its audio arrived (a stream that opened late) enters over
+/// this long from the level its graph was built at, never at the commanded level at once:
+/// every rise commanded in between reached no filter, so the whole of it is still owed.
+const GAIN_ENTRY_SECS: f64 = 0.6;
 
 /// A knot this long after the previous one is a new gesture, not the next tick of
 /// the same ramp: hold the old level until just before it.
@@ -2893,6 +3249,11 @@ impl GainLine {
                         self.knots.push((at - GAIN_MIN_RAMP_SECS, dl));
                         at
                     }
+                    // The file just opened and its graph still plays the level it was
+                    // built at: nothing commanded since the load has reached it.
+                    (None, _) if self.seek_pending.is_some() && !same_db(self.opt_level_db, self.level_db) => {
+                        self.enter(pos, db)
+                    }
                     (None, _) => {
                         self.knots.push((anchor - GAIN_MIN_RAMP_SECS, self.level_db));
                         anchor
@@ -2947,6 +3308,10 @@ impl GainLine {
                 // Nothing commanded since the seek: the rebuilt graph already holds
                 // the level, and touching it is a needless command.
                 if self.knots.len() >= 2 || !same_db(self.opt_level_db, self.level_db) {
+                    if self.knots.len() < 2 {
+                        let at = self.enter(pos, self.level_db);
+                        self.knots.push((at, self.level_db));
+                    }
                     self.live_expr.clear();
                     self.send(mpv, flowing);
                 }
@@ -2977,6 +3342,23 @@ impl GainLine {
         if gapless_next && near_end && due && !same_db(self.opt_level_db, self.level_db) {
             self.write_option(mpv);
         }
+    }
+
+    /// Lay the start of a late file's entry: from the level its graph was built at
+    /// ([`Self::opt_level_db`]) toward `db`. Returns when it should be reached, for the
+    /// caller to push that last knot. Silence is left at the perceptual floor, so the
+    /// ramp is spent on levels that can be heard.
+    fn enter(&mut self, pos: f64, db: f64) -> f64 {
+        let from = self.opt_level_db;
+        let at = pos + GAIN_LEAD_SECS;
+        self.knots = vec![(at - GAIN_MIN_RAMP_SECS, from)];
+        if from.is_finite() && db <= from || db <= SYNTH_FLOOR_DB {
+            return at;
+        }
+        if from < SYNTH_FLOOR_DB {
+            self.knots.push((at, SYNTH_FLOOR_DB));
+        }
+        at + GAIN_ENTRY_SECS
     }
 
     /// The decoder's output format, as one comparable string.
@@ -3654,11 +4036,231 @@ mod tests {
             g.set_vol(&m, v, true); // the overlap's rise, then land_overlap's re-assert
         }
         m.build(0.0); // the stream's first bytes, seconds late
-        for pos in [0.05, 0.1, 0.2, 0.3, 0.5] {
+        for pos in [0.05, 0.1, 0.2, 0.3, 0.5, 0.9, 1.2] {
             m.pts.set(Some(pos));
             g.tick(&m, true, false);
         }
         assert_unity(&m, "after a cold open");
+    }
+
+    /// The level the line holds at stream time `t`, dB, floored where a listener is.
+    fn line_db(g: &GainLine, t: f64) -> f64 {
+        let v = match g.knots.iter().position(|k| t < k.0) {
+            None => g.level_db,
+            Some(0) => g.knots[0].1,
+            Some(i) => {
+                let (a, b) = (g.knots[i - 1], g.knots[i]);
+                let (da, db) = (a.1.max(GAIN_SILENCE_DB), b.1.max(GAIN_SILENCE_DB));
+                da + (db - da) * (t - a.0) / (b.0 - a.0)
+            }
+        };
+        v.max(SYNTH_FLOOR_DB)
+    }
+
+    /// The largest rise of the line over any 10 ms of `[from, to]`.
+    fn steepest(g: &GainLine, from: f64, to: f64) -> f64 {
+        let n = ((to - from) / 0.01) as usize;
+        (0..n).map(|i| from + i as f64 * 0.01).map(|t| line_db(g, t + 0.01) - line_db(g, t)).fold(0.0, f64::max)
+    }
+
+    // THE ABRUPT ENTRY. The commanded level of a deck that opened late used to reach its
+    // graph as one expression: silence, then full level at the next sample. It is owed a
+    // rise, and gets one.
+    #[test]
+    fn a_late_stream_rises_from_silence_instead_of_stepping_in() {
+        let m = GraphModel::default();
+        let mut g = enabled_line();
+        g.set_vol(&m, 0.0, false);
+        g.before_load(&m, 0.0);
+        m.load();
+        for v in [20.0, 60.0, 100.0] {
+            g.set_vol(&m, v, true); // nothing flows: only the target is kept
+        }
+        m.build(0.0);
+        m.pts.set(Some(0.2));
+        g.tick(&m, true, false);
+        assert_eq!(line_db(&g, 0.2), SYNTH_FLOOR_DB, "still silent where it already played");
+        assert_eq!(line_db(&g, 2.0), 0.0, "and it lands on the commanded level");
+        assert!(steepest(&g, 0.2, 2.0) < 1.5, "no step: {:?}", g.knots);
+    }
+
+    // The audio arrives in the MIDDLE of a rise: the ticks already spent are owed too, so
+    // the next one must not jump the graph from silence to wherever the rise had got.
+    #[test]
+    fn audio_arriving_mid_rise_enters_from_silence() {
+        let m = GraphModel::default();
+        let mut g = enabled_line();
+        g.set_vol(&m, 0.0, false);
+        g.before_load(&m, 0.0);
+        m.load();
+        g.set_vol(&m, 60.0, true);
+        m.build(0.0);
+        m.pts.set(Some(0.02));
+        g.set_vol(&m, 70.0, true);
+        g.set_vol(&m, 80.0, true);
+        g.set_vol(&m, 100.0, true);
+        let from = g.knots[0].1;
+        assert_eq!(from, f64::NEG_INFINITY, "from the level the graph was built at");
+        let at = g.knots[0].0;
+        assert!(steepest(&g, at, at + GAIN_ENTRY_SECS - 0.02) < 1.5, "no step: {:?}", g.knots);
+        assert_eq!(line_db(&g, 3.0), 0.0);
+    }
+
+    // The ordinary case is untouched: a deck whose audio is flowing before its first rise
+    // (a local file, or a stream the crossfade waited for) follows the commands exactly.
+    #[test]
+    fn a_rise_after_the_first_audio_is_followed_without_delay() {
+        let m = GraphModel::default();
+        let mut g = enabled_line();
+        g.set_vol(&m, 0.0, false);
+        g.before_load(&m, 0.0);
+        m.load();
+        m.build(0.0);
+        m.pts.set(Some(0.02));
+        g.set_vol(&m, 30.0, true);
+        let last = g.knots.last().unwrap();
+        assert!((last.0 - (0.02 + GAIN_LEAD_SECS)).abs() < 1e-9, "{:?}", g.knots);
+        assert_eq!(last.1, vol_to_gain_db(30.0));
+    }
+
+    // ── the network feed ─────────────────────────────────────────────────────
+
+    fn feed() -> (FeedTracker, watch::Receiver<DeckFlow>) {
+        let (tx, rx) = watch::channel(DeckFlow::default());
+        (FeedTracker::new(0, tx), rx)
+    }
+
+    fn waiting(pct: Option<u8>) -> Option<Buffering> {
+        Some(Buffering { pct })
+    }
+
+    #[test]
+    fn a_remote_load_waits_until_its_own_first_audio() {
+        let (mut f, rx) = feed();
+        f.load(true, 12.0);
+        assert_eq!(*rx.borrow(), DeckFlow { sounding: false, buffering: waiting(None) });
+        // Events still queued from the file this load replaced change nothing.
+        assert!(!f.restarted(), "not opened yet: that restart was the old file's");
+        assert!(!f.cache_paused(true, Some(3)));
+        f.position(99.0);
+        assert_eq!(f.pos, 12.0);
+        f.start_file();
+        assert!(f.restarted(), "clients are told the wait is over");
+        assert_eq!(*rx.borrow(), DeckFlow { sounding: true, buffering: None });
+        assert!(!f.restarted(), "a seek's restart is not news");
+    }
+
+    #[test]
+    fn a_local_load_is_never_reported_as_waiting() {
+        let (mut f, rx) = feed();
+        f.load(false, 0.0);
+        assert_eq!(rx.borrow().buffering, None);
+        f.start_file();
+        f.restarted();
+        assert_eq!(*rx.borrow(), DeckFlow { sounding: true, buffering: None });
+    }
+
+    #[test]
+    fn a_cache_pause_is_published_and_its_progress_told_in_steps() {
+        let (mut f, rx) = feed();
+        f.load(true, 0.0);
+        f.start_file();
+        f.restarted();
+        assert!(!f.cache_pct(Some(50)), "a percentage with no pause means nothing");
+        assert!(f.cache_paused(true, Some(0)));
+        assert!(!f.cache_paused(true, Some(0)), "once");
+        let told: Vec<u8> = (1..=100).filter(|p| f.cache_pct(Some(*p))).collect();
+        assert_eq!(told, [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]);
+        assert!(!f.cache_pct(Some(95)));
+        assert_eq!(rx.borrow().buffering, waiting(Some(95)), "the published value is current all the same");
+        assert!(f.cache_paused(false, Some(100)));
+        assert_eq!(*rx.borrow(), DeckFlow { sounding: true, buffering: None });
+    }
+
+    #[test]
+    fn a_stall_never_outlives_its_track() {
+        for end in [FeedTracker::idle as fn(&mut FeedTracker), |f| f.load(false, 0.0), FeedTracker::handoff] {
+            let (mut f, rx) = feed();
+            f.load(true, 0.0);
+            f.start_file();
+            f.restarted();
+            f.cache_paused(true, Some(7));
+            end(&mut f);
+            assert_eq!(rx.borrow().buffering, None);
+            assert!(!f.cache_pct(Some(40)), "nor does a late percentage bring it back");
+            assert_eq!(rx.borrow().buffering, None);
+        }
+    }
+
+    #[test]
+    fn a_percentage_out_of_range_is_dropped() {
+        assert_eq!(clamp_pct(0), Some(0));
+        assert_eq!(clamp_pct(100), Some(100));
+        assert_eq!((clamp_pct(-1), clamp_pct(101), clamp_pct(400)), (None, None, None));
+    }
+
+    // A server that sends six seconds of audio, stalls, then sends the rest: mpv pauses
+    // on its empty cache, and the deck must say so, then recover.
+    #[test]
+    #[ignore = "needs a real libmpv runtime (ao=null, silent); a starved stream says it is buffering"]
+    fn live_starved_stream_reports_buffering_and_recovers() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = sine_wav(9.0);
+                let cut = body.len() * 6 / 9;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.0 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body[..cut]);
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_secs(8));
+                // The rest at about twice playback speed, so the refill is seen to grow.
+                for part in body[cut..].chunks(17_640) {
+                    let _ = stream.write_all(part);
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
+        let rt = tokio::runtime::Runtime::new().expect("tokio rt");
+        rt.block_on(async {
+            let (player, mut events) = MpvPlayer::spawn(AudioOut::Null);
+            let url = format!("http://127.0.0.1:{port}/stream");
+            player
+                .play_url(crate::handler::reconcile::test_key(), None, Some(QueueId(1)), &url, false)
+                .await
+                .expect("load queued");
+            assert_eq!(player.flow().buffering, waiting(None), "connecting, from the reply on");
+            let mut seen = Vec::new();
+            let done = tokio::time::timeout(Duration::from_secs(20), async {
+                while let Some(ev) = events.recv().await {
+                    match ev {
+                        PlayerEvent::Buffering { queue_id, buffering } => {
+                            assert_eq!(queue_id, Some(QueueId(1)));
+                            seen.push(buffering);
+                        }
+                        PlayerEvent::Eof { errored, .. } => {
+                            assert!(!errored);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await;
+            assert!(done.is_ok(), "it played out: {seen:?}");
+            assert_eq!(seen.first(), Some(&None), "first audio ends the connecting wait");
+            assert!(seen.iter().flatten().any(|b| b.pct.is_some()), "the stall was measured: {seen:?}");
+            assert_eq!(seen.last(), Some(&None), "and it ended: {seen:?}");
+            assert_eq!(player.flow(), DeckFlow::default(), "nothing lingers past the end");
+        });
     }
 
     // The same silence by another door: mpv rebuilds a RUNNING graph from the option

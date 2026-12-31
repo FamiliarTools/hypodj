@@ -26,6 +26,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::event::QueueId;
 use crate::model::SongId;
 use crate::player::{PlayState, PlayerEvent};
 use crate::subsonic::SubsonicClient;
@@ -35,6 +36,9 @@ use crate::subsonic::SubsonicClient;
 struct ScrobbleState {
     /// The song currently being tracked.
     current: Option<SongId>,
+    /// The queue entry `current` plays as. Two decks report positions during a
+    /// transition, and only this entry's count towards its play.
+    queue_id: Option<QueueId>,
     /// Epoch-millis timestamp of when the current song started playing.
     start_epoch_ms: i64,
     /// Duration of the current song in seconds, if the server told us.
@@ -123,8 +127,8 @@ impl Scrobbler {
     /// Feed one player event. Non-blocking: any network call is spawned.
     pub fn on_event(&self, ev: &PlayerEvent) {
         match ev {
-            PlayerEvent::StateChanged(PlayState::Playing, Some(id), _) => self.on_playing(id.clone()),
-            PlayerEvent::TimePos { pos, .. } => self.on_timepos(*pos),
+            PlayerEvent::StateChanged(PlayState::Playing, Some(id), qid) => self.on_playing(id.clone(), *qid),
+            PlayerEvent::TimePos { pos, queue_id } => self.on_timepos(*pos, *queue_id),
             // A raw stream ends with `song: None` and must never scrobble; only a
             // library track (Some id) is submitted.
             PlayerEvent::Eof { song: Some(id), .. } => self.on_eof(id.clone()),
@@ -135,9 +139,10 @@ impl Scrobbler {
         }
     }
 
-    fn on_playing(&self, id: SongId) {
+    fn on_playing(&self, id: SongId, queue_id: Option<QueueId>) {
         let is_new = {
             let mut st = self.state.lock().unwrap();
+            st.queue_id = queue_id;
             let is_new = st.current.as_ref() != Some(&id);
             if is_new {
                 st.current = Some(id.clone());
@@ -172,8 +177,16 @@ impl Scrobbler {
         }
     }
 
-    fn on_timepos(&self, t: f64) {
-        let submit = decide_timepos(&mut self.state.lock().unwrap(), t);
+    fn on_timepos(&self, t: f64, queue_id: Option<QueueId>) {
+        let submit = {
+            let mut st = self.state.lock().unwrap();
+            // The deck being left still ticks, at ITS playhead: crediting that to the
+            // track arriving would scrobble a song nobody has heard.
+            if st.queue_id.is_some() && queue_id.is_some() && st.queue_id != queue_id {
+                return;
+            }
+            decide_timepos(&mut st, t)
+        };
         if let Some((id, start_ms)) = submit {
             self.spawn_submit(id, start_ms);
         }
@@ -236,11 +249,33 @@ mod tests {
     fn playing(id: &str, duration: Option<u32>) -> ScrobbleState {
         ScrobbleState {
             current: Some(SongId(id.into())),
+            queue_id: None,
             start_epoch_ms: 1_700_000_000_000,
             duration_secs: duration,
             accumulated_secs: 0.0,
             submitted: false,
         }
+    }
+
+    // Through a transition both decks tick. The one being left is minutes in: its
+    // playhead must not count as listening to the track that is only arriving.
+    #[tokio::test]
+    async fn the_outgoing_decks_playhead_is_not_credited_to_the_arriving_track() {
+        let cfg = crate::config::ServerConfig {
+            url: "http://127.0.0.1:1/never-called".into(),
+            username: "u".into(),
+            password: "p".into(),
+            client_name: "test".into(),
+        };
+        let Ok(Ok(client)) = std::panic::catch_unwind(|| SubsonicClient::connect(&cfg)) else { return };
+        let s = Scrobbler::new(Arc::new(client));
+        let heard = || s.state.lock().unwrap().accumulated_secs;
+        s.on_event(&PlayerEvent::StateChanged(PlayState::Playing, Some(SongId("b".into())), Some(QueueId(2))));
+        s.on_event(&PlayerEvent::TimePos { pos: 200.0, queue_id: Some(QueueId(1)) });
+        assert_eq!(heard(), 0.0);
+        assert!(!s.state.lock().unwrap().submitted);
+        s.on_event(&PlayerEvent::TimePos { pos: 4.0, queue_id: Some(QueueId(2)) });
+        assert_eq!(heard(), 4.0);
     }
 
     #[test]

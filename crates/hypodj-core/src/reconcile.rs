@@ -131,6 +131,9 @@ pub(crate) enum Audible {
         /// The head bookkeeping for this load has run (`commit_head`).
         committed: bool,
     },
+    /// The head is loading, silent, on the second deck while `out` plays on untouched.
+    /// `ready`: the crossfade may start (its first audio arrived, or the wait is over).
+    Arming { out: Leg, inn: Leg, ready: bool },
     /// Two decks audible. `out` owns the identity until the overlap commits.
     Overlap { out: Leg, inn: Leg },
 }
@@ -181,8 +184,13 @@ pub(crate) enum Step {
     Commit,
     /// Load and transit to the head.
     Begin { shape: Shape, attribute_finish: bool },
-    /// An overlap is carrying the room to the head: its own terminal finishes it.
+    /// The head is arming or an overlap is carrying the room to it: its own first audio,
+    /// bound or terminal wakes the next pass.
     AwaitOverlap,
+    /// The armed head can be heard (or the wait for it is over): start the crossfade.
+    StartOverlap,
+    /// The room no longer goes to the deck being armed: drop it. Nothing of it was heard.
+    Disarm,
     /// An overlap is heading AWAY from the declared head: run its envelope back.
     Reverse,
     /// An overlap is heading to neither leg's row: finish it within `settle`, re-plan.
@@ -210,9 +218,24 @@ pub(crate) fn plan(a: Audible, d: &Declared, c: Caps) -> Step {
             Audible::Single { playing: false, .. } => Step::Quiesce { fade: None },
             // Land the overlap first (bounded), then fade the one deck left.
             Audible::Overlap { .. } => Step::FinishThenReplan,
+            // Only one deck was ever heard: forget the other, then fade that one.
+            Audible::Arming { .. } => Step::Disarm,
         };
     }
     match a {
+        Audible::Arming { inn, ready, .. } if is_head(inn) => {
+            if ready { Step::StartOverlap } else { Step::AwaitOverlap }
+        }
+        Audible::Arming { out, .. } => {
+            // Another head: the outgoing deck never left its level, so this is the plan
+            // from that one deck. A crossfade simply re-arms over the pending load.
+            if !is_head(out) && d.head.is_some() && !c.abandoned && d.cause != Cause::FromSilence {
+                if let step @ Step::Begin { shape: Shape::Xf(_), .. } = ladder(d.cause, c) {
+                    return step;
+                }
+            }
+            Step::Disarm
+        }
         Audible::Overlap { out, inn } => {
             if is_head(inn) {
                 Step::AwaitOverlap
@@ -333,9 +356,28 @@ impl Overlap {
     }
 }
 
+/// A head loading on the second deck ahead of its crossfade. Nothing owns the gain yet:
+/// the outgoing deck keeps its level, and a volume gesture acts on it as usual.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Arming {
+    pub out: Leg,
+    pub inn: Leg,
+    /// The crossfade to run once the head can be heard.
+    pub dur: Duration,
+    pub attribute: bool,
+    /// The crossfade lands on the baseline (a gesture) rather than the live level.
+    pub resync: bool,
+    /// When the wait gives up and the crossfade starts regardless.
+    pub until: tokio::time::Instant,
+    /// When the outgoing track runs out, for a boundary crossfade: a late start may only
+    /// use what is left of it.
+    pub out_ends: Option<tokio::time::Instant>,
+}
+
 /// The engine's in-flight transition, held in [`State`] (one owner).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Transit {
+    Arming(Arming),
     Overlap(Overlap),
     /// A single-deck duck-swap-rise is under way.
     Dip,
@@ -356,13 +398,25 @@ impl Engine {
     }
 }
 
-/// The bound on one reconcile pass. The planner converges in at most four steps from
+/// The bound on one reconcile pass. The planner converges in at most six steps from
 /// any snapshot (pinned by `plan_converges_and_is_idempotent`); the margin absorbs
 /// declarations that land mid-pass.
 const MAX_STEPS: usize = 12;
 
 /// The bounded fast-finish of an overlap a third declaration interrupts.
-const SETTLE: Duration = Duration::from_millis(200);
+pub(crate) const SETTLE: Duration = Duration::from_millis(200);
+
+/// How long the outgoing deck is held for a remote head's first audio. Past it the
+/// crossfade runs anyway: the room was told to move on, the stream keeps the connection
+/// it has, and a dead one is ended by mpv's own network timeout.
+pub(crate) const FIRST_AUDIO_WAIT: Duration = Duration::from_secs(10);
+
+/// The rise of a head whose outgoing track already ended: nothing left to overlap, so
+/// just long enough not to be a step.
+const ENTRY_RISE: Duration = Duration::from_millis(400);
+
+/// The shortest boundary crossfade a late start is squeezed into.
+const MIN_LATE_XF: Duration = Duration::from_millis(250);
 
 /// The equal-power pair, in deck terms. Forward: the active deck is outgoing. Reversed:
 /// the active deck is the one coming back.
@@ -440,6 +494,7 @@ impl HypodjHandler {
                         // A start position belongs to the ONE declaration that names
                         // it (see `declare_play_at`); every new declaration retires it.
                         st.head_start = None;
+                        st.boundary_ends = None;
                         st.prior_head = st.head_qid();
                         let r = mutate(&mut st);
                         let v = st.target_volume;
@@ -454,6 +509,7 @@ impl HypodjHandler {
         } else {
             let mut st = self.state.lock().unwrap();
             st.head_start = None;
+            st.boundary_ends = None;
             st.prior_head = st.head_qid();
             mutate(&mut st)
         };
@@ -521,6 +577,8 @@ impl HypodjHandler {
     /// gestures that act on "the" deck (pause, seek, an undo's reload) call this first so
     /// they act on the room as declared, never on a transition half done.
     ///
+    /// A head still arming is brought in the same way, its first audio or not.
+    ///
     /// A pass alone is not enough: the planner rightly treats an overlap carrying the
     /// room to the head as `AwaitOverlap` and returns, but every transport primitive
     /// addresses the ACTIVE deck, which through a forward overlap is still the OUTGOING
@@ -540,6 +598,7 @@ impl HypodjHandler {
     /// The (Audible, Declared, Caps) the planner sees, read under ONE state lock.
     fn snapshot(&self) -> (Audible, Declared, Caps) {
         let raw = self.player.state();
+        let sounding = self.player.incoming_flow().sounding;
         let st = self.state.lock().unwrap();
         let mut d = st.declared;
         if d.head.is_some() && st.head_qid().is_none() {
@@ -548,6 +607,11 @@ impl HypodjHandler {
         }
         let a = match (st.transit, st.deck) {
             (Some(Transit::Overlap(o)), _) => Audible::Overlap { out: o.out, inn: o.inn },
+            (Some(Transit::Arming(p)), _) => Audible::Arming {
+                out: p.out,
+                inn: p.inn,
+                ready: sounding || raw == PlayState::Stopped || tokio::time::Instant::now() >= p.until,
+            },
             (_, Some(leg)) if raw != PlayState::Stopped => Audible::Single {
                 leg,
                 playing: raw == PlayState::Playing,
@@ -578,6 +642,16 @@ impl HypodjHandler {
                 Ok(())
             }
             Step::Begin { shape, attribute_finish } => self.begin(shape, attribute_finish, d).await,
+            Step::StartOverlap => {
+                if let Some(p) = self.arming() {
+                    self.start_overlap(p, None).await;
+                }
+                Ok(())
+            }
+            Step::Disarm => {
+                self.disarm(d).await;
+                Ok(())
+            }
             Step::Reverse => {
                 self.reverse_overlap().await;
                 Ok(())
@@ -645,6 +719,9 @@ impl HypodjHandler {
             self.notify_change();
             return Ok(());
         }
+        // A head still arming on the second deck is superseded too. Dropped before the
+        // fade, or a gesture that lands mid-fade would promote a row nobody asks for.
+        self.disarm(d).await;
         if self.deck_loaded() {
             if self.player.state() == PlayState::Playing {
                 let (tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -790,10 +867,13 @@ impl HypodjHandler {
         }
     }
 
-    /// Xf: arm the spare deck silent, then hand both gains to one envelope in the fade
-    /// slot. The outgoing leg starts from its LIVE gain, so a crossfade that lands
-    /// inside a fade-out continues it rather than jumping back up. A refused arm leaves
-    /// nothing audible changed and marks the ladder to continue below the crossfade.
+    /// Xf: arm the spare deck silent. A head off the disk, or one already sounding,
+    /// starts its crossfade at once. A remote one opens whenever the network lets it, so
+    /// the outgoing deck is HELD until its first audio: fading out on the clock meanwhile
+    /// would fade into nothing. The wait lives in [`Transit::Arming`], not in this call,
+    /// so nothing blocks on it: any later declaration re-plans at once, and the watcher
+    /// spawned here only wakes the reconciler. A refused arm leaves nothing audible
+    /// changed and marks the ladder to continue below the crossfade.
     async fn begin_overlap(&self, play: &ResolvedPlay, d: &Declared, dur: Duration, attribute: bool) {
         let start = {
             let mut st = self.state.lock().unwrap();
@@ -809,19 +889,91 @@ impl HypodjHandler {
             .player
             .crossfade_arm(&KEY, play.song_id.clone(), Some(play.qid), &play.url, play.local, start)
             .await;
-        if armed.is_err() || self.state.lock().unwrap().declared.rev != d.rev {
-            // Refused, or superseded while loading: silence the spare, re-plan.
-            let _ = self.player.crossfade_abort(&KEY).await;
-            if armed.is_err() {
-                self.state.lock().unwrap().xf_failed_rev = Some(d.rev);
+        let pending = {
+            let mut st = self.state.lock().unwrap();
+            // Whatever was arming on that deck before has just been replaced.
+            if matches!(st.transit, Some(Transit::Arming(_))) {
+                st.transit = None;
             }
+            if armed.is_err() {
+                st.xf_failed_rev = Some(d.rev);
+                None
+            } else if st.declared.rev != d.rev {
+                // Superseded while loading: re-plan.
+                None
+            } else if let Some(out) = st.deck {
+                let p = Arming {
+                    out,
+                    inn: Leg { qid: play.qid, rev: d.rev },
+                    dur,
+                    attribute,
+                    resync: d.cause.resyncs_gain(),
+                    until: tokio::time::Instant::now() + FIRST_AUDIO_WAIT,
+                    out_ends: st.boundary_ends.take().filter(|_| attribute),
+                };
+                st.transit = Some(Transit::Arming(p));
+                Some(p)
+            } else {
+                // No outgoing leg to overlap (it ended under the arm): the ladder goes on.
+                st.xf_failed_rev = Some(d.rev);
+                None
+            }
+        };
+        let Some(p) = pending else {
+            let _ = self.player.crossfade_abort(&KEY).await;
             return;
+        };
+        if play.local {
+            self.set_store_deck(false, None);
+        } else {
+            // The outgoing deck streams on while this one connects: hold both back.
+            self.set_store_arriving(play.song_id.clone());
         }
-        self.set_store_deck(!play.local, play.song_id.clone());
         // The warm (if any) belongs to the outgoing deck, which is about to stop; a
         // parked entry there could still auto-advance during the overlap.
         self.disarm_continuation_warm().await;
+        if play.local || self.player.incoming_flow().sounding {
+            self.start_overlap(p, Some(dur)).await;
+            return;
+        }
+        let ready = self.player.incoming_ready();
+        let wake = self.engine.wake.clone();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout_at(p.until, ready).await;
+            wake.notify_one();
+        });
+        self.notify_change();
+    }
+
+    /// The head arming on the second deck, if any.
+    pub(crate) fn arming(&self) -> Option<Arming> {
+        match self.state.lock().unwrap().transit {
+            Some(Transit::Arming(p)) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// Hand both gains of an armed pair to one envelope in the fade slot. The outgoing leg
+    /// starts from its LIVE gain, so a crossfade that lands inside a fade-out continues it
+    /// rather than jumping back up. `dur` overrides the planned length; without it a start
+    /// that had to wait takes no longer than the outgoing track still has.
+    async fn start_overlap(&self, p: Arming, dur: Option<Duration>) {
+        let dur = dur.unwrap_or_else(|| {
+            if self.player.state() == PlayState::Stopped {
+                return p.dur.min(ENTRY_RISE);
+            }
+            match p.out_ends {
+                Some(end) => {
+                    p.dur.min(end.saturating_duration_since(tokio::time::Instant::now()).max(MIN_LATE_XF))
+                }
+                None => p.dur,
+            }
+        });
         let mut slot = self.fade.inner.lock().await;
+        let still = |st: &State| matches!(st.transit, Some(Transit::Arming(q)) if q.inn == p.inn);
+        if !still(&self.state.lock().unwrap()) {
+            return;
+        }
         if let Some(mut h) = slot.take() {
             h.abort.abort();
             if let Some(join) = h.join.take() {
@@ -831,25 +983,24 @@ impl HypodjHandler {
         let tick = Duration::from_millis(self.fade_cfg.crossfade_tick_ms);
         let installed = {
             let mut st = self.state.lock().unwrap();
-            // No outgoing leg to overlap (it ended under the arm): the ladder goes on.
-            st.deck.and_then(|out| {
             let out_db = st.live_gain_db;
             // The queue's own motion keeps the level the room is at (a winddown rides
-            // through a boundary); a gesture lands on the baseline.
-            let in_db = if d.cause.resyncs_gain() {
+            // through a boundary); a gesture, or a volume set while the head was
+            // arming, lands on the baseline.
+            let in_db = if p.resync || st.baseline_committed {
                 mpv_volume_to_db(st.target_volume as f64)
             } else {
                 st.live_gain_db
             };
             let o = Overlap {
-                out,
-                inn: Leg { qid: play.qid, rev: d.rev },
+                out: p.out,
+                inn: p.inn,
                 out_db,
                 in_db,
                 from_t: 0.0,
                 started: tokio::time::Instant::now(),
                 dur,
-                attribute,
+                attribute: p.attribute,
                 reversed: false,
             };
             CrossfadeSpec::between(out_db, in_db, 0.0, dur, tick).ok().map(|spec| {
@@ -860,17 +1011,56 @@ impl HypodjHandler {
                 st.transit = Some(Transit::Overlap(o));
                 (spec, o, st.fade_epoch)
             })
-            })
         };
         let Some((spec, o, epoch)) = installed else {
             drop(slot);
+            {
+                let mut st = self.state.lock().unwrap();
+                st.transit = None;
+                st.xf_failed_rev = Some(p.inn.rev);
+            }
             let _ = self.player.crossfade_abort(&KEY).await;
-            self.state.lock().unwrap().xf_failed_rev = Some(d.rev);
             return;
         };
         *slot = Some(self.spawn_overlap(spec, o, epoch));
         drop(slot);
         self.notify_change();
+    }
+
+    /// Drop the head arming on the second deck. It was never audible and the outgoing deck
+    /// never moved, so there is no gain to give back.
+    async fn disarm(&self, d: &Declared) {
+        let Some(p) = self.arming() else { return };
+        self.state.lock().unwrap().transit = None;
+        let staying = d.intent == Intent::Play && d.head == Some(p.out.qid);
+        if staying {
+            // The director latched the arming leg at its load: name the one that plays
+            // on, before the other's stop (see `reverse_overlap`).
+            let _ = self.player.reannounce(&KEY, true).await;
+        }
+        let _ = self.player.crossfade_abort(&KEY).await;
+        // One deck streams again. With another head on its way the hold already names both
+        // (see `hold_head_download`); otherwise only the outgoing row is still heard.
+        if staying || d.intent == Intent::Stop || d.head.is_none() {
+            if let Some((remote, song)) = self.row_stream(p.out.qid) {
+                self.set_store_deck(remote, song);
+            }
+        }
+        if staying {
+            self.reschedule_continuation_warm().await;
+        }
+        self.notify_change();
+    }
+
+    /// The head that was arming failed to load while the outgoing deck still plays. Take
+    /// the outgoing deck down smoothly and leave the room to the caller's advance.
+    pub(crate) async fn settle_failed_arming(&self, ended: Option<QueueId>) {
+        let died = self.arming().is_some_and(|p| Some(p.inn.qid) == ended)
+            && self.player.incoming_state() == PlayState::Stopped;
+        if died {
+            let _pass = self.engine.run.lock().await;
+            self.finish_overlap(SETTLE).await;
+        }
     }
 
     fn spawn_overlap(&self, spec: CrossfadeSpec, o: Overlap, epoch: u64) -> FadeHandle {
@@ -953,7 +1143,17 @@ impl HypodjHandler {
     /// it, and leave the next plan to start from the promoted deck. Two decks is the
     /// bound, so a third head is never a third deck: it is this, then a normal
     /// transition. `within == 0` lands at once (a manual volume taking the gain).
-    async fn finish_overlap(&self, within: Duration) {
+    ///
+    /// A head still ARMING has no overlap yet. Landing at once leaves it be, since nothing
+    /// holds the gain; a bounded finish starts its crossfade now, so whoever asked acts on
+    /// the declared head.
+    pub(crate) async fn finish_overlap(&self, within: Duration) {
+        if let Some(p) = self.arming() {
+            if within.is_zero() {
+                return;
+            }
+            self.start_overlap(p, Some(within)).await;
+        }
         let Some((slot, o, t)) = self.seize_overlap().await else { return };
         let tick = Duration::from_millis(self.fade_cfg.crossfade_tick_ms);
         if !within.is_zero() && t < 1.0 {
@@ -969,7 +1169,8 @@ impl HypodjHandler {
     }
 
     /// Promote an in-flight overlap at once, before something else takes the gain (a
-    /// manual volume, a stop). A no-op with nothing in flight.
+    /// manual volume, a stop). A no-op with nothing in flight, or with the head still
+    /// arming (the gain is free then).
     pub(crate) async fn settle_overlap(&self) {
         self.finish_overlap(Duration::ZERO).await;
     }
@@ -1187,6 +1388,7 @@ impl HypodjHandler {
         let _ = self
             .declare(Cause::Natural, |st| {
                 st.declare_head(Some(next), Cause::Natural);
+                st.boundary_ends = Some(tokio::time::Instant::now() + remaining);
             })
             .await;
     }
@@ -1286,6 +1488,10 @@ mod tests {
         Audible::Single { leg: leg(q, rev), playing: true, leaving: false, committed: true }
     }
 
+    fn arming(ready: bool) -> Audible {
+        Audible::Arming { out: leg(1, 0), inn: leg(2, 1), ready }
+    }
+
     fn decl(head: Option<u64>, cause: Cause, rev: u64) -> Declared {
         Declared { head: head.map(QueueId), intent: Intent::Play, cause, rev, fresh: rev }
     }
@@ -1322,6 +1528,15 @@ mod tests {
             ("a third head finishes then replans", Audible::Overlap { out: leg(1, 0), inn: leg(2, 1) }, decl(Some(3), Cause::Gesture, 2), caps(), Step::FinishThenReplan),
             ("restarting the outgoing row is a third head, not a reverse", Audible::Overlap { out: leg(1, 0), inn: leg(2, 1) }, decl(Some(1), Cause::Gesture, 2), caps(), Step::FinishThenReplan),
             ("clear mid-overlap finishes first", Audible::Overlap { out: leg(1, 0), inn: leg(2, 1) }, decl(None, Cause::Gesture, 2), caps(), Step::FinishThenReplan),
+            // 6b. the head arming on the second deck, the outgoing one untouched
+            ("an arming head holds the outgoing deck", arming(false), decl(Some(2), Cause::Gesture, 1), caps(), Step::AwaitOverlap),
+            ("its first audio starts the crossfade", arming(true), decl(Some(2), Cause::Gesture, 1), caps(), Step::StartOverlap),
+            ("a third head re-arms at once, ready or not", arming(true), decl(Some(3), Cause::Gesture, 2), caps(), xf(SKIP, false)),
+            ("restarting the arming head re-arms it", arming(false), decl(Some(2), Cause::Gesture, 2), caps(), xf(SKIP, false)),
+            ("going back to the outgoing row just disarms", arming(false), Declared { fresh: 0, ..decl(Some(1), Cause::Removed, 2) }, caps(), Step::Disarm),
+            ("clear disarms, then fades the one deck", arming(false), decl(None, Cause::Gesture, 2), caps(), Step::Disarm),
+            ("stop disarms, then fades the one deck", arming(false), Declared { intent: Intent::Stop, ..decl(Some(2), Cause::Gesture, 2) }, caps(), Step::Disarm),
+            ("an undo from silence disarms first", arming(false), decl(Some(3), Cause::FromSilence, 2), caps(), Step::Disarm),
             // 7. single-deck floor
             ("one deck dips", playing(1, 0), decl(Some(2), Cause::Gesture, 1), no_xf, Step::Begin { shape: Shape::Dip(DIP), attribute_finish: false }),
             ("one deck fades out over the clear length too", playing(1, 0), decl(None, Cause::Gesture, 1), no_xf, Step::Quiesce { fade: Some(CLEAR) }),
@@ -1377,14 +1592,27 @@ mod tests {
                 other => panic!("commit planned on {other:?}"),
             },
             Step::Begin { shape: Shape::Xf(_), .. } => match a {
-                Audible::Single { leg, .. } => Audible::Overlap { out: leg, inn: head_leg() },
+                Audible::Single { leg, .. } => Audible::Arming { out: leg, inn: head_leg(), ready: false },
+                Audible::Arming { out, .. } => Audible::Arming { out, inn: head_leg(), ready: false },
                 other => panic!("crossfade planned on {other:?}"),
             },
             Step::Begin { .. } => {
                 Audible::Single { leg: head_leg(), playing: true, leaving: false, committed: false }
             }
-            // The overlap's terminal promotes the incoming deck.
+            Step::StartOverlap => match a {
+                Audible::Arming { out, inn, .. } => Audible::Overlap { out, inn },
+                other => panic!("overlap started on {other:?}"),
+            },
+            Step::Disarm => match a {
+                Audible::Arming { out, .. } => {
+                    Audible::Single { leg: out, playing: true, leaving: false, committed: true }
+                }
+                other => panic!("disarm on {other:?}"),
+            },
+            // The overlap's terminal promotes the incoming deck; an arming one becomes
+            // ready, at the latest when its bound passes.
             Step::AwaitOverlap | Step::FinishThenReplan => match a {
+                Audible::Arming { out, inn, .. } => Audible::Arming { out, inn, ready: true },
                 Audible::Overlap { inn, .. } => {
                     Audible::Single { leg: inn, playing: true, leaving: false, committed: false }
                 }
@@ -1421,12 +1649,15 @@ mod tests {
         }
         for (o, i) in [(1, 2), (2, 1), (1, 3)] {
             out.push(Audible::Overlap { out: leg(o, 0), inn: leg(i, 5) });
+            for ready in [true, false] {
+                out.push(Audible::Arming { out: leg(o, 0), inn: leg(i, 5), ready });
+            }
         }
         out
     }
 
     /// Total, convergent and idempotent over every small snapshot: walking the plan
-    /// forward reaches `Settled` (or a fade-out the plan leaves running) within four
+    /// forward reaches `Settled` (or a fade-out the plan leaves running) within six
     /// steps, never crossfades on one deck, and a settled snapshot plans `Settled`
     /// again - running the reconciler twice with no new declaration does nothing.
     #[test]
@@ -1459,7 +1690,7 @@ mod tests {
                                     }
                                     a = apply(a, &d, s);
                                     steps += 1;
-                                    assert!(steps <= 4, "no convergence from {a0:?} under {d:?} {c:?}");
+                                    assert!(steps <= 6, "no convergence from {a0:?} under {d:?} {c:?}");
                                 }
                                 checked += 1;
                             }

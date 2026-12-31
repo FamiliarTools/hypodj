@@ -1,7 +1,7 @@
 //! Pure view models: MPD pairs in, rows with their words out. No GTK here, so every
 //! word the app shows is unit-tested without a display.
 
-use hypodj_client::model::{find, group_blocks_on, QueueItem};
+use hypodj_client::model::{find, group_blocks_on, NowPlaying, QueueItem};
 
 /// One album row on the Albums page.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +49,20 @@ impl SongRow {
     pub fn on_disk(&self) -> Option<bool> {
         self.availability.map(|a| a == "on disk")
     }
+}
+
+/// The line under the track while it waits on the network: "Buffering" or
+/// "Buffering 43%". `None` when there is nothing to say; the play button already shows
+/// playing and paused.
+pub fn buffering_line(now: &NowPlaying) -> Option<String> {
+    if now.state.as_deref() != Some("play") {
+        return None;
+    }
+    let mut w = now.buffering?.words();
+    if let Some(f) = w.get_mut(0..1) {
+        f.make_ascii_uppercase();
+    }
+    Some(w)
 }
 
 /// Whether the music server is unusable right now (unreachable, no network, error):
@@ -316,6 +330,21 @@ mod tests {
 
     fn p(items: &[(&str, &str)]) -> Vec<(String, String)> {
         items.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn a_waiting_track_says_so_and_a_playing_one_says_nothing() {
+        let line = |pairs: &[(&str, &str)]| {
+            let status: Vec<_> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            buffering_line(&hypodj_client::model::now_playing(&status, &[]))
+        };
+        assert_eq!(line(&[("state", "play")]), None);
+        assert_eq!(line(&[("state", "play"), ("X-Buffering", "1")]).as_deref(), Some("Buffering"));
+        assert_eq!(
+            line(&[("state", "play"), ("X-Buffering", "1"), ("X-BufferingPct", "7")]).as_deref(),
+            Some("Buffering 7%")
+        );
+        assert_eq!(line(&[("state", "pause"), ("X-Buffering", "1")]), None);
     }
 
     #[test]

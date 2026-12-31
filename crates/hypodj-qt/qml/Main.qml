@@ -17,7 +17,7 @@ ApplicationWindow {
     visible: true
 
     readonly property bool narrow: width < 600
-    readonly property var nowv: backend.now ? JSON.parse(backend.now) : ({ "title": "Connecting", "artist": "", "album": "", "held": "", "playing": false, "verb": "play", "volume": -1, "upNext": [], "status": { "label": "Connecting", "problem": false, "details": "", "icon": "" }, "banner": "", "down": false })
+    readonly property var nowv: backend.now ? JSON.parse(backend.now) : ({ "title": "Connecting", "artist": "", "album": "", "held": "", "buffering": "", "playing": false, "verb": "play", "volume": -1, "upNext": [], "status": { "label": "Connecting", "problem": false, "details": "", "icon": "" }, "banner": "", "down": false })
     readonly property var inst: backend.instrument ? JSON.parse(backend.instrument) : null
     readonly property var albumsv: backend.albums ? JSON.parse(backend.albums) : ({ "rows": [], "note": "Loading albums" })
     readonly property var albumv: backend.album ? JSON.parse(backend.album) : ({ "title": "", "uri": "", "rows": [] })
@@ -399,6 +399,14 @@ ApplicationWindow {
                                     text: win.nowv.album
                                     color: instrument.quiet
                                     wrapMode: Text.Wrap
+                                    Layout.fillWidth: true
+                                }
+                                Label {
+                                    objectName: "buffering"
+                                    visible: text !== ""
+                                    text: win.nowv.buffering
+                                    color: instrument.quiet
+                                    font.pointSize: Math.max(1, Qt.application.font.pointSize - 1)
                                     Layout.fillWidth: true
                                 }
                                 // Ember: only what HypoDJ is holding for you.

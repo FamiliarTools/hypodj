@@ -2829,14 +2829,20 @@ struct DeckStream {
     remote: bool,
     /// The song, when it is one: a raw stream has no id. Always `None` off the network.
     song: Option<SongId>,
+    /// The song of the outgoing deck, still sounding while `song` arrives on the other.
+    leaving: Option<SongId>,
 }
 
 impl DeckStream {
+    fn streams(&self, id: &SongId) -> bool {
+        self.song.as_ref() == Some(id) || self.leaving.as_ref() == Some(id)
+    }
+
     /// Whether playback needs the link more than a download of `id` for `reason` does:
-    /// always for the very song that is streaming, and for bulk work whenever anything
+    /// always for a song that is streaming, and for bulk work whenever anything
     /// is.
     fn outranks(&self, id: &SongId, reason: DownloadReason) -> bool {
-        self.song.as_ref() == Some(id) || (self.remote && reason.is_bulk())
+        self.streams(id) || (self.remote && reason.is_bulk())
     }
 }
 
@@ -3510,25 +3516,37 @@ impl AudioStore {
     /// `true` is returned: the caller must kick, or nothing would fetch it.
     #[must_use = "a lifted hold needs a kick, or the held download never runs"]
     pub fn set_deck_stream(&self, remote: bool, song: Option<SongId>) -> bool {
-        let next = DeckStream { remote, song: song.filter(|_| remote) };
-        let streaming = next.song.clone();
-        let prev = self.deck.send_replace(next);
-        let Some(done) = prev.song.filter(|p| Some(p) != streaming.as_ref()) else {
-            return false;
-        };
-        if self.resident(&done) {
-            return false;
+        self.set_deck_streams(remote, song, None)
+    }
+
+    /// [`set_deck_stream`](Self::set_deck_stream) with two decks: `leaving` is still
+    /// being streamed while `song` arrives, and is held back just the same.
+    #[must_use = "a lifted hold needs a kick, or the held download never runs"]
+    pub fn set_deck_streams(&self, remote: bool, song: Option<SongId>, leaving: Option<SongId>) -> bool {
+        let next = DeckStream { remote, song: song.filter(|_| remote), leaving: leaving.filter(|_| remote) };
+        let prev = self.deck.send_replace(next.clone());
+        let mut lifted = false;
+        for done in [prev.leaving, prev.song].into_iter().flatten() {
+            if next.streams(&done) || self.resident(&done) {
+                continue;
+            }
+            let mut owed = self.owed.lock().expect("store owed lock");
+            owed.retain(|i| *i != done);
+            owed.insert(0, done);
+            owed.truncate(MAX_OWED_DOWNLOADS);
+            lifted = true;
         }
-        let mut owed = self.owed.lock().expect("store owed lock");
-        owed.retain(|i| *i != done);
-        owed.insert(0, done);
-        owed.truncate(MAX_OWED_DOWNLOADS);
-        true
+        lifted
     }
 
     /// The song the deck is streaming, whose download is therefore held back.
     pub fn streaming(&self) -> Option<SongId> {
         self.deck.borrow().song.clone()
+    }
+
+    /// The song the outgoing deck still streams while another arrives, held back too.
+    pub fn leaving(&self) -> Option<SongId> {
+        self.deck.borrow().leaving.clone()
     }
 
     /// The held-back ids still owed a download, dropping any that has landed.
@@ -4714,6 +4732,7 @@ async fn run_pass<C: Clock, P: PinSource>(
         backoff.revisit_disagreements(pins);
     }
     input.skip = backoff.not_attempting();
+    input.skip.extend(store.leaving());
 
     let (actions, status) = plan_pass_with_status(&input);
     let mut report = execute(store, source, &input, actions, clock, backoff).await;
@@ -9658,6 +9677,21 @@ content_type = "audio/flac"
         settle_until("the held song committed", || store.lookup(&sid("now")).is_some()).await;
         assert_eq!(source.fetches().iter().filter(|f| *f == "now").count(), 1);
         assert!(store.owed_downloads().is_empty(), "the debt is settled");
+
+        // Two decks: the outgoing song is held as firmly as the one arriving.
+        source.add_to_catalog(song("out", 12, "flac", Some("2024-05-01T12:00:00Z")));
+        source.add_to_catalog(song("in", 12, "flac", Some("2024-05-01T12:00:00Z")));
+        assert!(!store.set_deck_stream(true, Some(sid("out"))));
+        assert!(!store.set_deck_streams(true, Some(sid("in")), Some(sid("out"))), "nothing lifted");
+        store.set_window(vec![sid("out"), sid("in")]);
+        store.kick_light();
+        settle().await;
+        assert!(!source.fetches().iter().any(|f| f == "out" || f == "in"), "{:?}", source.fetches());
+        assert!(store.set_deck_stream(true, Some(sid("in"))), "landed: the outgoing one is owed");
+        store.kick_light();
+        settle_until("the outgoing song committed", || store.lookup(&sid("out")).is_some()).await;
+        assert!(!source.fetches().contains(&"in".to_string()));
+        assert!(store.set_deck_stream(false, None));
 
         // Streaming a song that is already mirrored owes nothing when it ends.
         assert!(!store.set_deck_stream(true, Some(sid("n1"))));

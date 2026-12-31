@@ -1462,12 +1462,13 @@ impl TuiState {
     }
 
     /// The playhead as of `at`: the reported `elapsed` plus the time since it was
-    /// read, advancing only while playing and never past the track's duration. A
-    /// scrub or pause refreshes the snapshot, which rebases it.
+    /// read, advancing only while sound is coming out (a buffering stream stands still)
+    /// and never past the track's duration. A scrub or pause refreshes the snapshot,
+    /// which rebases it.
     pub fn live_elapsed(&self, at: Instant) -> Option<f64> {
         let base = self.now.elapsed?;
         let moved = match (self.now.state.as_deref(), self.now_at) {
-            (Some("play"), Some(t)) => at.saturating_duration_since(t).as_secs_f64(),
+            (Some("play"), Some(t)) if self.now.buffering.is_none() => at.saturating_duration_since(t).as_secs_f64(),
             _ => 0.0,
         };
         let e = base + moved;
@@ -4192,6 +4193,9 @@ mod tests {
         assert_eq!(st.live_elapsed(t0 + Duration::from_secs(9)), Some(12.0), "capped");
         st.now.state = Some("pause".into());
         assert_eq!(st.live_elapsed(t0 + Duration::from_secs(5)), Some(10.0), "paused holds");
+        st.now.state = Some("play".into());
+        st.now.buffering = Some(Default::default());
+        assert_eq!(st.live_elapsed(t0 + Duration::from_secs(1)), Some(10.0), "buffering holds");
         st.now.elapsed = None;
         assert_eq!(st.live_elapsed(t0), None);
     }

@@ -1529,13 +1529,7 @@ fn status_line(np: &NowPlaying, elapsed: Option<f64>, width: usize) -> String {
     let modes = np.modes.label();
     let compose = |fader: bool, show_volume: bool, show_position: bool, show_time: bool| {
         let mut bits = Vec::new();
-        match np.state.as_deref() {
-            Some("play") => bits.push("playing".to_string()),
-            Some("pause") => bits.push("paused".to_string()),
-            Some("stop") => bits.push("stopped".to_string()),
-            Some(other) => bits.push(other.to_string()),
-            None => {}
-        }
+        bits.extend(np.state_words());
         if let (Some(v), true) = (volume, show_volume) {
             bits.push(if fader {
                 format!("vol {}", volume_slider(v, 12))
@@ -1584,12 +1578,11 @@ fn status_line(np: &NowPlaying, elapsed: Option<f64>, width: usize) -> String {
     // that still fits a three-column pane.
     // Before that, the clock goes first: the transport word and the level still fit a
     // rail (`playing · vol 100%`), and the word is what says the deck is alive.
-    let word = match np.state.as_deref() {
-        Some("play") => Some("playing"),
-        Some("pause") => Some("paused"),
-        Some("stop") => Some("stopped"),
-        _ => None,
-    };
+    let word = np
+        .state
+        .as_deref()
+        .filter(|s| matches!(*s, "play" | "pause" | "stop"))
+        .and_then(|_| np.state_words());
     if let (Some(v), Some(w)) = (volume, word) {
         let line = format!("{w} \u{00b7} vol {v}%");
         if text_cells(&line) <= width {
@@ -2075,6 +2068,16 @@ mod tests {
         assert_eq!(status_line(&np, Some(83.9), 80), "playing \u{b7} 1:23 / 7:14");
         let stream = NowPlaying { state: Some("play".into()), ..Default::default() };
         assert_eq!(status_line(&stream, Some(65.0), 80), "playing \u{b7} 1:05 in");
+        // A stream short of bytes says so, at every width, and never "playing 0:00".
+        let short = NowPlaying {
+            buffering: Some(hypodj_client::model::Buffering { pct: Some(43) }),
+            volume: Some(80),
+            ..stream
+        };
+        assert!(status_line(&short, Some(0.0), 80).starts_with("buffering 43% \u{b7} vol "));
+        assert_eq!(status_line(&short, Some(0.0), 24), "buffering 43% \u{b7} vol 80%");
+        let connecting = NowPlaying { buffering: Some(Default::default()), volume: None, ..short };
+        assert_eq!(status_line(&connecting, Some(0.0), 80), "buffering \u{b7} 0:00 in");
     }
 
     #[test]
